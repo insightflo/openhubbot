@@ -4492,6 +4492,8 @@ fn coo_context() -> BrokerContext {
 
 fn register_action(host: &str, agent: &str) -> HubBotAction {
     HubBotAction::RegisterHostAgent {
+        agent_name: None,
+        alias_from_user: false,
         host_id: host.to_owned(),
         agent_id: agent.to_owned(),
         alias: None,
@@ -4537,6 +4539,8 @@ fn coo_tools_parse_round_trip_and_definitions_are_exposed() {
             "register_host_agent",
             json!({"host_id": "랩 호스트", "agent_id": "agent-2", "alias": "분석가", "role": "research", "summary": "조사 담당"}),
             HubBotAction::RegisterHostAgent {
+                agent_name: None,
+                alias_from_user: false,
                 host_id: "랩 호스트".to_owned(),
                 agent_id: "agent-2".to_owned(),
                 alias: Some("분석가".to_owned()),
@@ -4690,6 +4694,8 @@ fn coo_shape_validation_rejects_bad_cli_and_bad_agent_ids() {
     );
 
     let bad_agent_id = HubBotAction::RegisterHostAgent {
+        agent_name: None,
+        alias_from_user: false,
         host_id: "랩 호스트".to_owned(),
         agent_id: "Bad Agent!".to_owned(),
         alias: None,
@@ -4959,6 +4965,8 @@ fn sync_preflight_refuses_bad_host_provisioning_shapes() {
 
     // Conflicting registered alias (alias and id only).
     let conflict = HubBotAction::RegisterHostAgent {
+        agent_name: None,
+        alias_from_user: false,
         host_id: "랩 호스트".to_owned(),
         agent_id: "agent-2".to_owned(),
         alias: Some("researcher".to_owned()),
@@ -5547,6 +5555,8 @@ async fn executes_register_host_agent_with_derived_alias() {
     })
     .await;
     let action = HubBotAction::RegisterHostAgent {
+        agent_name: None,
+        alias_from_user: false,
         host_id: "랩 호스트".to_owned(),
         agent_id: "agent-2".to_owned(),
         alias: None,

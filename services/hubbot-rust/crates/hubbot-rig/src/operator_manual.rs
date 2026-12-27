@@ -135,6 +135,7 @@ OpenBot 브리지는 한 머신의 OpenBot 에이전트들을 허브 피어로 �
 호스트 측 프로비저닝(미등록 에이전트·CLI 봇 추가):
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구입니다. 먼저 list_host_capabilities로 호스트의 미등록 하위 에이전트와 설치 CLI를 확인합니다.
 - register_host_agent(온라인 호스트)·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 무인 루틴에서는 사용할 수 없습니다. 대시보드에서도 등록할 수 있습니다.
+- register_host_agent는 agent_id의 이름과 agent_name·별칭이 다르거나 별칭이 다른 에이전트의 이름이면 거절합니다. create_room·update_room은 이름이 두 봇을 가리키면 거절하고, 저장된 참여자를 다시 읽어 알립니다. 옛 별칭은 지금 그 이름을 쓰는 봇이 없을 때만 통합니다.
 
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 현재 호스트·에이전트 피어 상태를 먼저 확인합니다.

@@ -14341,6 +14341,15 @@ fn render_confirmation_preview(
             "\n⚠️ 한 번에 최대 10건까지 준비할 수 있어 나머지 {overflow_count}건은 제외했습니다."
         ));
     }
+    // A name on this card may be that of a bot the card itself adds.
+    let mut planned = context.cloned().unwrap_or_default();
+    let known = planned.peers.len();
+    for action in actions {
+        new_work::plan_bot(action, &mut planned);
+    }
+    let mut peers = peers.to_vec();
+    peers.extend(parse_peer_infos(&planned.peers[known..]));
+    let (peers, context) = (peers.as_slice(), context.map(|_| &planned));
     if actions.len() == 1 {
         for line in action_preview_lines_with_context(&actions[0], peers, context) {
             out.push_str(&format!("\n{}", strip_trailing_choice_blocks(&line)));
@@ -14751,6 +14760,14 @@ fn peer_prompt_lines(peers: &[PeerInfo], redactor: &SecretRedactor) -> (String, 
             peer.activity.as_deref().unwrap_or("unknown"),
             peer.active_tasks
         );
+        // An alias that hides which bot this is has to be seen next to its name.
+        if let Some(alias) = peer.alias.as_deref()
+            && let Some(name) = peer.agent_name.as_deref()
+            && !crate::bot_identity::says_name(alias, name)
+            && !crate::tools::looks_like_internal_peer_code(alias)
+        {
+            line.push_str(&format!(" 별칭={}", redactor.redact(alias.trim())));
+        }
         if let Some(hint) = peer_owner_hint(peer, redactor) {
             line.push_str(&format!(" | 담당={hint}"));
         }

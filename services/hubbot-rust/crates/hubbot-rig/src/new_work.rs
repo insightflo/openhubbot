@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
+use crate::bot_identity;
 use crate::broker_client::BrokerContext;
 use crate::tools::{
     HUBBOT_ID, HubBotAction, PeerInfo, is_hubbot_owner_target, peer_label_for, resolve_host_peer,
@@ -107,6 +108,7 @@ pub(crate) fn has_unnamed_bot<T>(calls: &[(T, HubBotAction)]) -> bool {
             matches!(
                 action,
                 HubBotAction::CreateRoom { .. }
+                    | HubBotAction::UpdateRoom { .. }
                     | HubBotAction::CreateAndAssignTask { .. }
                     | HubBotAction::SendMessageToBot { .. }
                     | HubBotAction::UpsertBotSchedule { .. }
@@ -163,7 +165,7 @@ pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[Pe
         .flatten()
         {
             // A name that a listed bot already answers to stays that bot's.
-            if resolve_peer(known, live_peers).is_some() {
+            if bot_identity::current_match(known, live_peers.iter()).is_some() {
                 continue;
             }
             aliases
@@ -188,6 +190,15 @@ pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[Pe
     for (_, action) in calls.iter_mut() {
         match action {
             HubBotAction::CreateRoom { members, .. } => members.iter_mut().for_each(rename),
+            HubBotAction::UpdateRoom {
+                members,
+                add_members,
+                ..
+            } => [members, add_members]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .for_each(rename),
             HubBotAction::CreateAndAssignTask {
                 bot_id: Some(bot_id),
                 ..
@@ -337,6 +348,15 @@ pub(crate) fn refers_to_bot(action: &HubBotAction, alias: &str) -> bool {
     let is_alias = |target: &str| target.trim().eq_ignore_ascii_case(alias.trim());
     match action {
         HubBotAction::CreateRoom { members, .. } => members.iter().any(|m| is_alias(m)),
+        HubBotAction::UpdateRoom {
+            members,
+            add_members,
+            ..
+        } => [members, add_members]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|m| is_alias(m)),
         HubBotAction::CreateAndAssignTask { bot_id, .. } => bot_id.as_deref().is_some_and(is_alias),
         HubBotAction::SendMessageToBot { bot_id, .. }
         | HubBotAction::UpsertBotSchedule { bot_id, .. } => is_alias(bot_id),
@@ -380,13 +400,13 @@ pub(crate) fn plan_bot(action: &HubBotAction, context: &mut BrokerContext) {
         "kind": "openbot",
         "peer_category": "agent_bot",
         "role": role.unwrap_or("openbot"),
-        "status": "pending",
+        "status": bot_identity::PLANNED,
     }));
 }
 
 /// Whether every one of these peer rows already lists the new bot.
 pub(crate) fn lists_bot(rows: &[Value], alias: &str) -> bool {
-    resolve_peer(alias, &crate::tools::parse_peer_infos(rows)).is_some()
+    bot_identity::current_match(alias, crate::tools::parse_peer_infos(rows).iter()).is_some()
 }
 
 /// The action to run instead when the new bot did not come up in time. HubBot
@@ -488,7 +508,7 @@ impl CarryOn {
 /// The turn that carries on after [`stops_at_hiring`].
 pub(crate) fn carry_on_request(original: &str, result: &str) -> String {
     format!(
-        "{}\n\n[방금 확인된 카드의 실행 결과]\n{}\n\n[이어서 할 일]\n위 요청에서 봇 추가까지만 끝났습니다. 요청에 이 봇이 할 일이 있으면 지금 create_and_assign_task로 맡기고, 그 일을 이어 갈 방이 필요하면 create_room도 같은 턴에 부르세요. 실패한 단계는 이유를 고쳐 다시 부르세요. 요청이 봇 추가뿐이었으면 도구 없이 결과를 한 문장으로 알리세요.",
+        "{}\n\n[방금 확인된 카드의 실행 결과]\n{}\n\n[이어서 할 일]\n위 요청에서 봇 추가까지만 끝났습니다. 요청에 이 봇이 할 일이 있으면 지금 create_and_assign_task로 맡기고, 그 일을 이어 갈 방이 필요하면 create_room도 같은 턴에 부르세요. 이 봇을 방에 초대하라는 요청이었으면 update_room으로 넣으세요. 실패한 단계는 이유를 고쳐 다시 부르세요. 요청이 봇 추가뿐이었으면 도구 없이 결과를 한 문장으로 알리세요.",
         original.trim(),
         result.trim()
     )
@@ -804,6 +824,8 @@ mod tests {
             "agents": [{"id": "agent-1", "name": "리서처(미등록)"}],
         })]);
         let register = HubBotAction::RegisterHostAgent {
+            agent_name: None,
+            alias_from_user: false,
             host_id: "서버".to_owned(),
             agent_id: "agent-1".to_owned(),
             alias: None,
@@ -831,6 +853,8 @@ mod tests {
             json!({"id": "old", "alias": "리서처 팀 2", "kind": "openbot", "role": "openbot"}),
         ]);
         let register = |agent: &str| HubBotAction::RegisterHostAgent {
+            agent_name: None,
+            alias_from_user: false,
             host_id: "서버".to_owned(),
             agent_id: agent.to_owned(),
             alias: None,

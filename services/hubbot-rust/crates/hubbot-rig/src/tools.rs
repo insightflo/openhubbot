@@ -5,6 +5,7 @@
 //! only supplies typed actions, input validation, peer classification, and the
 //! broker transport needed to execute an already approved action.
 
+use crate::bot_identity;
 use crate::broker_client::{
     BrokerClient, BrokerContext, BrokerError, CreateDecisionCardRequest, CustomSkillWriteOutcome,
     DecideApprovalRequest, LedgerSearchQuery, ManualNoteWriteOutcome, WebFetchOutcome,
@@ -100,15 +101,12 @@ impl PeerInfo {
         serde_json::from_value(value.clone()).unwrap_or_default()
     }
 
-    /// Every identity string this peer can be addressed by: `id`, `alias`,
-    /// `display_name`, `agent_name`, `name`, every `alias_history` entry, and
-    /// (for non-host rows) nested `agents` names/aliases. Host rows skip
-    /// nested agent identities so a host can never shadow its child bots in
-    /// exact target resolution.
-    fn identity_values(&self) -> Vec<&str> {
+    /// The names this peer shows besides its `id` and `alias`: `display_name`,
+    /// `agent_name`, `name`, and (for non-host rows) nested `agents`
+    /// names/aliases. Host rows skip nested agent identities so a host can
+    /// never shadow its child bots in exact target resolution.
+    pub(crate) fn current_names(&self) -> Vec<&str> {
         let mut values: Vec<&str> = [
-            Some(self.id.as_str()),
-            self.alias.as_deref(),
             self.display_name.as_deref(),
             self.agent_name.as_deref(),
             self.name.as_deref(),
@@ -117,12 +115,6 @@ impl PeerInfo {
         .flatten()
         .filter(|value| !value.trim().is_empty())
         .collect();
-        values.extend(
-            self.alias_history
-                .iter()
-                .map(String::as_str)
-                .filter(|value| !value.trim().is_empty()),
-        );
         if classify_peer_info(self) != TARGET_HOST {
             for agent in &self.agents {
                 for key in ["id", "alias", "display_name", "name"] {
@@ -140,13 +132,7 @@ impl PeerInfo {
     /// Whether this row exactly matches an id, alias, display name, agent
     /// name, or previous alias (both sides trimmed, ASCII case-insensitive).
     pub fn matches_target(&self, target: &str) -> bool {
-        let needle = target.trim();
-        if needle.is_empty() {
-            return false;
-        }
-        self.identity_values()
-            .into_iter()
-            .any(|value| value.trim().eq_ignore_ascii_case(needle))
+        bot_identity::best_match(target, std::iter::once(self)).is_some()
     }
 
     /// Whether broker metadata explicitly marks this peer as outside the
@@ -248,7 +234,7 @@ fn alias_history_from_value(value: Option<&Value>) -> Vec<String> {
     history
 }
 
-fn looks_like_internal_peer_code(value: &str) -> bool {
+pub(crate) fn looks_like_internal_peer_code(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.contains("-agent-")
         || lower
@@ -259,9 +245,10 @@ fn looks_like_internal_peer_code(value: &str) -> bool {
             && lower.chars().filter(|ch| ch.is_ascii_hexdigit()).count() >= 24
 }
 
-/// Resolve one exact peer target by id, alias, display name, or agent name.
+/// Resolve one exact peer target by id, alias, display name, or agent name, and
+/// by a former alias only when no peer goes by that name now.
 pub fn resolve_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
-    peers.iter().find(|peer| peer.matches_target(target))
+    bot_identity::best_match(target, peers.iter())
 }
 
 pub(crate) fn classify_peer_info(peer: &PeerInfo) -> u8 {
@@ -317,9 +304,7 @@ pub fn classify_target_peer(target: &str, peers: &[PeerInfo]) -> u8 {
     if lower == "human" || lower == "dashboard" {
         return TARGET_HUMAN;
     }
-    peers
-        .iter()
-        .find(|peer| peer.matches_target(needle))
+    resolve_peer(needle, peers)
         .map(classify_peer_info)
         .unwrap_or(TARGET_UNKNOWN)
 }
@@ -814,8 +799,14 @@ pub enum HubBotAction {
     RegisterHostAgent {
         host_id: String,
         agent_id: String,
+        /// The agent's own name on its host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
+        /// The person asked to call this very agent by the alias.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        alias_from_user: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2289,7 +2280,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             schema_object(
                 json!({
                     "name": str_schema("방 이름"),
-                    "members": str_array_schema("초기 참여자 id/표시 이름 목록. 업무방에는 담당 봇과 허브봇이 자동으로 들어갑니다"),
+                    "members": str_array_schema("초기 참여자. 사용자가 말한 이름 그대로. 업무방에는 담당 봇과 허브봇이 자동으로 들어갑니다"),
                     "id": opt_str_schema("명시적 방 ID(선택)"),
                     "bot_relay": bool_schema("봇 릴레이 허용 여부"),
                     "talk_only": bool_schema("맡길 일 없이 대화만 할 방이면 true. 기본 false(업무방)"),
@@ -2489,7 +2480,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "room_id": str_schema("그룹방 id 또는 이름"),
                     "name": opt_str_schema("새 방 이름"),
                     "members": opt_str_schema("참여자 전체 교체 목록"),
-                    "add_members": str_array_schema("추가할 참여자 목록"),
+                    "add_members": str_array_schema("추가할 참여자. 사용자가 말한 이름 그대로"),
                     "remove_members": str_array_schema("제외할 참여자 목록"),
                     "bot_relay": bool_schema("봇 릴레이 허용 여부"),
                 }),
@@ -2529,11 +2520,13 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 json!({
                     "host_id": str_schema("호스트 id/표시 이름"),
                     "agent_id": str_schema("호스트에 보고된 하위 에이전트 id"),
-                    "alias": opt_str_schema("새 봇 별칭(기본: 에이전트 이름)"),
+                    "agent_name": str_schema("목록에서 그 id에 붙어 있는 이름 그대로. 다르면 등록하지 않습니다"),
+                    "alias": opt_str_schema("새 봇 별칭. 비우면 에이전트 이름을 씁니다"),
+                    "alias_from_user": bool_schema("사용자가 이 에이전트를 직접 다른 이름으로 부르자고 했을 때만 true"),
                     "role": opt_str_schema("역할 태그"),
                     "summary": opt_str_schema("맡을 분야 한 줄. 다음에 담당을 찾을 때 이것을 봅니다"),
                 }),
-                &["host_id", "agent_id"],
+                &["host_id", "agent_id", "agent_name"],
             ),
         ),
         tool_def(
@@ -3386,7 +3379,9 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             host_id: opt_string_any(args, &["host_id", "host"])
                 .ok_or_else(|| format!("{name}: missing or empty `host_id`"))?,
             agent_id: req_string(args, "agent_id", name)?,
+            agent_name: opt_string(args, "agent_name"),
             alias: opt_string(args, "alias"),
+            alias_from_user: opt_bool(args, "alias_from_user").unwrap_or(false),
             role: opt_string(args, "role"),
             summary: opt_string(args, "summary"),
         }),
@@ -4567,6 +4562,14 @@ fn room_row_title(room: &Value) -> String {
         .to_owned()
 }
 
+/// Whether bots answer each other in this room; `None` when the row leaves it out.
+fn room_row_relay(room: &Value) -> Option<bool> {
+    let relay = room.get("bot_relay")?;
+    relay
+        .as_bool()
+        .or_else(|| relay.as_i64().map(|value| value != 0))
+}
+
 /// Current member ids of one broker room row.
 fn room_row_members(room: &Value) -> Vec<String> {
     room.get("members")
@@ -4654,7 +4657,9 @@ fn resolve_room_member(
     {
         return Ok(needle.to_ascii_lowercase());
     }
-    Err(format!("찾을 수 없는 참여자: {needle}"))
+    Err(format!(
+        "찾을 수 없는 참여자: {needle}. 비슷한 다른 봇으로 바꾸지 말고 없다고 알리세요."
+    ))
 }
 
 /// Compute the final member id list for an `update_room` call: an explicit
@@ -4848,6 +4853,9 @@ fn peer_profile_patch(
                 "⛔ 별칭 '{alias}'은(는) 이미 다른 피어가 사용 중입니다."
             ));
         }
+        if let Some(error) = bot_identity::alias_of_other_agent(peer, alias, peers) {
+            return Err(error);
+        }
     }
     Ok(patch)
 }
@@ -4982,9 +4990,12 @@ fn peer_lifecycle_preview(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<Stri
 
 /// Resolve an `openbot-host` peer target by id/alias/display/agent name.
 pub(crate) fn resolve_host_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
-    peers
-        .iter()
-        .find(|peer| peer.matches_target(target) && classify_peer_info(peer) == TARGET_HOST)
+    bot_identity::best_match(
+        target,
+        peers
+            .iter()
+            .filter(|peer| classify_peer_info(peer) == TARGET_HOST),
+    )
 }
 
 /// Effective alias for registering a host sub-agent: trimmed explicit alias,
@@ -5005,7 +5016,7 @@ fn is_alias_char(ch: char) -> bool {
 }
 
 /// A host names its agents freely ("조사(베타)"); this is the closest alias.
-fn default_bot_alias(name: &str) -> String {
+pub(crate) fn default_bot_alias(name: &str) -> String {
     let kept: String = name
         .chars()
         .map(|ch| if is_alias_char(ch) { ch } else { ' ' })
@@ -5018,6 +5029,14 @@ fn default_bot_alias(name: &str) -> String {
         .collect::<String>()
         .trim_end()
         .to_owned()
+}
+
+/// The confirmation card's line for the agent a registration is about.
+fn host_agent_line(agent_id: &str, agent_name: Option<&str>) -> String {
+    match agent_name {
+        Some(name) => format!("하위 에이전트: {name} ({agent_id})"),
+        None => format!("하위 에이전트: {agent_id}"),
+    }
 }
 
 /// Non-blank display name a host reports for one of its sub-agents.
@@ -5103,7 +5122,7 @@ pub(crate) fn live_register_host_agent_alias(
         return Err(error);
     }
     // The broker compares new aliases against existing `alias` and `id`.
-    if live_peers.iter().any(|peer| {
+    if let Some(holder) = live_peers.iter().find(|peer| {
         peer.id.eq_ignore_ascii_case(&alias)
             || peer
                 .alias
@@ -5111,7 +5130,8 @@ pub(crate) fn live_register_host_agent_alias(
                 .is_some_and(|existing| existing.eq_ignore_ascii_case(&alias))
     }) {
         return Err(format!(
-            "⛔ 봇 별칭 '{alias}'은(는) 이미 등록된 피어가 사용 중입니다. 다른 별칭을 지정해 주세요."
+            "⛔ 봇 별칭 '{alias}'은(는) 이미 등록된 피어가 사용 중입니다: {}. 그 봇의 이름이 아니면 update_peer_profile로 먼저 바로잡고, 맞으면 다른 별칭을 지정해 주세요.",
+            holder.display_label()
         ));
     }
     Ok(alias)
@@ -5495,9 +5515,11 @@ pub fn action_summary_with_context(
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
+            agent_name,
             alias,
             ..
         } => {
+            let agent = agent_name.as_deref().unwrap_or(agent_id);
             let host_label = peers
                 .as_deref()
                 .and_then(|peers| resolve_host_peer(host_id, peers))
@@ -5507,9 +5529,9 @@ pub fn action_summary_with_context(
                 });
             return match host_label {
                 Some((host_name, effective_alias)) => format!(
-                    "호스트 '{host_name}'의 하위 에이전트 '{agent_id}'을(를) 새 봇 '{effective_alias}'(으)로 등록합니다"
+                    "호스트 '{host_name}'의 하위 에이전트 '{agent}'을(를) 새 봇 '{effective_alias}'(으)로 등록합니다"
                 ),
-                None => format!("호스트 하위 에이전트 '{agent_id}'을(를) 새 봇으로 등록합니다"),
+                None => format!("호스트 하위 에이전트 '{agent}'을(를) 새 봇으로 등록합니다"),
             };
         }
         HubBotAction::AddHostCliBot {
@@ -6050,9 +6072,11 @@ fn action_summary_plain(
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
+            agent_name,
             alias,
             ..
         } => {
+            let agent = agent_name.as_deref().unwrap_or(agent_id);
             let host_label = peer_label_for(host_id, peers);
             let alias_label = alias
                 .as_deref()
@@ -6060,7 +6084,7 @@ fn action_summary_plain(
                 .filter(|alias| !alias.is_empty())
                 .unwrap_or(agent_id.trim());
             format!(
-                "호스트 '{host_label}'의 하위 에이전트 '{agent_id}'을(를) 새 봇 '{alias_label}'(으)로 등록합니다"
+                "호스트 '{host_label}'의 하위 에이전트 '{agent}'을(를) 새 봇 '{alias_label}'(으)로 등록합니다"
             )
         }
         HubBotAction::AddHostCliBot {
@@ -6469,14 +6493,16 @@ fn action_preview_lines_with_room_context(
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
+            agent_name,
             alias,
             role,
             summary,
+            ..
         } => {
             if let Some(host) = resolve_host_peer(host_id, &ctx_peers) {
                 lines.push(format!("호스트: {}", host.display_label()));
             }
-            lines.push(format!("하위 에이전트: {agent_id}"));
+            lines.push(host_agent_line(agent_id, agent_name.as_deref()));
             if let Some(alias) = alias
                 .as_deref()
                 .map(str::trim)
@@ -6821,12 +6847,14 @@ fn action_preview_lines_plain(
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
+            agent_name,
             alias,
             role,
             summary,
+            ..
         } => {
             lines.push(format!("호스트: {}", peer_label_for(host_id, peers)));
-            lines.push(format!("하위 에이전트: {agent_id}"));
+            lines.push(host_agent_line(agent_id, agent_name.as_deref()));
             if let Some(alias) = alias
                 .as_deref()
                 .map(str::trim)
@@ -9045,9 +9073,21 @@ fn update_room_preflight_error(
     {
         return Some("⛔ 방 이름은 최대 64자까지 지정할 수 있습니다.".to_owned());
     }
-    if let Err(error) = merged_room_members(Some(room), members, add_members, remove_members, peers)
+    let wanted = match merged_room_members(Some(room), members, add_members, remove_members, peers)
     {
-        return Some(format!("⛔ {error}"));
+        Ok(wanted) => wanted,
+        Err(error) => return Some(format!("⛔ {error}")),
+    };
+    let mut current = room_row_members(room);
+    let same_name = name.is_none_or(|name| name.trim() == room_row_title(room));
+    let same_relay = bot_relay.is_none_or(|relay| Some(relay) == room_row_relay(room));
+    let labels = joined_labels(&current, peers);
+    current.retain(|id| !wanted.contains(id));
+    if same_name && same_relay && current.is_empty() && wanted.len() == room_row_members(room).len()
+    {
+        return Some(format!(
+            "⛔ 이 방에서 바뀌는 것이 없습니다. 지금 참여자: {labels}. 사용자가 이 결과가 틀렸다고 했으면 같은 요청을 되풀이하지 말고, 말한 이름의 봇이 따로 있는지 list_host_capabilities로 확인하세요."
+        ));
     }
     None
 }
@@ -9384,6 +9424,9 @@ pub(crate) async fn action_live_preflight_pinning_alias(
     if let Some(error) = pin_parent_room(action, ctx) {
         return Some(error);
     }
+    if let Some(error) = bot_identity::pin_room_members(action, ctx, broker).await {
+        return Some(error);
+    }
     if let Some(error) = action_preflight_error(action, ctx, sender_id) {
         return Some(error);
     }
@@ -9472,15 +9515,37 @@ pub(crate) async fn action_live_preflight_pinning_alias(
     };
     match action {
         HubBotAction::RegisterHostAgent {
-            agent_id, alias, ..
-        } => match live_register_host_agent_alias(host, agent_id, alias.as_ref(), &live_peers) {
-            Ok(resolved) => {
-                *alias = Some(resolved);
-                None
+            agent_id,
+            agent_name,
+            alias,
+            alias_from_user,
+            ..
+        } => {
+            // Who it is comes before whether its alias is free.
+            let wanted = effective_register_alias(host, agent_id, alias.as_ref());
+            if let Some(error) = bot_identity::registration_error(
+                host,
+                agent_id,
+                agent_name.as_deref(),
+                &wanted,
+                *alias_from_user,
+                &live_peers,
+            ) {
+                return Some(error);
             }
-            Err(error) => Some(error),
-        },
-        HubBotAction::AddHostCliBot { cli, .. } => {
+            match live_register_host_agent_alias(host, agent_id, alias.as_ref(), &live_peers) {
+                Ok(resolved) => {
+                    *alias = Some(resolved);
+                    *agent_name = host_agent_name(host, agent_id).map(str::to_owned);
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        }
+        HubBotAction::AddHostCliBot { alias, cli, .. } => {
+            if let Some(error) = bot_identity::alias_of_waiting_agent(alias, &live_peers) {
+                return Some(error);
+            }
             // `installed_clis` entries carry `installed: false` for missing
             // CLIs; an absent/empty capability block is unknown, not a block.
             if let Some(installed) = host_installed_clis(host)
@@ -11268,10 +11333,18 @@ pub async fn execute_broker_action_with_jobs(
             put_opt_string(&mut payload, "id", id.as_ref());
             payload.insert("bot_relay".to_owned(), json!(bot_relay));
             match broker.create_room(&Value::Object(payload)).await {
-                Ok(value) => ActionExecutionResult::success(
-                    format!("그룹방 '{}'을(를) 만들었습니다.", clip_chars(name, 50)),
-                    value,
-                ),
+                Ok(value) => {
+                    match bot_identity::stored_members(&value, &resolved_members, &peers) {
+                        Ok(now) => ActionExecutionResult::success(
+                            format!(
+                                "그룹방 '{}'을(를) 만들었습니다. {now}",
+                                clip_chars(name, 50)
+                            ),
+                            value,
+                        ),
+                        Err(error) => ActionExecutionResult::failure(error),
+                    }
+                }
                 Err(error) => broker_error("방 생성", error),
             }
         }
@@ -11335,6 +11408,8 @@ pub async fn execute_broker_action_with_jobs(
                     "registered_bots": entry.registered.iter().map(|peer| json!({
                         "id": peer.id,
                         "name": peer.display_label(),
+                        "alias": peer.alias,
+                        "agent_id": peer.agent_id,
                     })).collect::<Vec<_>>(),
                     "unregistered_agents": entry.unregistered,
                     "installed_clis": installed_clis,
@@ -11363,7 +11438,9 @@ pub async fn execute_broker_action_with_jobs(
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
+            agent_name,
             alias,
+            alias_from_user,
             role,
             summary,
         } => {
@@ -11383,6 +11460,16 @@ pub async fn execute_broker_action_with_jobs(
                     Ok(alias) => alias,
                     Err(error) => return ActionExecutionResult::failure(error),
                 };
+            if let Some(error) = bot_identity::registration_error(
+                host,
+                agent_id,
+                agent_name.as_deref(),
+                &effective_alias,
+                *alias_from_user,
+                &live_peers,
+            ) {
+                return ActionExecutionResult::failure(error);
+            }
             let mut payload = Map::new();
             payload.insert("alias".to_owned(), json!(effective_alias));
             payload.insert("kind".to_owned(), json!("openbot"));
@@ -11395,7 +11482,7 @@ pub async fn execute_broker_action_with_jobs(
                     format!(
                         "호스트 '{}'의 하위 에이전트 '{}'을(를) 봇 '{}'(으)로 등록했습니다.",
                         host.display_label(),
-                        agent_id,
+                        host_agent_name(host, agent_id).unwrap_or(agent_id),
                         effective_alias
                     ),
                     value,
@@ -11475,6 +11562,7 @@ pub async fn execute_broker_action_with_jobs(
             let member_change_requested =
                 members.is_some() || add_members.is_some() || remove_members.is_some();
             let mut payload = Map::new();
+            let mut wanted_members = None;
             put_opt_string(&mut payload, "name", name.as_ref());
             if member_change_requested {
                 match merged_room_members(
@@ -11486,6 +11574,7 @@ pub async fn execute_broker_action_with_jobs(
                 ) {
                     Ok(resolved) => {
                         put_string_list(&mut payload, "members", &resolved);
+                        wanted_members = Some(resolved);
                     }
                     Err(error) => {
                         return ActionExecutionResult::failure(format!(
@@ -11499,13 +11588,21 @@ pub async fn execute_broker_action_with_jobs(
                 .update_room(&resolved_id, &Value::Object(payload))
                 .await
             {
-                Ok(value) => ActionExecutionResult::success(
-                    format!(
+                Ok(value) => {
+                    let done = format!(
                         "그룹 대화방 '{}'을(를) 수정했습니다.",
                         clip_chars(&title, 60)
-                    ),
-                    value,
-                ),
+                    );
+                    match wanted_members
+                        .map(|wanted| bot_identity::stored_members(&value, &wanted, &peers))
+                    {
+                        None => ActionExecutionResult::success(done, value),
+                        Some(Ok(now)) => {
+                            ActionExecutionResult::success(format!("{done} {now}"), value)
+                        }
+                        Some(Err(error)) => ActionExecutionResult::failure(error),
+                    }
+                }
                 Err(error) => broker_error("방 수정", error),
             }
         }
@@ -12418,7 +12515,7 @@ async fn execute_diagnose_stuck_task(
                             .as_deref()
                             .is_some_and(|id| assignee.eq_ignore_ascii_case(id))
                         || resolve_peer(assignee, peers)
-                            .is_some_and(|peer| peer.matches_target(raw_bot))
+                            .is_some_and(|peer| Some(&peer.id) == resolved_bot_id.as_ref())
                 })
             })
             .filter(|task| {
