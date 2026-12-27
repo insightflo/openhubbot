@@ -39,6 +39,14 @@ docker run -d --name peers-bridge --restart unless-stopped \
   ghcr.io/insightflo/openhubbot:latest
 ```
 
+`docker compose`를 쓴다면 토큰은 저장소 폴더의 `.env`에 둡니다:
+
+```bash
+cd ~/peers-bridge
+[ -f .env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" > .env)
+docker compose up -d
+```
+
 Docker 이미지에는 Claude·Codex CLI가 없어서 허브봇에 구독 로그인을 쓸 수 없습니다. 허브봇 설정에 API 키를 넣거나, 구독을 쓰려면 CLI에 로그인된 컴퓨터에서 `start-hub.ts`로 켜세요.
 
 ---

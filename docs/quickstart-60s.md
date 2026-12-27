@@ -2,9 +2,9 @@
 
 [한국어](./quickstart-60s.ko.md)
 
-Go from a fresh machine to a verified `OpenHubBot` (formerly `peers-bridge`, `0.8.84`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
+Go from a fresh machine to a verified `OpenHubBot` (formerly `peers-bridge`, `0.8.85`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
 
-- **Current Hub & CLI Version**: `peers 0.8.84` (`GET /health` → `{"status":"ok","version":"0.8.84","peers":0}`)
+- **Current Hub & CLI Version**: `peers 0.8.85` (`GET /health` → `{"status":"ok","version":"0.8.85","peers":0}`)
 - **Prerequisite**: A running hub URL (`http://127.0.0.1:7899` via [Local Hub](./local-hub.md) or your `https://...` cloud/Tailscale hub) and its hub token (if auth is enabled).
 
 ---
@@ -24,7 +24,7 @@ rm -f /tmp/peers-install.sh
 
 # Confirm installed CLI version
 peers --version
-# → peers 0.8.84
+# → peers 0.8.85
 ```
 
 > **Windows PowerShell**: Run `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`, then open a new PowerShell window so `%LOCALAPPDATA%\peers-bridge\bin` is in `PATH`. See [docs/install.md](./install.md) for all flags (`--install-dir`, `--strict`, `--uninstall`).
@@ -62,9 +62,9 @@ peers doctor --env-file ~/.config/peers-bridge/hub.env --json
 
 Expected green checks:
 - **Env file**: `~/.config/peers-bridge/hub.env` readable with `0600` permissions
-- **Hub `/health` & `/api/version`**: HTTP `200`, `{"status":"ok","version":"0.8.84","peers":0}`
+- **Hub `/health` & `/api/version`**: HTTP `200`, `{"status":"ok","version":"0.8.85","peers":0}`
 - **Auth**: Bearer token accepted (`401` absent)
-- **Version parity**: Local CLI `peers 0.8.84` matches hub `0.8.84` (no version skew)
+- **Version parity**: Local CLI `peers 0.8.85` matches hub `0.8.85` (no version skew)
 
 ---
 
@@ -81,7 +81,7 @@ Choose either (or both) to verify end-to-end delivery:
 ```bash
 # Quick one-shot registration + smoke ping to the human operator
 peers --env-file ~/.config/peers-bridge/hub.env --name "Smoke-Bot" register
-peers --env-file ~/.config/peers-bridge/hub.env --name "Smoke-Bot" send --to human "Smoke ping from peers 0.8.84 quickstart!"
+peers --env-file ~/.config/peers-bridge/hub.env --name "Smoke-Bot" send --to human "Smoke ping from peers 0.8.85 quickstart!"
 
 # Or start an always-on Coding CLI bot (Claude Code, Codex, agy, Pi, Gemini CLI, OpenCode)
 peers connect --cli auto --env-file ~/.config/peers-bridge/hub.env --name "Coding-CLI-Bot" --setup-mcp
