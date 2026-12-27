@@ -225,7 +225,7 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.reply(self.tube, "계약은 비공개 조건입니다.")
         _wait_for(lambda: self.engine.looks, description="the look for the other room")
         self.quiet()
-        self.assertEqual({look["wait_for"]["room_id"] for look in self.engine.looks}, {secret})
+        self.assertEqual({look["turn_in"] for look in self.engine.looks}, {secret})
         self.assertEqual(self.told(), [])
         message = self.send(from_id=self.human, to_id="hubbot", room_id=ROOM, text="??")
         thread = self.request("GET", f"/api/hubbot/internal/request-thread?room_id={ROOM}&before_id={message}")[1]["thread"]
@@ -255,12 +255,12 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.wait_told()
         self.assertEqual(self.outcome(nudge), "answered", "a nudge serves the same person")
 
-    def test_a_running_digestion_goes_first(self) -> None:
+    def test_a_running_turn_goes_first(self) -> None:
         question = self.ask(self.tube, "구독자 수를 알려 주세요.", 10)
         self.engine.answers = [{"ok": False, "busy": True}, {"ok": False, "busy": True}, every("answered", "구독자는 30명입니다.")]
         self.reply(self.tube, KPI, question)
         self.assertEqual(self.wait_told(), ["구독자는 30명입니다."])
-        self.assertEqual(self.engine.looks[0]["wait_for"], {"room_id": ROOM, "bots": [self.tube]})
+        self.assertEqual(self.engine.looks[0]["turn_in"], ROOM)
 
     def test_without_a_usable_reply_the_bots_own_words_are_passed_on(self) -> None:
         question = self.ask(self.tube, "구독자 수를 알려 주세요.", 10)

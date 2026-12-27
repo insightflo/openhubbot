@@ -55,8 +55,8 @@ use crate::new_work;
 use crate::on_approve::{self, OnApprove};
 use crate::org_review::{ORG_REVIEW_SYSTEM_PROMPT, OrgReviewResponse, parse_org_review};
 use crate::owed_answers::{
-    OWED_ANSWERS_SYSTEM_PROMPT, OwedAnswersResponse, WaitFor, owed_answers_user_prompt,
-    parse_owed_answers, wait_for,
+    OWED_ANSWERS_SYSTEM_PROMPT, OwedAnswersResponse, owed_answers_user_prompt, parse_owed_answers,
+    turn_room,
 };
 use crate::pending_cards::{Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
@@ -7610,7 +7610,7 @@ impl HubBotEngine {
         if !request.look.is_object() {
             return OwedAnswersResponse::failed("nothing to answer");
         }
-        if wait_for(&request.look).is_some_and(|first| self.may_still_tell(&first)) {
+        if turn_room(&request.look).is_some_and(|room_id| self.turn_runs_on(room_id)) {
             return OwedAnswersResponse::busy();
         }
         let llm = match self.background_llm_client(request.config).await {
@@ -7631,27 +7631,14 @@ impl HubBotEngine {
         }
     }
 
-    /// Whether a turn in the person's room, or the digestion of one of these
-    /// bots' reports, is still under way.
-    fn may_still_tell(&self, first: &WaitFor) -> bool {
-        let waits_for = |bot_id: &str| first.bots.iter().any(|bot| bot == bot_id);
-        if lock_mutex(&self.bot_report_coalesce)
-            .keys()
-            .any(|(bot_id, _)| waits_for(bot_id))
-        {
-            return true;
-        }
+    /// Whether a turn that outlived its request still works in this room.
+    fn turn_runs_on(&self, room_id: &str) -> bool {
         [HubBotJobStatus::Queued, HubBotJobStatus::Running]
             .into_iter()
             .flat_map(|status| self.pool.list_jobs(Some(status), 200).unwrap_or_default())
-            .any(|job| match job.kind {
-                HubBotJobKind::DetachedTurn => {
-                    job.source_room_id.as_deref() == Some(first.room_id.as_str())
-                }
-                _ => {
-                    job.title.starts_with("봇 보고 통합 분석")
-                        && job.requested_by.as_deref().is_some_and(waits_for)
-                }
+            .any(|job| {
+                job.kind == HubBotJobKind::DetachedTurn
+                    && job.source_room_id.as_deref() == Some(room_id)
             })
     }
 

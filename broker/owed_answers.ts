@@ -11,8 +11,9 @@
  * HubBot (Rust `/internal/owed-answers`, no tools) reads the questions, the
  * replies and what the person was already told, and words one message. This
  * module decides when to look and what an answer may do:
- *   - a reply is looked at once it has settled, after the report's own
- *     digestion, and never while HubBot is answering in that room;
+ *   - a reply is looked at once it has settled, and never while HubBot is
+ *     answering in that room. The report's digestion runs beside it and leaves
+ *     the answer to this module;
  *   - bots asked only minutes ago get a short wait, so one message covers all;
  *   - no reply for hours is said once;
  *   - when no usable answer comes from the model, the reply itself is posted.
@@ -26,7 +27,7 @@ import { mayBelongTo } from "./hubbot_request_thread";
 
 const LOOKBACK_MS = 72 * 60 * 60_000;
 const MAX_ATTEMPTS = 3;
-/** Reports digest one after another. Past this the look no longer waits for them. */
+/** A long turn may answer too. Past this the look no longer waits for it. */
 const BUSY_MAX_MS = 10 * 60_000;
 /** Messages that quote nothing may still be the answer, but each costs a look. */
 const MAX_LOOSE_LOOKS = 3;
@@ -74,7 +75,7 @@ export interface OwedAnswersDeps {
   db: Database;
   /** True only while HubBot has a usable LLM. */
   isReady: () => boolean;
-  /** The parsed reply, `busy` while a turn or the digestion of these reports still runs, or null when no answer came. */
+  /** The parsed reply, `busy` while a turn in that room still runs, or null when no answer came. */
   askHubBot: (look: Record<string, unknown>) => Promise<{ questions: unknown[]; message: string } | "busy" | null>;
   isHuman: (peerId: string) => boolean;
   /** Progress fillers and relayed cards that are not HubBot's own answer. */
@@ -276,7 +277,7 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     const lastLine = newestLine(roomId);
     const answer = await deps.askHubBot({
       ...lookOf(roomId, shown, next.silent, nowMs),
-      wait_for: waits ? { room_id: roomId, bots: next.answered.map((item) => item.botId) } : null,
+      turn_in: waits ? roomId : null,
     });
     if (answer === "busy") {
       if (!busySince.has(roomId)) busySince.set(roomId, Date.now());

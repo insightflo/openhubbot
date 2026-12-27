@@ -46,8 +46,7 @@ pub struct OwedQuestion {
 #[serde(default)]
 pub struct OwedAnswersResponse {
     pub ok: bool,
-    /// A turn in this room or the digestion of these reports still runs, and
-    /// may tell the person itself.
+    /// A turn in this room still runs, and may tell the person itself.
     pub busy: bool,
     pub questions: Vec<OwedQuestion>,
     pub message: String,
@@ -70,24 +69,15 @@ impl OwedAnswersResponse {
     }
 }
 
-/// Work that may tell the person itself and so goes before this look.
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub(crate) struct WaitFor {
-    /// Where the person reads.
-    pub room_id: String,
-    /// Bots whose reports must be digested first.
-    pub bots: Vec<String>,
-}
-
-pub(crate) fn wait_for(look: &Value) -> Option<WaitFor> {
-    WaitFor::deserialize(look.get("wait_for")?).ok()
+/// The room whose running turn goes first, since it may tell the person itself.
+pub(crate) fn turn_room(look: &Value) -> Option<&str> {
+    look.get("turn_in")?.as_str()
 }
 
 pub(crate) fn owed_answers_user_prompt(look: &Value) -> String {
     let mut look = look.clone();
     if let Some(fields) = look.as_object_mut() {
-        fields.remove("wait_for");
+        fields.remove("turn_in");
     }
     look.to_string()
 }
@@ -152,7 +142,7 @@ mod tests {
     use serde_json::json;
 
     fn look() -> Value {
-        json!({"wait_for": {"room_id": "grp:a", "bots": ["b1"]}, "bots": [
+        json!({"turn_in": "grp:a", "bots": [
             {"bot_id": "b1", "questions": [{"id": 11, "text": "구독자 수?"}, {"id": 12, "text": "수익은?"}]},
         ]})
     }
@@ -175,12 +165,8 @@ mod tests {
 
     #[test]
     fn the_model_never_sees_the_brokers_own_fields() {
-        let expected = WaitFor {
-            room_id: "grp:a".to_owned(),
-            bots: vec!["b1".to_owned()],
-        };
-        assert_eq!(wait_for(&look()), Some(expected));
-        assert_eq!(wait_for(&json!({"wait_for": null})), None);
-        assert!(!owed_answers_user_prompt(&look()).contains("wait_for"));
+        assert_eq!(turn_room(&look()), Some("grp:a"));
+        assert_eq!(turn_room(&json!({"turn_in": null})), None);
+        assert!(!owed_answers_user_prompt(&look()).contains("turn_in"));
     }
 }

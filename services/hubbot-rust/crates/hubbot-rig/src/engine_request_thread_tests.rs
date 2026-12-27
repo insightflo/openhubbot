@@ -550,7 +550,7 @@ fn a_report_the_person_hears_separately_is_not_summed_up_twice() {
 }
 
 #[tokio::test]
-async fn owed_answers_wait_for_the_digestion_of_the_same_bot() {
+async fn owed_answers_wait_for_a_turn_that_runs_on_in_the_room() {
     let llm = MockHttpServer::start(|_| {
         (
             200,
@@ -563,26 +563,27 @@ async fn owed_answers_wait_for_the_digestion_of_the_same_bot() {
     let broker = request_thread_broker(llm.url("/v1")).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let request = OwedAnswersRequest {
-        look: json!({"wait_for": {"room_id": HUBBOT_ROOM_ID, "bots": ["Hunter"]},
+        look: json!({"turn_in": HUBBOT_ROOM_ID,
                      "bots": [{"bot_id": "Hunter", "questions": [{"id": 42}], "replies": []}]}),
         config: Some(test_config(&llm.url("/v1"))),
     };
     let release = Arc::new(Notify::new());
     let held = Arc::clone(&release);
+    let mut turn = HubBotJobInput::background("이어서 확인", "답 왔어?").from_room(HUBBOT_ROOM_ID);
+    turn.kind = HubBotJobKind::DetachedTurn;
     let job = engine
         .pool()
         .enqueue(
-            HubBotJobInput::background("봇 보고 통합 분석: Hunter", "보고 분석")
-                .requested_by("Hunter"),
+            turn,
             move |_, _, _| {
                 let held = Arc::clone(&held);
                 async move {
                     held.notified().await;
-                    Ok::<String, String>("[SILENT]".to_owned())
+                    Ok::<String, String>("확인했습니다.".to_owned())
                 }
             },
         )
-        .expect("digestion");
+        .expect("turn");
     assert!(engine.answer_owed(request.clone()).await.busy);
     assert_eq!(llm.requests().len(), 0, "waiting costs no call");
 
