@@ -142,7 +142,80 @@ def last_reply(sb):
     return int(payload["message_id"]), 100
 
 
-SCENARIOS = {"so_what": so_what, "redo": redo, "bot_signal": bot_signal, "last_reply": last_reply}
+TUBE_ASK = "[목표] 이 업무가 유튜브 1개 채널로 축소됐습니다.\n[할 일] 유튜브 구독자 수, 최근 28일 조회, 최근 쇼츠 조회를 실측해 숫자로 회신해 주세요."
+KPI = ("[유튜브 KPI 실측] 1) 구독 30명 — 12-24 26명 대비 +4 / 2) 28일 조회: 미수집(Studio 세션 미확보, 최신 602회) / "
+       "3) 최근 쇼츠: 조회 144회·좋아요 1 / 4) 영상 53개(+5) / 5) 누적 조회 8,699회(+1,052)")
+MONEY = "[유튜브 수익화 점검] 구독 1,000명·쇼츠 조회 조건까지 한참 남았습니다. 지금은 신청 대상이 아닙니다."
+
+
+def night(sb):
+    """Dec 27, 23:48 to 23:56: work handed to three bots, one of them silent for days."""
+    r = Replay(sb)
+    r.start = datetime.now(timezone.utc) - timedelta(minutes=102)
+    r.tube, r.muse = r.buoy, r.hunter
+    r.person(0, "부이 한테 맡긴 일이 뭐였는지 파악하고. 진행상황. 동작 안하는 원인 파악.")
+    r.hub(2, "부이에게 맡긴 일은 유부이 채널 수치 실측이고, 12-25 이후 답이 없습니다. 대안은 두 가지입니다.\n1. 채널별로 담당을 나눠 부이(유부이)·헌터(인스타)·맥대표(네이버)에게 다시 지시\n2. 부이가 돌아올 때까지 보류")
+    r.person(3, "1 번으로 하고 맥대표 쪽에 있는 dr.eggbot 에게 점검 시킬 것")
+    r.hub(4, CARD.format(total=" (총 3건 일괄 실행)", body="1. 부이에게 메시지를 보냅니다\n2. 헌터에게 메시지를 보냅니다\n3. 맥대표에게 메시지를 보냅니다"))
+    r.person(5, "✅ 확인 · 바로 실행")
+    r.old = r.ask(4.9, r.tube, "[재촉] 유부이 수익화 점검 회신을 부탁드립니다.")
+    r.first = r.ask(5.1, r.tube, TUBE_ASK)
+    m = r.ask(5.2, r.muse, "인스타 팔로워와 최근 게시물 반응을 숫자로 회신해 주세요.")
+    r.mac_ask = r.ask(5.3, r.mac, "네이버 블로그 방문자 실측을 인용해 회신해 주세요.")
+    r.hub(5.4, "**대안 1 발송을 끝냈습니다.** 부이(유부이)·헌터(인스타)·맥대표(네이버)에게 채널별로 보냈습니다.")
+    r.nudge = r.ask(8, r.tube, "재촉 1회 드립니다. 유부이 수치 회신을 부탁드립니다.")
+    r.bot(11, r.muse, "인스타 팔로워 212명, 최근 게시물 3개 평균 좋아요 18개입니다.", m)
+    r.hub(12, "헌터가 답했습니다: 인스타 팔로워 212명, 최근 게시물 3개 평균 좋아요 18개. 부이 회신이 오면 구독자·조회수 등 수치를 바로 정리해서 보고드릴게요.")
+    if any(c["name"] == "person_waits" for c in sb.sqlite_all("PRAGMA table_info(messages)")):
+        sb.sqlite_exec("UPDATE messages SET person_waits = 1 WHERE from_id = 'hubbot' AND id IN (?, ?, ?, ?)", (r.old, r.first, r.mac_ask, r.nudge))
+    return r
+
+
+def from_bot(sb, bot, text, reply_to=None):
+    status, payload = sb.request("POST", "/send-message", {"from_id": bot, "to_id": "hubbot", "text": text, **({"reply_to_id": reply_to} if reply_to else {})})
+    assert status == 200 and payload.get("ok"), payload
+    return int(payload["message_id"])
+
+
+def late_bundle(sb):
+    """The bot answers an hour and a half later, in three messages. Nobody asks again."""
+    r = night(sb)
+    first = from_bot(sb, r.tube, KPI, r.nudge)
+    from_bot(sb, r.tube, MONEY, r.old)
+    from_bot(sb, r.tube, "진행 기록 정리: 성과표 1건을 갱신했습니다.")
+    return first - 1, 200
+
+
+def late_unquoted(sb):
+    """The same answer without quoting any question."""
+    r = night(sb)
+    return from_bot(sb, r.tube, KPI + "\n" + MONEY) - 1, 200
+
+
+def only_ack(sb):
+    """The bot only says it will look: nothing to tell yet."""
+    r = night(sb)
+    return from_bot(sb, r.tube, "접수했습니다. 확인하고 회신드리겠습니다.", r.nudge) - 1, 150
+
+
+def asked_back(sb, say="??"):
+    """The answer came, nobody passed it on, and the person writes "??"."""
+    r = night(sb)
+    r.bot(99, r.tube, KPI, r.nudge)
+    r.bot(99.1, r.tube, MONEY, r.old)
+    r.bot(99.2, r.tube, "진행 기록 정리: 성과표 1건을 갱신했습니다.")
+    if any(c["name"] == "person_waits" for c in sb.sqlite_all("PRAGMA table_info(messages)")):
+        # Only the turn is on trial here.
+        sb.sqlite_exec("UPDATE messages SET person_waits = NULL")
+    return sb.send(say), 150
+
+
+def asked_why(sb):
+    return asked_back(sb, "왜 답이 없어")
+
+
+SCENARIOS = {"late_bundle": late_bundle, "late_unquoted": late_unquoted, "only_ack": only_ack, "asked_back": asked_back,
+             "asked_why": asked_why, "so_what": so_what, "redo": redo, "bot_signal": bot_signal, "last_reply": last_reply}
 
 
 def run_one(rsi, args, label, name, rep):
@@ -168,6 +241,8 @@ def run_one(rsi, args, label, name, rep):
         rows = sb.sqlite_all("SELECT id, to_id, room_id, source_room_id, text FROM messages WHERE id > ? AND from_id = 'hubbot' ORDER BY id", (mid,))
         row["person_room"] = [m["text"] for m in rows if m["room_id"] == ROOM]
         row["to_bots"] = [{"origin": m["source_room_id"], "text": m["text"]} for m in rows if m["room_id"] != ROOM]
+        row["cards"] = [m["text"] for m in rows if m["room_id"] == ROOM and "실행 전 확인" in m["text"]]
+        row["tasks"] = [t["title"] for t in sb.sqlite_all("SELECT title FROM tasks")]
         row["briefing"] = [m["summary"] for m in sb.sqlite_all("SELECT summary FROM hubbot_briefing_items")]
     except Exception as exc:  # noqa: BLE001
         row["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
