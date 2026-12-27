@@ -377,7 +377,7 @@
    <p id="tokenWhereIntro">허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.</p>
    <ul>
     <li><span id="tokenWhereFile">이 파일의 CLAUDE_PEERS_HUB_TOKEN 값</span><code>~/.peers-bridge/hub-server.env</code></li>
-    <li><span id="tokenWhereDocker">Docker로 켰다면 이 명령</span><code>docker exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code></li>
+    <li><span id="tokenWhereDocker">Docker로 켰다면 이 명령 (compose는 아래 줄)</span><code>docker exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code><code>docker compose exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code></li>
     <li id="tokenWhereCloud">클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN</li>
    </ul>
   </details>

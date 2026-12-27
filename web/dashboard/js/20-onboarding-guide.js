@@ -1990,6 +1990,7 @@ $('langToggle').addEventListener('click',() => {
  lang = lang === 'ko' ? 'en' : 'ko';
  savePreference('peers_bridge.lang', lang);
  applyStaticLang();
+ if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip();
  if (displayed) render();
  else renderTopology();
 });

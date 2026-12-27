@@ -3083,7 +3083,7 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .token-input-wrap{position:relative;display:flex;align-items:center;min-width:0}
  .token-input-wrap input{padding-right:42px}
  .token-where{margin:0;font-size:12px;color:var(--soft)}
- .token-where summary{font-weight:600}
+ .token-where summary{font-weight:600;color:var(--text)}
  .token-where p{margin:8px 0 4px}
  .token-where ul{margin:0;padding-left:18px;display:grid;gap:8px}
  .token-where code{display:block;margin-top:2px;overflow-wrap:anywhere;user-select:all;color:var(--text)}
@@ -5763,7 +5763,7 @@ dialog.kt-messenger.job-panel-open[open]{grid-template-columns:276px minmax(0,1f
    <p id="tokenWhereIntro">허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.</p>
    <ul>
     <li><span id="tokenWhereFile">이 파일의 CLAUDE_PEERS_HUB_TOKEN 값</span><code>~/.peers-bridge/hub-server.env</code></li>
-    <li><span id="tokenWhereDocker">Docker로 켰다면 이 명령</span><code>docker exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code></li>
+    <li><span id="tokenWhereDocker">Docker로 켰다면 이 명령 (compose는 아래 줄)</span><code>docker exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code><code>docker compose exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code></li>
     <li id="tokenWhereCloud">클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN</li>
    </ul>
   </details>
@@ -10554,7 +10554,8 @@ function computeOnlineBounds(entries, onlineIds, fallbackBounds) {
 function isLoopbackOrigin(origin) {
  try {
   const host = new URL(String(origin)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d+){3}$/.test(host);
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '::' || host === '0.0.0.0'
+   || /^127(\.\d+){3}$/.test(host) || /^::ffff:(127\.|7f)/.test(host);
  } catch { return false; }
 }
 function formatNetDiagSummary(diag = {}) {
@@ -13819,7 +13820,7 @@ function renderTokenWhereHint() {
  setTextIfChanged($('tokenWhereTitle'), t('토큰을 모르겠나요?', "Don't know your token?"));
  setTextIfChanged($('tokenWhereIntro'), t('허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.', 'It was set when the hub was first started. Look on the computer that runs the hub.'));
  setTextIfChanged($('tokenWhereFile'), t('이 파일의 CLAUDE_PEERS_HUB_TOKEN 값', 'CLAUDE_PEERS_HUB_TOKEN in this file'));
- setTextIfChanged($('tokenWhereDocker'), t('Docker로 켰다면 이 명령', 'If the hub runs in Docker, this command'));
+ setTextIfChanged($('tokenWhereDocker'), t('Docker로 켰다면 이 명령 (compose는 아래 줄)', 'If the hub runs in Docker, this command (second line for compose)'));
  setTextIfChanged($('tokenWhereCloud'), t('클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN', 'If the hub runs in the cloud, the CLAUDE_PEERS_HUB_TOKEN environment variable of that service'));
 }
 function renderTokenDialogMeta() {
@@ -21216,6 +21217,7 @@ $('langToggle').addEventListener('click',() => {
  lang = lang === 'ko' ? 'en' : 'ko';
  savePreference('peers_bridge.lang', lang);
  applyStaticLang();
+ if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip();
  if (displayed) render();
  else renderTopology();
 });

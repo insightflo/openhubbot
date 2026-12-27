@@ -1293,7 +1293,7 @@ function renderTokenWhereHint() {
  setTextIfChanged($('tokenWhereTitle'), t('토큰을 모르겠나요?', "Don't know your token?"));
  setTextIfChanged($('tokenWhereIntro'), t('허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.', 'It was set when the hub was first started. Look on the computer that runs the hub.'));
  setTextIfChanged($('tokenWhereFile'), t('이 파일의 CLAUDE_PEERS_HUB_TOKEN 값', 'CLAUDE_PEERS_HUB_TOKEN in this file'));
- setTextIfChanged($('tokenWhereDocker'), t('Docker로 켰다면 이 명령', 'If the hub runs in Docker, this command'));
+ setTextIfChanged($('tokenWhereDocker'), t('Docker로 켰다면 이 명령 (compose는 아래 줄)', 'If the hub runs in Docker, this command (second line for compose)'));
  setTextIfChanged($('tokenWhereCloud'), t('클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN', 'If the hub runs in the cloud, the CLAUDE_PEERS_HUB_TOKEN environment variable of that service'));
 }
 function renderTokenDialogMeta() {

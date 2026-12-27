@@ -512,7 +512,8 @@ function computeOnlineBounds(entries, onlineIds, fallbackBounds) {
 function isLoopbackOrigin(origin) {
  try {
   const host = new URL(String(origin)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d+){3}$/.test(host);
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '::' || host === '0.0.0.0'
+   || /^127(\.\d+){3}$/.test(host) || /^::ffff:(127\.|7f)/.test(host);
  } catch { return false; }
 }
 function formatNetDiagSummary(diag = {}) {

@@ -31,8 +31,8 @@ class DashboardHintTests(unittest.TestCase):
     def test_only_addresses_of_this_computer_block_the_phone_qr(self) -> None:
         result = _node(_function("isLoopbackOrigin", "05-pure-helpers-b.js") + """
         console.log(JSON.stringify(['http://127.0.0.1:7899','http://localhost:7899','http://[::1]:7899','http://127.9.9.9',
-          'http://192.168.0.12:7899','https://hub.example.com','http://127.example.com','nonsense'].map(isLoopbackOrigin)));""")
-        self.assertEqual(result, [True, True, True, True, False, False, False, False])
+          'http://0.0.0.0:7899','http://[::]:7899','http://[::ffff:127.0.0.1]:7899','http://192.168.0.12:7899','https://hub.example.com','http://127.example.com','nonsense'].map(isLoopbackOrigin)));""")
+        self.assertEqual(result, [True] * 7 + [False] * 4)
 
     def test_qr_is_replaced_by_the_reason_on_a_local_address(self) -> None:
         script = "\n".join([
