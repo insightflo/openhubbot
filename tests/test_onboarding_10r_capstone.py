@@ -254,7 +254,7 @@ class OnboardingR10CapstoneAuditTests(unittest.TestCase):
             "0:45–0:60",
             "install.sh",
             "--dry-run",
-            "~/.config/peers-bridge/hub.env",
+            "~/.peers-bridge/hub.env",
             "chmod 600",
             "--env-file",
             "peers doctor",
