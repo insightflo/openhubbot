@@ -334,6 +334,8 @@ type Daemon struct {
 	UpdateRequest        func()
 	ReconnectRequest     func(mode string)
 	Logger               func(string)
+	// OnConnected, when set, is called once with the peer id when Run has registered.
+	OnConnected func(string)
 	OnWake               func(jump time.Duration)
 	SkipRegisterIfOnline bool
 	SkipUnregisterOnExit bool
@@ -869,6 +871,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 			return err
 		}
+	}
+	if d.OnConnected != nil {
+		d.OnConnected(d.Hub.PeerID())
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup

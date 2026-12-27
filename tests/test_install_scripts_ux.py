@@ -189,6 +189,47 @@ class InstallShUxTests(unittest.TestCase):
             self.assertEqual(second_un.returncode, 0, second_un.stderr + second_un.stdout)
             self.assertIn("already absent", second_un.stdout)
 
+    def test_next_steps_mention_hub_env_only_when_it_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_raw:
+            tmp = Path(tmp_raw)
+            env = _clean_env(tmp)
+            home = Path(env["HOME"])
+
+            def steps() -> str:
+                proc = subprocess.run(["sh", str(INSTALL_SH), "--dry-run"], text=True, capture_output=True, check=False, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return proc.stdout
+
+            missing = steps()
+            self.assertIn("hub.env does not exist yet", missing)
+            self.assertIn("4. peers connect", missing)
+            (home / ".peers-bridge").mkdir(parents=True)
+            (home / ".peers-bridge" / "hub.env").write_text("CLAUDE_PEERS_BROKER_URL=http://127.0.0.1:7899\n", encoding="utf-8")
+            (home / ".peers-bridge" / "hub.env").chmod(0o600)
+            present = steps()
+            self.assertNotIn("does not exist yet", present)
+            self.assertIn("3. peers connect", present)
+
+    def test_uninstall_says_what_stays_and_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_raw:
+            tmp = Path(tmp_raw)
+            env = _clean_env(tmp)
+            home = Path(env["HOME"])
+            settings = home / ".peers-bridge" / "hub.env"
+            data = home / ".peers-bridge" / "hub" / "peers.db"
+            data.parent.mkdir(parents=True)
+            settings.write_text("CLAUDE_PEERS_BROKER_AUTH=Bearer private-value\n", encoding="utf-8")
+            data.write_text("data", encoding="utf-8")
+            proc = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--install-dir", str(tmp / "bin")],
+                text=True, capture_output=True, check=False, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("~/.peers-bridge/hub ", proc.stdout)
+            self.assertIn("claude mcp remove", proc.stdout)
+            self.assertNotIn("private-value", proc.stdout)
+            self.assertTrue(settings.exists() and data.exists())
+
     def test_hub_env_permission_audit_and_ls_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_raw:
             tmp = Path(tmp_raw)

@@ -294,8 +294,38 @@ print_next_steps() {
   else
     log "  1. PATH check: export PATH=\"$install_dir:\$PATH\""
   fi
-  log "  2. peers doctor --env-file ~/.peers-bridge/hub.env"
-  log "  3. peers connect --cli auto --env-file ~/.peers-bridge/hub.env"
+  step=2
+  if [ ! -f "${HOME:-}/.peers-bridge/hub.env" ]; then
+    log "  2. Hub settings: ~/.peers-bridge/hub.env does not exist yet."
+    log "     Not needed for a hub on this computer that has no token. Otherwise create it with these two lines, then run: chmod 600 ~/.peers-bridge/hub.env"
+    log "       CLAUDE_PEERS_BROKER_URL=https://your-hub.example.com"
+    log "       CLAUDE_PEERS_BROKER_AUTH=Bearer <YOUR_HUB_TOKEN>"
+    step=3
+  fi
+  log "  $step. peers doctor --env-file ~/.peers-bridge/hub.env"
+  log "  $((step + 1)). peers connect --cli auto --env-file ~/.peers-bridge/hub.env"
+}
+
+# Uninstalling removes the program only. Say what stays, because it includes the
+# hub token and possibly the hub's own data, and let the user decide.
+print_kept_files() {
+  kept=""
+  [ -z "${HOME:-}" ] && return 0
+  [ -d "$HOME/.peers-bridge" ] && kept="yes"
+  [ -f "$HOME/.claude-peers.db" ] && kept="yes"
+  if [ -n "$kept" ]; then
+    log ""
+    log "Kept on this computer. Delete them yourself if you no longer need them:"
+    if [ -d "$HOME/.peers-bridge" ]; then
+      log "  ~/.peers-bridge        hub address and token, bot identities"
+      [ -d "$HOME/.peers-bridge/hub" ] && log "  ~/.peers-bridge/hub    this computer's hub data: messages, tasks, files"
+    fi
+    [ -f "$HOME/.claude-peers.db" ] && log "  ~/.claude-peers.db     this computer's hub data: messages, tasks"
+  fi
+  log ""
+  log "If you connected your AI apps to the hub, disconnect them too:"
+  log "  Claude Code: claude mcp remove --scope user peers-bridge"
+  log "  Codex: delete the [mcp_servers.peers-bridge] section in ~/.codex/config.toml"
 }
 
 is_octal_mode() {
@@ -428,6 +458,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
   else
     log "peers is already absent at $target"
   fi
+  print_kept_files
   exit 0
 fi
 
