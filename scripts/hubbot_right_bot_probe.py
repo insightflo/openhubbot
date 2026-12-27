@@ -142,9 +142,10 @@ def main() -> int:
     p.add_argument("--bun")
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--only", nargs="*", choices=list(SCENARIOS))
+    p.add_argument("--builds", nargs="*", choices=["before", "after"], default=["before", "after"])
     p.add_argument("--jobs", type=int, default=3)
     p.add_argument("--timeout", type=float, default=420)
-    p.add_argument("--settle", type=float, default=60)
+    p.add_argument("--settle", type=float, default=90)
     args = p.parse_args()
     if args.mode == "live" and not args.prod_db:
         p.error("--prod-db is required for live mode")
@@ -154,9 +155,12 @@ def main() -> int:
     rsi.HOST_INSTALLED_CLIS = []
     rsi.HOST_AGENTS = [*rsi.HOST_AGENTS, {"id": "painter", "name": "그림"}, {"id": "planner", "name": "게담"}, {"id": "collab", "name": "콜랩"}]
     jobs = [(label, name, rep) for rep in range(1, args.reps + 1)
-            for name in (args.only or list(SCENARIOS)) for label in ("before", "after")]
+            for name in (args.only or list(SCENARIOS)) for label in args.builds]
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        rows = list(pool.map(lambda j: run_one(rsi, args, *j), jobs))
+        rows = []
+        for row in pool.map(lambda j: run_one(rsi, args, *j), jobs):
+            rows.append(row)
+            Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     return 0
 
