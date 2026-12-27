@@ -19,9 +19,18 @@ use crate::tools::{
 /// Status of a bot that the same card is about to add.
 pub(crate) const PLANNED: &str = "pending";
 
-fn same_name(left: &str, right: &str) -> bool {
+/// An agent's name without a note in brackets: "조사(베타)" is "조사".
+fn without_note(name: &str) -> &str {
+    match name.split(['(', '[']).next().map(str::trim) {
+        Some(short) if !short.is_empty() => short,
+        _ => name.trim(),
+    }
+}
+
+/// Whether this is what the agent is called, with or without its note.
+fn is_called(agent: &str, name: &str) -> bool {
     let key = |name: &str| default_bot_alias(name).to_lowercase();
-    !key(left).is_empty() && key(left) == key(right)
+    !key(name).is_empty() && [agent, without_note(agent)].map(key).contains(&key(name))
 }
 
 fn words(name: &str) -> Vec<String> {
@@ -34,7 +43,7 @@ fn words(name: &str) -> Vec<String> {
 
 /// Whether an alias still tells which agent it is: "랩-조사 2" does for "조사".
 pub(crate) fn says_name(alias: &str, name: &str) -> bool {
-    let (alias, name) = (words(alias), words(name));
+    let (alias, name) = (words(alias), words(without_note(name)));
     name.is_empty() || alias.windows(name.len()).any(|part| part == name)
 }
 
@@ -126,7 +135,7 @@ fn owner_of_name<'a>(
     live_peers: &'a [PeerInfo],
 ) -> Option<HostAgent<'a>> {
     let mut owner = None;
-    for agent in host_agents(live_peers).filter(|agent| same_name(agent.name, name)) {
+    for agent in host_agents(live_peers).filter(|agent| is_called(agent.name, name)) {
         if is_meant(&agent) {
             return None;
         }
@@ -160,7 +169,7 @@ pub(crate) fn alias_of_waiting_agent(alias: &str, live_peers: &[PeerInfo]) -> Op
                 || agent.host.desired_cli_bots.iter().flatten().any(|bot| {
                     bot.get("alias")
                         .and_then(Value::as_str)
-                        .is_some_and(|alias| same_name(alias, agent.name))
+                        .is_some_and(|alias| is_called(agent.name, alias))
                 })
         },
         live_peers,
@@ -188,7 +197,7 @@ pub(crate) fn registration_error(
     let own = host_agents(live_peers).find(&is_meant)?.name;
     let said = said.map(str::trim).filter(|name| !name.is_empty());
     let wrong = said
-        .filter(|name| !same_name(name, own))
+        .filter(|name| !is_called(own, name))
         .or_else(|| (!named_by_user && !says_name(alias, own)).then_some(alias.trim()))
         .or_else(|| owner_of_name(alias, is_meant, live_peers).map(|_| alias.trim()))?;
     let next = match owner_of_name(wrong, is_meant, live_peers) {

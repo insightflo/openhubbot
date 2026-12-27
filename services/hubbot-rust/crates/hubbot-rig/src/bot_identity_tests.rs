@@ -78,6 +78,7 @@ fn an_agent_is_registered_only_as_the_one_that_was_named() {
     ok("agent-2", Some("기획"), "기획", false);
     ok("agent-2", None, "기획 2", false);
     ok("agent-3", Some("조사(베타)"), "조사 베타", false);
+    ok("agent-3", Some("조사"), "조사", false);
     // The person may call an agent by a name nobody else has.
     ok("agent-1", Some("화가"), "디자이너", true);
 
