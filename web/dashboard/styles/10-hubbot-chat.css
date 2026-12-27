@@ -280,6 +280,17 @@
 .cqt-popover[hidden]{display:none!important}
 .cqt-body{display:grid;gap:9px;min-width:0}
 .cqt-needs{display:grid;gap:6px;padding:9px 11px;border:1px solid var(--hrc-amber-border);border-radius:var(--r-sm);background:var(--hrc-amber-bg);color:var(--hrc-amber-ink)}
+/* Nothing waits: plain text on the popover, without the amber alert surface. */
+.cqt-needs.is-clear{padding:2px 2px 4px;border-color:transparent;background:transparent;color:var(--text)}
+.cqt-needs.is-clear .cqt-needs-ico{color:var(--muted)}
+/* What the user has to press: the only filled control of the popover. */
+.cqt-approval{--cqt-open-bg:#2dd4bf;--cqt-open-ink:#062320;display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:8px 8px 8px 11px;border:1px solid var(--cqt-open-bg);border-radius:var(--r-sm);background:var(--dialog-bg);color:var(--text);text-align:left;cursor:pointer;-webkit-tap-highlight-color:transparent}
+:root[data-theme="light"] .cqt-approval{--cqt-open-bg:#0F766E;--cqt-open-ink:#ffffff}
+.cqt-approval-main{display:grid;gap:1px;flex:1 1 auto;min-width:0}
+.cqt-approval-title{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2;font-size:12.5px;font-weight:700;line-height:1.35;overflow-wrap:anywhere}
+.cqt-approval-by{overflow:hidden;color:var(--muted);font-size:11px;line-height:1.35;text-overflow:ellipsis;white-space:nowrap}
+.cqt-approval-open{flex:0 0 auto;padding:6px 13px;border-radius:var(--r-pill);background:var(--cqt-open-bg);color:var(--cqt-open-ink);font-size:12px;font-weight:700;line-height:1.35;white-space:nowrap}
+.cqt-approval-more{justify-self:start;min-height:28px;padding:3px 2px;border:0;background:transparent;color:inherit;font-size:11.5px;font-weight:700;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
 .cqt-needs-title{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:700;line-height:1.35;font-variant-numeric:tabular-nums}
 .cqt-needs-ico{width:14px;height:14px;flex:0 0 auto;color:var(--amber)}
 .cqt-needs-sub{margin:0;font-size:11.5px;line-height:1.45;overflow-wrap:anywhere}
@@ -301,7 +312,7 @@
 .hrc-status-pill.is-success .hrc-status-dot{background:#059669}
 .hrc-status-pill.is-danger .hrc-status-dot{background:#DC2626}
 .hrc-status-pill.is-warn .hrc-status-dot{background:#D97706}
-@media (hover: hover){.cqt-tool:hover,.cqt-foot:hover{border-color:var(--btn-active-border);background:var(--btn-active-bg);color:var(--text)}.cqt-needs-link:hover{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 12%,transparent);color:inherit}}
+@media (hover: hover){.cqt-tool:hover,.cqt-foot:hover{border-color:var(--btn-active-border);background:var(--btn-active-bg);color:var(--text)}.cqt-needs-link:hover{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 12%,transparent);color:inherit}.cqt-approval:hover{border-color:var(--cqt-open-bg);background:color-mix(in srgb,var(--cqt-open-bg) 10%,var(--dialog-bg))}.cqt-approval-more:hover{color:var(--text)}}
 @media (max-width:520px){.cqt-popover{top:48px;right:8px;left:8px;width:auto}}
 
 /* --- HubBot reports (T3 web): drawer, document viewer, inline chat cards --- */

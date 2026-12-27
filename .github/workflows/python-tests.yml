@@ -95,8 +95,8 @@ jobs:
         run: python -B -m pytest -p no:cacheprovider -rs tests/test_ui_cdp_gateway.py
 
       # Also part of the pytest job; here Korean fonts make the pictures readable.
-      - name: Run job card UI tests
-        run: python -B -m pytest -p no:cacheprovider -rs tests/test_hubbot_job_cards_ui.py
+      - name: Run job card and bell window UI tests
+        run: python -B -m pytest -p no:cacheprovider -rs tests/test_hubbot_job_cards_ui.py tests/test_chat_bell_approvals_ui.py
 
       - name: Keep UI screenshots
         if: always()

@@ -918,15 +918,101 @@ function cqtNeedsCount() {
  } catch {}
  return 0;
 }
-function buildChatQuickToolsPopover(needsCount) {
- const count = Math.max(0, Number(needsCount) || 0);
+function cqtPendingApprovals() {
+ const rows = typeof displayed !== 'undefined' && displayed && Array.isArray(displayed.approvals) ? displayed.approvals : [];
+ return rows.filter(ap => ap && ap.status === 'pending');
+}
+function cqtApprovalNeedsInput(ap) {
+ return typeof approvalRequiresInput === 'function' && approvalRequiresInput(ap);
+}
+// A render that comes right after the jump can send the log back to its end.
+// Go to the message again then, unless the user has started to move.
+function cqtHoldJump(msgId, roomId) {
+ const dlg = $('messengerDialog'), log = $('ktmLog');
+ if (!dlg || !log) return;
+ let checksLeft = 10, jumpsLeft = 3;
+ const stop = () => { checksLeft = 0; };
+ for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) dlg.addEventListener(type, stop, { once: true, passive: true });
+ const check = () => {
+  if (checksLeft <= 0 || jumpsLeft <= 0 || !dlg.open || activeRoomId !== roomId) return;
+  checksLeft -= 1;
+  const bubble = [...log.querySelectorAll('.kt-bubble')].find(node => node.dataset.msgId === String(msgId) || (node.dataset.msgIds || '').split(',').includes(String(msgId)));
+  const box = bubble && bubble.getBoundingClientRect(), view = log.getBoundingClientRect();
+  if (!box || box.bottom <= view.top || box.top >= view.bottom) {
+   jumpsLeft -= 1;
+   jumpToUnansweredMessage(msgId, { instant: true });
+  }
+  setTimeout(check, 300);
+ };
+ setTimeout(check, 300);
+}
+// Leads to the approval, never decides it: the room and message that carry its
+// card or, when that message cannot be reached, the card in the in-chat sheet.
+function cqtOpenApproval(ap) {
+ closeChatQuickToolsPopover();
+ if (cqtApprovalNeedsInput(ap) && typeof focusApprovalFullCard === 'function') { focusApprovalFullCard(ap); return; }
+ const roomId = resolveCanonicalApprovalRoomId(ap) || 'direct:hubbot';
+ const msgId = ap.relay_message_id != null ? ap.relay_message_id : ap.source_message_id;
+ const shown = $('messengerDialog');
+ if (!shown || !shown.open || activeRoomId !== roomId) openMessengerRoom(roomId, { explicitJump: true });
+ const openedRoom = activeRoomId;
+ let triesLeft = msgId != null ? 8 : 0;
+ const reach = () => {
+  const dlg = $('messengerDialog');
+  if (!dlg || !dlg.open || activeRoomId !== openedRoom) return;
+  if (triesLeft > 0) {
+   triesLeft -= 1;
+   if (jumpToUnansweredMessage(msgId, { instant: true })) cqtHoldJump(msgId, openedRoom);
+   else setTimeout(reach, 250);
+   return;
+  }
+  if (typeof focusApprovalFullCard === 'function') focusApprovalFullCard(ap);
+ };
+ requestAnimationFrame(reach);
+}
+function cqtOpenAllApprovals() {
+ closeChatQuickToolsPopover();
+ closeMessengerIfOpenForNav();
+ ceoInboxState.lane = 'decide';
+ openCeoInboxDrawer();
+ renderCeoInbox();
+}
+function buildCqtApprovalRow(ap) {
+ const row = el('button', 'cqt-approval');
+ row.type = 'button';
+ row.dataset.cqtApproval = text(ap.id);
+ const requesterId = text(ap.requester_id || ap.requester_peer_id || ap.from_id);
+ const requester = requesterId && typeof displayName === 'function' ? displayName(requesterId, ap.requester_alias) : text(ap.requester_alias);
+ const main = el('span', 'cqt-approval-main');
+ main.appendChild(el('span', 'cqt-approval-title', text(ap.title || ap.summary).trim() || t('승인 요청', 'Approval request')));
+ if (requester) main.appendChild(el('span', 'cqt-approval-by', requester));
+ row.append(main, el('span', 'cqt-approval-open', cqtApprovalNeedsInput(ap) ? t('입력하기', 'Fill in') : t('열기', 'Open')));
+ row.addEventListener('click', () => cqtOpenApproval(ap));
+ return row;
+}
+const CQT_APPROVAL_ROWS = 2;
+function buildChatQuickToolsPopover(needsCount, approvals = cqtPendingApprovals()) {
+ const count = Math.max(0, Number(needsCount) || 0, approvals.length);
  const body = el('div', 'cqt-body');
- const needs = el('div', 'cqt-needs');
+ const needs = el('div', count > 0 ? 'cqt-needs' : 'cqt-needs is-clear');
  const needsTitle = el('div', 'cqt-needs-title');
  needsTitle.appendChild(createCqtIcon('bell', 'cqt-needs-ico'));
  needsTitle.appendChild(el('span', 'cqt-needs-title-lbl', count > 0 ? t('확인 필요 ' + count + '건', count + ' need you') : t('확인 필요 0건', 'Nothing needs you')));
  needs.appendChild(needsTitle);
- needs.appendChild(el('p', 'cqt-needs-sub', t('승인·멈춤 작업이 기다리고 있습니다.', 'Approvals and stalled tasks are waiting.')));
+ if (approvals.length) {
+  for (const ap of approvals.slice(0, CQT_APPROVAL_ROWS)) needs.appendChild(buildCqtApprovalRow(ap));
+  const rest = approvals.length - CQT_APPROVAL_ROWS;
+  if (rest > 0) {
+   const moreBtn = el('button', 'cqt-approval-more', t('승인 ' + rest + '건 더 보기', rest + ' more approvals'));
+   moreBtn.type = 'button';
+   moreBtn.addEventListener('click', cqtOpenAllApprovals);
+   needs.appendChild(moreBtn);
+  }
+ } else {
+  needs.appendChild(el('p', 'cqt-needs-sub', count > 0
+   ? t('승인·멈춤 작업이 기다리고 있습니다.', 'Approvals and stalled tasks are waiting.')
+   : t('지금 확인하실 일이 없습니다.', 'Nothing needs you right now.')));
+ }
  const needsLinks = el('div', 'cqt-needs-links');
  const scanBtn = el('button', 'cqt-needs-link', t('지금 점검', 'Scan now'));
  scanBtn.type = 'button';
@@ -986,7 +1072,7 @@ function positionChatQuickToolsPopover() {
  }
 }
 function cqtBellDotShouldShow() {
- if (cqtNeedsCount() > 0) return true;
+ if (cqtNeedsCount() > 0 || cqtPendingApprovals().length) return true;
  try {
   if (typeof firstUnreadRoomId === 'function' && firstUnreadRoomId()) return true;
  } catch {}
@@ -1005,7 +1091,7 @@ function openChatQuickToolsPopover() {
  if (bell) bell.setAttribute('aria-expanded', 'true');
  positionChatQuickToolsPopover();
  syncChatQuickToolsBellDot();
- const firstLink = pop.querySelector('.cqt-needs-link');
+ const firstLink = pop.querySelector('.cqt-approval') || pop.querySelector('.cqt-needs-link');
  if (firstLink && typeof firstLink.focus === 'function') firstLink.focus({ preventScroll: true });
 }
 function closeChatQuickToolsPopover(restoreFocus = false) {

@@ -672,7 +672,7 @@ function jumpToMessageBubble(msgId, opts = {}) {
  if (!found) return false;
  const reduceMotion = (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   || (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList.contains('reduced-motion'));
- found.scrollIntoView({behavior: reduceMotion ? 'auto' : 'smooth', block:'center'});
+ found.scrollIntoView({behavior: reduceMotion || opts.instant ? 'auto' : 'smooth', block:'center'});
  found.classList.remove('kt-flash');
  void found.offsetWidth;
  found.classList.add('kt-flash');
