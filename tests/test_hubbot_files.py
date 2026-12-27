@@ -97,6 +97,14 @@ class HubBotFilesTests(unittest.TestCase):
             self.assertEqual(response.headers["Content-Type"], "audio/mpeg")
             self.assertTrue(response.headers["Content-Disposition"].startswith("inline"))
 
+    def test_search_names_the_files_of_a_hit(self) -> None:
+        self._samples(1, 2)
+        self._send(self.maker, self.other, "샘플입니다만 파일은 없습니다", [])
+        status, found = self._req("GET", "/api/hubbot/rooms/search?q=%EC%83%98%ED%94%8C%EC%9E%85%EB%8B%88%EB%8B%A4")
+        self.assertEqual(status, 200, found)
+        self.assertEqual([hit.get("files") for hit in found["hits"]].count(["sample_1.mp3", "sample_2.mp3"]), 1, found)
+        self.assertTrue(any("files" not in hit for hit in found["hits"]), found)
+
     def test_one_named_file_is_enough_and_a_wrong_name_lists_the_right_ones(self) -> None:
         source = self._samples(1, 2)
         self.assertEqual(self._share([source], file_names=["SAMPLE_2.mp3"])["count"], 1)

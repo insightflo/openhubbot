@@ -21815,14 +21815,18 @@ function searchRoomMessagesFromHub(
     attachments: string | null;
   };
   const labelById = hubBotPeerLabelMap();
+  const namesOfFiles = (attachments: string | null) => {
+    const files = parseAttachments(attachments).map((file) => file.name);
+    return files.length ? { files } : {};
+  };
   const toHits = (rows: SearchRow[]): HubBotMessageSearchHit[] =>
     rows.map((row) => ({
       id: row.id,
-      files: parseAttachments(row.attachments).map((file) => file.name),
       room_id: row.room_id ?? null,
       from_name: labelById.get(row.from_id) ?? (row.from_alias || row.from_id),
       text: clipTaskSnippet(row.text ?? "", 320),
       sent_at: row.sent_at,
+      ...namesOfFiles(row.attachments),
     }));
 
   // 1) FTS5 fast path (skipped for substring-shaped queries).
