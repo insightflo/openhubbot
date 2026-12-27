@@ -25403,6 +25403,7 @@ async function runHubBotWatcherTurn(
 const taskStatusChecks = createTaskStatusCheckModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  mayFinishRoutines: () => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator",
   askHubBot: async (tasks) => {
     const result = await callRustHubBot<{ ok?: unknown; results?: unknown }>("POST", "/internal/task-status-check", {
       tasks,
@@ -25448,6 +25449,7 @@ const taskStatusChecks = createTaskStatusCheckModule({
     });
     emitDelta("task", { task: attachNextScheduleToTask(toTaskPublic(row)) });
     broadcastSnapshot();
+    if (change.status === "done") syncHubBotMissionsForTask(id, "done", row.latest_update ?? "", { byHuman: false });
   },
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {

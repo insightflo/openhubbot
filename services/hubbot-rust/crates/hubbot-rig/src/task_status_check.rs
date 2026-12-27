@@ -32,8 +32,14 @@ pub(crate) const TASK_STATUS_CHECK_SYSTEM_PROMPT: &str = r#"당신은 HubBot의 
 - 알 만한 봇이 없으면 null로 둡니다. 억지로 고르지 마세요.
 - question은 무엇이 남았는지, 끝났는지 한 번에 답할 수 있게 한국어 1~2문장으로 씁니다. 새 일을 시키지 않습니다.
 
+[trouble] verdict가 finished일 때, 담당 봇이 직접 쓴 보고에서 사람이 지금 봐야 할 대목을 그대로 옮깁니다. 그런 대목이 없으면 빈 문자열 ""입니다. finished가 아니면 null입니다.
+- 담당 봇의 보고는 latest_report, log의 reply, linked_to_this_task가 true인 ledger입니다. 이 중 하나만 있어도 충분합니다. 하나도 없으면 "보고 없음"이라고 씁니다.
+- 옮길 것: 실패, 오류, 막힘, 일부만 함, 하려다 못 한 일, 확인하지 못한 결과, 사람에게 지금 답·선택·승인·로그인·직접 처리를 해 달라는 말.
+- 옮기지 않을 것: 정해 둔 한도를 채워 0건인 일, 쉬는 날이나 계획대로 뺀 일, "없음"으로 끝난 점검, 다음 회차와 앞날에 할 일의 예고(그날 가서 사람에게 보여 줄 것도 예고임), 다른 봇에게 부탁한 일. 이런 것뿐이면 ""입니다.
+- 어느 쪽인지 애매하면 그 대목을 옮깁니다.
+
 [출력] 아래 모양의 JSON만 출력합니다. tasks마다 하나씩, reason은 근거가 된 사실을 담은 쉬운 한국어 한 문장(80자 이내)입니다. 글 번호, 비밀값, 링크는 쓰지 않습니다.
-{"results":[{"task_id":1,"verdict":"working","reason":"...","ask":null},{"task_id":2,"verdict":"unclear","reason":"...","ask":{"bot_id":"...","question":"..."}}]}"#;
+{"results":[{"task_id":1,"verdict":"working","reason":"...","trouble":null,"ask":null},{"task_id":3,"verdict":"finished","reason":"...","trouble":"","ask":null},{"task_id":2,"verdict":"unclear","reason":"...","trouble":null,"ask":{"bot_id":"...","question":"..."}}]}"#;
 
 /// Question to a partner that HubBot picked from the offered list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +53,9 @@ pub struct TaskStatusResult {
     pub task_id: i64,
     pub verdict: String,
     pub reason: String,
+    /// The assigned bot reported it finished and left nothing for a person.
+    #[serde(default)]
+    pub clean: bool,
     pub ask: Option<TaskStatusAsk>,
 }
 
@@ -106,6 +115,12 @@ pub(crate) fn parse_task_status_results(
             .filter(|ask| !ask.question.is_empty() && is_offered_partner(task, &ask.bot_id));
         results.push(TaskStatusResult {
             task_id,
+            // The model quotes what a person must see. Only an empty quote is clean.
+            clean: verdict == "finished"
+                && row
+                    .get("trouble")
+                    .and_then(Value::as_str)
+                    .is_some_and(|trouble| trouble.trim().is_empty()),
             verdict,
             reason: text(row, "reason", REASON_MAX_CHARS),
             ask,
@@ -182,6 +197,27 @@ mod tests {
 (끝 {참고})"#;
         let results = parse_task_status_results(reply, &tasks()).expect("results");
         assert_eq!(results[0].verdict, "finished");
+        assert!(!results[0].clean, "a reply without the word is not clean");
+    }
+
+    #[test]
+    fn only_finished_work_with_nothing_quoted_is_clean() {
+        for (verdict, trouble, expected) in [
+            ("finished", json!(""), true),
+            ("finished", json!("3건 중 1건 실패"), false),
+            ("finished", json!("보고 없음"), false),
+            ("finished", Value::Null, false),
+            ("finished", json!(false), false),
+            ("working", json!(""), false),
+            ("unclear", json!(""), false),
+        ] {
+            let reply = json!({"results": [{
+                "task_id": 1, "verdict": verdict, "reason": "보고함", "trouble": trouble,
+            }]})
+            .to_string();
+            let results = parse_task_status_results(&reply, &tasks()).expect("results");
+            assert_eq!(results[0].clean, expected, "{reply}");
+        }
     }
 
     #[test]

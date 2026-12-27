@@ -7,7 +7,9 @@
 // in `review` or `done` when their bot reports later.
 //
 // The model only answers. This module decides what an answer may change:
-//   - it never marks a task done;
+//   - it marks a task done only when it is a round of a routine HubBot itself
+//     repeats, the bot reported it finished, and nothing in it needs a person
+//     (`routineReport`). Every other finished task goes to `review`;
 //   - it never reopens a task or a review that a person set, it leaves one
 //     line for the daily briefing instead;
 //   - it looks once per new report, and falls back to plain `review` when no
@@ -34,6 +36,11 @@ const REASON_MAX = 160;
 const QUESTION_MAX = 400;
 const MAX_PARTNERS_ASKED = 2;
 const PARTNER_LIST_MAX = 40;
+/** Other rounds that must exist before work counts as a routine. */
+const ROUTINE_MIN_OTHER_ROUNDS = 2;
+/** Shorter titles say too little to tell two routines apart. */
+const ROUTINE_TITLE_MIN = 4;
+const ROUTINE_LOOKBACK_MS = 60 * DAY_MS;
 
 export type TaskStatusVerdict = "working" | "finished" | "unclear";
 
@@ -42,6 +49,7 @@ export interface TaskStatusCheckTaskRow {
   title: string;
   description: string;
   status: string;
+  created_by?: string | null;
   assignees_json: string;
   updates_json?: string;
   room_id: string | null;
@@ -84,10 +92,12 @@ export interface TaskStatusCheckDeps {
   db: Database;
   /** True only while HubBot has a usable LLM. */
   isReady: () => boolean;
+  /** True when a person let HubBot act without asking each time. */
+  mayFinishRoutines: () => boolean;
   /** Returns the raw `results` array, or null when no answer came. */
   askHubBot: (tasks: Array<Record<string, unknown>>) => Promise<unknown[] | null>;
   parseUpdates: (raw: string | undefined | null) => UpdateEntry[];
-  appendUpdate: (raw: string | undefined | null, entry: UpdateEntry & { kind: "status" }) => string;
+  appendUpdate: (raw: string | undefined | null, entry: UpdateEntry & { kind: "status" | "reply" }) => string;
   peerLabel: (id: string) => string;
   redact: (text: string) => string;
   /** Online bots that may be asked, best known first. Read fresh on every look. */
@@ -111,7 +121,15 @@ type Candidate = {
   partners: TaskStatusCheckPartner[];
 };
 
-type Answer = { verdict: TaskStatusVerdict; reason: string; ask: { bot_id: string; question: string } | null };
+type LinkedRow = {
+  bot_id: string; status: string; summary: string; next_action: string;
+  needs_ceo_decision: number; poison_flagged: number; updated_at: string;
+};
+
+type LogLine = { by: string; text: string; kind?: "reply"; at?: string };
+
+/** `clean`: the bot's own report says it went well and leaves nothing for a person. */
+type Answer = { verdict: TaskStatusVerdict; reason: string; clean: boolean; ask: { bot_id: string; question: string } | null };
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
@@ -125,6 +143,16 @@ function clip(text: string, max: number): string {
 function tail(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `…${flat.slice(flat.length - max + 1)}`;
+}
+
+/** A title without the date some rounds carry ("12-26 check", "check (12월 26일)"). */
+function routineTitle(title: string): string {
+  return title
+    .replace(/(?<![\w./-])(\d{4}[-/])?\d{2}[-/]\d{2}(?![\w/-])/g, " ")
+    .replace(/(\d{4}년\s*)?\d{1,2}월\s*\d{1,2}일/g, " ")
+    .replace(/[\s()[\]]+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 function idList(raw: string): string[] {
@@ -404,23 +432,92 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     };
   }
 
+  /** Time of the round that just ended; "" when no schedule of this task ended. */
+  function roundStart(taskId: number): string {
+    return (db.query("SELECT MAX(scheduled_at) AS at FROM bot_schedules WHERE task_id = ? AND status = 'done'")
+      .get(taskId) as { at: string | null }).at ?? "";
+  }
+
+  /**
+   * One of the rounds HubBot books again and again: it made them all, for the
+   * same bots, under the same title. A task of a person, or a one-off, is none.
+   */
+  function isRoutineRound(task: TaskStatusCheckTaskRow, nowMs: number): boolean {
+    if (task.created_by !== deps.hubBotId || !idList(task.assignees_json).length) return false;
+    const title = routineTitle(task.title);
+    if (title.length < ROUTINE_TITLE_MIN) return false;
+    const others = db.query(
+      `SELECT title FROM tasks t
+        WHERE id != ? AND created_by = ? AND assignees_json = ? AND created_at >= ?
+          AND EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id)`,
+    ).all(task.id, deps.hubBotId, task.assignees_json, iso(nowMs - ROUTINE_LOOKBACK_MS)) as Array<{ title: string }>;
+    return others.filter((row) => routineTitle(row.title) === title).length >= ROUTINE_MIN_OTHER_ROUNDS;
+  }
+
+  /** What the ledger holds for this task since `since`, newest first. A superseded row was settled by the one after it. */
+  function linkedRows(task: TaskStatusCheckTaskRow, since: string): LinkedRow[] {
+    return db.query(
+      `SELECT bot_id, status, summary, next_action, needs_ceo_decision, poison_flagged, updated_at FROM shared_states
+        WHERE superseded_by IS NULL AND updated_at >= ? AND task_id = ?
+        ORDER BY updated_at DESC, id DESC`,
+    ).all(since, task.id) as LinkedRow[];
+  }
+
+  /** The assignee's "done" in the ledger, as a log line. A bot that writes only there leaves no reply on the task. */
+  function ledgerReport(task: TaskStatusCheckTaskRow, rows: LinkedRow[]): LogLine | null {
+    const bots = idList(task.assignees_json);
+    const row = rows.find((item) => item.status === "done" && !item.poison_flagged && bots.includes(item.bot_id));
+    return row
+      ? {
+        by: row.bot_id, at: row.updated_at, kind: "reply",
+        text: deps.redact(`${row.summary}${row.next_action ? ` / 다음: ${row.next_action}` : ""}`),
+      }
+      : null;
+  }
+
+  /**
+   * The assignee's own report of this round, or null when a person has to look:
+   * nobody reported, or something linked to the task is blocked or waits for a
+   * decision. What the report says is HubBot's to judge (`clean`).
+   */
+  function routineReport(candidate: Candidate, nowMs: number): LogLine | null {
+    const { task } = candidate;
+    const since = roundStart(task.id);
+    const bots = idList(task.assignees_json);
+    if (!since || !isRoutineRound(task, nowMs)) return null;
+    const rows = linkedRows(task, since);
+    if (rows.some((row) => row.status === "blocked" || row.status === "dropped" || row.needs_ceo_decision || row.poison_flagged)) return null;
+    const ledger = ledgerReport(task, rows);
+    if (ledger) return ledger;
+    const reply = replies(task).filter((entry) => entry.at >= since).at(-1);
+    if (reply) return { by: reply.by, at: reply.at, kind: "reply", text: reply.text };
+    const asked = candidate.asked.filter((item) => bots.includes(item.bot_id)).at(-1);
+    const answer = asked ? partnerAnswer(asked) : null;
+    return asked && answer ? { by: asked.bot_id, at: answer.at, kind: "reply", text: deps.redact(answer.text) } : null;
+  }
+
+  /** Puts a report on the task's log, where the app reads it, unless the bot wrote there since. */
+  function withReport(task: TaskStatusCheckTaskRow, report: LogLine | null): LogLine[] {
+    return !report || replies(task).some((entry) => entry.at >= (report.at ?? "")) ? [] : [report];
+  }
+
   /** Writes a status and its log lines, unless the task changed since `task` was read. */
   function writeStatus(
     task: TaskStatusCheckTaskRow,
     status: string,
-    lines: Array<{ by: string; text: string }>,
+    lines: LogLine[],
     opts: { verdict: string; summary: string },
   ): boolean {
     // `updated_at` is the clock the stalled-bot check reads. Keeping a task in
     // progress is not progress, so that alone never restarts the clock.
-    const touch = status === "review" || task.status === "review" || task.status === "done";
+    const touch = status === "review" || status === "done" || task.status === "review" || task.status === "done";
     const now = new Date().toISOString();
     let updates = task.updates_json ?? "[]";
-    for (const line of lines) updates = deps.appendUpdate(updates, { at: now, by: line.by, kind: "status", text: line.text });
+    for (const line of lines) updates = deps.appendUpdate(updates, { at: line.at ?? now, by: line.by, kind: line.kind ?? "status", text: line.text });
     const changed = db.transaction(() => {
       const written = db.run(
         `UPDATE tasks SET status = ?1, updates_json = ?2, updated_at = ?3,
-                completed_at = CASE WHEN ?1 = 'done' THEN completed_at ELSE NULL END,
+                completed_at = CASE WHEN ?1 = 'done' THEN COALESCE(completed_at, ?3) ELSE NULL END,
                 responded_json = CASE WHEN status IN ('review', 'done') AND ?1 = 'in_progress' THEN '[]' ELSE responded_json END,
                 revision = COALESCE(revision, 1) + 1, version = version + 1
           WHERE id = ?4 AND version = ?5`,
@@ -430,7 +527,9 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       if (Number(written.changes) < 1) return false;
       db.run("UPDATE tasks SET status_changed_by = ? WHERE id = ? AND status_changed_by IS NULL AND ? != ?",
         [deps.hubBotId, task.id, status, task.status]);
-      if (task.status === "done") {
+      if (status === "done") {
+        db.run("UPDATE chat_rooms SET status = 'completed', completed_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted = 0", [now, `task:${task.id}`]);
+      } else if (task.status === "done") {
         db.run("UPDATE chat_rooms SET status = 'active', completed_at = NULL, updated_at = ? WHERE id = ? AND deleted = 0", [now, `task:${task.id}`]);
       }
       return true;
@@ -444,12 +543,27 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     const lines = reason === null
       ? [{ by: deps.scheduleSyncActor, text: "연결된 일정이 모두 끝나 완료 확인 대기" }]
       : [
+        ...withReport(task, ledgerReport(task, linkedRows(task, roundStart(task.id)))),
         { by: deps.scheduleSyncActor, text: "허브봇 확인: 남은 일 없음" },
         { by: deps.hubBotId, text: `근거: ${reason}` },
       ];
     return writeStatus(task, "review", lines, {
       verdict: reason === null ? "no_answer" : "finished", summary: "완료 확인 대기",
     });
+  }
+
+  /**
+   * A routine round the bot finished: done, with the report it rests on.
+   * This is the one planned exception to the rule that only a person completes
+   * a task with `auto_created = 0` (the 403 in `handlePatchTask`). A person
+   * allowed it by letting HubBot act without asking (`mayFinishRoutines`).
+   */
+  function toDone(task: TaskStatusCheckTaskRow, report: LogLine, reason: string): boolean {
+    return writeStatus(task, "done", [
+      ...withReport(task, report),
+      { by: deps.scheduleSyncActor, text: "허브봇 확인: 문제 없이 끝난 반복 루틴이라 완료함" },
+      { by: deps.hubBotId, text: `근거: ${reason}` },
+    ], { verdict: "finished", summary: "반복 루틴 완료" });
   }
 
   function toInProgress(task: TaskStatusCheckTaskRow, reason: string): boolean {
@@ -482,7 +596,8 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     const seen = { seen_at: newest || iso(nowMs), attempts: 0, asked_json: "[]" };
     if (why === "schedule_ended") {
       if (verdict === "finished") {
-        if (toReview(task, reason)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null });
+        const report = answer.clean && deps.mayFinishRoutines() ? routineReport(candidate, nowMs) : null;
+        if (report ? toDone(task, report, reason) : toReview(task, reason)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null });
         return;
       }
       if (verdict === "working") {
@@ -561,6 +676,8 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
         // A status change must say why.
         verdict: reason ? verdict : "unclear",
         reason,
+        // Only a plain yes counts. An engine that does not send it changes nothing.
+        clean: row.clean === true,
         ask: typeof rawAsk?.bot_id === "string" && question ? { bot_id: rawAsk.bot_id.trim(), question } : null,
       });
     }

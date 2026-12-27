@@ -67,8 +67,8 @@ class EngineMock:
         self.httpd.server_close()
 
 
-def verdict(name: str, reason: str = "보고에 근거가 있음", ask: dict[str, str] | None = None) -> dict[str, Any]:
-    return {"verdict": name, "reason": reason, "ask": ask}
+def verdict(name: str, reason: str = "보고에 근거가 있음", ask: dict[str, str] | None = None, **extra: Any) -> dict[str, Any]:
+    return {"verdict": name, "reason": reason, "ask": ask, **extra}
 
 
 class TaskStatusCheckCase(HubBotOpsTestCase):
@@ -564,6 +564,168 @@ class TriggerWritesCountedTests(TaskStatusCheckCase):
             self.sqlite_one("SELECT status_changed_by FROM tasks WHERE id = ?", (task_id,))[0], "hubbot")
         self.settle()
         self.assertEqual(len(self.looks(task_id)), 1)
+
+
+class RoutineRoundTests(TaskStatusCheckCase):
+    """A round of a routine closes itself on the bot's own report; anything else still asks."""
+
+    title = "아침 점검"
+    summary = "점검 완료: 12건 처리, 이상 없음"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.let_hubbot_act("operator")
+        self.engine.judge = lambda _t: verdict("finished", "담당 봇이 점검을 마쳤다고 보고함", clean=True)
+
+    def let_hubbot_act(self, value: str) -> None:
+        status, payload = self.put_config({"action_autonomy": value})
+        self.assertEqual(status, 200, payload)
+
+    def round(self, title: str | None = None, **extra: Any) -> tuple[int, int]:
+        """A task and its slot, the way HubBot books each round. The slot's time has come."""
+        task_id, schedule_id = self.task_with_schedule(title or self.title, **{"created_by": "hubbot", **extra})
+        self.sqlite_exec("UPDATE bot_schedules SET scheduled_at = ? WHERE id = ?", (soon(-10), schedule_id))
+        return task_id, schedule_id
+
+    def rounds(self, count: int = 2, **extra: Any) -> None:
+        for _ in range(count):
+            self.round(**extra)
+
+    def report(self, schedule_id: int, status: str = "done", **extra: Any) -> None:
+        self.record(self.worker, status, extra.pop("summary", self.summary), schedule_id=schedule_id, **extra)
+
+    def assert_asks(self, task_id: int) -> dict[str, Any]:
+        task = self.wait_status(task_id, "review")
+        self.settle()
+        self.assertEqual(self.task(task_id)["status"], "review")
+        return task
+
+    def test_a_clean_round_closes_itself_and_keeps_the_report(self) -> None:
+        self.rounds()
+        task_id, schedule_id = self.round()
+        self.report(schedule_id, next_action="내일 같은 시각")
+        task = self.wait_status(task_id, "done")
+        self.assertIsNotNone(task["completed_at"])
+        report, note, reason = task["updates"][-3:]
+        self.assertEqual((report["by"], report["kind"]), (self.worker, "reply"))
+        self.assertEqual(report["text"], f"{self.summary} / 다음: 내일 같은 시각")
+        self.assertEqual(note["text"], "허브봇 확인: 문제 없이 끝난 반복 루틴이라 완료함")
+        self.assertEqual((reason["by"], reason["text"]), ("hubbot", "근거: 담당 봇이 점검을 마쳤다고 보고함"))
+        self.assertEqual(
+            self.sqlite_one("SELECT status_changed_by FROM tasks WHERE id = ?", (task_id,))[0], "hubbot")
+
+    def test_trouble_reported_later_opens_it_again(self) -> None:
+        self.rounds()
+        task_id, schedule_id = self.round()
+        self.report(schedule_id)
+        self.wait_status(task_id, "done")
+        self.engine.judge = lambda _t: verdict("working", "2건이 실패해 다시 하는 중")
+        self.record(self.worker, "in_progress", "2건 실패, 다시 하는 중", task_id=task_id)
+        self.let_time_pass(task_id)
+        self.wait_status(task_id, "in_progress")
+
+    def test_a_reply_on_the_task_is_a_report_too(self) -> None:
+        self.rounds()
+        task_id, schedule_id = self.round()
+        now = soon(0)
+        self.sqlite_exec(
+            "UPDATE tasks SET updates_json = ? WHERE id = ?",
+            (json.dumps([{"at": now, "by": self.worker, "kind": "reply", "text": self.summary}]), task_id))
+        self.close(schedule_id)
+        task = self.wait_status(task_id, "done")
+        self.assertEqual([u["text"] for u in task["updates"] if u["kind"] == "reply"], [self.summary])
+
+    def test_a_date_in_the_title_does_not_make_it_another_routine(self) -> None:
+        self.round("12-26 아침 점검")
+        self.round("아침 점검 (12월 27일)")
+        task_id, schedule_id = self.round("12-28 아침 점검")
+        self.report(schedule_id)
+        self.wait_status(task_id, "done")
+
+    def test_these_still_ask(self) -> None:
+        def not_clean() -> tuple[int, int]:
+            self.engine.judge = lambda _t: verdict("finished", "3건 중 1건 실패", clean=False)
+            return self.round()
+
+        def old_engine() -> tuple[int, int]:
+            self.engine.judge = lambda _t: verdict("finished", "마쳤다고 보고함")
+            return self.round()
+
+        def switched_off() -> tuple[int, int]:
+            self.let_hubbot_act("ask_each")
+            return self.round()
+
+        cases: dict[str, Callable[[], tuple[int, int]]] = {
+            "a report with trouble": not_clean,
+            "an engine that does not say": old_engine,
+            "a task a person made": lambda: self.round(created_by="dashboard"),
+            "a one-off": lambda: self.round("도메인 이전"),
+            "a numbered deliverable": lambda: self.round("아침 점검 30호"),
+            "HubBot must ask first": switched_off,
+        }
+        self.rounds()
+        for name, make in cases.items():
+            with self.subTest(name):
+                self.let_hubbot_act("operator")
+                self.engine.judge = lambda _t: verdict("finished", "마쳤다고 보고함", clean=True)
+                task_id, schedule_id = make()
+                self.report(schedule_id)
+                task = self.assert_asks(task_id)
+                shown = [u["text"] for u in task["updates"] if u["kind"] == "reply"]
+                self.assertEqual(shown, [self.summary], "the person sees the report they judge")
+
+    def test_a_third_round_is_the_first_that_closes_itself(self) -> None:
+        self.rounds(1)
+        second, slot = self.round()
+        self.report(slot)
+        self.assert_asks(second)
+        third, slot = self.round()
+        self.report(slot)
+        self.wait_status(third, "done")
+
+    def test_no_report_or_an_open_decision_asks(self) -> None:
+        self.rounds()
+        silent, slot = self.round()
+        self.close(slot)
+        self.assert_asks(silent)
+
+        waiting, slot = self.round()
+        self.record(self.worker, "decided", "어느 글감으로 할지 골라 주세요", task_id=waiting, needs_ceo_decision=True)
+        self.report(slot)
+        self.assert_asks(waiting)
+
+        blocked, slot = self.round()
+        self.record(self.worker, "blocked", "로그인이 풀려 있음", task_id=blocked)
+        self.report(slot)
+        self.assert_asks(blocked)
+
+    def test_a_report_from_before_the_round_does_not_count(self) -> None:
+        self.rounds()
+        task_id, schedule_id = self.round()
+        self.sqlite_exec(
+            "UPDATE tasks SET updates_json = ? WHERE id = ?",
+            (json.dumps([{"at": soon(-600), "by": self.worker, "kind": "reply", "text": "어제 회차 완료"}]), task_id))
+        self.close(schedule_id)
+        self.assert_asks(task_id)
+
+
+class RoutineRoundOldBunTests(TaskStatusCheckCase):
+    """The same close on a Bun that counts trigger writes."""
+
+    extra_env = TriggerWritesCountedTests.extra_env
+    let_hubbot_act = RoutineRoundTests.let_hubbot_act
+    round = RoutineRoundTests.round
+    report = RoutineRoundTests.report
+    title, summary = RoutineRoundTests.title, RoutineRoundTests.summary
+
+    def test_a_clean_round_closes_itself(self) -> None:
+        self.let_hubbot_act("operator")
+        self.engine.judge = lambda _t: verdict("finished", "마쳤다고 보고함", clean=True)
+        for _ in range(2):
+            self.round()
+        task_id, schedule_id = self.round()
+        self.report(schedule_id)
+        self.wait_status(task_id, "done")
 
 
 if __name__ == "__main__":
