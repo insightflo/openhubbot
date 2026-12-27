@@ -275,6 +275,7 @@ async fn a_turn_nobody_asked_for_does_nothing_without_a_card() {
 #[tokio::test]
 async fn a_bots_report_reaches_no_other_bot() {
     let report = |bot: &str| BotReportTurnContext {
+        file_report_ids: Vec::new(),
         stable_bot_id: bot.to_owned(),
         binding: None,
         plan_write_allowed: false,

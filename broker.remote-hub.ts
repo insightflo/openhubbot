@@ -78,6 +78,16 @@ import {
   formatRawBriefingFallback,
   listPendingBriefingItems,
 } from "./broker/hubbot_briefing";
+import {
+  fileNote,
+  HubBotFileError,
+  knownMime,
+  pickFilesForBot,
+  pickFilesForRoom,
+  pickReportFiles,
+  textWithFiles,
+  type HubBotFileDeps,
+} from "./broker/hubbot_files";
 import { readRequestThread } from "./broker/hubbot_request_thread";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
@@ -1812,7 +1822,7 @@ function handleHubBotSendMessage(input: {
     ? input.source_room_id.trim()
     : null;
   const text = (input.text ?? "").trim();
-  if (!text) return { ok: false, error: "text must not be empty" };
+  if (!text && !input.attachments.length) return { ok: false, error: "text must not be empty" };
   if (!human) {
     return handleHubBotBotReport(input, text);
   }
@@ -1837,6 +1847,8 @@ function handleHubBotSendMessage(input: {
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const senderId = input.from_id;
+  // The stored message keeps the person's own words; HubBot also reads what they attached.
+  const turnText = textWithFiles(text, id, input.attachments, readStoredText);
   // Explicit flag only: voice_call === true is the sole way to activate voice
   // mode for this turn (see processHubBotTurn).
   const voiceCall = input.voice_call === true;
@@ -1849,7 +1861,7 @@ function handleHubBotSendMessage(input: {
     flushOtherHubBotCoalesceSenders(senderId);
     cancelHubBotCoalesceBuffer(senderId);
     void processHubBotTurn({
-      senderId, text, userMessageId: id, voiceCall, scopeRoomId,
+      senderId, text: turnText, userMessageId: id, voiceCall, scopeRoomId,
       quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
       approvalDecision: input.approval_decision,
     });
@@ -1863,7 +1875,7 @@ function handleHubBotSendMessage(input: {
   }
   const existing = hubBotCoalesceBuffers.get(senderId);
   if (existing) {
-    existing.parts.push(text);
+    existing.parts.push(turnText);
     existing.latestMessageId = id;
     // Several bubbles are a request of their own, not an answer to one card.
     existing.quotedText = null;
@@ -1876,7 +1888,7 @@ function handleHubBotSendMessage(input: {
     hubBotCoalesceBuffers.set(senderId, {
       senderId,
       scopeRoomId,
-      parts: [text],
+      parts: [turnText],
       latestMessageId: id,
       quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
       timer: null,
@@ -2013,6 +2025,7 @@ function handleHubBotBotReport(input: {
       botId: input.from_id,
       botName,
       text,
+      attachments: input.attachments,
       reportMessageId: id,
       roomId: `direct:${input.from_id}`,
       originRoomId,
@@ -2088,6 +2101,7 @@ function handleHubBotBotReport(input: {
     botId: input.from_id,
     botName,
     text,
+    attachments: input.attachments,
     reportMessageId: id,
     roomId: `direct:${input.from_id}`,
     originRoomId,
@@ -2386,19 +2400,20 @@ function recentHubBotHistory(limit = 24, roomId: string = HUBBOT_ROOM_ID): Array
   const scopeRoom = normalizeRoomId(roomId) ?? HUBBOT_ROOM_ID;
   const rawLimit = Math.max(safeLimit * 4, 96);
   const rawRows = db.query(
-    "SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
-  ).all(scopeRoom, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string }>;
+    "SELECT id, from_id, text, sent_at, attachments FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
+  ).all(scopeRoom, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string; attachments: string | null }>;
   const clean = rawRows
     .filter((row) => {
       const text = row.text ?? "";
-      return Boolean(text.trim()) && !isHubBotHistoryNoise(row.from_id, text) && !isHubBotTransientFillerText(text);
+      if (!text.trim()) return parseAttachments(row.attachments).length > 0;
+      return !isHubBotHistoryNoise(row.from_id, text) && !isHubBotTransientFillerText(text);
     })
     .slice(0, safeLimit)
     .sort((a, b) => a.id - b.id);
   return clean.map((row) => ({
     id: row.id,
     role: row.from_id === HUBBOT_ID ? "assistant" as const : "user" as const,
-    content: row.text.slice(0, 2000),
+    content: [(row.text ?? "").slice(0, 2000), fileNote(row.id, parseAttachments(row.attachments))].filter(Boolean).join("\n"),
     sent_at: row.sent_at,
   }));
 }
@@ -2542,6 +2557,7 @@ const HUBBOT_INTERNAL_CONTEXT_DOSSIERS_MAX_BYTES = 4_000;
 const HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES = 12_000;
 /** Context diet: alias history entries shipped per peer so renamed bots stay resolvable. */
 const HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX = 5;
+const HUBBOT_INTERNAL_CONTEXT_UNREGISTERED_AGENTS_MAX = 20;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINES_MAX_BYTES = 3_000;
 const HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_LIMIT = 20;
 const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
@@ -3343,6 +3359,8 @@ function hubbotInternalContextOwnedTopics(
  * - Attaches `alias_history` (trimmed, capped to the last
  *   HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX entries) so renamed bots
  *   stay resolvable by their previous aliases.
+ * - Lists a host's agents that are not registered yet by name, so a bot that a
+ *   person names is found even before it is one.
  * - Attaches the bounded `capability_hint` (role/summary, host, workspace
  *   basename, up to 3 owned shared_states topics, <= 160 chars) so HubBot
  *   orchestration knows what each peer is and works on.
@@ -3353,6 +3371,7 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     HubBotPeerView & { last_seen?: string | number | null; activity_updated_at?: string | number | null }
   >;
   const aliasHistories = slimInternalContextPeerAliasHistories();
+  const unregistered = unregisteredAgentNames();
   const workspaces = slimInternalContextPeerCwds();
   const sharedTopics = slimInternalContextPeerSharedStateTopics();
   const optStringKeys = [
@@ -3399,6 +3418,8 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     }
     const aliasHistory = aliasHistories.get(String(peer.id ?? ""));
     if (aliasHistory) slim.alias_history = aliasHistory;
+    const waiting = unregistered.get(String(peer.id ?? ""));
+    if (waiting) slim.unregistered_agents = waiting;
     const capabilityHint = buildHubBotPeerCapabilityHint(
       peer,
       workspaces.get(String(peer.id ?? "")) ?? "",
@@ -3409,6 +3430,41 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
   });
 }
 
+/** Who goes by each name now: bots by alias or agent name, and agents that no bot stands for yet. */
+function currentNameHolders(): Map<string, Set<string>> {
+  const rows = db.query(
+    `SELECT id AS holder, alias AS name FROM peers WHERE alias IS NOT NULL
+     UNION ALL
+     SELECT COALESCE(p.id, ha.host_id || '/' || ha.agent_id), ha.name FROM host_agents ha
+       LEFT JOIN peers p ON p.host_id = ha.host_id AND p.agent_id = ha.agent_id`,
+  ).all() as Array<{ holder: string; name: string }>;
+  const holders = new Map<string, Set<string>>();
+  for (const { holder, name } of rows) {
+    const key = aliasKey(name.trim());
+    if (!key) continue;
+    holders.set(key, (holders.get(key) ?? new Set()).add(holder));
+  }
+  return holders;
+}
+
+/** Names of the agents on each host that are not registered as bots, by host id. */
+function unregisteredAgentNames(): Map<string, string[]> {
+  const rows = db.query(
+    `SELECT ha.host_id, ha.name FROM host_agents ha
+       LEFT JOIN peers p ON p.host_id = ha.host_id AND p.agent_id = ha.agent_id
+      WHERE p.id IS NULL AND TRIM(ha.name) <> '' ORDER BY ha.host_id, ha.name`,
+  ).all() as Array<{ host_id: string; name: string }>;
+  const byHost = new Map<string, string[]>();
+  for (const { host_id, name } of rows) {
+    byHost.set(host_id, [...(byHost.get(host_id) ?? []), clipTaskSnippet(name.trim(), 40)]);
+  }
+  for (const [host, names] of byHost) {
+    const more = names.length - HUBBOT_INTERNAL_CONTEXT_UNREGISTERED_AGENTS_MAX;
+    if (more > 0) byHost.set(host, [...names.slice(0, HUBBOT_INTERNAL_CONTEXT_UNREGISTERED_AGENTS_MAX), `외 ${more}개`]);
+  }
+  return byHost;
+}
+
 /**
  * Reads peer `alias_history` rows (JSON TEXT in the peers table) and maps them
  * to normalized previous-alias lists keyed by peer id for the internal context.
@@ -3417,11 +3473,16 @@ function slimInternalContextPeerAliasHistories(): Map<string, string[]> {
   const rows = db
     .query("SELECT id, alias_history FROM peers WHERE alias_history IS NOT NULL AND alias_history <> '[]'")
     .all() as Array<{ id?: unknown; alias_history?: unknown }>;
+  const holders = rows.length ? currentNameHolders() : new Map<string, Set<string>>();
   const byId = new Map<string, string[]>();
   for (const row of rows) {
     const id = typeof row.id === "string" ? row.id.trim() : "";
     if (!id) continue;
-    const history = internalContextPeerAliasHistory(row.alias_history);
+    // A former alias that someone else goes by now no longer means this bot.
+    const history = internalContextPeerAliasHistory(row.alias_history).filter((alias) => {
+      const others = holders.get(aliasKey(alias));
+      return !others || (others.size === 1 && others.has(id));
+    });
     if (history.length) byId.set(id, history);
   }
   return byId;
@@ -3901,6 +3962,68 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   return { ok: true, message_id: id };
 }
 
+function hubBotFileDeps(): HubBotFileDeps {
+  return {
+    db,
+    hubBotId: HUBBOT_ID,
+    isHuman: isHumanPeerId,
+    primaryHumanId: () => resolvePrimaryHumanRecipient().id,
+    parse: parseAttachments,
+    answeredRoom: (message) => recoverHubBotOrigin(message.from_id, message.reply_to_id, message.id)?.roomId ?? null,
+    exists: (id) => Boolean(selectAttachment.get(id)) && existsSync(attachmentPath(id)),
+  };
+}
+
+/** A small stored text file, null when it is gone or is not text. */
+function readStoredText(id: string): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(attachmentPath(id)));
+  } catch {
+    return null;
+  }
+}
+
+function hubBotFileErrorResponse(error: HubBotFileError): Response {
+  return Response.json(
+    { ok: false, error: error.code, message: error.message, room_id: error.roomId },
+    { status: error.status },
+  );
+}
+
+/**
+ * `POST /api/hubbot/internal/share-files`: puts files that already sit in the hub
+ * into the room a person talks to HubBot in, as messages from HubBot.
+ *
+ * With `requester_id` a person asked for them. Without it the engine hands over
+ * the files of the bot reports it is answering with (`report: true`).
+ */
+function shareHubBotFiles(body: Record<string, unknown>): Record<string, unknown> {
+  const roomId = validateHubBotOriginRoomId(body.room_id);
+  if (!roomId) throw new HubBotFileError("invalid_request", "room_id는 허브봇 방, 그룹 방, 업무 방 중 하나여야 합니다.");
+  const requesterId = typeof body.requester_id === "string" ? body.requester_id.trim() : "";
+  const input = { messageIds: body.message_ids, roomId, names: body.file_names };
+  const { files, sourceIds } = body.report === true
+    ? pickReportFiles(hubBotFileDeps(), input)
+    : pickFilesForRoom(hubBotFileDeps(), { ...input, requesterId });
+  const recipientId = requesterId && isHumanPeerId(requesterId) ? requesterId : resolvePrimaryHumanRecipient().id;
+  const caption = typeof body.caption === "string" ? clipTaskSnippet(redactSecrets(body.caption.trim()), 300) : "";
+  const messages: { message_id: number; files: string[] }[] = [];
+  const parts = Math.ceil(files.length / MAX_ATTACHMENTS_PER_MESSAGE);
+  db.transaction(() => {
+    for (let part = 0; part < parts; part += 1) {
+      const chunk = files.slice(part * MAX_ATTACHMENTS_PER_MESSAGE, (part + 1) * MAX_ATTACHMENTS_PER_MESSAGE);
+      const text = `📎 ${caption || `파일 ${files.length}개`}${parts > 1 ? ` (${part + 1}/${parts})` : ""}`;
+      messages.push({
+        message_id: insertMessageRow(HUBBOT_ID, recipientId, text, HUBBOT_NAME, "peer", chunk, roomId, null),
+        files: chunk.map((file) => file.name),
+      });
+    }
+  })();
+  for (const { message_id } of messages) broadcastDashboardMessage(message_id);
+  if (messages.length) broadcastSnapshot();
+  return { ok: true, room_id: roomId, count: files.length, messages, source_message_ids: sourceIds };
+}
+
 /** Hides every completed `task:*` room (shared merge point; idempotent). */
 function hideAllCompletedTaskRooms(): { hidden_room_ids: string[]; added_count: number } {
   const next = mergeHiddenTaskRoomIds(doneTaskRoomIds());
@@ -4144,6 +4267,7 @@ async function processHubBotBotReport(input: {
   botId: string;
   botName: string;
   text: string;
+  attachments: AttachmentRef[];
   reportMessageId: number;
   /** Room the report lives in (bot's direct room), forwarded to Rust when known. */
   roomId?: string;
@@ -4153,7 +4277,7 @@ async function processHubBotBotReport(input: {
   originOutreachId?: number | null;
 }): Promise<void> {
   try {
-    const report = (input.text ?? "").trim();
+    const report = (input.text ?? "").trim() || (input.attachments.length ? "(글 없이 파일만 보냈습니다)" : "");
     if (!report) return;
     const originRoomId = validateHubBotOriginRoomId(input.originRoomId);
     if (hubBotRuntime() === "rust") {
@@ -4162,6 +4286,7 @@ async function processHubBotBotReport(input: {
         bot_id: input.botId,
         bot_name: input.botName,
         text: report,
+        attachments: input.attachments.map(({ name, mime, size }) => ({ name, mime, size })),
         report_message_id: input.reportMessageId,
         room_id: input.roomId ?? null,
         origin_room_id: originRoomId,
@@ -4183,7 +4308,7 @@ async function processHubBotBotReport(input: {
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
-    const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", [], originRoomId || HUBBOT_ROOM_ID, null);
+    const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", input.attachments, originRoomId || HUBBOT_ROOM_ID, null);
     // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
     // until POST /api/messages/read.
     broadcastDashboardMessage(id);
@@ -4710,6 +4835,14 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   if (method === "POST" && sub === "/internal/post") {
     const body = await readJsonObject(req, { allowEmpty: true });
     return Response.json(postHubBotInternalMessage(body));
+  }
+  if (method === "POST" && sub === "/internal/share-files") {
+    try {
+      return Response.json(shareHubBotFiles(await readJsonObject(req)), { status: 201, headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof HubBotFileError) return hubBotFileErrorResponse(error);
+      throw error;
+    }
   }
   if (method === "POST" && sub === "/internal/briefing-items") {
     const body = await readJsonObject(req);
@@ -17743,7 +17876,10 @@ function parseAttachments(json: string | null | undefined): AttachmentRef[] {
   if (!json) return [];
   try {
     const parsed = JSON.parse(json);
-    return Array.isArray(parsed) ? parsed.filter((entry) => entry && typeof entry.id === "string") : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry) => entry && typeof entry.id === "string")
+      .map((entry) => ({ ...entry, mime: knownMime(String(entry.name ?? ""), String(entry.mime ?? "")) }));
   } catch {
     return [];
   }
@@ -21723,8 +21859,13 @@ function searchRoomMessagesFromHub(
     from_alias: string | null;
     text: string;
     sent_at: string;
+    attachments: string | null;
   };
   const labelById = hubBotPeerLabelMap();
+  const namesOfFiles = (attachments: string | null) => {
+    const files = parseAttachments(attachments).map((file) => file.name);
+    return files.length ? { files } : {};
+  };
   const toHits = (rows: SearchRow[]): HubBotMessageSearchHit[] =>
     rows.map((row) => ({
       id: row.id,
@@ -21732,6 +21873,7 @@ function searchRoomMessagesFromHub(
       from_name: labelById.get(row.from_id) ?? (row.from_alias || row.from_id),
       text: clipTaskSnippet(row.text ?? "", 320),
       sent_at: row.sent_at,
+      ...namesOfFiles(row.attachments),
     }));
 
   // 1) FTS5 fast path (skipped for substring-shaped queries).
@@ -21739,7 +21881,7 @@ function searchRoomMessagesFromHub(
   if (ftsTokens.length && !messageSearchNeedsLikeFallback(needle)) {
     try {
       const rows = db.query(
-        `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at,
+        `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at, m.attachments,
                 bm25(messages_fts) AS fts_rank
          FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
          WHERE messages_fts MATCH ?${roomClause}${fromClause}${sinceClause}
@@ -21754,8 +21896,8 @@ function searchRoomMessagesFromHub(
 
   // 2) Bounded LIKE fallback over the newest search window.
   const rows = db.query(
-    `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at
-     FROM (SELECT id, room_id, from_id, to_id, from_alias, text, sent_at
+    `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at, m.attachments
+     FROM (SELECT id, room_id, from_id, to_id, from_alias, text, sent_at, attachments
            FROM messages ORDER BY id DESC LIMIT ${HUBBOT_MESSAGE_SEARCH_WINDOW}) m
      WHERE m.text LIKE ? ESCAPE '\\'${roomClause}${fromClause}${sinceClause}
      ORDER BY m.id DESC LIMIT ?`,
@@ -24172,7 +24314,7 @@ function resolveAttachmentIds(value: unknown): AttachmentRef[] {
   for (const id of new Set(value as string[])) {
     const row = selectAttachment.get(id) as AttachmentRow | null;
     if (!row) throw new AttachmentNotFoundError(id);
-    refs.push({ id: row.id, name: row.name, size: row.size, mime: row.mime });
+    refs.push({ id: row.id, name: row.name, size: row.size, mime: knownMime(row.name, row.mime) });
   }
   return refs;
 }
@@ -24250,7 +24392,7 @@ async function handleUploadAttachment(req: Request): Promise<Response> {
     throw new RequestValidationError(`File exceeds the ${ATTACHMENT_MAX_BYTES} byte limit`);
   }
   const name = sanitizeAttachmentName(file.filename!);
-  const mime = file.type || inferAttachmentMime(name);
+  const mime = knownMime(name, file.type || inferAttachmentMime(name));
   if (!ATTACHMENT_MIME_ALLOWLIST.test(mime)) {
     throw new RequestValidationError(`File type ${mime} is not allowed`);
   }
@@ -24276,13 +24418,16 @@ async function handleDownloadAttachment(id: string, method: string, req: Request
   const file = Bun.file(attachmentPath(id));
   if (!(await file.exists())) throw new AttachmentNotFoundError(id);
   const total = row.size;
-  const allowInline = inline && /^(image\/|video\/|audio\/|application\/pdf$)/.test(row.mime);
+  const mime = knownMime(row.name, row.mime);
+  const allowInline = inline && /^(image\/|video\/|audio\/|application\/pdf$)/.test(mime);
   const baseHeaders: Record<string, string> = {
-    "Content-Type": row.mime,
+    "Content-Type": mime,
     "Content-Disposition": contentDisposition(row.name, allowInline),
     "Accept-Ranges": "bytes",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
+    // An SVG can carry scripts: it still shows as a picture, but opened by itself it runs none.
+    ...(mime === "image/svg+xml" ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" } : {}),
   };
   const rangeHeader = req.headers.get("Range");
   if (rangeHeader && total > 0) {
@@ -25904,6 +26049,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && path === "/hubbot/internal/context") ||
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
+    (method === "POST" && path === "/hubbot/internal/share-files") ||
     (method === "POST" && path === "/hubbot/internal/briefing-items") ||
     (method === "GET" && path === "/hubbot/internal/request-thread") ||
     (method === "GET" && path === "/hubbot/internal/briefing-items") ||
@@ -27298,7 +27444,22 @@ async function route(req: Request, url: URL): Promise<Response> {
               }
             }
           }
-          const attachments = resolveAttachmentIds(body.attachments);
+          let attachments = resolveAttachmentIds(body.attachments);
+          if (fromId === HUBBOT_ID && body.file_message_id !== undefined && body.file_message_id !== null) {
+            try {
+              attachments = pickFilesForBot(hubBotFileDeps(), {
+                messageIds: body.file_message_id,
+                roomId: validateHubBotOriginRoomId(body.source_room_id) ?? HUBBOT_ROOM_ID,
+                requesterId: typeof body.file_requester_id === "string" ? body.file_requester_id.trim() : "",
+              });
+            } catch (error) {
+              if (error instanceof HubBotFileError) return hubBotFileErrorResponse(error);
+              throw error;
+            }
+            if (attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+              return hubBotFileErrorResponse(new HubBotFileError("invalid_request", `봇에게는 한 번에 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 보낼 수 있습니다.`));
+            }
+          }
           const requestedRoomId = normalizeRoomId(body.room_id);
           const bodyTrace = optionalTraceRecord(body.trace);
           const hubBotOriginRoomId = fromId === HUBBOT_ID

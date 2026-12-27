@@ -141,6 +141,7 @@ where
 
 fn send_action(target: &str, text: &str) -> HubBotAction {
     HubBotAction::SendMessageToBot {
+        file_message_id: None,
         bot_id: target.to_owned(),
         text: text.to_owned(),
     }
@@ -6704,11 +6705,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_75_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_77_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        76,
-        "TOOL_REGISTRY must cover exactly 76 tools"
+        77,
+        "TOOL_REGISTRY must cover exactly 77 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6722,8 +6723,8 @@ fn tool_registry_covers_exactly_75_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        76,
-        "tool definitions must expose 76 tools"
+        77,
+        "tool definitions must expose 77 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6788,7 +6789,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 40, "ACTION_READ must cover exactly 40");
+    assert_eq!(count(ACTION_READ), 41, "ACTION_READ must cover exactly 41");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 9);
@@ -7263,12 +7264,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_54_core_and_77_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        53,
-        "hubbot_core_tool_definitions must expose exactly 53 Core tools"
+        54,
+        "hubbot_core_tool_definitions must expose exactly 54 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7310,6 +7311,7 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
         // Outreach/Approval (4)
         "ask_bot_status",
         "send_message_to_bot",
+        "share_files",
         "create_decision_card",
         "decide_approval",
         // Schedule/Ledger/Task/Memory mutations (8)
@@ -7353,7 +7355,7 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 53);
+    assert_eq!(chat_default.len(), 54);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7364,7 +7366,7 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 76);
+    assert_eq!(chat_extended.len(), 77);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -7892,6 +7894,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
     assert!(status_result.ok, "{}", status_result.message);
 
     let message_action = HubBotAction::SendMessageToBot {
+        file_message_id: None,
         bot_id: "bot-1".to_owned(),
         text: "완료되면 알려주세요".to_owned(),
     };
@@ -9795,7 +9798,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (53, 23, 76)
+        (54, 23, 77)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);

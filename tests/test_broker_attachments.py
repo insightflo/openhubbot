@@ -201,6 +201,24 @@ class BrokerAttachmentTests(unittest.TestCase):
                 uploaded = self.upload(path=path)
                 self.assertEqual("image/png", uploaded["mime"])
 
+    def test_media_uploaded_without_a_type_plays_and_nothing_scripted_is_opened_up(self) -> None:
+        for name, expected in (("voice.mp3", "audio/mpeg"), ("clip.MP4", "video/mp4"), ("scan.pdf", "application/pdf"),
+                               ("page.html", "application/octet-stream"), ("logo.svg", "application/octet-stream")):
+            with self.subTest(name=name):
+                uploaded = self.upload(name=name, content_type="application/octet-stream")
+                self.assertEqual(expected, uploaded["mime"])
+        # A row stored before the type was filled in.
+        old = self.upload(name="old.mp3")
+        with self.db_connect() as connection:
+            connection.execute("UPDATE attachments SET mime = 'application/octet-stream' WHERE id = ?", (old["id"],))
+        status, headers, _ = self.raw("GET", f"/attachments/{old['id']}?inline=1")
+        self.assertEqual((200, "audio/mpeg"), (status, headers["Content-Type"]))
+        self.assertTrue(headers["Content-Disposition"].startswith("inline"))
+
+        drawing = self.upload(name="logo.svg", content=b"<svg/>", content_type="image/svg+xml")
+        _, headers, _ = self.raw("GET", f"/attachments/{drawing['id']}?inline=1")
+        self.assertTrue(headers["Content-Security-Policy"].startswith("sandbox;"), headers)
+
     def test_upload_requires_hub_token(self) -> None:
         body, content_type = multipart(("file", "pic.png", "image/png", PNG_BYTES))
         status, _, _ = self.raw("POST", "/attachments", body, {"Content-Type": content_type}, auth=False)
