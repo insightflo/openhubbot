@@ -168,6 +168,36 @@ func protectRoomCreateNameFlag(args []string) []string {
 	return out
 }
 
+// protectApprovalSummaryFlag keeps `--summary` written after `peers approval`
+// with the approval card. Left alone, the global `--summary` (peer summary)
+// extractor takes it and the card arrives without its explanation.
+func protectApprovalSummaryFlag(args []string) []string {
+	valueGlobals := map[string]bool{"--env-file": true, "--broker-url": true, "--broker-auth": true, "--name": true, "--as": true, "--summary": true, "--state-dir": true}
+	for at := 0; at < len(args); at++ {
+		if valueGlobals[args[at]] {
+			at++
+			continue
+		}
+		if strings.HasPrefix(args[at], "-") {
+			continue
+		}
+		if args[at] != "approval" && args[at] != "approval-request" {
+			return args
+		}
+		out := append([]string{}, args...)
+		for i := at + 1; i < len(out) && out[i] != "--"; i++ {
+			if out[i] == "--summary" {
+				out[i] = "-summary"
+				i++
+			} else if strings.HasPrefix(out[i], "--summary=") {
+				out[i] = strings.TrimPrefix(out[i], "-")
+			}
+		}
+		return out
+	}
+	return args
+}
+
 func validateGlobalArgs(gv []string) error {
 	valueGlobals := map[string]bool{"env-file": true, "broker-url": true, "broker-auth": true, "name": true, "summary": true, "state-dir": true}
 	for i := 0; i < len(gv); i++ {
@@ -268,7 +298,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	globalArgs, rest := extractGlobalArgs(protectRoomCreateNameFlag(args))
+	globalArgs, rest := extractGlobalArgs(protectApprovalSummaryFlag(protectRoomCreateNameFlag(args)))
 	fs := flag.NewFlagSet("peers", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	envFile := fs.String("env-file", "", "env file")
@@ -1914,6 +1944,21 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	if *serviceMode {
 		*mode = "service"
 	}
+	shownCLI := *cli
+	if *mode == "cli" && *configPath == "" {
+		// "auto" picks a program; the name and messages say which one.
+		if resolved, err := connect.ResolveCLITool(*cli); err == nil {
+			shownCLI = resolved
+		}
+		dir := *cwd
+		if dir == "" {
+			dir, _ = os.Getwd()
+		}
+		if err := nameUnnamedBot(hc, &cfg, shownCLI, dir); err != nil {
+			fmt.Fprintf(stderr, "state dir: %v\n", err)
+			return 1
+		}
+	}
 	setupTarget := *cli
 	if strings.EqualFold(setupTarget, "custom") {
 		setupTarget = "auto"
@@ -2343,6 +2388,10 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 			mw.Wait()
 		}
 		return 0
+	}
+	d.OnConnected = func(id string) {
+		printConnected(stdout, hc.Name, id, hc.BaseURL, shownCLI)
+		go warnSignedOutCLI(ctx, stderr, shownCLI)
 	}
 	if err := d.Run(ctx); err != nil {
 		fatalf("connect cli: %v", err)

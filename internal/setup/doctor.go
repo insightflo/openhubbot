@@ -274,6 +274,8 @@ func DoctorWithOptions(ctx context.Context, opts DoctorOptions) (string, bool) {
 		path, err := exec.LookPath(name)
 		if err != nil {
 			rep.Checks = append(rep.Checks, Check{Name: name, Status: "missing", Detail: ""})
+		} else if name == "claude" && ClaudeSignedOut(ctx) {
+			rep.Checks = append(rep.Checks, Check{Name: name, Status: "warn", Detail: path + "; not signed in", Next: "run claude and sign in with /login"})
 		} else {
 			rep.Checks = append(rep.Checks, Check{Name: name, Status: "ok", Detail: path})
 		}
@@ -460,7 +462,9 @@ func checkEnvFile(envPath, auth string) (*EnvFileCheck, Check) {
 			if strings.TrimSpace(k) == "" {
 				continue
 			}
-			if shellVal, exists := os.LookupEnv(k); exists && strings.TrimSpace(shellVal) != "" {
+			// The env file was loaded into this process already, so an equal
+			// value is the file's own. Only a different one hides the file.
+			if shellVal, exists := os.LookupEnv(k); exists && strings.TrimSpace(shellVal) != "" && strings.TrimSpace(shellVal) != strings.TrimSpace(fileVals[k]) {
 				shadowed = append(shadowed, k)
 			}
 		}

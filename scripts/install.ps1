@@ -164,8 +164,35 @@ function Write-NextSteps([string]$ResolvedInstallDir, [bool]$PathUpdated = $fals
     } else {
         Write-Output "  1. PATH check: Ensure $ResolvedInstallDir is in PATH (restart your terminal if peers is not found)"
     }
-    Write-Output '  2. peers doctor --env-file ~/.peers-bridge/hub.env'
-    Write-Output '  3. peers connect --cli auto --env-file ~/.peers-bridge/hub.env'
+    $step = 2
+    if (-not (Test-Path -LiteralPath (Join-Path $HOME '.peers-bridge/hub.env') -PathType Leaf)) {
+        Write-Output '  2. Hub settings: ~/.peers-bridge/hub.env does not exist yet.'
+        Write-Output '     Not needed for a hub on this computer that has no token. Otherwise create it with these two lines:'
+        Write-Output '       CLAUDE_PEERS_BROKER_URL=https://your-hub.example.com'
+        Write-Output '       CLAUDE_PEERS_BROKER_AUTH=Bearer <YOUR_HUB_TOKEN>'
+        $step = 3
+    }
+    Write-Output "  $step. peers doctor --env-file ~/.peers-bridge/hub.env"
+    Write-Output "  $($step + 1). peers connect --cli auto --env-file ~/.peers-bridge/hub.env"
+}
+
+# Uninstalling removes the program only. Say what stays, because it includes the
+# hub token and possibly the hub's own data, and let the user decide.
+function Write-KeptFiles {
+    $settings = Join-Path $HOME '.peers-bridge'
+    $data = Join-Path $settings 'hub'
+    $oldData = Join-Path $HOME '.claude-peers.db'
+    if ((Test-Path -LiteralPath $settings) -or (Test-Path -LiteralPath $oldData)) {
+        Write-Output ''
+        Write-Output 'Kept on this computer. Delete them yourself if you no longer need them:'
+        if (Test-Path -LiteralPath $settings) { Write-Output "  $settings  (hub address and token, bot identities)" }
+        if (Test-Path -LiteralPath $data) { Write-Output "  $data  (this computer's hub data: messages, tasks, files)" }
+        if (Test-Path -LiteralPath $oldData) { Write-Output "  $oldData  (this computer's hub data: messages, tasks)" }
+    }
+    Write-Output ''
+    Write-Output 'If you connected your AI apps to the hub, disconnect them too:'
+    Write-Output '  Claude Code: claude mcp remove --scope user peers-bridge'
+    Write-Output '  Codex: delete the [mcp_servers.peers-bridge] section in ~/.codex/config.toml'
 }
 
 function Invoke-Download([string]$Uri, [string]$OutFile, [string]$AuthHeader = '') {
@@ -237,6 +264,7 @@ if ($Uninstall) {
     } else {
         Write-Output "peers.exe is already absent at $target"
     }
+    Write-KeptFiles
     exit 0
 }
 
