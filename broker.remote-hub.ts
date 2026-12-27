@@ -25802,10 +25802,11 @@ const scheduleFollowups = createScheduleFollowupModule({
 /** Bots that can be given work, as the review and its corrections see them. */
 function orgReviewBots() {
   const slims = new Map(slimInternalContextPeers().map((slim) => [String(slim.id ?? ""), slim]));
+  const services = new Set((db.query("SELECT peer_id FROM service_bots").all() as Array<{ peer_id: string }>).map((row) => row.peer_id));
   return botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => ({
     id: peer.id, name: botSchedulePeerName(peer, peer.id), does: String(slims.get(peer.id)?.capability_hint ?? ""),
     online: peer.status !== "offline", muted: isPeerMuted(peer.id), working: peer.activity === "working",
-    outside: [peer.kind, peer.role, slims.get(peer.id)?.peer_category].some((value) => String(value ?? "").trim().toLowerCase() === "external"),
+    outside: services.has(peer.id) || [peer.kind, peer.role, slims.get(peer.id)?.peer_category].some((value) => ["external", "service"].includes(String(value ?? "").trim().toLowerCase())),
   }));
 }
 
@@ -25836,24 +25837,13 @@ const orgCorrections = createOrgCorrections({
   isHuman: isHumanPeerId,
   peerLabel: (id) => hubBotPeerLabel(id) || id,
   closeTask: (taskId, status, note) => correctedOr(false, () => {
-    const now = new Date().toISOString();
-    const slots = db.query(`SELECT id FROM bot_schedules WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')`).all(taskId) as Array<{ id: number }>;
-    db.transaction(() => {
-      // Together, and before the task: one slot at a time would reopen a finished task.
-      db.run(
-        "UPDATE bot_schedules SET status = 'done', updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1 WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
-        [HUBBOT_ID, now, taskId],
-      );
-      handlePatchTask(taskId, { status, by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
-    })();
+    const open = () => (db.query("SELECT id FROM bot_schedules WHERE task_id = ? AND status != 'done'").all(taskId) as Array<{ id: number }>).map((slot) => slot.id);
+    const before = open();
+    // The ordinary task write also closes the slots whose time has passed.
+    handlePatchTask(taskId, { status, by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
+    const after = new Set(open());
+    emitBotScheduleDeltaForRows(before.filter((id) => !after.has(id)));
     const task = getTaskById(taskId)!;
-    for (const { id } of slots) {
-      insertActivityEvent({
-        kind: "schedule", objectKey: objectThreadKey("schedule", id), roomId: objectThreadKey("schedule", id), actorId: HUBBOT_ID,
-        summary: `일정 정리: ${task.title}`, payload: { action: "update", schedule_id: id, status: "done" },
-      });
-    }
-    emitBotScheduleDeltaForRows(slots.map((slot) => slot.id));
     if (status === "review") {
       enqueueBriefingItem(db, {
         kind: "approval_mention", bot_id: workerAssigneesOf(parseRoomMembersJson(task.assignees_json))[0] ?? null, source_room_id: `task:${taskId}`,
@@ -25882,16 +25872,22 @@ const orgCorrections = createOrgCorrections({
     const slots = (db.query("SELECT id, bot_id FROM bot_schedules WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')").all(taskId) as Array<{ id: number; bot_id: string }>)
       .filter((slot) => fromIds.includes(slot.bot_id));
     db.transaction(() => {
-      handlePatchTask(taskId, { assignees: [toId], by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
       for (const slot of slots) {
         // The new owner starts with a full count of wake-ups. A hold keeps its reason.
         db.run(
           `UPDATE bot_schedules SET bot_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1,
              status = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END,
-             last_wakeup_skip_reason = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL ELSE last_wakeup_skip_reason END,
+             last_wakeup_skip_reason = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_reason END,
+             last_wakeup_skip_at = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_at END,
              wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL, last_wakeup_reply_message_id = NULL
            WHERE id = ?`, [toId, HUBBOT_ID, now, slot.id]);
+        insertActivityEvent({
+          kind: "schedule", objectKey: objectThreadKey("schedule", slot.id), roomId: objectThreadKey("schedule", slot.id), actorId: HUBBOT_ID,
+          summary: "일정 담당 변경", payload: { action: "update", schedule_id: slot.id, bot_id: toId },
+        });
       }
+      // Last, because it tells the dashboards: by then the slots have moved too.
+      handlePatchTask(taskId, { assignees: [toId], by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
     })();
     emitBotScheduleDeltaForRows(slots.map((slot) => slot.id));
     return true;

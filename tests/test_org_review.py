@@ -401,7 +401,7 @@ class OrgReviewTests(OrgReviewCase):
         self.sqlite_exec("UPDATE org_review_cases SET tries = 2, asked_at = ? WHERE key = ?", (ago(days=2), key))
         self.make_due(key)
         alerts = lambda: [row[0].splitlines()[0] for row in self.sqlite_all("SELECT text FROM messages WHERE text LIKE '[장애%' ORDER BY id")]
-        _wait_for(alerts, description="the outage")
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM org_review_cases WHERE key = ? AND incident != ''", (key,)), description="the outage")
         self.engine.answer = lambda case: {"key": case["key"], "verdict": "fine"}
         self.make_due(key)
         self.wait_state(key, "fixed")

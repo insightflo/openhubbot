@@ -69,7 +69,7 @@ export interface OrgCorrectionsDeps {
   listBots: () => CorrectionBot[];
   isHuman: (id: string) => boolean;
   peerLabel: (id: string) => string;
-  /** Ends a task and its leftover slots. The status it got, or null when it failed. */
+  /** `done` also closes the slots whose time has passed. `review` leaves every slot as it is. */
   closeTask: (taskId: number, status: "done" | "review", note: string) => boolean;
   setSlot: (slotId: number, patch: { status: "pending"; scheduled_at: string; note: string }) => boolean;
   /** The id of the new slot, or null. */
@@ -207,8 +207,8 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
         break;
       }
       case "book_check": {
-        if (!botId) return false;
-        slotId = deps.bookSlot({ taskId: task.id, botId, at: plan.at, title: task.title, why: plan.message || plan.reason });
+        if (!botId || !plan.message) return false;
+        slotId = deps.bookSlot({ taskId: task.id, botId, at: plan.at, title: task.title, why: plan.message });
         done = slotId !== null;
         break;
       }
