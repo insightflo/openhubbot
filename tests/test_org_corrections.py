@@ -352,6 +352,13 @@ class OrgCorrectionTests(OrgReviewCase):
         case = self.case(f"task:{task_id}")
         self.assertIn("3번 깨웠지만 그대로임", " ".join(case["seen"]))
         self.assertEqual([item["act"] for item in case["can_fix"]], ["reconnect"])
+        # Back again, it is called for the step it slept through.
+        self.say(self.worker, "hubbot", "다시 연결되었습니다", ago(minutes=-0.5))
+        self.later(1)
+        self.assertIn("답이 옴", self.correction("held")["outcome"])
+        count, reason = self.sqlite_all("SELECT wakeup_count, last_wakeup_skip_reason FROM bot_schedules WHERE id = ?", (due,))[0]
+        self.assertLess(count, 3)
+        self.assertNotEqual(reason, "max_wakeups_reached")
 
     def test_a_case_that_waits_is_read_again_when_its_owner_reports(self) -> None:
         task_id = self.task()

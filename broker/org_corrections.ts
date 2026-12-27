@@ -255,7 +255,7 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
       .some((row) => row.actor_id !== null && (row.actor_id === "dashboard" || deps.isHuman(row.actor_id)));
   }
 
-  type Finding = { state: CorrectionState; outcome: string; byPerson?: boolean; again?: number };
+  type Finding = { state: CorrectionState; outcome: string; byPerson?: boolean; again?: number; back?: boolean };
 
   function look(row: CorrectionRow, nowMs: number): Finding {
     const task = getTask(row.task_id);
@@ -277,7 +277,7 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
         ? wait("새 담당이 일하는 중임", nowMs - Date.parse(row.at) + HOUR_MS) : { state: "failed", outcome: "새 담당도 답이 없음" };
     }
     if (row.act === "reconnect") {
-      if (spokeSince(row.bot_id, row.at)) return { state: "held", outcome: "다시 연결된 뒤 답이 옴" };
+      if (spokeSince(row.bot_id, row.at)) return { state: "held", outcome: "다시 연결된 뒤 답이 옴", back: true };
       return nowMs < Date.parse(row.at) + 2 * HOUR_MS ? wait("다시 연결을 청했고 아직 말이 없음", 2 * HOUR_MS) : { state: "failed", outcome: "다시 연결해도 답이 없음" };
     }
     const slot = row.slot_id ? getSlot(row.slot_id) : null;
@@ -288,6 +288,14 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
     if (spokeSince(slot.bot_id, iso(at))) return { state: "held", outcome: "그때 담당이 이어서 답함" };
     if (nowMs < at + SLOT_ANSWER_MS) return { state: "watching", outcome: "일정이 잡혀 있음", again: at + SLOT_ANSWER_MS };
     return { state: "failed", outcome: "시각이 지났는데 담당의 답이 없음" };
+  }
+
+  /** A bot that is back gets a full count of wake-ups for the step it slept through, or nobody would call it again. */
+  function wakeAgain(taskId: number, botId: string): void {
+    db.run(
+      `UPDATE bot_schedules SET wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL, last_wakeup_reply_message_id = NULL,
+         last_wakeup_skip_reason = NULL, last_wakeup_skip_at = NULL, version = version + 1
+       WHERE task_id = ? AND bot_id = ? AND status = 'pending' AND last_wakeup_skip_reason = 'max_wakeups_reached'`, [taskId, botId]);
   }
 
   /** Looks at every correction that is due. Costs no LLM call. Returns those that are settled now. */
@@ -301,6 +309,7 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
       };
       db.run("UPDATE org_corrections SET state = ?, outcome = ?, by_person = ?, checked_at = ?, check_at = ? WHERE id = ?",
         [next.state, next.outcome, next.by_person, next.checked_at, next.check_at, row.id]);
+      if (found.back) wakeAgain(row.task_id, row.bot_id);
       if (next.state !== "watching") settled.push(next);
     }
     return settled;
