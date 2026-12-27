@@ -146,6 +146,23 @@ class ResumeKeyTests(Hub):
             row = db.execute("SELECT alias_custom, voice_id, notify_muted, managed FROM peers WHERE id=?", (first["id"],)).fetchone()
         self.assertEqual(row, (1, "v1", 1, 0))
 
+    def test_lost_dashboard_name_is_no_longer_marked_as_chosen(self) -> None:
+        first = self.register("scout", resumable=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE peers SET alias='정찰', alias_key='정찰', alias_custom=1 WHERE id=?", (first["id"],))
+        self.call("POST", "/unregister", {"id": first["id"]})
+        self.register("정찰")
+        self.assertEqual(self.register("scout", **self.ticket(first))["alias"], "scout")
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT alias_custom FROM peers WHERE id=?", (first["id"],)).fetchone(), (0,))
+
+    def test_managed_bot_ignores_the_key(self) -> None:
+        first = self.register("scout", resumable=True)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE peers SET managed=1 WHERE id=?", (first["id"],))
+        self.register("scout", **self.ticket(first))
+        self.assertEqual(self.peers()[first["id"]]["managed"], 1)
+
     def test_deleted_bot_does_not_come_back(self) -> None:
         first = self.register("scout", resumable=True)
         self.assertEqual(self.call("DELETE", f"/api/peers/{first['id']}?force=1")[0], 200)

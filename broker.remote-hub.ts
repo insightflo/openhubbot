@@ -19670,7 +19670,8 @@ function setHostChildrenStatus(hostId: string, status: "online" | "offline") {
 
 // Removes a peer plus, for a host, its children and their undelivered messages.
 // host_agents rows are removed by the peers AFTER DELETE trigger.
-function deletePeerCascade(id: string) {
+// `forget`: deleted on purpose, so a bot may not return with its resume key.
+function deletePeerCascade(id: string, { forget = false } = {}) {
   db.transaction(() => {
     const childIds = (db.query("SELECT id FROM peers WHERE host_id = ?").all(id) as { id: string }[])
       .map((child) => child.id);
@@ -19678,9 +19679,12 @@ function deletePeerCascade(id: string) {
       db.run("DELETE FROM messages WHERE to_id = ? AND delivered = 0", [target]);
     }
     db.run("DELETE FROM peers WHERE host_id = ?", [id]);
-    peerResume.remember(id);
+    if (!forget) peerResume.remember(id);
     deletePeer.run(id);
-    for (const target of [id, ...childIds]) peerTokens.revokeAllForPeer(target);
+    for (const target of [id, ...childIds]) {
+      peerTokens.revokeAllForPeer(target);
+      if (forget) peerResume.forget(target);
+    }
   })();
 }
 
@@ -19992,22 +19996,24 @@ function resumePeer(body: RegisterWithAliasRequest): (RegisterResponse & { alias
   // A name given in the dashboard wins over the one the program starts with.
   const custom = Number(saved.alias_custom ?? 0) === 1 ? saved.alias : null;
   const alias = [custom, requested].find((name): name is string => Boolean(name) && !findAliasConflict(String(name), id)) ?? null;
+  const keepsCustomName = custom && alias === custom ? 1 : 0;
   if (current) {
+    db.run(`UPDATE peers SET status = 'online', offline_since = NULL, activity = 'idle', activity_detail = '', pid = ?, cwd = ?,
+      git_root = ?, tty = ?, summary = ?, last_seen = ?, alias = ?, alias_key = ?, alias_custom = ? WHERE id = ?`, [
+      body.pid, body.cwd, body.git_root ?? null, body.tty ?? null, body.summary ?? "", now,
+      alias, alias ? aliasKey(alias) : null, keepsCustomName, id,
+    ]);
     // The connection of a killed process can linger. Close it so messages go to the new one.
     for (const controller of [...(peerSubscribers.get(id) ?? [])]) {
       try { controller.close(); } catch { /* Already closed. */ }
       subscriberCleanup.get(controller)?.();
     }
-    db.run(`UPDATE peers SET status = 'online', offline_since = NULL, activity = 'idle', activity_detail = '', pid = ?, cwd = ?,
-      git_root = ?, tty = ?, summary = ?, last_seen = ?, alias = ?, alias_key = ? WHERE id = ?`, [
-      body.pid, body.cwd, body.git_root ?? null, body.tty ?? null, body.summary ?? "", now,
-      alias, alias ? aliasKey(alias) : null, id,
-    ]);
   } else {
     db.transaction(() => {
       insertPeer.run(id, body.pid, body.cwd, body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,
         alias, alias ? aliasKey(alias) : null, 0, "peer", null, null);
       peerResume.restoreSettings(id);
+      db.run("UPDATE peers SET alias_custom = ? WHERE id = ?", [keepsCustomName, id]);
     })();
   }
   applyClientMeta(id, body as unknown as Record<string, unknown>);
@@ -23796,8 +23802,7 @@ function removePeer(id: string, force: boolean): Response {
       subscriberCleanup.get(controller)?.();
     }
   }
-  deletePeerCascade(id);
-  for (const removedId of removedIds) peerResume.forget(removedId);
+  deletePeerCascade(id, { forget: true });
   broadcastSnapshot();
   broadcastAlertPeers();
   return Response.json({ ok: true, id });
