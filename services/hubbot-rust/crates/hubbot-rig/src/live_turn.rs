@@ -641,6 +641,7 @@ pub fn tool_phase_label(tool_name: &str) -> String {
         "search_messages" | "read_room_messages" => "대화 기록 검색".to_owned(),
         "list_shared_states" | "search_ledger" => "공용 원장 조회".to_owned(),
         "ask_bot_status" | "send_message_to_bot" => "타 봇 확인 요청".to_owned(),
+        "share_files" => "파일 붙이기".to_owned(),
         "web_fetch" | "web_search" => "웹 자료 조회".to_owned(),
         other => clean_fragment(other, 40),
     }

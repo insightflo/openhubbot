@@ -569,6 +569,9 @@ pub struct BotReportTurnContext {
     /// `None` indicates an unsolicited bot report eligible for the daily briefing queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_room_id: Option<String>,
+    /// Reports of this batch that carry files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_report_ids: Vec<i64>,
 }
 
 const WORKING_PLAN_RENDER_CAP: usize = 3_500;
