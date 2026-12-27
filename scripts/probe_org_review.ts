@@ -31,6 +31,9 @@ function rewind(db: Database, at: string): void {
   db.run("UPDATE human_approvals SET status = 'pending', selected_option = NULL, decided_at = NULL WHERE decided_at > ?", [at]);
   db.run("DELETE FROM chat_rooms WHERE created_at > ?", [at]);
   db.run("DELETE FROM hubbot_routine_runs WHERE started_at > ?", [ms]);
+  try { db.run("DELETE FROM org_review_looks WHERE at > ?", [at]); } catch { /* an older copy */ }
+  // Owners are not kept over time: PROBE_OWNERS='{"12":["bot id"]}' puts back who had a task then.
+  for (const [id, owners] of Object.entries(JSON.parse(process.env.PROBE_OWNERS ?? "{}"))) db.run("UPDATE tasks SET assignees_json = ? WHERE id = ?", [JSON.stringify(owners), Number(id)]);
   db.run("DELETE FROM hub_open_incidents WHERE opened_at > ?", [at]);
   db.run("UPDATE hub_open_incidents SET state = 'open' WHERE resolved_at > ?", [at]);
 }
