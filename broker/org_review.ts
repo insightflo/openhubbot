@@ -40,6 +40,8 @@ const MAX_CASES = 5;
 /** After a look without an answer, the next one reads less. */
 const RETRY_CASES = 2;
 const BACKLOG_GAP_MS = 10 * MINUTE_MS;
+/** A case the answer left out is asked again this often, by itself, before it waits. */
+const MAX_LEFT_OUT = 3;
 const MAX_ATTEMPTS = 4;
 const MAX_ASKS_PER_LOOK = 3;
 const MAX_ASKS_PER_DAY = 12;
@@ -357,6 +359,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   let failures = 0;
   /** Not before this time. Lost on restart, which only means one look sooner. */
   let notBefore = 0;
+  /** Cases the last answers said nothing about, with how often. Lost on restart, then they wait their hours. */
+  const leftOut = new Map<string, number>();
 
   // Clean first, cut second: half a key no longer looks like one.
   const text = (value: string | null | undefined, max: number): string => clip(deps.redact(value ?? ""), max);
@@ -1075,7 +1079,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   function parse(item: Case, raw: unknown): Verdict | null {
     if (!raw || typeof raw !== "object") return null;
     const row = raw as Record<string, unknown>;
-    if (row.key !== item.signal.key) return null;
+    if (typeof row.key !== "string" || row.key.trim() !== item.signal.key) return null;
     const { verdict, act } = row;
     if (verdict !== "fine" && verdict !== "waiting" && verdict !== "problem") return null;
     const line = (value: unknown, max: number) => text(typeof value === "string" ? value : "", max);
@@ -1398,10 +1402,14 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     try {
       const waiting = due(collect(startMs), startMs);
       if (!waiting.length) {
+        leftOut.clear();
         notBefore = startMs + Math.min(settings.gapMs, BACKLOG_GAP_MS);
         return { checked: 0 };
       }
-      const cases = waiting.slice(0, failures ? RETRY_CASES : MAX_CASES).map(build);
+      // What was passed over among others gets a look of its own.
+      for (const key of leftOut.keys()) if (!waiting.some((item) => item.signal.key === key)) leftOut.delete(key);
+      const again = waiting.filter((item) => leftOut.has(item.signal.key));
+      const cases = (again.length ? again.slice(0, 1) : waiting.slice(0, failures ? RETRY_CASES : MAX_CASES)).map(build);
       const answer = await deps.askHubBot({ ...overview(startMs, cases.map((item) => item.signal.key)), cases: cases.map((item) => item.payload) }).catch(() => null);
       const nowMs = Date.now();
       // Written before anything goes out, and counted with each message: a restart must not lift the limits.
@@ -1414,13 +1422,20 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       for (const item of answer ? cases : []) {
         const verdict = answer!.cases.map((raw) => parse(item, raw)).find((parsed) => parsed !== null) ?? null;
         if (!verdict) {
-          // Left out of the answer. Read it again later, not at once.
+          const times = (leftOut.get(item.signal.key) ?? 0) + 1;
+          console.warn(`[org-review] look #${lookId}: no verdict for ${item.signal.key} (${times}), answered: ${answer!.cases.map((raw) => {
+            const row = (raw ?? {}) as Record<string, unknown>;
+            return `${clip(String(row.key ?? "?"), 40)}=${clip(String(row.verdict ?? "?"), 20)}`;
+          }).join(", ") || "nothing"}`);
+          if (times < MAX_LEFT_OUT) leftOut.set(item.signal.key, times);
+          else leftOut.delete(item.signal.key);
           saveCase(item.signal.key, {
             state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
-            looked_at: iso(nowMs), next_at: iso(nowMs + 3 * HOUR_MS),
+            looked_at: iso(nowMs), next_at: iso(times < MAX_LEFT_OUT ? nowMs : nowMs + 3 * HOUR_MS),
           });
           continue;
         }
+        leftOut.delete(item.signal.key);
         const outcome = !verdict.offer ? "person" : fixes < MAX_FIXES_PER_LOOK ? await correct(item, verdict, nowMs) : "later";
         if (outcome === "done") {
           fixes += 1;
@@ -1447,7 +1462,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       }
       failures = 0;
       // More to read: go on soon. Otherwise the hour is enough.
-      notBefore = nowMs + (waiting.length > cases.length ? Math.min(settings.gapMs, BACKLOG_GAP_MS) : settings.gapMs);
+      notBefore = nowMs + (waiting.length > cases.length || leftOut.size ? Math.min(settings.gapMs, BACKLOG_GAP_MS) : settings.gapMs);
       if (beforeBriefing) prepareBriefing(nowMs);
       return { checked: cases.length };
     } finally {
