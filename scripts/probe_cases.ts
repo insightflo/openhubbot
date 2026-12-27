@@ -113,7 +113,8 @@ if (variant === "T") {
   // B and N look at the same picks, so that only the way of reading differs.
   const picksPath = process.env.PROBE_PICKS_FILE;
   const today = variant === "H" ? JSON.parse(await Bun.file(process.env.PROBE_T_FILE!).text()) as { signals: string[]; looks: Array<{ cases: Array<{ key: string; answer: Record<string, any> | null }> }> } : null;
-  const found = (today?.looks ?? []).flatMap((look) => look.cases).filter((item) => item.answer?.verdict === "problem")
+  // A case may be read in more than one look: the last answer stands.
+  const found = [...new Map((today?.looks ?? []).flatMap((look) => look.cases).filter((item) => item.answer).map((item) => [item.key, item])).values()].filter((item) => item.answer?.verdict === "problem")
     .map((item) => ({ key: item.key, what: `한 번 훑어본 허브봇의 짐작: ${item.answer!.summary} (하려는 일: ${item.answer!.act}). 짐작이 맞는지, 그 일이 맞는 방법인지 확인`, from: "today" }));
   const rest = today ? await cases.pick(5, view, new Set(today.looks.flatMap((look) => look.cases.map((item) => item.key)))) : null;
   const picked = rest ? { ...rest, open: [...found, ...rest.open.map((item) => ({ ...item, from: "board" }))] } : variant === "F" ? { open: (process.env.PROBE_KEYS ?? "").split(",").filter((key) => view.lines.some((row) => row.key === key)).map((key) => ({ key, what: "맡은 일을 이어서 봅니다. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지" })), use: { input: 0, cached: 0, output: 0 } } : picksPath && await Bun.file(picksPath).exists() ? JSON.parse(await Bun.file(picksPath).text()) : await cases.pick(PICKS, view);
