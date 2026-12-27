@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -47,10 +48,10 @@ class ChatBellApprovalUiTests(live.BoardTopicColorLiveChromeTests):
 
     def setUp(self) -> None:
         self._sqlite_exec("DELETE FROM human_approvals")
+        self._sqlite_exec("DELETE FROM messages")
         if not getattr(type(self), "bot", ""):
             status, payload = self._req("POST", "/api/peers", {"alias": "대표", "kind": "peer", "role": "human", "summary": "human"})
             self.assertEqual(status, 201, payload)
-            type(self).human = str(payload["id"])
             type(self).bot = self._create_bot("알파")
 
     def ask(self, title: str, **extra: Any) -> dict[str, Any]:
@@ -69,9 +70,12 @@ class ChatBellApprovalUiTests(live.BoardTopicColorLiveChromeTests):
         self.cdp.command("Page.navigate", {"url": self.base + "/dashboard#room=direct%3Ahubbot"}, session_id=self.session)
         self._wait_js_cls("!!document.getElementById('messengerDialog') && document.getElementById('messengerDialog').open")
         waiting = self._sqlite_all("SELECT COUNT(*) FROM human_approvals WHERE status = 'pending'")[0][0]
-        self._wait_js_cls(f"!!displayed && (displayed.approvals || []).filter(a => a.status === 'pending').length === {waiting}")
-        self.js("document.getElementById('chatQuickToolsBellBtn').click()")
-        self._wait_js_cls(f"!{POPOVER}.hidden")
+        # The first ring may come before the page has its data: ring again.
+        self._wait_js_cls(
+            f"((bell, pop) => {{ if (!pop.hidden) bell.click(); bell.click();"
+            f" return !pop.hidden && pop.querySelectorAll('.cqt-approval').length === {min(waiting, 2)}; }})"
+            f"(document.getElementById('chatQuickToolsBellBtn'), {POPOVER})"
+        )
         time.sleep(0.3)
 
     def test_scenes(self) -> None:
@@ -113,10 +117,11 @@ class ChatBellApprovalUiTests(live.BoardTopicColorLiveChromeTests):
         approval = self.ask(TITLES[0])
         # Later talk pushes the card far up, out of sight.
         for number in range(30):
-            status, payload = self._req("POST", "/api/messages", {
-                "from_id": "hubbot", "to_id": self.human, "room_id": "direct:hubbot", "text": f"그 뒤에 온 글 {number + 1}\n두 번째 줄",
-            })
-            self.assertEqual(status, 201, payload)
+            self._sqlite_exec(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id)"
+                " SELECT from_id, to_id, ?, ?, 1, from_alias, from_kind, room_id FROM messages WHERE id = ?",
+                (f"그 뒤에 온 글 {number + 1}\n\n두 번째 줄", datetime.now(timezone.utc).isoformat(), approval["relay_message_id"]),
+            )
         self.viewport(1200, 820)
         self.open_bell()
         card = f"document.querySelector('#messengerDialog .kt-approval-card[data-approval-id=\"{approval['id']}\"]')"
@@ -130,10 +135,11 @@ class ChatBellApprovalUiTests(live.BoardTopicColorLiveChromeTests):
 
     def test_an_approval_out_of_reach_opens_in_the_sheet(self) -> None:
         approval = self.ask(TITLES[0])
+        # The message that carried its card is gone.
+        self._sqlite_exec("DELETE FROM messages")
         self.viewport(1200, 820)
         self.open_bell()
-        # Its message is not in any loaded room.
-        self.js(f"void cqtOpenApproval({{...displayed.approvals.find(a => a.id === {approval['id']}), relay_message_id: 987654321}})")
+        self.js(f"{POPOVER}.querySelector('.cqt-approval').click()")
         self._wait_js_cls("!document.getElementById('ktmApprovalFormSheet').hidden")
         self.assertIn(TITLES[0], self.js("document.getElementById('ktmApprovalFormSheet').textContent"))
         self.assertEqual(self.status_of(approval), "pending")
