@@ -335,6 +335,25 @@ class OrgReviewTests(OrgReviewCase):
         self.assertEqual(len(self.engine.cases()), 2)
         self.assertEqual((self.sent(), self.briefing()), ([], []))
 
+    def test_a_case_the_answer_left_out_is_asked_again_by_itself(self) -> None:
+        first, second = (f"task:{self.stalled_task(title)}" for title in ("성능 평가", "가격표 조사"))
+        # The second is passed over as long as another one is there.
+        self.engine.answer = lambda case: None if case["key"] == second and not self.engine.looks else {"key": case["key"], "verdict": "fine"}
+        self.begin()
+        self.wait_state(second, "fine")
+        looks = [[case["key"] for case in look["cases"]] for look in self.engine.looks]
+        self.assertEqual(sorted(looks[0]), sorted([first, second]))
+        self.assertEqual(looks[1], [second])
+
+    def test_a_case_that_never_gets_a_verdict_does_not_run_on(self) -> None:
+        key = f"task:{self.stalled_task()}"
+        self.engine.answer = lambda case: None
+        self.begin()
+        _wait_for(lambda: len(self.engine.looks) == 3, description="three looks")
+        self.settle()
+        self.assertEqual(len(self.engine.looks), 3)
+        self.assertEqual(self.row(key)["state"], "waiting")
+
     def test_only_a_few_messages_go_out_and_one_per_bot(self) -> None:
         for index in range(4):
             self.stalled_task(f"일 {index}")
