@@ -11,11 +11,13 @@
 //   2. Diagnose. Only new signals and cases that are due go to HubBot (Rust
 //      `/internal/org-review`, no tools), a few at a time, each with its records.
 //      It answers: fine, waiting, or a problem with a cause and one act.
-//   3. Fix. The broker checks the answer against what it offered. The one act it
-//      runs by itself is a message to a bot, inside that bot's own work. What
-//      only a person can decide waits for the daily briefing.
-//   4. Check again. Every problem gets a time to look again. A fix is looked at
-//      once more a week later, because old ways tend to come back.
+//   3. Fix. The broker checks the answer against what it offered. Records among
+//      the owner's own bots (a status, a slot, an assignee, a connection) are
+//      corrected on the spot (`org_corrections`). Otherwise a bot is asked, inside
+//      its own work. What only a person can decide waits for the daily briefing.
+//   4. Check again. Plain code looks whether a correction held; one that did not
+//      comes back here for another way. Every problem gets a time to look again,
+//      and a fix is looked at once more a week later: old ways tend to come back.
 //
 // Limits keep it from becoming noise itself: few cases per look, few messages
 // per look and per day, one open question per bot, two tries per problem, and
@@ -25,6 +27,7 @@
 
 import type { Database } from "bun:sqlite";
 import { continuesRequest } from "./hubbot_request_thread";
+import { CORRECTION_ACTS, CORRECTION_LABEL, type CorrectionAct, type CorrectionOffer, type CorrectionRow, type OrgCorrections } from "./org_corrections";
 
 export const ORG_REVIEW_MESSAGE_PREFIX = "[조직 점검]";
 
@@ -45,9 +48,21 @@ const MAX_OPEN_FIXES = 6;
 const MAX_TRIES = 2;
 /** A case that keeps "waiting" this often needs a person to look at it. */
 const MAX_WAITS = 6;
+const MAX_UNJUDGED = 3;
 /** A bot that answered gets this long to finish its message before HubBot reads it. */
 const ANSWER_SETTLE_MS = 10 * MINUTE_MS;
 const REPLY_WAIT_MS = DAY_MS;
+/** A bot that says nothing at all this long after HubBot wrote to it counts as silent. */
+const SILENT_MS = 4 * HOUR_MS;
+/** Work moves on after this long. A shorter silence gets a new connection first. */
+const LONG_SILENT_MS = 12 * HOUR_MS;
+/** New words of an owner are read soon, but one busy task is not read again and again. */
+const NEWS_GAP_MS = 2 * HOUR_MS;
+const NEWS_FINE_GAP_MS = 6 * HOUR_MS;
+/** Work that is due within a day, or whose owner is silent, is not left for half a day. */
+const SOON_HOURS = 3;
+const SILENT_HOURS = 6;
+const MAX_FIXES_PER_LOOK = 4;
 const SETTLE_CHECK_MS = 7 * DAY_MS;
 const TOLD_AGAIN_MS = 3 * DAY_MS;
 const BRIEFING_LEAD_MS = 45 * MINUTE_MS;
@@ -73,6 +88,8 @@ const INCIDENT_AGE_MS = 6 * HOUR_MS;
 /** One bot with this many open tasks is worth a look: is it too much, and who has room? */
 const HEAVY_LOAD = 5;
 
+const WITHIN_LIMITS = "(이미 맡았거나 승인된 범위 안에서만 진행해 주세요. 돈, 삭제, 외부 발송·발행, 배포, 비밀값이 필요하면 하지 말고 무엇이 필요한지 알려 주세요. 이 메시지에 답글로, 한 일과 다음 단계·날짜를 짧게 적어 주세요.)";
+
 export type OrgArea = "owner" | "progress" | "promise" | "failure" | "record";
 const AREA_LABEL: Record<OrgArea, string> = {
   owner: "담당", progress: "진행", promise: "약속 이행", failure: "되풀이 실패", record: "기록",
@@ -90,6 +107,8 @@ export interface OrgReviewBot {
   muted: boolean;
   /** In the middle of a turn right now. */
   working: boolean;
+  /** Runs at an outside provider. Nothing is handed to it without asking. */
+  outside: boolean;
 }
 
 export interface OrgReviewAnswer {
@@ -114,6 +133,9 @@ export interface OrgReviewDeps {
   redact: (text: string) => string;
   /** Sends as HubBot and returns the message id, or null when it did not go out. */
   sendToBot: (botId: string, text: string) => number | null;
+  corrections: OrgCorrections;
+  /** Rust judges a text that would set a bot to work: false when a person has to decide first, null when no judgement came. */
+  mayGoAhead: (what: string, text: string) => Promise<boolean | null>;
   queueBriefing: (item: { key: string; decision: boolean; botId: string | null; title: string; summary: string }) => void;
   /** Posts or clears one incident line at once. For a bot that stays silent, not for findings. */
   setIncident: (target: string, detail: string, open: boolean) => void;
@@ -172,16 +194,26 @@ type Signal = {
   /** What the code saw, in plain words. */
   seen: string[];
   records: () => Record<string, unknown>;
+  /** What the code could put right here. HubBot picks one of these, or none. */
+  offers?: CorrectionOffer[];
+  /** Newest word of the people who do the work. A case is read again when it is newer than the last look. */
+  news?: string;
+  /** Longest wait before the next look, in hours. */
+  within?: number;
 };
 
-type Case = { signal: Signal; row: CaseRow | null; payload: Record<string, unknown>; text: string };
+type Case = { signal: Signal; row: CaseRow | null; payload: Record<string, unknown>; text: string; offers: CorrectionOffer[] };
 
 type Verdict = {
   verdict: "fine" | "waiting" | "problem";
   hours: number | null;
   stage: string;
   cause: string;
-  act: "ask_bot" | "decide" | "tell";
+  act: "ask_bot" | "decide" | "tell" | CorrectionAct;
+  /** The offer this answer takes up, when it does. */
+  offer: CorrectionOffer | null;
+  quote: string;
+  inHours: number;
   botId: string;
   message: string;
   doneWhen: string;
@@ -191,9 +223,9 @@ type Verdict = {
 
 type TaskRow = {
   id: number; title: string; description: string; status: string; assignees_json: string; updates_json: string;
-  room_id: string | null; created_at: string; due_at: string | null;
+  room_id: string | null; created_at: string; due_at: string | null; auto_created: number | null;
 };
-type SlotRow = { id: number; task_id: number | null; bot_id: string; title: string; scheduled_at: string; status: string; wakeup_count: number; last_wakeup_at: string | null };
+type SlotRow = { id: number; task_id: number | null; bot_id: string; title: string; scheduled_at: string; status: string; wakeup_count: number; last_wakeup_at: string | null; last_wakeup_skip_reason: string | null; updated_at: string; updated_by: string | null; why: string; details: string };
 type MessageRow = { id: number; from_id: string; to_id: string | null; text: string; sent_at: string; room_id: string | null };
 type LedgerRow = { id: number; bot_id: string; topic: string; status: string; summary: string; next_action: string; updated_at: string; needs_ceo_decision: number };
 
@@ -235,6 +267,32 @@ function overlap(subject: Set<string>, text: string): number {
   let hits = 0;
   for (const word of subject) if (lower.includes(word)) hits += 1;
   return hits;
+}
+
+/** Finished, as a statement. */
+const FINISHED = /완료|끝났|끝냈|끝남|마쳤|마쳐|마무리(했|됐|함|됨)|종료(했|됐|함|됨)|처리(했|됐|함|됨)|반영(했|됐|함|됨)|\b(done|finished|completed?|closed|merged|shipped)\b/iu;
+/** A plan, a condition, a question or a "not yet". */
+const NOT_YET = /[?？]|(되|나|하|치|료)면|려면|예정|겠습니다|할게|할께|까요|나요|아직|못\s?(했|함|하)|안\s?(됐|했|됨|끝)|미완료|않았|중(입니다|이에요|임)|\b(until|when|once|if|will|not|partly|almost)\b/iu;
+
+/**
+ * Does the quote stand in these words, in a sentence that can carry it? HubBot
+ * reads the whole; this only stops the plainly wrong ones without a model.
+ */
+export function saysSo(texts: string[], quote: string, finished: boolean): boolean {
+  if (quote.length < (finished ? 6 : 4)) return false;
+  return texts.some((raw) => {
+    const line = raw.replace(/\s+/g, " ");
+    const from = line.indexOf(quote);
+    if (from < 0) return false;
+    if (!finished) return true;
+    const isEnd = (at: number) => /[.!?。？！]/u.test(line[at]!) && (at + 1 >= line.length || line[at + 1] === " ");
+    let start = from;
+    while (start > 0 && !isEnd(start - 1)) start -= 1;
+    let end = from + quote.length;
+    while (end < line.length && !isEnd(end - 1)) end += 1;
+    const sentence = line.slice(start, Math.min(line.length, end + 1));
+    return FINISHED.test(sentence) && !NOT_YET.test(sentence);
+  });
 }
 
 const marks = (values: readonly unknown[]): string => values.map(() => "?").join(", ");
@@ -279,6 +337,9 @@ export function ensureOrgReviewSchema(db: Database): void {
     output_tokens INTEGER,
     duration_ms INTEGER NOT NULL DEFAULT 0
   )`);
+  if (!(db.query("PRAGMA table_info(org_review_looks)").all() as Array<{ name: string }>).some((column) => column.name === "fixes")) {
+    db.run("ALTER TABLE org_review_looks ADD COLUMN fixes INTEGER NOT NULL DEFAULT 0");
+  }
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id)");
 }
@@ -344,6 +405,37 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     at: localTime(row.sent_at), from: deps.isHuman(row.from_id) ? "대표님" : deps.peerLabel(row.from_id), text: both(row.text, head, tail),
   });
 
+  /** What the owners of a task said about it, oldest first: its log, its own room and the records tied to it. */
+  function ownerWords(task: TaskRow, owners: string[]): Array<{ at: string; by: string; text: string }> {
+    const workers = owners.filter((id) => id !== deps.hubBotId);
+    if (!workers.length) return [];
+    const log = (parseList(task.updates_json) as Array<{ at?: string; by?: string; kind?: string; text?: string }>)
+      .filter((entry) => entry.by !== undefined && workers.includes(entry.by) && entry.kind !== "status" && entry.at && entry.text)
+      .map((entry) => ({ at: entry.at!, by: entry.by!, text: entry.text! }));
+    // Only the task's own room: elsewhere a bot also talks about other work.
+    const room = db.query(
+      `SELECT sent_at AS at, from_id AS by, text FROM messages WHERE room_id = ? AND from_id IN (${marks(workers)}) AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 3`,
+    ).all(`task:${task.id}`, ...workers) as Array<{ at: string; by: string; text: string }>;
+    const records = db.query(
+      `SELECT updated_at AS at, bot_id AS by, summary AS text FROM shared_states WHERE task_id = ? AND bot_id IN (${marks(workers)}) AND superseded_by IS NULL AND poison_flagged = 0
+        ORDER BY updated_at DESC LIMIT 3`,
+    ).all(task.id, ...workers) as Array<{ at: string; by: string; text: string }>;
+    return [...log, ...room, ...records].filter((word) => word.at > task.created_at && word.text.trim())
+      .sort((a, b) => a.at < b.at ? -1 : 1).slice(-6);
+  }
+
+  /** HubBot's messages that a bot left without a word to anybody, or null when it spoke since. */
+  function silence(botId: string, nowMs: number, heard = ""): { since: string; messages: MessageRow[] } | null {
+    const at = (sql: string) => (db.query(sql).get(botId) as { at: string | null }).at ?? "";
+    const spoke = [
+      heard, at("SELECT MAX(sent_at) AS at FROM messages WHERE from_id = ? AND COALESCE(from_kind, '') != 'system'"),
+      at("SELECT MAX(updated_at) AS at FROM shared_states WHERE bot_id = ?"),
+    ].sort().at(-1)!;
+    const messages = (db.query("SELECT * FROM messages WHERE from_id = ? AND to_id = ? AND sent_at > ? AND sent_at > ? ORDER BY id LIMIT 10")
+      .all(deps.hubBotId, botId, spoke, iso(nowMs - ROOM_LOOKBACK_MS)) as MessageRow[]).filter((row) => row.text?.trim() && !deps.isNoise(row.from_id, row.text));
+    return messages.length && messages[0]!.sent_at < iso(nowMs - SILENT_MS) ? { since: messages[0]!.sent_at, messages } : null;
+  }
+
   /** Open work that nothing carries on: no next step, past its time, or nobody there to do it. */
   function taskSignals(nowMs: number, bots: Map<string, OrgReviewBot>): Signal[] {
     const now = iso(nowMs);
@@ -361,9 +453,15 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const workers = owners.map((id) => bots.get(id)).filter((bot): bot is OrgReviewBot => bot !== undefined);
       const open = slots.filter((slot) => slot.task_id === task.id);
       const next = open.find((slot) => slot.scheduled_at > now && slot.status !== "hold");
-      // A slot that just came up is the wake-up's business, and held work was set aside on purpose.
+      const said = ownerWords(task, owners);
+      // Held work was set aside on purpose, until its owner says something new or its time is long past.
+      const holds = open.filter((slot) => slot.status === "hold");
+      const news = holds.filter((slot) => said.some((word) => word.at > slot.updated_at));
+      const stale = holds.filter((slot) => !news.includes(slot) && slot.scheduled_at < iso(nowMs - DAY_MS) && slot.updated_at < iso(nowMs - DAY_MS));
+      // A slot that just came up is the wake-up's business.
       const carried = next !== undefined || series.has(task.id)
-        || open.some((slot) => slot.status !== "pending" || slot.scheduled_at > iso(nowMs - DAY_MS));
+        || open.some((slot) => slot.status === "hold" ? !news.includes(slot) && !stale.includes(slot)
+          : slot.status !== "pending" || slot.scheduled_at > iso(nowMs - DAY_MS));
       const updates = parseList(task.updates_json) as Array<{ at?: string; by?: string; kind?: string; text?: string }>;
       const lastWord = updates.filter((entry) => entry.by !== undefined && owners.includes(entry.by) && entry.at)
         .map((entry) => entry.at!).sort().at(-1) ?? task.created_at;
@@ -391,17 +489,79 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         area = "owner";
         rank = Math.min(rank, 2);
       }
-      if (!carried && idleMs >= settings.stalledMs && !workers.some((bot) => bot.online && bot.working)) {
+      const working = workers.some((bot) => bot.online && bot.working);
+      if (news.length) {
+        const word = said.at(-1)!;
+        // Leave the owner time to finish what it is saying.
+        if (word.at < iso(nowMs - ANSWER_SETTLE_MS)) {
+          seen.push(`일정이 보류된 뒤(${localTime(news[0]!.updated_at)}) 담당이 ${localTime(word.at)}에 새로 말함. 끝났거나 보류할 까닭이 없어졌는지 볼 차례`);
+          rank = Math.min(rank, 1);
+        }
+      } else if (stale.length && !next) {
+        seen.push(`보류한 일정의 시각 ${localTime(stale[0]!.scheduled_at)}이 하루 넘게 지남. 보류할 까닭이 아직 있는지 볼 차례`);
+      } else if (!carried && idleMs >= settings.stalledMs && !working) {
         seen.push(`다음 단계나 날짜가 없고 담당의 마지막 말이 ${localTime(lastWord)}임`);
       }
+      const soon = task.due_at !== null && task.due_at > now && task.due_at < iso(nowMs + DAY_MS);
+      const quiet = !carried || soon ? workers.flatMap((bot) => {
+        const spoke = said.filter((word) => word.by === bot.id).at(-1)?.at;
+        const found = bot.working ? null : silence(bot.id, nowMs, spoke);
+        return found ? [{ bot, ...found }] : [];
+      }) : [];
+      // With others still on it, one short silence is no trouble yet.
+      const silent = quiet.length === workers.length ? quiet : quiet.filter((item) => item.since < iso(nowMs - LONG_SILENT_MS));
+      if (silent.length) {
+        const count = silent.reduce((sum, item) => sum + item.messages.length, 0);
+        const who = workers.length > silent.length ? `담당 중 ${silent.map((item) => item.bot.name).join(", ")}이(가)` : "담당이";
+        seen.push(`허브봇이 ${localTime(silent.map((item) => item.since).sort()[0]!)}부터 보낸 글 ${count}통에 ${who} 아무 말이 없음`);
+        rank = Math.min(rank, soon ? 0 : 1);
+      }
       if (!seen.length) continue;
+      const offers: CorrectionOffer[] = [];
+      // A slot that is still to come is work that has not happened yet.
+      if (said.length && !series.has(task.id) && !open.some((slot) => slot.scheduled_at > now)) {
+        const own = task.auto_created === 1;
+        offers.push({
+          act: "close_task", taskId: task.id, words: said.map((word) => word.text),
+          what: own ? "담당이 끝냈다고 한 업무를 완료로 바꾸고 때가 지난 일정을 닫음" : "담당이 끝냈다고 한 업무를 대표님 확인 대기로 옮김",
+        });
+      }
+      for (const slot of news.slice(0, 1)) {
+        // What a person held, a person lets go.
+        if (slot.last_wakeup_skip_reason === "bot_offline_auto_hold" || slot.updated_by === "dashboard" || (slot.updated_by && deps.isHuman(slot.updated_by))) continue;
+        offers.push({
+          act: "resume_slot", taskId: task.id, slotId: slot.id, words: said.filter((word) => word.at > slot.updated_at).map((word) => word.text),
+          what: `보류한 일정 “${text(slot.title, 60)}”을 in_hours 뒤로 다시 잡음`,
+        });
+      }
+      if (!open.length && !series.has(task.id) && workers.some((bot) => bot.online && !bot.outside) && !silent.length) {
+        offers.push({ act: "book_check", taskId: task.id, botId: workers.find((bot) => bot.online && !bot.outside)!.id, what: "담당이 이어서 할 때를 in_hours 뒤 일정으로 넣음. 그때 허브가 담당을 깨움" });
+      }
+      // A recurring duty stays with its bot: changing that is the person's.
+      if (!series.has(task.id) && (silent.length || area === "owner")) {
+        const first = silent[0]?.bot ?? workers[0];
+        if (first && !first.outside) offers.push({ act: "reconnect", taskId: task.id, botId: first.id, what: `${first.name}의 연결을 다시 청함(끄거나 재시작하지 않음)` });
+        const tried = deps.corrections.history(task.id).some((row) => row.act === "reconnect" && row.state === "failed");
+        const long = silent.some((item) => item.since < iso(nowMs - LONG_SILENT_MS));
+        if (!silent.length || long || soon || tried) {
+          const from = silent.length ? silent.map((item) => item.bot) : workers;
+          offers.push({
+            act: "reassign", taskId: task.id, fromIds: silent.length ? from.map((bot) => bot.id) : undefined,
+            what: `${from.length ? `${from.map((bot) => bot.name).join(", ")}이(가) 맡은 몫을` : "이 업무를"} 다른 봇에게 넘기고 message로 일을 알려 줌${workers.length > from.length ? ". 다른 담당은 그대로 둠" : ""}`,
+          });
+        }
+      }
       out.push({
         key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}`, again: 24, seen,
+        offers, news: said.at(-1)?.at, ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
         records: () => ({
+          made_by: task.auto_created === 1 ? "허브봇" : "대표님",
+          ...(silent.length ? { unanswered: silent.flatMap((item) => item.messages.slice(-2)).map((row) => ({ ...messageView(row, 120, 0), to: deps.peerLabel(row.to_id ?? "") })) } : {}),
           task_id: task.id, title: text(task.title, 140), about: text(task.description, 300), status: task.status,
           owners: owners.map((id) => ({ bot_id: id, name: deps.peerLabel(id), online: bots.get(id)?.online ?? false })),
           due: task.due_at ? localTime(task.due_at) : null,
-          slots: open.slice(0, 4).map((slot) => ({ at: localTime(slot.scheduled_at), title: text(slot.title, 100), status: slot.status, bot: deps.peerLabel(slot.bot_id) })),
+          slots: open.slice(0, 4).map((slot) => ({ at: localTime(slot.scheduled_at), title: text(slot.title, 100), status: slot.status, bot: deps.peerLabel(slot.bot_id), changed_at: localTime(slot.updated_at) })),
+          owner_said: said.slice(-4).map((word) => ({ at: localTime(word.at), text: both(word.text, 200, 200) })),
           log: updates.slice(-4).map((entry) => ({ at: localTime(entry.at ?? ""), by: deps.peerLabel(entry.by ?? ""), text: text(entry.text, 240) })),
           room: task.room_id ? (db.query("SELECT * FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 3").all(task.room_id) as MessageRow[])
             .reverse().map((row) => messageView(row)) : [],
@@ -548,8 +708,19 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const own = later.filter((row) => row.from_id === deps.hubBotId && row.text?.trim() && !deps.isNoise(row.from_id, row.text));
       const before = own.filter((row) => !nextAsk || row.id < nextAsk.id);
       const people = later.filter((row) => deps.isHuman(row.from_id) && (!nextAsk || row.id <= nextAsk.id)).slice(0, 4);
+      // "That one is done" from the person closes the task it is about.
+      const open = db.query("SELECT id, title, auto_created FROM tasks WHERE status IN ('queued', 'in_progress') AND created_at < ? ORDER BY id DESC LIMIT 100")
+        .all(ask.sent_at) as Array<{ id: number; title: string; auto_created: number | null }>;
+      const openTasks = [ask.text, before.map((row) => row.text.slice(0, 300)).join(" ")].flatMap((subject) => nearest(subject, open, (task) => task.title, 2, 2));
+      // The next request is about something else, so its words are no grounds here.
+      const personWords = [ask, ...people.filter((row) => row.id !== nextAsk?.id)].map((row) => row.text ?? "");
+      const live = db.query("SELECT 1 FROM bot_schedules WHERE task_id = ?1 AND status != 'done' AND scheduled_at > ?2 UNION SELECT 1 FROM bot_schedule_series WHERE task_id = ?1 AND active = 1 LIMIT 1");
       out.push({
         key: `request:${ask.id}`, area: "promise", title: text(ask.text, 100), rank: own.length ? 4 : 2, fingerprint: String(ask.id), again: "never",
+        offers: [...new Map(openTasks.map((task) => [task.id, task])).values()].filter((task) => !live.get(task.id, iso(nowMs))).slice(0, 3).map((task): CorrectionOffer => ({
+          act: "close_task", taskId: task.id, words: personWords,
+          what: `대표님이 끝났다고 직접 말씀하신 업무 “${text(task.title, 80)}”을 ${task.auto_created === 1 ? "완료로" : "확인 대기로"} 바꿈`,
+        })),
         seen: [own.length ? "대표님 요청. 끝까지 처리되고 결론이 났는지 확인할 차례" : "대표님 요청에 허브봇의 답이 없음"],
         records: () => ({
           asked_at: localTime(ask.sent_at), ask: text(ask.text, 300),
@@ -802,7 +973,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         if (signal.again !== "never" && row.fingerprint !== signal.fingerprint) out.push({ signal, row });
         continue;
       }
-      if (!isDue(row, nowMs)) continue;
+      const gap = row.state === "fine" ? NEWS_FINE_GAP_MS : NEWS_GAP_MS;
+      const news = signal.news !== undefined && row.looked_at !== "" && signal.news > row.looked_at
+        && signal.news <= iso(nowMs - ANSWER_SETTLE_MS) && row.looked_at < iso(nowMs - gap);
+      if (!isDue(row, nowMs) && !news) continue;
       if (row.state === "fine" && signal.onChange && row.fingerprint === signal.fingerprint) {
         saveCase(row.key, { ...row, next_at: iso(nowMs + DAY_MS), looked_at: now });
         continue;
@@ -834,11 +1008,19 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         said_since_without_quote: saidSince(row).map((answer) => messageView(answer, 160, 160)),
       } : {}),
     } : null;
+    const offers = deps.corrections.allowed(signal.offers ?? [], Date.now());
+    const taskId = signal.key.startsWith("task:") ? Number(signal.key.slice(5)) : null;
+    const corrected = taskId === null ? [] : deps.corrections.history(taskId).map((past) => ({
+      at: localTime(past.at), did: CORRECTION_LABEL[past.act], ...(past.act === "reassign" ? { to: deps.peerLabel(past.bot_id) } : {}),
+      result: past.state === "held" ? `유지됨: ${past.outcome}` : past.state === "watching" ? "지켜보는 중" : past.by_person ? `대표님이 되돌리심: ${past.outcome}` : `안 풀림: ${past.outcome}`,
+    }));
     const payload = {
       key: signal.key, area: AREA_LABEL[signal.area], title: signal.title, seen: signal.seen, ...signal.records(),
       ...(before ? { before } : {}),
+      ...(corrected.length ? { corrected } : {}),
+      ...(offers.length ? { can_fix: offers.map((offer) => ({ act: offer.act, task_id: offer.taskId, ...(offer.slotId ? { slot_id: offer.slotId } : {}), does: offer.what })) } : {}),
     };
-    return { signal, row, payload, text: JSON.stringify(payload) };
+    return { signal, row, payload, text: JSON.stringify(payload), offers };
   }
 
   /** The hub at a glance: who does what, and how much each one carries. */
@@ -851,7 +1033,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return {
       now: localTime(iso(nowMs)), time_zone: zone,
       bots: deps.listBots().filter((bot) => bot.online && !bot.muted).slice(0, 40)
-        .map((bot) => ({ bot_id: bot.id, name: bot.name, does: text(bot.does, 90), open_tasks: load.get(bot.id) ?? 0 })),
+        .map((bot) => ({ bot_id: bot.id, name: bot.name, ...(silence(bot.id, nowMs) ? { silent: true } : {}), does: text(bot.does, 90), open_tasks: load.get(bot.id) ?? 0 })),
       // One matter often shows in several places. It is raised once.
       already_raised: (db.query("SELECT * FROM org_review_cases WHERE state IN ('problem', 'person') ORDER BY opened_at DESC LIMIT 20").all() as CaseRow[])
         .filter((row) => !reading.includes(row.key)).map((row) => ({ key: row.key, title: clip(row.title, 80), summary: clip(row.summary, 140) })),
@@ -868,11 +1050,21 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     if (verdict !== "fine" && verdict !== "waiting" && verdict !== "problem") return null;
     const line = (value: unknown, max: number) => text(typeof value === "string" ? value : "", max);
     const quote = typeof row.quote === "string" ? row.quote.replace(/\s+/g, " ").trim() : "";
+    const offer = verdict !== "problem" ? null : item.offers.find((one) => one.act === act && one.taskId === Number(row.task_id)
+      && (one.slotId === undefined || one.slotId === Number(row.slot_id))
+      // Finishing or resuming rests on the words of whoever may say so, never on HubBot's own.
+      && (one.words === undefined || saysSo(one.words.map((word) => deps.redact(word)), quote, one.act === "close_task"))) ?? null;
+    // Without good grounds nothing is changed, and nobody is troubled either: it is read again later.
+    const groundless = !offer && CORRECTION_ACTS.includes(act as CorrectionAct) && !(row.message && row.bot_id);
     return {
-      verdict,
+      verdict: verdict === "problem" && groundless ? "waiting" : verdict,
       hours: typeof row.check_after_hours === "number" && Number.isFinite(row.check_after_hours) ? row.check_after_hours : null,
       stage: line(row.stage, 40), cause: line(row.cause, 240),
-      act: act === "ask_bot" || act === "tell" ? act : "decide",
+      // A correction nobody offered falls back to asking its owner, or else the person.
+      act: offer ? offer.act : act === "ask_bot" || act === "tell" ? act
+        : CORRECTION_ACTS.includes(act as CorrectionAct) && row.message && row.bot_id ? "ask_bot" : "decide",
+      offer, quote: text(quote, 120),
+      inHours: typeof row.in_hours === "number" && Number.isFinite(row.in_hours) ? Math.min(168, Math.max(0.5, row.in_hours)) : 2,
       botId: typeof row.bot_id === "string" ? row.bot_id.trim() : "",
       message: line(row.message, 600), doneWhen: line(row.done_when, 160), summary: line(row.summary, 200),
       // The payload is JSON, so compare with its own escapes undone by a round trip.
@@ -880,8 +1072,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     };
   }
 
-  function hoursFrom(nowMs: number, hours: number | null, fallback: number): string {
-    return iso(nowMs + Math.min(168, Math.max(1, hours ?? fallback)) * HOUR_MS);
+  function hoursFrom(nowMs: number, hours: number | null, fallback: number, most = 168): string {
+    return iso(nowMs + Math.min(most, Math.max(1, hours ?? fallback)) * HOUR_MS);
   }
 
   function counts(nowMs: number): { today: number; open: number; busy: Set<string> } {
@@ -946,6 +1138,71 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     }
   }
 
+  /** Puts the records right by itself. `person`: somebody has to decide first. `later`: not possible right now. */
+  async function correct(item: Case, answer: Verdict, nowMs: number): Promise<"done" | "person" | "later"> {
+    const { offer } = answer;
+    if (!offer || !answer.summary || !answer.cause || !answer.quoted) return "later";
+    const move = offer.act === "reassign";
+    if (move) {
+      const next = deps.corrections.successors().find((bot) => bot.id === answer.botId);
+      if (!next || !answer.message || silence(next.id, nowMs)) return "person";
+    }
+    // A new owner starts on the whole task, and a slot wakes its bot: so all of that text is judged.
+    if (offer.act === "book_check" && !answer.message) return "later";
+    if (offer.act !== "close_task" && offer.act !== "reconnect") {
+      const task = db.query("SELECT title, description FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description"> | null;
+      const slots = (db.query("SELECT id, title, why, details FROM bot_schedules WHERE task_id = ? AND status != 'done'").all(offer.taskId) as SlotRow[])
+        .filter((slot) => move || slot.id === offer.slotId);
+      const all = [task?.title, task?.description, ...slots.flatMap((slot) => [slot.title, slot.why, slot.details]), answer.message, move ? answer.doneWhen : answer.cause].filter(Boolean).join("\n");
+      if (!task || deps.redact(all) !== all) return "person";
+      const clear = await deps.mayGoAhead(`${CORRECTION_LABEL[offer.act]}: ${clip(task.title, 120)}`, all).catch(() => null);
+      // No answer is not a no. It is tried again, but not for ever.
+      if (clear === null) return (item.row?.waits ?? 0) + 1 < MAX_UNJUDGED ? "later" : "person";
+      if (!clear) return "person";
+    }
+    const about = move ? db.query("SELECT title, description, due_at FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description" | "due_at"> : null;
+    const done = deps.corrections.run(item.signal.key, {
+      offer, botId: answer.botId, quote: answer.quote, reason: clip(answer.cause, 120),
+      at: iso(nowMs + answer.inHours * HOUR_MS),
+      message: about ? [
+        `${ORG_REVIEW_MESSAGE_PREFIX} 업무 #${offer.taskId} “${clip(about.title, 80)}”을 이어서 맡아 주세요.`, answer.message,
+        about.description ? `내용: ${clip(about.description, 600)}` : "", about.due_at ? `기한: ${localTime(about.due_at)}` : "",
+        answer.doneWhen ? `끝난 기준: ${answer.doneWhen}` : "", WITHIN_LIMITS,
+      ].filter(Boolean).join("\n") : answer.message,
+    }, nowMs);
+    return done ? "done" : "later";
+  }
+
+  /** The records are right again. Whether they stay right is looked at by code. */
+  function corrected(item: Case, answer: Verdict, nowMs: number): void {
+    const { signal, row } = item;
+    const wasProblem = row !== null && (row.state === "problem" || row.state === "person");
+    saveCase(signal.key, {
+      area: signal.area, title: signal.title, fingerprint: signal.fingerprint, looked_at: iso(nowMs), state: "problem", waits: 0,
+      stage: answer.stage, cause: answer.cause, summary: answer.summary, done_when: answer.doneWhen, pending: "", decision: 0,
+      opened_at: wasProblem ? row.opened_at : iso(nowMs), fixed_at: "",
+      // The check of the correction comes first. This is only the net below it.
+      next_at: iso(nowMs + 30 * HOUR_MS),
+    });
+  }
+
+  /** Looks whether earlier corrections held, and brings back what did not. No LLM call. */
+  function checkCorrections(nowMs: number): void {
+    for (const past of deps.corrections.check(nowMs)) {
+      const row = getCase(past.case_key);
+      if (!row) continue;
+      if (past.state === "held") {
+        if (row.state === "problem") settle(row, nowMs);
+      } else if (past.by_person) {
+        // The person knows better. Nothing to add.
+        saveCase(row.key, { ...row, state: "closed", next_at: "", pending: "" });
+      } else {
+        saveCase(row.key, { ...row, state: "problem", fixed_at: "", next_at: iso(nowMs) });
+        notBefore = Math.min(notBefore, nowMs);
+      }
+    }
+  }
+
   /** Returns true when a message went out. */
   function apply(item: Case, answer: Verdict, nowMs: number, sent: number): boolean {
     const { signal, row } = item;
@@ -963,7 +1220,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       if (waits < MAX_WAITS || !answer.summary) {
         const state = wasProblem ? row!.state : "waiting";
         // Somebody is on it by now, so there is nothing to ask a person.
-        saveCase(signal.key, { ...looked, state, waits, pending: "", next_at: hoursFrom(nowMs, answer.hours, 12) });
+        saveCase(signal.key, { ...looked, state, waits, pending: "", next_at: hoursFrom(nowMs, answer.hours, 12, signal.within) });
         return false;
       }
       tell(item, answer, { ...looked, waits: 0, opened_at: row?.opened_at || now, summary: answer.summary, cause: answer.cause }, nowMs, false,
@@ -984,7 +1241,13 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       opened_at: wasProblem ? row!.opened_at : now, ...(slipped ? { fixed_at: "", told_at: "", message_id: null } : {}),
     };
     if (answer.act !== "ask_bot" || slips > 1) {
-      tell(item, answer, found, nowMs, answer.act === "decide" || slips > 1, slipped ? "고쳤던 일이 다시 나타났습니다." : "");
+      // A correction that could not be made is a question for the person. Its
+      // summary may speak as if it had been, so the question is worded here.
+      const { offer } = answer;
+      const next = offer?.act === "reassign" ? deps.corrections.successors().find((bot) => bot.id === answer.botId) : undefined;
+      const ask = offer ? `${text(answer.cause, 140)} ${next ? `${next.name}에게 넘길까요?` : `${CORRECTION_LABEL[offer.act]}, 할까요?`} 아직 바꾸지 않았습니다.` : "";
+      tell(item, ask ? { ...answer, summary: ask } : answer, found, nowMs, answer.act !== "tell" || slips > 1,
+        slipped ? "고쳤던 일이 다시 나타났습니다." : "");
       return false;
     }
     if (tries >= MAX_TRIES) {
@@ -1022,7 +1285,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       `${ORG_REVIEW_MESSAGE_PREFIX} ${clip(signal.title, 80)}`,
       answer.message,
       answer.doneWhen ? `끝난 기준: ${answer.doneWhen}` : "",
-      "(이미 맡았거나 승인된 범위 안에서만 진행해 주세요. 돈, 삭제, 외부 발송·발행, 배포, 비밀값이 필요하면 하지 말고 무엇이 필요한지 알려 주세요. 이 메시지에 답글로, 한 일과 다음 단계·날짜를 짧게 적어 주세요.)",
+      WITHIN_LIMITS,
     ].filter(Boolean).join("\n"));
     if (messageId === null) {
       saveCase(signal.key, { ...found, state: wasProblem ? row!.state : "waiting", next_at: iso(nowMs + HOUR_MS) });
@@ -1036,6 +1299,20 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return true;
   }
 
+  /** What HubBot put right by itself since yesterday, so that a wrong one can be taken back. */
+  function queueCorrected(since: string): void {
+    const rows = deps.corrections.since(since);
+    const made = rows.filter((row) => row.at > since && row.state !== "failed" && row.state !== "undone");
+    const back = rows.filter((row) => row.state === "failed" || row.state === "undone");
+    if (!made.length && !back.length) return;
+    const line = (row: CorrectionRow) => `${clip(row.title, 40)}(${CORRECTION_LABEL[row.act]}${row.act === "reassign" ? `, ${deps.peerLabel(row.bot_id)}` : ""})`;
+    const list = (all: CorrectionRow[]) => `${all.slice(0, 5).map(line).join(", ")}${all.length > 5 ? ` 외 ${all.length - 5}건` : ""}`;
+    deps.queueBriefing({
+      key: "corrected", decision: false, botId: null, title: `허브봇이 직접 바로잡은 일 ${made.length}건`,
+      summary: clip([made.length ? `${list(made)}.` : "", back.length ? `다시 어긋나 다른 방법을 찾는 일: ${list(back)}.` : ""].filter(Boolean).join(" "), 400),
+    });
+  }
+
   /** One line on how the organization stands. Quiet when nothing is open and nothing happened. */
   function queueHealth(nowMs: number): void {
     const since = iso(nowMs - DAY_MS);
@@ -1043,6 +1320,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const open = rows.filter((row) => row.state === "problem" || row.state === "person");
     const found = rows.filter((row) => row.opened_at >= since).length;
     const fixed = rows.filter((row) => row.fixed_at >= since).length;
+    queueCorrected(since);
     if (!open.length && !found && !fixed) return;
     const areas = (Object.keys(AREA_LABEL) as OrgArea[])
       .map((area) => ({ area, count: open.filter((row) => row.area === area).length })).filter((item) => item.count > 0)
@@ -1074,8 +1352,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
 
   /** One look. Safe to call at any time; overlapping calls return at once. */
   async function sweep(): Promise<{ checked: number }> {
-    if (running || settings.tickMs <= 0 || !deps.isReady()) return { checked: 0 };
+    if (running || settings.tickMs <= 0) return { checked: 0 };
     const startMs = Date.now();
+    checkCorrections(startMs);
+    if (!deps.isReady()) return { checked: 0 };
     const briefingAt = deps.nextBriefingAt();
     const beforeBriefing = briefingAt !== null && briefingAt > startMs && briefingAt - startMs <= BRIEFING_LEAD_MS;
     if (beforeBriefing) prepareBriefing(startMs);
@@ -1096,6 +1376,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         [iso(nowMs), answer ? 1 : 0, cases.length, answer?.inputTokens ?? null, answer?.outputTokens ?? null, nowMs - startMs],
       ).lastInsertRowid);
       let sent = 0;
+      let fixes = 0;
       for (const item of answer ? cases : []) {
         const verdict = answer!.cases.map((raw) => parse(item, raw)).find((parsed) => parsed !== null) ?? null;
         if (!verdict) {
@@ -1103,6 +1384,21 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
           saveCase(item.signal.key, {
             state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
             looked_at: iso(nowMs), next_at: iso(nowMs + 3 * HOUR_MS),
+          });
+          continue;
+        }
+        const outcome = !verdict.offer ? "person" : fixes < MAX_FIXES_PER_LOOK ? await correct(item, verdict, nowMs) : "later";
+        if (outcome === "done") {
+          fixes += 1;
+          corrected(item, verdict, nowMs);
+          db.run("UPDATE org_review_looks SET problems = problems + 1, fixes = fixes + 1 WHERE id = ?", [lookId]);
+          continue;
+        }
+        if (outcome === "later") {
+          // The records moved while HubBot was reading, or this look did enough.
+          saveCase(item.signal.key, {
+            state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
+            looked_at: iso(nowMs), next_at: iso(nowMs + HOUR_MS), waits: (item.row?.waits ?? 0) + 1,
           });
           continue;
         }
@@ -1142,6 +1438,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
          FROM org_review_looks WHERE at >= ?`,
     ).get(iso(nowMs - DAY_MS));
     return {
+      corrections: deps.corrections.since(iso(nowMs - 3 * DAY_MS)).slice(0, 20).map((row) => ({
+        at: row.at, did: CORRECTION_LABEL[row.act], task_id: row.task_id, title: row.title, ...(row.act === "reassign" ? { to: deps.peerLabel(row.bot_id) } : {}),
+        because: row.reason, state: row.state, outcome: row.outcome,
+      })),
       last_look_at: lastLookAt() ? iso(lastLookAt()) : null,
       last_day: cost,
       cases: rows.map((row) => ({

@@ -5,6 +5,8 @@ use crate::autonomy::{self, Around, Way};
 
 const READER_TIMEOUT: Duration = Duration::from_secs(40);
 const HOUR_MS: i64 = 60 * 60 * 1000;
+/// Nobody waits for a correction, so a slow model gets its time.
+const ORDER_TIMEOUT: Duration = Duration::from_secs(120);
 /// What the daily briefing looks back on.
 const DAY_MS: i64 = 24 * HOUR_MS;
 const BRIEFING_LINES: usize = 12;
@@ -104,11 +106,7 @@ impl Errand<'_> {
             Way::Read(text) | Way::Note(text) => (text, false),
         };
         let redactor = secret_redactor_for_config(config);
-        // A secret or a text too long to read in full is the person's to pass on.
-        if redactor.redact(text) != *text
-            || text.chars().count() > autonomy::MAX_READ_CHARS
-            || autonomy::guarded_order(text).is_some()
-        {
+        if plainly_the_persons(&redactor, text) {
             return Clearance::Person;
         }
         if self.sent_enough(action, peers) {
@@ -241,6 +239,40 @@ impl Errand<'_> {
             ok,
         }
     }
+}
+
+/// A secret, a text too long to read in full, or a plain order to do what is
+/// always the person's. Needs no model.
+fn plainly_the_persons(redactor: &SecretRedactor, text: &str) -> bool {
+    redactor.redact(text) != text
+        || text.chars().count() > autonomy::MAX_READ_CHARS
+        || autonomy::guarded_order(text).is_some()
+}
+
+/// Whether a bot may be set to work on `text` with nobody there to ask. For
+/// corrections the broker makes. `None` when no judgement came: ask again later.
+pub(super) async fn order_is_clear(
+    llm: &HubBotLlmClient,
+    redactor: &SecretRedactor,
+    what: &str,
+    text: &str,
+) -> Option<bool> {
+    if text.trim().is_empty() || plainly_the_persons(redactor, text) {
+        return Some(false);
+    }
+    let messages = [
+        LlmMessage::system(autonomy::READER_PROMPT),
+        LlmMessage::user(autonomy::reader_facts(what, text, None)),
+    ];
+    let answer = tokio::time::timeout(
+        ORDER_TIMEOUT,
+        llm.complete_single_attempt(&messages, None, None),
+    );
+    let response = answer.await.ok()?.ok()?;
+    Some(
+        autonomy::parse_reading(&response.text)
+            .is_some_and(|reading| autonomy::cleared(&Way::Read(String::new()), &reading)),
+    )
 }
 
 /// What HubBot finished by itself since yesterday, for the daily briefing.

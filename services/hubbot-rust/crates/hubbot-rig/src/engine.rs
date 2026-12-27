@@ -1075,6 +1075,20 @@ pub struct OrgReviewRequest {
     pub config: Option<HubBotConfig>,
 }
 
+/// Something the broker is about to have a bot do because the organization
+/// review said so: may it, without asking the person?
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderCheckRequest {
+    /// The act in a few words.
+    #[serde(default)]
+    pub what: String,
+    /// All the text the bot will start on.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
 const WATCHDOG_TRIAGE_SYSTEM_PROMPT: &str = "당신은 HubBot의 백그라운드 허브 감시 분류기입니다. 도구는 사용할 수 없고 세션 상태도 변경하지 않습니다. 입력 신호와 최근 대화만 보고, 운영자가 이미 알고 있거나 우선순위가 낮은 잡음이면 정확히 `[SILENT]` 한 줄로 답하세요. 정말 새롭고 급하며 지금 행동이 필요할 때만 자연스러운 한국어 1~2문장으로 짧게 알리세요. 기계적 템플릿, 항목 나열, `[선택지]`는 쓰지 마세요.";
 
 /// Per-bot coalescing state for bot-report digestion.
@@ -1162,7 +1176,7 @@ fn track_tool_finish(
 
 #[path = "engine_autonomy.rs"]
 mod alone;
-use alone::{Clearance, Errand, own_acts_block};
+use alone::{Clearance, Errand, order_is_clear, own_acts_block};
 #[path = "engine_direction.rs"]
 mod direction;
 use direction::{DirectionCheck, direction_prompts, track_plan_write};
@@ -7608,6 +7622,20 @@ impl HubBotEngine {
                 }
             }
             Err(error) => OrgReviewResponse::failed(error.to_string()),
+        }
+    }
+
+    /// The same two readings an unattended act of HubBot goes through. Any
+    /// doubt or missing setting is a no: the person is asked. `None` when the
+    /// model gave no answer.
+    pub async fn order_is_clear(&self, request: OrderCheckRequest) -> Option<bool> {
+        let Some(config) = request.config.filter(HubBotConfig::works_alone) else {
+            return Some(false);
+        };
+        let redactor = secret_redactor_for_config(&config);
+        match self.background_llm_client(Some(config)).await {
+            Ok(llm) => order_is_clear(&llm, &redactor, &request.what, &request.text).await,
+            Err(_) => None,
         }
     }
 

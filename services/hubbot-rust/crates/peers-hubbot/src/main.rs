@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hubbot_rig::engine::{
-    CancellationToken, OrgReviewRequest, RoutineRunRequest, RoutineRunResponse,
+    CancellationToken, OrderCheckRequest, OrgReviewRequest, RoutineRunRequest, RoutineRunResponse,
     ScheduleFollowupsRequest, TaskStatusCheckRequest, WatchdogTriageRequest,
     WatchdogTriageResponse,
 };
@@ -176,6 +176,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/task-status-check", post(handle_task_status_check))
         .route("/schedule-followups", post(handle_schedule_followups))
         .route("/org-review", post(handle_org_review))
+        .route("/order-check", post(handle_order_check))
         .route("/outreach/clear", post(handle_clear_outreach))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}/message", post(message_job))
@@ -327,6 +328,13 @@ async fn handle_org_review(
     Json(request): Json<OrgReviewRequest>,
 ) -> Json<OrgReviewResponse> {
     Json(state.engine.review_organization(request).await)
+}
+
+async fn handle_order_check(
+    State(state): State<AppState>,
+    Json(request): Json<OrderCheckRequest>,
+) -> Json<Value> {
+    Json(json!({"clear": state.engine.order_is_clear(request).await}))
 }
 
 #[derive(Debug, Deserialize)]

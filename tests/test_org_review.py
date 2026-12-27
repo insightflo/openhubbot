@@ -73,7 +73,9 @@ class EngineMock:
         return [case for look in self.looks for case in look["cases"]]
 
 
-class OrgReviewTests(HubBotOpsTestCase):
+class OrgReviewCase(HubBotOpsTestCase):
+    """A hub with a person, two bots and a HubBot whose answers the test sets."""
+
     def setUp(self) -> None:
         self.engine = EngineMock()
         self.addCleanup(self.engine.close)
@@ -144,6 +146,8 @@ class OrgReviewTests(HubBotOpsTestCase):
     def settle(self, seconds: float = 0.4) -> None:
         time.sleep(seconds)
 
+
+class OrgReviewTests(OrgReviewCase):
     # -- what it notices ---------------------------------------------------
 
     def test_a_stalled_task_is_diagnosed_and_its_owner_is_asked(self) -> None:
@@ -356,7 +360,7 @@ class OrgReviewTests(HubBotOpsTestCase):
         before = next(case for case in self.engine.cases() if "before" in case)["before"]
         self.assertEqual([item["text"] for item in before["answers"]], ["내일 10시에 측정합니다"])
         self.assertGreater(fixed["next_at"], ago(days=-6))
-        self.assertIn(("digest", "고쳐짐: 성능 평가"), [item[:2] for item in self.briefing()])
+        _wait_for(lambda: ("digest", "고쳐짐: 성능 평가") in [item[:2] for item in self.briefing()], description="the good news")
         # It slipped back: opened again once, and the second time a person decides.
         self.engine.answer = lambda case: problem(case, bot_id=self.worker)
         self.make_due(key)
@@ -397,7 +401,7 @@ class OrgReviewTests(HubBotOpsTestCase):
         self.sqlite_exec("UPDATE org_review_cases SET tries = 2, asked_at = ? WHERE key = ?", (ago(days=2), key))
         self.make_due(key)
         alerts = lambda: [row[0].splitlines()[0] for row in self.sqlite_all("SELECT text FROM messages WHERE text LIKE '[장애%' ORDER BY id")]
-        _wait_for(alerts, description="the outage")
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM org_review_cases WHERE key = ? AND incident != ''", (key,)), description="the outage")
         self.engine.answer = lambda case: {"key": case["key"], "verdict": "fine"}
         self.make_due(key)
         self.wait_state(key, "fixed")
