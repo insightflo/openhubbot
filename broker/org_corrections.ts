@@ -32,6 +32,7 @@ const ANSWER_MS = 3 * HOUR_MS;
 /** After its time came, a booked slot gets this long to show a result. */
 const SLOT_ANSWER_MS = 3 * HOUR_MS;
 const RECONNECT_AGAIN_MS = DAY_MS;
+const WAKE_REACH_MS = 20 * HOUR_MS;
 
 export type CorrectionAct = "close_task" | "resume_slot" | "book_check" | "reassign" | "reconnect";
 export const CORRECTION_ACTS: readonly CorrectionAct[] = ["close_task", "resume_slot", "book_check", "reassign", "reconnect"];
@@ -107,7 +108,7 @@ export interface CorrectionRow {
 }
 
 type TaskRow = { id: number; title: string; status: string; assignees_json: string; auto_created: number | null; status_changed_by: string | null };
-type SlotRow = { id: number; bot_id: string; status: string; scheduled_at: string; updated_at: string; updated_by: string | null };
+type SlotRow = { id: number; bot_id: string; status: string; scheduled_at: string; updated_at: string; updated_by: string | null; last_wakeup_reply_message_id: number | null };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
@@ -147,7 +148,15 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
   const { db } = deps;
 
   const getTask = (id: number) => db.query("SELECT id, title, status, assignees_json, auto_created, status_changed_by FROM tasks WHERE id = ?").get(id) as TaskRow | null;
-  const getSlot = (id: number) => db.query("SELECT id, bot_id, status, scheduled_at, updated_at, updated_by FROM bot_schedules WHERE id = ?").get(id) as SlotRow | null;
+  const getSlot = (id: number) => db.query("SELECT id, bot_id, status, scheduled_at, updated_at, updated_by, last_wakeup_reply_message_id FROM bot_schedules WHERE id = ?").get(id) as SlotRow | null;
+
+  function beforeOf(row: CorrectionRow): Record<string, unknown> {
+    try {
+      return JSON.parse(row.before_json) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
 
   /** What was tried on this task before, newest last. */
   function history(taskId: number): CorrectionRow[] {
@@ -255,7 +264,7 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
       .some((row) => row.actor_id !== null && (row.actor_id === "dashboard" || deps.isHuman(row.actor_id)));
   }
 
-  type Finding = { state: CorrectionState; outcome: string; byPerson?: boolean; again?: number; back?: boolean };
+  type Finding = { state: CorrectionState; outcome: string; byPerson?: boolean; again?: number; wake?: number };
 
   function look(row: CorrectionRow, nowMs: number): Finding {
     const task = getTask(row.task_id);
@@ -277,7 +286,19 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
         ? wait("새 담당이 일하는 중임", nowMs - Date.parse(row.at) + HOUR_MS) : { state: "failed", outcome: "새 담당도 답이 없음" };
     }
     if (row.act === "reconnect") {
-      if (spokeSince(row.bot_id, row.at)) return { state: "held", outcome: "다시 연결된 뒤 답이 옴", back: true };
+      const missed = row.slot_id ? getSlot(row.slot_id) : null;
+      if (missed) {
+        // It is about the step it slept through: other words do not settle that.
+        if (missed.status !== "pending" || missed.bot_id !== row.bot_id) return { state: "held", outcome: "놓친 일정이 다시 움직임" };
+        if (missed.last_wakeup_reply_message_id) return { state: "held", outcome: "놓친 일정에 답이 옴" };
+        const woken = Date.parse(String(beforeOf(row).woken_again ?? ""));
+        if (woken) {
+          return nowMs < woken + SLOT_ANSWER_MS ? { state: "watching", outcome: "다시 연결되어 놓친 일정을 다시 깨움", again: woken + SLOT_ANSWER_MS }
+            : { state: "failed", outcome: "다시 연결됐지만 놓친 일정은 그대로임" };
+        }
+        if (spokeSince(row.bot_id, row.at)) return { state: "watching", outcome: "다시 연결되어 놓친 일정을 다시 깨움", wake: missed.id, again: nowMs + SLOT_ANSWER_MS };
+      }
+      if (spokeSince(row.bot_id, row.at)) return { state: "held", outcome: "다시 연결된 뒤 답이 옴" };
       return nowMs < Date.parse(row.at) + 2 * HOUR_MS ? wait("다시 연결을 청했고 아직 말이 없음", 2 * HOUR_MS) : { state: "failed", outcome: "다시 연결해도 답이 없음" };
     }
     const slot = row.slot_id ? getSlot(row.slot_id) : null;
@@ -290,12 +311,14 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
     return { state: "failed", outcome: "시각이 지났는데 담당의 답이 없음" };
   }
 
-  /** A bot that is back gets a full count of wake-ups for the step it slept through, or nobody would call it again. */
-  function wakeAgain(taskId: number, botId: string): void {
-    db.run(
-      `UPDATE bot_schedules SET wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL, last_wakeup_reply_message_id = NULL,
-         last_wakeup_skip_reason = NULL, last_wakeup_skip_at = NULL, version = version + 1
-       WHERE task_id = ? AND bot_id = ? AND status = 'pending' AND last_wakeup_skip_reason = 'max_wakeups_reached'`, [taskId, botId]);
+  /** Nobody calls a bot again for a step whose wake-ups are used up. Once it speaks, it gets a full count of them. */
+  function wakeAgain(row: CorrectionRow, slotId: number, nowMs: number): void {
+    const slot = getSlot(slotId);
+    if (!slot || !deps.mayAct()) return;
+    // The wake-up only looks a day back.
+    const at = Date.parse(slot.scheduled_at) > nowMs - WAKE_REACH_MS ? slot.scheduled_at : iso(nowMs);
+    if (!deps.setSlot(slotId, { status: "pending", scheduled_at: at, note: "담당이 다시 연결되어 허브봇이 놓친 일정을 다시 깨움" })) return;
+    db.run("UPDATE org_corrections SET before_json = ? WHERE id = ?", [JSON.stringify({ ...beforeOf(row), woken_again: iso(nowMs) }), row.id]);
   }
 
   /** Looks at every correction that is due. Costs no LLM call. Returns those that are settled now. */
@@ -309,7 +332,7 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
       };
       db.run("UPDATE org_corrections SET state = ?, outcome = ?, by_person = ?, checked_at = ?, check_at = ? WHERE id = ?",
         [next.state, next.outcome, next.by_person, next.checked_at, next.check_at, row.id]);
-      if (found.back) wakeAgain(row.task_id, row.bot_id);
+      if (found.wake) wakeAgain(row, found.wake, nowMs);
       if (next.state !== "watching") settled.push(next);
     }
     return settled;

@@ -64,6 +64,8 @@ const NEWS_FINE_GAP_MS = 6 * HOUR_MS;
 /** Work that is due within a day, or whose owner is silent, is not left for half a day. */
 const SOON_HOURS = 3;
 const SILENT_HOURS = 6;
+/** What the wake-up calls the outage of a slot it gave up on. */
+const STALLED_SLOT_RE = /^일정 #(\d+) 멈춤/u;
 const MAX_FIXES_PER_LOOK = 4;
 const SETTLE_CHECK_MS = 7 * DAY_MS;
 const TOLD_AGAIN_MS = 3 * DAY_MS;
@@ -190,6 +192,8 @@ type Signal = {
   rank: number;
   /** What the case looked like. Kinds with `onChange` are read again only when this moved. */
   fingerprint: string;
+  /** New trouble that does not wait for the planned time of the next look. */
+  trouble?: boolean;
   onChange?: boolean;
   /** An event is read once. Standing trouble is read again after this many hours. */
   again: number | "never";
@@ -227,7 +231,7 @@ type TaskRow = {
   id: number; title: string; description: string; status: string; assignees_json: string; updates_json: string;
   room_id: string | null; created_at: string; due_at: string | null; auto_created: number | null;
 };
-type SlotRow = { id: number; task_id: number | null; bot_id: string; title: string; scheduled_at: string; status: string; wakeup_count: number; last_wakeup_at: string | null; last_wakeup_skip_reason: string | null; updated_at: string; updated_by: string | null; why: string; details: string };
+type SlotRow = { id: number; task_id: number | null; bot_id: string; title: string; scheduled_at: string; status: string; wakeup_count: number; last_wakeup_at: string | null; last_wakeup_skip_reason: string | null; last_wakeup_reply_message_id: number | null; updated_at: string; updated_by: string | null; why: string; details: string };
 type MessageRow = { id: number; from_id: string; to_id: string | null; text: string; sent_at: string; room_id: string | null };
 type LedgerRow = { id: number; bot_id: string; topic: string; status: string; summary: string; next_action: string; updated_at: string; needs_ceo_decision: number };
 
@@ -438,6 +442,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return messages.length && messages[0]!.sent_at < iso(nowMs - afterMs) ? { since: messages[0]!.sent_at, messages } : null;
   }
 
+  /** Woken as often as the wake-up allows, and not a word came back. What was answered is not this. */
+  const sleptThrough = (slot: SlotRow, nowMs: number): boolean => slot.status === "pending" && slot.scheduled_at <= iso(nowMs)
+    && slot.last_wakeup_skip_reason === "max_wakeups_reached" && !slot.last_wakeup_reply_message_id
+    && slot.last_wakeup_at !== null && slot.last_wakeup_at < iso(nowMs - HOUR_MS);
+
   /** Open work that nothing carries on: no next step, past its time, or nobody there to do it. */
   function taskSignals(nowMs: number, bots: Map<string, OrgReviewBot>): Signal[] {
     const now = iso(nowMs);
@@ -462,8 +471,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const stale = holds.filter((slot) => !news.includes(slot) && slot.scheduled_at < iso(nowMs - DAY_MS) && slot.updated_at < iso(nowMs - DAY_MS));
       // A slot that just came up is the wake-up's business.
       // Once the wake-up has used up its tries, a later deadline does not carry this step.
-      const woken = open.find((slot) => slot.status === "pending" && slot.scheduled_at <= now
-        && slot.last_wakeup_skip_reason === "max_wakeups_reached" && (slot.last_wakeup_at ?? now) < iso(nowMs - HOUR_MS));
+      const woken = open.find((slot) => sleptThrough(slot, nowMs) && !bots.get(slot.bot_id)?.working);
       const carried = !woken && (next !== undefined || series.has(task.id)
         || open.some((slot) => slot.status === "hold" ? !news.includes(slot) && !stale.includes(slot)
           : slot.status !== "pending" || slot.scheduled_at > iso(nowMs - DAY_MS)));
@@ -545,10 +553,18 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       if (!open.length && !series.has(task.id) && workers.some((bot) => bot.online && !bot.outside) && !silent.length) {
         offers.push({ act: "book_check", taskId: task.id, botId: workers.find((bot) => bot.online && !bot.outside)!.id, what: "담당이 이어서 할 때를 in_hours 뒤 일정으로 넣음. 그때 허브가 담당을 깨움" });
       }
+      if (silent.length || area === "owner") {
+        const first = silent.find((item) => item.bot.id === woken?.bot_id)?.bot ?? silent[0]?.bot ?? workers[0];
+        const slotId = woken?.bot_id === first?.id ? woken?.id : undefined;
+        if (first && !first.outside) {
+          offers.push({
+            act: "reconnect", taskId: task.id, botId: first.id, slotId,
+            what: `${first.name}의 연결을 다시 청함(끄거나 재시작하지 않음)${slotId ? ". 말이 오면 놓친 일정을 다시 깨움" : ""}`,
+          });
+        }
+      }
       // A recurring duty stays with its bot: changing that is the person's.
       if (!series.has(task.id) && (silent.length || area === "owner")) {
-        const first = silent[0]?.bot ?? workers[0];
-        if (first && !first.outside) offers.push({ act: "reconnect", taskId: task.id, botId: first.id, what: `${first.name}의 연결을 다시 청함(끄거나 재시작하지 않음)` });
         const tried = deps.corrections.history(task.id).some((row) => row.act === "reconnect" && row.state === "failed");
         const long = silent.some((item) => item.since < iso(nowMs - LONG_SILENT_MS));
         if (!silent.length || long || soon || tried) {
@@ -561,7 +577,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       }
       out.push({
         key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}${woken ? `|woken ${woken.id}` : ""}`, again: 24, seen,
-        offers, news: said.at(-1)?.at, ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
+        offers, news: said.at(-1)?.at, trouble: woken !== undefined, ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
         records: () => ({
           made_by: task.auto_created === 1 ? "허브봇" : "대표님",
           ...(silent.length ? { unanswered: silent.flatMap((item) => item.messages.slice(-2)).map((row) => ({ ...messageView(row, 120, 0), to: deps.peerLabel(row.to_id ?? "") })) } : {}),
@@ -827,6 +843,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const incidents = db.query("SELECT target_key, title, opened_at, opened_by FROM hub_open_incidents WHERE state = 'open' AND opened_at <= ? AND title NOT IN (SELECT incident FROM org_review_cases) ORDER BY opened_at DESC LIMIT 10")
       .all(iso(nowMs - INCIDENT_AGE_MS)) as Array<{ target_key: string; title: string; opened_at: string; opened_by: string }>;
     for (const row of incidents) {
+      // The task of that slot is a case of its own, with more to go on.
+      const slot = db.query("SELECT s.* FROM bot_schedules s JOIN tasks t ON t.id = s.task_id WHERE s.id = ? AND t.status IN ('queued', 'in_progress')")
+        .get(Number(STALLED_SLOT_RE.exec(row.title)?.[1] ?? 0)) as SlotRow | null;
+      if (slot && sleptThrough(slot, nowMs)) continue;
       out.push({
         key: `incident:${row.target_key}`, area: "failure", title: text(row.title, 120), rank: 3, fingerprint: row.opened_at, again: 72,
         seen: [`장애가 ${localTime(row.opened_at)}부터 풀리지 않음. 대표님께는 그때 이미 알림`],
@@ -984,7 +1004,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const gap = row.state === "fine" ? NEWS_FINE_GAP_MS : NEWS_GAP_MS;
       const news = signal.news !== undefined && row.looked_at !== "" && signal.news > row.looked_at
         && signal.news <= iso(nowMs - ANSWER_SETTLE_MS) && row.looked_at < iso(nowMs - gap);
-      if (!isDue(row, nowMs) && !news) continue;
+      // A step slept through is new trouble, also for work that was fine or put right a while ago.
+      const trouble = signal.trouble === true && (row.state === "fine" || row.state === "fixed") && row.fingerprint !== signal.fingerprint;
+      if (!isDue(row, nowMs) && !news && !trouble) continue;
       if (row.state === "fine" && signal.onChange && row.fingerprint === signal.fingerprint) {
         saveCase(row.key, { ...row, next_at: iso(nowMs + DAY_MS), looked_at: now });
         continue;
@@ -1268,8 +1290,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         && deps.listBots().some((bot) => bot.id === row.bot_id && bot.online && !bot.muted && !bot.working)) {
         // Online, and silent to every message: that is an outage, and outages do not wait for the briefing.
         const incident = `${deps.peerLabel(row.bot_id)} · 업무 #${signal.key.slice(5)}`;
-        if (!row.incident) deps.setIncident(incident, `${tries}번 말을 걸었지만 답이 없습니다: ${clip(signal.title, 80)}`, true);
-        saveCase(signal.key, { ...found, state: "problem", incident, next_at: hoursFrom(nowMs, null, 12) });
+        // One outage is enough: the wake-up may have rung for the same silence already.
+        const rung = (db.query("SELECT id FROM bot_schedules WHERE task_id = ? AND bot_id = ? AND status = 'pending'").all(Number(signal.key.slice(5)), row.bot_id) as Array<{ id: number }>)
+          .some((slot) => db.query("SELECT 1 FROM hub_open_incidents WHERE state = 'open' AND title = ?").get(`일정 #${slot.id} 멈춤`) !== null);
+        if (!row.incident && !rung) deps.setIncident(incident, `${tries}번 말을 걸었지만 답이 없습니다: ${clip(signal.title, 80)}`, true);
+        saveCase(signal.key, { ...found, state: "problem", incident: rung ? row.incident : incident, next_at: hoursFrom(nowMs, null, 12) });
         return false;
       }
       tell(item, answer, found, nowMs, true, `허브봇이 ${tries}번 풀어 보려 했지만 그대로입니다. 어떻게 할지 정해 주세요.`);
