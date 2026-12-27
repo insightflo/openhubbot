@@ -128,7 +128,17 @@ class ChatBellApprovalUiTests(live.BoardTopicColorLiveChromeTests):
         in_view = f"!!{card} && (r => r.height > 0 && r.top >= 0 && r.bottom <= innerHeight)({card}.getBoundingClientRect())"
         self.assertFalse(self.js(in_view))
         self.js(f"{POPOVER}.querySelector('.cqt-approval').click()")
-        self._wait_js_cls(f"{POPOVER}.hidden && {in_view}")
+        self._wait_js_cls(f"{POPOVER}.hidden")
+        # It has to get there and stay there, whatever the page renders next.
+        deadline = time.monotonic() + 12
+        seen = 0
+        while seen < 4 and time.monotonic() < deadline:
+            seen = seen + 1 if self.js(in_view) else 0
+            time.sleep(0.25)
+        where = self.js(
+            f"JSON.stringify((log => [log.scrollTop, log.scrollHeight, log.clientHeight, innerHeight, {card} && {card}.getBoundingClientRect()])(document.getElementById('ktmLog')))"
+        )
+        self.assertGreaterEqual(seen, 4, where)
         self.theme("dark")
         self.shot("bell-after-press-dark.png")
         self.assertEqual(self.status_of(approval), "pending")

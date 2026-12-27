@@ -925,6 +925,27 @@ function cqtPendingApprovals() {
 function cqtApprovalNeedsInput(ap) {
  return typeof approvalRequiresInput === 'function' && approvalRequiresInput(ap);
 }
+// A render that comes right after the jump can send the log back to its end.
+// Go to the message again then, unless the user has started to move.
+function cqtHoldJump(msgId, roomId) {
+ const dlg = $('messengerDialog'), log = $('ktmLog');
+ if (!dlg || !log) return;
+ let checksLeft = 10, jumpsLeft = 3;
+ const stop = () => { checksLeft = 0; };
+ for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) dlg.addEventListener(type, stop, { once: true, passive: true });
+ const check = () => {
+  if (checksLeft <= 0 || jumpsLeft <= 0 || !dlg.open || activeRoomId !== roomId) return;
+  checksLeft -= 1;
+  const bubble = [...log.querySelectorAll('.kt-bubble')].find(node => node.dataset.msgId === String(msgId) || (node.dataset.msgIds || '').split(',').includes(String(msgId)));
+  const box = bubble && bubble.getBoundingClientRect(), view = log.getBoundingClientRect();
+  if (!box || box.bottom <= view.top || box.top >= view.bottom) {
+   jumpsLeft -= 1;
+   jumpToUnansweredMessage(msgId, { instant: true });
+  }
+  setTimeout(check, 300);
+ };
+ setTimeout(check, 300);
+}
 // Leads to the approval, never decides it: the room and message that carry its
 // card or, when that message cannot be reached, the card in the in-chat sheet.
 function cqtOpenApproval(ap) {
@@ -932,7 +953,8 @@ function cqtOpenApproval(ap) {
  if (cqtApprovalNeedsInput(ap) && typeof focusApprovalFullCard === 'function') { focusApprovalFullCard(ap); return; }
  const roomId = resolveCanonicalApprovalRoomId(ap) || 'direct:hubbot';
  const msgId = ap.relay_message_id != null ? ap.relay_message_id : ap.source_message_id;
- openMessengerRoom(roomId, { explicitJump: true });
+ const shown = $('messengerDialog');
+ if (!shown || !shown.open || activeRoomId !== roomId) openMessengerRoom(roomId, { explicitJump: true });
  const openedRoom = activeRoomId;
  let triesLeft = msgId != null ? 8 : 0;
  const reach = () => {
@@ -940,7 +962,8 @@ function cqtOpenApproval(ap) {
   if (!dlg || !dlg.open || activeRoomId !== openedRoom) return;
   if (triesLeft > 0) {
    triesLeft -= 1;
-   if (!jumpToUnansweredMessage(msgId)) setTimeout(reach, 250);
+   if (jumpToUnansweredMessage(msgId, { instant: true })) cqtHoldJump(msgId, openedRoom);
+   else setTimeout(reach, 250);
    return;
   }
   if (typeof focusApprovalFullCard === 'function') focusApprovalFullCard(ap);
