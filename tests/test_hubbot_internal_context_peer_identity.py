@@ -199,3 +199,19 @@ class HubBotInternalContextPeerIdentityTests(HubBotRustProxyTestCase):
             len(json.dumps(peers, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
             PEERS_CAP_BYTES,
         )
+
+    def test_a_person_stays_a_person_however_long_the_list_is(self) -> None:
+        # HubBot goes ahead without a card only on a person's own message, and
+        # tells a person from a bot by this role. Registered last on purpose.
+        for count, history_entries in ((35, 1), (60, 6)):
+            with self.subTest(bots=count):
+                self.sqlite_exec("DELETE FROM peers WHERE id LIKE 'bot-%' OR id = 'person-1'")
+                self._seed_child_bots(count=count, history_entries=history_entries)
+                self.sqlite_exec(
+                    """INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen, alias, alias_key, role, managed, status, kind)
+                       VALUES ('person-1', 0, '', '', '2026-11-25T00:00:00.000Z', '2026-11-25T00:00:00.000Z', '대표', '대표', 'human', 0, 'online', 'peer')"""
+                )
+                peers = {str(peer["id"]): peer for peer in self._context_peers()}
+                self.assertNotIn("summary", peers["bot-0000"], "the list must be over its budget")
+                self.assertIn("person-1", peers)
+                self.assertEqual(peers["person-1"].get("role"), "human")
