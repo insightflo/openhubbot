@@ -43,6 +43,11 @@ export const BRIEFING_PENDING_TTL_MS = 48 * 60 * 60_000;
 export const BRIEFING_QUESTION_PRIORITY = 10;
 /** A question may have to wait for its turn, so it outlives a report. */
 export const BRIEFING_QUESTION_TTL_MS = 7 * 86_400_000;
+/**
+ * A question that runs out this soon goes first (Rust `BRIEFING_LAST_CALL_MS`). A question about a date
+ * stays in the queue two days past it, so four days here means the day before the date at the latest.
+ */
+export const BRIEFING_LAST_CALL_MS = 4 * 86_400_000;
 export const BRIEFING_PROCESSED_TTL_MS = 14 * 86_400_000;
 export const BRIEFING_RETRY_DELAY_MS = 15 * 60_000;
 export const BRIEFING_MAX_RETRIES = 3;
@@ -293,11 +298,11 @@ export function listPendingBriefingItems(
   const items = db.query(
     `SELECT * FROM hubbot_briefing_items
      WHERE hub_id = ? AND processed_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-     ORDER BY priority DESC,
+     ORDER BY (priority >= ${BRIEFING_QUESTION_PRIORITY} AND expires_at IS NOT NULL AND expires_at <= ?) DESC, priority DESC,
        CASE WHEN priority >= ${BRIEFING_QUESTION_PRIORITY} THEN expires_at END ASC,
        created_at DESC, id DESC
      LIMIT ?`,
-  ).all(hubId, stamp, limit) as BriefingItemRow[];
+  ).all(hubId, stamp, stamp + BRIEFING_LAST_CALL_MS, limit) as BriefingItemRow[];
   return {
     items,
     overflow_count: Math.max(0, totalPending - items.length),

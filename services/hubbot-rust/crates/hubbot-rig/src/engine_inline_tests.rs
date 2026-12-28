@@ -16383,6 +16383,32 @@ fn report_diet_pr2_digest_queue_and_prompt_rules() {
 }
 
 #[test]
+fn a_question_whose_time_runs_out_is_asked_past_the_limit() {
+    let hour = 60 * 60 * 1000;
+    let now = 1_800_000_000_000;
+    let item = |id: i64, priority: i64, hours: i64| BriefingItem {
+        id,
+        hub_id: String::new(),
+        bot_id: None,
+        source_room_id: None,
+        source_message_id: None,
+        kind: "approval_mention".to_owned(),
+        priority,
+        title: format!("질문 {id}"),
+        summary: String::new(),
+        dedup_key: format!("q:{id}"),
+        created_at: now,
+        expires_at: Some(now + hours * hour),
+    };
+    // Six run out soon, two can wait, one is a report.
+    let mut items: Vec<_> = (1..=6).map(|id| item(id, 10, 20 + id)).collect();
+    items.extend([item(7, 11, 150), item(8, 10, 120), item(9, 0, 40)]);
+    assert_eq!(hold_back_questions(&mut items, now), 2);
+    let ids: Vec<_> = items.iter().map(|item| item.id).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 9]);
+}
+
+#[test]
 fn report_diet_pr2_briefing_routine_prompt_and_items_block() {
     let meta = RoutineMeta {
         id: 7,
@@ -16411,6 +16437,7 @@ fn report_diet_pr2_briefing_routine_prompt_and_items_block() {
             summary: "배치 정상 완료".to_owned(),
             dedup_key: "digest:bot-a".to_owned(),
             created_at: 1000,
+            expires_at: None,
         }],
         5,
         6,
