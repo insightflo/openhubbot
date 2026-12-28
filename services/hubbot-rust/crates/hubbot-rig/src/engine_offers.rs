@@ -15,6 +15,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
 const YESES: usize = 2;
 const OFFERS_PER_DAY: usize = 2;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// A skill that HubBot wanted to change is left alone this long.
+const SKILL_REST_MS: i64 = 30 * DAY_MS;
 /// The cards a rule is worded from.
 const CARDS_READ: usize = 5;
 const MESSAGES_READ: u32 = 60;
@@ -25,6 +27,20 @@ pub(super) fn after_turn_from_env() -> Option<Duration> {
     let off = std::env::var("HUBBOT_PROPOSALS")
         .is_ok_and(|value| matches!(value.trim(), "0" | "false" | "off"));
     (!off).then_some(AFTER_TURN)
+}
+
+fn epoch_ms() -> i64 {
+    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+fn rule_key(tool: &str, bots: &[String]) -> String {
+    format!("rule:{tool}:{}", bots.join(","))
+}
+
+/// Whether an answer leaves the person with a question.
+fn asks_something(answer: &str) -> bool {
+    let last = answer.trim_end().lines().last().unwrap_or_default();
+    answer.contains("[선택지]") || last.contains(['?', '？'])
 }
 
 impl HubBotEngine {
@@ -39,11 +55,12 @@ impl HubBotEngine {
         }
         // A press on a card has run when its answer is no card itself.
         let ran = (!output.staged).then(|| output.action_id.clone()).flatten();
-        let staged = output.staged;
+        // A "네" to HubBot's own question must not land on a proposal below it.
+        let waits = output.staged || asks_something(&output.text);
         let (engine, request) = (self.clone(), request.clone());
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            if let Err(error) = engine.propose(&request, ran.as_deref(), staged).await {
+            if let Err(error) = engine.propose(&request, ran.as_deref(), waits).await {
                 tracing::warn!(%error, "nothing could be proposed after a turn");
             }
         });
@@ -53,7 +70,7 @@ impl HubBotEngine {
         &self,
         request: &HubBotTurnRequest,
         ran: Option<&str>,
-        staged: bool,
+        waits: bool,
     ) -> Result<(), EngineError> {
         let room = request.reply_room_id().to_owned();
         let turns = match ran {
@@ -62,17 +79,15 @@ impl HubBotEngine {
             None => self.pool.count_offer(&format!("turns:{room}"), 1)?,
         };
         let due = turns >= ask_rules::TURNS_PER_LOOK;
-        if staged || (ran.is_none() && !due) {
+        if waits || (ran.is_none() && !due) {
             return Ok(());
         }
-        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
-        let cards = Cards(&self.pool);
-        if self.pool.offers_since(now - DAY_MS)? >= OFFERS_PER_DAY
-            || cards
-                .waiting(now_ms(), 0)
-                .iter()
-                .any(|card| card.room_id == room)
-        {
+        // One at a time: the limits below are looked at before and after a
+        // model answer that can take a while.
+        let Ok(_alone) = self.proposing.try_lock() else {
+            return Ok(());
+        };
+        if !self.may_propose(&room)? {
             return Ok(());
         }
         let context = self.load_context(request).await;
@@ -112,9 +127,12 @@ impl HubBotEngine {
             created_at_ms: now_ms(),
             ..PendingBatch::default()
         };
+        // A card may have come up while the model was thinking.
+        if !self.may_propose(&room)? {
+            return Ok(());
+        }
+        let cards = Cards(&self.pool);
         cards.stage(&batch)?;
-        // Kept even when the card is refused or left alone: once is enough.
-        self.pool.record_offer(&key, now, &batch.summary)?;
         let posted = self
             .broker
             .post_hubbot_message_with_options(
@@ -133,8 +151,48 @@ impl HubBotEngine {
             // Nobody has seen it, so no "네" may run it.
             cards.withdraw(&batch.id);
             tracing::warn!(%error, "a proposal could not be posted");
+            return Ok(());
         }
+        // Kept even when the card is refused or left alone: once is enough.
+        self.pool.record_offer(&key, epoch_ms(), &batch.summary)?;
         Ok(())
+    }
+
+    /// Not too many today, and no other card waiting in this room.
+    fn may_propose(&self, room: &str) -> Result<bool, EngineError> {
+        Ok(
+            self.pool.offers_since(epoch_ms() - DAY_MS)? < OFFERS_PER_DAY
+                && !Cards(&self.pool)
+                    .waiting(now_ms(), 0)
+                    .iter()
+                    .any(|card| card.room_id == room),
+        )
+    }
+
+    /// A rule the person accepted, however it came up, is never proposed again:
+    /// when it is gone from the list, they switched it off or deleted it.
+    pub(super) fn remember_rule(
+        &self,
+        tool: &str,
+        bots: &[String],
+        words: &str,
+        peers: &[PeerInfo],
+    ) {
+        let mut bots: Vec<String> = bots.iter().map(|bot| resolve_peer_id(bot, peers)).collect();
+        bots.sort();
+        bots.dedup();
+        let key = rule_key(tool, &bots);
+        let label = format!("앞으로 묻지 않기: {words}");
+        // Noted as long ago, so it takes no place from today's proposals.
+        let noted = self.pool.was_offered(&key, 0).and_then(|known| {
+            if known {
+                return Ok(());
+            }
+            self.pool.record_offer(&key, 1, &label)
+        });
+        if let Err(error) = noted {
+            tracing::warn!(%error, "could not note an accepted rule");
+        }
     }
 
     /// A rule about what this card did, when the person has now said yes to the
@@ -170,12 +228,12 @@ impl HubBotEngine {
         let rules = ask_rules::rules(&context.ask_rules);
         for action in &ran.0.actions {
             let (tool, bots) = kind_of(action);
-            let key = format!("rule:{tool}:{}", bots.join(","));
+            let key = rule_key(tool, &bots);
             if ask_rules::refusal(tool, "같은 일 되풀이", &bots).is_some()
                 || rules
                     .iter()
                     .any(|rule| rule.tool == tool && rule.bot_ids == bots)
-                || self.pool.was_offered(&key)?
+                || self.pool.was_offered(&key, 0)?
             {
                 continue;
             }
@@ -312,12 +370,13 @@ impl HubBotEngine {
         let Some(idea) = ask_rules::skill_idea(&answer, &said, &slugs) else {
             return Ok(None);
         };
-        // A skill may be changed again later, but the same new one comes once.
-        let key = match &idea.action {
-            HubBotAction::CreateCustomSkill { .. } => format!("skill:{}", idea.slug),
-            _ => format!("skill:{}:{}", idea.slug, now_ms()),
+        // The same new skill comes once; a change to one may come again later.
+        let since = match &idea.action {
+            HubBotAction::CreateCustomSkill { .. } => 0,
+            _ => epoch_ms() - SKILL_REST_MS,
         };
-        if self.pool.was_offered(&key)? {
+        let key = format!("skill:{}", idea.slug);
+        if self.pool.was_offered(&key, since)? {
             return Ok(None);
         }
         let why = format!("왜 권하는지: {}", strip_trailing_choice_blocks(&idea.why));

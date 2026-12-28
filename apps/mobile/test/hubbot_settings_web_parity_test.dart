@@ -1202,6 +1202,7 @@ void main() {
           {
             'id': 3,
             'tool': 'send_message_to_bot',
+            'kind': '봇에게 메시지 보내기',
             'words': '수정 요청을 알파에게 보내기',
             'bots': [
               {'id': 'b1', 'name': '알파'},
@@ -1219,7 +1220,7 @@ void main() {
       await _openTab(tester, 'ops');
       await tester.pumpAndSettle();
       expect(find.text('수정 요청을 알파에게 보내기'), findsOneWidget);
-      expect(find.text('알파 · 2번 묻지 않고 함'), findsOneWidget);
+      expect(find.text('봇에게 메시지 보내기 · 알파 · 2번 묻지 않고 함'), findsOneWidget);
 
       const key = ValueKey('hubbot-ask-rule-3-switch');
       await _tapVisible(tester, key);

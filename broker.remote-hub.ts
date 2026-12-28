@@ -1533,10 +1533,18 @@ const askRules = createAskRules({
   hubBotId: HUBBOT_ID,
   peer: (id) => {
     const peer = resolvePeer(id);
-    return peer && {
+    if (!peer) return null;
+    // HubBot writes "name (host)" for a bot that sits on a host.
+    const rows = [peer, peer.host_id ? getPeer(peer.host_id) : null].filter(Boolean);
+    const [seen] = buildHubBotPeerViews(rows as unknown as Array<Record<string, unknown>>);
+    const names = [seen.display_name, seen.agent_name, seen.alias, seen.name, peer.id]
+      .filter((name): name is string => Boolean(name));
+    return {
       id: peer.id,
       name: peer.display_name || peer.alias || peer.id,
-      isBot: peer.id !== HUBBOT_ID && (peer.role ?? "").toLowerCase() !== "human",
+      names: seen.host_name ? names.flatMap((name) => [name, `${name} (${seen.host_name})`]) : names,
+      isOwnBot: peer.id !== HUBBOT_ID
+        && ![peer.kind, peer.role].some((value) => ["human", "external", "service"].includes((value ?? "").toLowerCase())),
     };
   },
   runtimeSecrets: () => hubBotRustSecretValues(),

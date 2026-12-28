@@ -827,6 +827,7 @@ class HubBotAskRule {
   const HubBotAskRule({
     required this.id,
     required this.words,
+    this.kind = '',
     this.botNames = const <String>[],
     this.enabled = true,
     this.usedCount = 0,
@@ -834,6 +835,9 @@ class HubBotAskRule {
 
   final int id;
   final String words;
+
+  /// The kind of act, as the hub words it.
+  final String kind;
   final List<String> botNames;
   final bool enabled;
   final int usedCount;
@@ -844,6 +848,7 @@ class HubBotAskRule {
         HubBotAskRule(
           id: _intOr(item['id'], 0),
           words: _stringOrNull(item['words']) ?? '',
+          kind: _stringOrNull(item['kind']) ?? '',
           botNames: [
             for (final bot in item['bots'] is List ? item['bots'] as List : const <dynamic>[])
               if (bot is Map) _stringOrNull(bot['name']) ?? '',

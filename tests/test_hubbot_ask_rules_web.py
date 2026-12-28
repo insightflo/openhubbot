@@ -34,11 +34,11 @@ const t = ko => ko;
 const humanizeTraceToolPurpose = tool => ({ send_message_to_bot: '봇에게 메시지 전달' })[tool] || tool;
 let said = ''; const status = (id, words) => { if (words) said = words; };
 let hub = { rules: [
- { id: 3, tool: 'send_message_to_bot', words: '수정 요청을 알파에게 보내기 <b>', bots: [{ id: 'b1', name: '알파' }], enabled: true, used_count: 2 },
- { id: 4, tool: 'create_room', words: '새 방 만들기', bots: [], enabled: false, used_count: 0 },
+ { id: 3, tool: 'send_message_to_bot', kind: '봇에게 메시지 보내기', words: '수정 요청을 알파에게 보내기 <b>', bots: [{ id: 'b1', name: '알파' }], enabled: true, used_count: 2 },
+ { id: 4, tool: 'create_room', kind: '대화방 만들기', words: '새 방 만들기', bots: [], enabled: false, used_count: 0 },
  { id: 'x', words: 'broken' },
 ] };
-let fail = ''; const calls = [];
+let fail = '', broken = ''; const calls = [];
 async function api(path, options) {
  calls.push([options.method, path, options.body || null]);
  if (fail) throw new Error(fail);
@@ -47,7 +47,7 @@ async function api(path, options) {
  else rule.enabled = JSON.parse(options.body).enabled;
  return { ok: true };
 }
-const hubBotOptionalGet = async () => hub && JSON.parse(JSON.stringify(hub));
+const hubBotOptionalGet = async () => { if (broken) throw new Error(broken); return hub && JSON.parse(JSON.stringify(hub)); };
 const list = page.hubbotAskRulesList;
 const shown = () => list.kids.map(item => ({ words: item.textContent, buttons: item.querySelectorAll('button').map(b => [b.textContent.trim(), b.attrs['aria-pressed'] || '', b.attrs['aria-label']]) }));
 const press = (item, button) => { list.kids[item].querySelectorAll('button')[button].on.click(); return new Promise(done => setTimeout(done, 5)); };
@@ -70,7 +70,7 @@ class HubBotAskRulesWebTests(unittest.TestCase):
         out = run("await loadHubBotAskRules(); out.shown = shown();")
         first, second = out["shown"]
         self.assertIn("수정 요청을 알파에게 보내기 <b>", first["words"])
-        self.assertIn("봇에게 메시지 전달 · 알파 · 2번 묻지 않고 함", first["words"])
+        self.assertIn("봇에게 메시지 보내기 · 알파 · 2번 묻지 않고 함", first["words"])
         self.assertEqual(first["buttons"][0][:2], ["묻지 않음", "true"])
         self.assertIn("아직 쓴 적 없음", second["words"])
         self.assertEqual(second["buttons"][0][:2], ["꺼짐 · 다시 물음", "false"])
@@ -96,9 +96,11 @@ class HubBotAskRulesWebTests(unittest.TestCase):
         out = run(
             "hub = { rules: [] }; await loadHubBotAskRules(); out.empty = list.textContent; out.shown = !page.hubbotAskRulesSection.hidden;"
             "hub = null; await loadHubBotAskRules(); out.old = page.hubbotAskRulesSection.hidden;"
+            "broken = '연결이 끊겼습니다'; await loadHubBotAskRules(); out.failed = [page.hubbotAskRulesSection.hidden, said, list.textContent];"
         )
         self.assertIn("이런 건 앞으로 묻지 마", out["empty"])
         self.assertEqual((out["shown"], out["old"]), (True, True))
+        self.assertEqual(out["failed"], [False, "연결이 끊겼습니다", ""])
 
     def test_it_is_part_of_the_settings_dialog(self) -> None:
         self.assertNotIn("innerHTML", SCRIPT)

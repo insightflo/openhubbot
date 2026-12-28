@@ -119,14 +119,13 @@ impl Errand<'_> {
         // Every setting of the act, as the card would have shown it.
         let what =
             action_preview_lines_with_context(action, around.peers, Some(self.context)).join("\n");
-        if plainly_the_persons(&redactor, &text) || what.chars().count() > autonomy::MAX_READ_CHARS
-        {
+        if plainly_the_persons(&redactor, &text) || plainly_the_persons(&redactor, &what) {
             return Clearance::Person;
         }
         if self.sent_enough(action, around.peers) {
             return Clearance::Wait(ALREADY_SENT);
         }
-        let facts = ask_rules::rule_facts(&rules, &redactor.redact(&what), &text);
+        let facts = ask_rules::rule_facts(&rules, &what, &text);
         let Some(rule) = self
             .read(ask_rules::RULE_READER_PROMPT, &facts)
             .await

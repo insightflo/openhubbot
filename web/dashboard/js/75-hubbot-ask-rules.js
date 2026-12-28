@@ -11,6 +11,7 @@ function hubBotAskRuleList(payload) {
   .map(row => ({
    id: row.id,
    tool: text(row.tool),
+   kind: text(row.kind),
    words: text(row.words).trim(),
    bots: (Array.isArray(row.bots) ? row.bots : []).map(bot => text(bot && bot.name).trim()).filter(Boolean),
    enabled: row.enabled === true,
@@ -18,19 +19,23 @@ function hubBotAskRuleList(payload) {
   }));
 }
 function hubBotAskRuleDetail(rule) {
- const parts = [humanizeTraceToolPurpose(rule.tool, '')];
+ const parts = [t(rule.kind, humanizeTraceToolPurpose(rule.tool, ''))];
  if (rule.bots.length) parts.push(rule.bots.join(', '));
  parts.push(rule.used ? t(rule.used + '번 묻지 않고 함', 'Used ' + rule.used + (rule.used === 1 ? ' time' : ' times')) : t('아직 쓴 적 없음', 'Not used yet'));
  return parts.join(' · ');
 }
 async function loadHubBotAskRules() {
+ let failed = false;
  try {
   hubBotAskRulesCache = hubBotAskRuleList(await hubBotOptionalGet('/api/hubbot/rules'));
   status('hubbotAskRulesStatus', '', 'success');
  } catch (error) {
+  failed = true;
   status('hubbotAskRulesStatus', error && error.message ? error.message : t('목록을 불러오지 못했습니다.', 'Could not load the list.'), 'error');
  }
  renderHubBotAskRules();
+ const section = $('hubbotAskRulesSection');
+ if (section && failed) section.hidden = false;
 }
 function renderHubBotAskRules() {
  const section = $('hubbotAskRulesSection'), host = $('hubbotAskRulesList');
@@ -38,7 +43,7 @@ function renderHubBotAskRules() {
  section.hidden = hubBotAskRulesCache === null;
  const rules = hubBotAskRulesCache || [];
  host.replaceChildren(...rules.map(hubBotAskRuleItem));
- if (!rules.length) {
+ if (hubBotAskRulesCache && !rules.length) {
   host.append(el('p', 'hubbot-ops-empty', t('아직 없습니다. 같은 일을 거듭 승인하시면 허브봇이 카드로 여쭙니다. 대화에서 "이런 건 앞으로 묻지 마"라고 하셔도 됩니다.', 'None yet. HubBot asks on a card once you have approved the same thing more than once. You can also tell it "do not ask me about this again".')));
  }
 }
