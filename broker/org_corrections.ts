@@ -46,6 +46,8 @@ export interface CorrectionOffer {
   taskId: number;
   slotId?: number;
   botId?: string;
+  /** With several owners HubBot says whose step it is (`book_check`). */
+  owners?: string[];
   /** Whose share is handed over (`reassign`). Every owner when missing. */
   fromIds?: string[];
   what: string;

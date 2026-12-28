@@ -245,6 +245,31 @@ class OrgCorrectionTests(OrgReviewCase):
         self.later(9)
         self.assertIn("답이 없음", self.correction("failed")["outcome"])
 
+    def shared_task(self) -> int:
+        task_id = self.task()
+        self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([self.worker, self.other]), task_id))
+        self.said(task_id, "제 몫은 끝났고 나머지는 다른 담당이 이어서 합니다.", ago(hours=4))
+        return task_id
+
+    def test_a_step_of_a_shared_task_goes_to_the_owner_it_belongs_to(self) -> None:
+        task_id = self.shared_task()
+        self.engine.answer = lambda case: fix(case, "book_check", bot_id=self.other, in_hours=5, message="남은 수치를 냅니다.")
+        self.begin()
+        row = self.correction("watching", act="book_check")
+        self.assertEqual(self.sqlite_all("SELECT bot_id, task_id FROM bot_schedules WHERE id = ?", (row["slot_id"],)), [(self.other, task_id)])
+        [offer] = [item for item in self.case(f"task:{task_id}")["can_fix"] if item["act"] == "book_check"]
+        self.assertIn(self.worker, offer["does"])
+        self.assertIn(self.other, offer["does"])
+
+    def test_nothing_is_booked_when_nobody_said_whose_step_it_is(self) -> None:
+        task_id = self.shared_task()
+        self.engine.answer = lambda case: fix(case, "book_check", in_hours=5, message="남은 수치를 냅니다.")
+        self.begin()
+        self.wait_state(f"task:{task_id}", "waiting")
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules"), [(0,)])
+        self.assertEqual(self.sent() + self.sent(self.other), [])
+
     # -- a silent owner ----------------------------------------------------
 
     def silent_owner(self, hours: float = 20) -> int:
