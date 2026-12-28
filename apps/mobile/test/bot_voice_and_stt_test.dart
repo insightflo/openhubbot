@@ -46,20 +46,7 @@ class _FixedVoiceDemoClient extends DemoHubApiClient {
   final VoiceSttConfig config;
 
   @override
-  Future<VoiceSttConfig> saveVoiceConfig({
-    String provider = '',
-    String directApiKey = '',
-    String directModel = '',
-    String ttsProvider = '',
-    String ttsApiKey = '',
-    String ttsModel = '',
-    String ttsVoice = '',
-    String url = '',
-    String apiKey = '',
-    String apiSecret = '',
-    String model = 'deepgram/nova-3',
-    String language = 'ko',
-  }) async => config;
+  Future<VoiceSttConfig> fetchVoiceConfig() async => config;
 }
 
 void main() {
@@ -310,7 +297,7 @@ void main() {
       );
       addTearDown(controller.dispose);
       await controller.enterDemoMode();
-      await controller.saveVoiceConfig(provider: 'device');
+      await controller.refreshVoiceConfig();
       expect(controller.effectiveVoiceEngine, hubKnowsIt ? 'cloud' : 'device');
       await tester.pumpWidget(
         MaterialApp(
