@@ -120,13 +120,17 @@ def test_switching_keeps_the_cloud_key_for_playback_calls_and_the_way_back(hub):
     assert (cfg["tts_enabled"], cfg["tts_reusing_stt_key"]) == (True, True)
     assert cfg["direct_api_key_set"] is False
 
-    # Saving again with TinyASR keeps it too.
-    _req(base, token, "PUT", "/api/voice/config", {"provider": "tinyasr", "direct_api_key": "typed-by-mistake"})
+    # Saving again with TinyASR keeps it too, and so does a stop at the device's own recognizer.
+    _req(base, token, "PUT", "/api/voice/config",
+         {"provider": "tinyasr", "direct_api_key": "typed-by-mistake", "direct_model": "tinyasr"})
     st, back = _req(base, token, "PUT", "/api/voice/config", {"provider": "elevenlabs"})
     assert (back["provider"], back["direct_api_key_hint"]) == ("elevenlabs", "sk_e…t_1")
+    assert back["direct_model"] == "scribe_v2"
+    _req(base, token, "PUT", "/api/voice/config", {"provider": "device"})
+    st, cfg = _req(base, token, "PUT", "/api/voice/config", {"provider": "tinyasr"})
+    assert (cfg["provider"], cfg["tts_enabled"]) == ("tinyasr", True)
 
     # Another service must not be handed ElevenLabs' key.
-    _req(base, token, "PUT", "/api/voice/config", {"provider": "tinyasr"})
     st, other = _req(base, token, "PUT", "/api/voice/config", {"provider": "deepgram", "tts_provider": "device"})
     assert other["direct_api_key_set"] is False
 

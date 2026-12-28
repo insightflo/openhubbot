@@ -148,7 +148,7 @@ interface VoiceSttConfig {
 interface StoredVoiceConfig {
   provider?: string;
   direct_api_key?: string;
-  /** Whose key direct_api_key is while TinyASR, which needs none, is in use. */
+  /** Whose key direct_api_key is while a service that needs none (TinyASR, device) is in use. */
   direct_api_key_provider?: string;
   direct_model?: string;
   direct_base_url?: string;
@@ -649,9 +649,10 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
   }
   const prevDirect = normalizeDirectProvider(prev.provider);
   const nextDirect = normalizeDirectProvider(next.provider);
-  if (nextDirect === "tinyasr") {
+  if (nextDirect === null || nextDirect === "tinyasr") {
+    // Leaving a cloud service, also by way of device or LiveKit: remember whose key it is.
     if (prevDirect && prevDirect !== "tinyasr" && next.direct_api_key) next.direct_api_key_provider = prevDirect;
-  } else if (nextDirect && next.direct_api_key_provider) {
+  } else if (next.direct_api_key_provider) {
     // Another service than the one the kept key is for: that key would only fail there.
     if (next.direct_api_key_provider !== nextDirect) delete next.direct_api_key;
     delete next.direct_api_key_provider;
@@ -659,7 +660,7 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
   if (nextDirect !== "tinyasr" && typeof body.direct_api_key === "string" && body.direct_api_key.trim()) {
     next.direct_api_key = body.direct_api_key.trim().slice(0, 512);
   }
-  if (typeof body.direct_model === "string" && body.direct_model.trim()) {
+  if (nextDirect !== "tinyasr" && typeof body.direct_model === "string" && body.direct_model.trim()) {
     next.direct_model = body.direct_model.trim().slice(0, 120);
   }
   if (typeof body.direct_base_url === "string") {
