@@ -2694,6 +2694,22 @@ function internalContextPeerAliasHistory(raw: unknown): string[] {
   return history.slice(-HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX);
 }
 
+/**
+ * What makes a peer a person, a host or an outside bot. HubBot reads these to
+ * decide whose word a message is and what may be sent where, so no byte budget
+ * takes them away: a person without a role reads as one of the owner's bots.
+ */
+const INTERNAL_CONTEXT_PEER_CLASSES: ReadonlySet<string> = new Set(["human", "external", "host", "hubbot"]);
+
+function internalContextPeerClass(peer: Record<string, unknown>): Record<string, unknown> {
+  const kept: Record<string, unknown> = {};
+  for (const key of ["role", "peer_category"] as const) {
+    const value = peer[key];
+    if (typeof value === "string" && INTERNAL_CONTEXT_PEER_CLASSES.has(value.trim().toLowerCase())) kept[key] = value;
+  }
+  return kept;
+}
+
 function compactInternalContextPeerForBudget(
   peer: Record<string, unknown>,
   hintMaxChars = HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS,
@@ -2733,7 +2749,7 @@ function compactInternalContextPeerForBudget(
   ]) {
     delete compact[key];
   }
-  return compact;
+  return { ...compact, ...internalContextPeerClass(peer) };
 }
 
 function coreInternalContextPeer(peer: Record<string, unknown>): Record<string, unknown> {
@@ -2742,7 +2758,8 @@ function coreInternalContextPeer(peer: Record<string, unknown>): Record<string, 
   // `alias_history` all survive (deduplicated) so a Korean display name stays
   // resolvable when the alias is an internal slug, and a renamed bot stays
   // resolvable by its previous names.
-  const core: Record<string, unknown> = { id: peer.id };
+  const core: Record<string, unknown> = { id: peer.id, ...internalContextPeerClass(peer) };
+  if (typeof peer.kind === "string" && peer.kind.trim()) core.kind = peer.kind;
   const seen = new Set<string>();
   for (const key of ["alias", "display_name", "agent_name", "name"] as const) {
     const value = peer[key];
@@ -2774,7 +2791,10 @@ function capInternalContextPeersByBytes(
     compacted = peers.map((peer) => compactInternalContextPeerForBudget(peer, hintMaxChars));
     if (internalContextJsonBytes(compacted) <= maxBytes) return compacted;
   }
-  return capInternalContextArrayByBytes(peers.map(coreInternalContextPeer), maxBytes);
+  // The tail is cut off here, so the few people go first.
+  const people = (peer: Record<string, unknown>) => (internalContextPeerClass(peer).role ?? internalContextPeerClass(peer).peer_category) === "human";
+  const ordered = [...peers.filter(people), ...peers.filter((peer) => !people(peer))];
+  return capInternalContextArrayByBytes(ordered.map(coreInternalContextPeer), maxBytes);
 }
 
 function slimInternalContextApproval(approval: HumanApprovalPublic): Record<string, unknown> {
