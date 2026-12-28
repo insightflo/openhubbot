@@ -402,15 +402,20 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Unified bottom work bar hosts the Stop button right above the composer without duplicating top/bottom bars.
-      final workBar = find.byKey(const ValueKey('chat-work-status-bar'));
-      expect(workBar, findsOneWidget);
+      // Bottom working/interrupt bars are removed; status lives in the top AppBar
+      // and tapping it opens the detail sheet with the Stop button.
+      expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
       expect(find.byKey(const ValueKey('chat-interrupt-bar')), findsNothing);
       expect(find.byKey(const ValueKey('typing-b1')), findsNothing);
-      final composerBox = tester.getRect(find.byType(TextField).first);
-      final barBox = tester.getRect(workBar);
-      expect(barBox.bottom, lessThanOrEqualTo(composerBox.top + 8));
-      expect(barBox.top, greaterThan(300));
+      final workTrigger = find.byKey(
+        const ValueKey('chat-appbar-work-status-trigger'),
+      );
+      expect(workTrigger, findsOneWidget);
+      expect(tester.getTopLeft(workTrigger).dy, lessThan(120));
+
+      await tester.tap(workTrigger);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
       final stopBtn = find.byKey(const ValueKey('chat-interrupt-bot-btn'));
       expect(stopBtn, findsOneWidget);
       // Redesign: soft coral-bordered pill reads '■ 중지'.
@@ -418,7 +423,7 @@ void main() {
 
       await tester.tap(stopBtn);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 300));
 
       expect(
         fake.requests.any(
@@ -498,6 +503,20 @@ void main() {
             find.byKey(const ValueKey('chat-pending-queue-bar')),
             findsOneWidget,
           );
+          expect(
+            find.byKey(const ValueKey('chat-work-status-bar')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey('chat-interrupt-bar')),
+            findsNothing,
+          );
+          final workTrigger = find.byKey(
+            const ValueKey('chat-appbar-work-status-trigger'),
+          );
+          expect(workTrigger, findsOneWidget);
+          await tester.tap(workTrigger);
+          await tester.pump(const Duration(milliseconds: 300));
           expect(
             find.byKey(const ValueKey('chat-interrupt-bot-btn')),
             findsOneWidget,

@@ -305,15 +305,25 @@ void main() {
       tester,
       ChatRoomScreen(controller: controller, roomId: 'direct:b1'),
     );
-    expect(find.text('● 작업 중'), findsOneWidget);
+    expect(find.text('작업 중'), findsOneWidget);
     expect(find.text('● 온라인'), findsNothing);
     expect(
       find.byKey(const ValueKey('chat-work-status-bar')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
       findsOneWidget,
     );
-    expect(find.textContaining('가격표를 읽고 있어요'), findsWidgets);
     expect(tester.takeException(), isNull);
     await _shot(tester, 'app-10-working-chat');
+
+    await tester.tap(
+      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('가격표를 읽고 있어요'), findsWidgets);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('HubBot shows its job after the turn, and Stop reaches it', (
@@ -326,9 +336,19 @@ void main() {
       ChatRoomScreen(controller: controller, roomId: 'direct:hubbot'),
     );
     expect(find.textContaining('작업 중…'), findsWidgets);
+    expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
     await _shot(tester, 'app-11-working-hubbot');
 
+    await tester.tap(
+      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.byKey(const ValueKey('chat-interrupt-bot-btn')));
     await tester.pump(const Duration(milliseconds: 100));
     expect(hub.interrupted, ['hubbot']);
