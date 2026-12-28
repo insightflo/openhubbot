@@ -490,16 +490,19 @@ void main() {
         final list = find.byType(ListView).first;
         final position = tester.widget<ListView>(list).controller!.position;
 
-        // Opened at the bottom: docked, and still pinned to the bottom.
+        // Opened at the bottom: floating centered pill at the top of the list,
+        // transparent on left/right sides (narrower than viewport), still pinned to bottom.
         expect(sticky.hitTestable(), findsOneWidget);
-        expect(
-          tester.getRect(sticky).bottom,
-          lessThanOrEqualTo(tester.getRect(list).top),
-        );
-        expect(tester.getRect(slot).bottom, tester.getRect(list).top);
+        final listRect = tester.getRect(list);
+        final slotRect = tester.getRect(slot);
+        expect(slotRect.top, closeTo(listRect.top, 0.5));
+        expect(slotRect.width, lessThan(listRect.width));
+        // Transparent left/right margins must NOT intercept taps or block messages.
+        expect(slotRect.left, greaterThan(listRect.left));
+        expect(slotRect.right, lessThan(listRect.right));
         expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
 
-        // At the very top the inline pill is visible: no slot, no gap.
+        // At the very top the inline pill is visible: no slot.
         position.jumpTo(0);
         await tester.pumpAndSettle();
         expect(sticky, findsNothing);
@@ -511,17 +514,17 @@ void main() {
         await tester.pumpAndSettle();
         expect(sticky, findsNothing);
 
-        // Fully past: docked, without moving the messages on screen.
+        // Fully past: floating pill appears WITHOUT resizing/shifting the list.
         final probe = find.byKey(const ValueKey('date-pill-1'));
         final before = tester.getTopLeft(probe).dy - (80 - 60);
         position.jumpTo(80);
         await tester.pumpAndSettle();
         expect(sticky.hitTestable(), findsOneWidget);
-        expect(tester.getRect(list).top, collapsedTop + 48);
+        expect(tester.getRect(list).top, collapsedTop);
         expect(tester.getTopLeft(probe).dy, closeTo(before, 0.5));
 
         // Sweep across the day boundary: every frame settles (no show/hide
-        // loop) and the slot never overlaps the list.
+        // loop) and list top never jumps.
         position.jumpTo(0);
         await tester.pumpAndSettle();
         for (var i = 0; i < 200; i++) {
@@ -529,7 +532,8 @@ void main() {
           await tester.drag(list, const Offset(0, -24));
           await tester.pumpAndSettle();
           if (slot.evaluate().isNotEmpty) {
-            expect(tester.getRect(slot).bottom, tester.getRect(list).top);
+            expect(tester.getRect(slot).top, closeTo(collapsedTop, 0.5));
+            expect(tester.getRect(list).top, collapsedTop);
           }
         }
         expect(sticky.hitTestable(), findsOneWidget);
