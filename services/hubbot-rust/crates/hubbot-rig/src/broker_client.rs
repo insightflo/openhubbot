@@ -651,6 +651,8 @@ pub struct BriefingItem {
     pub dedup_key: String,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 /// Payload for `POST /api/hubbot/internal/briefing-items`.

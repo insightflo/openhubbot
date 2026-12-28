@@ -46,6 +46,19 @@ console.log(JSON.stringify({ first: keys(now + 1), later: keys(now + 4 * day), d
         self.assertEqual(data["later"], ["question"])
         self.assertEqual((data["dropped"], data["after"]), (True, []))
 
+    def test_a_question_that_runs_out_goes_before_a_higher_one_that_can_wait(self) -> None:
+        data = self._run_bun("""
+import { Database } from "bun:sqlite";
+import { enqueueBriefingItem, ensureHubBotBriefingSchema, listPendingBriefingItems } from "./broker/hubbot_briefing.ts";
+const db = new Database(":memory:");
+ensureHubBotBriefingSchema(db);
+const hour = 3_600_000, now = 1_800_000_000_000;
+const put = (key, priority, hours) => enqueueBriefingItem(db, { kind: "report", title: key, dedup_key: key, priority, expires_at: now + hours * hour }, now);
+put("report", 0, 20); put("review", 11, 160); put("later", 10, 120); put("tomorrow", 10, 80);
+console.log(JSON.stringify(listPendingBriefingItems(db, { now: now + 1 }).items.map((item) => item.dedup_key)));
+""")
+        self.assertEqual(data, ["tomorrow", "review", "later", "report"])
+
     def test_schema_dedup_overflow_ttl_and_fallback_format(self) -> None:
         script = r"""
 import { Database } from "bun:sqlite";

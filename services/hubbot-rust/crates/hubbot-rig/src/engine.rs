@@ -7862,7 +7862,7 @@ impl HubBotEngine {
                     .await
                 {
                     Ok(Ok(mut listed)) => {
-                        let later = hold_back_questions(&mut listed.items);
+                        let later = hold_back_questions(&mut listed.items, now_ms() as i64);
                         briefing_item_ids = listed.items.iter().map(|item| item.id).collect();
                         must_ask = must_ask_items(&listed.items);
                         let items = format_pending_briefing_items_block(
@@ -12194,9 +12194,15 @@ const BRIEFING_MUST_ASK: i64 = 10;
 /// More than a handful of decisions in one post is not read, so the rest waits.
 const BRIEFING_MAX_QUESTIONS: usize = 5;
 
+/// A question that runs out within this time is asked now, even past the limit:
+/// the queue drops it when its time is over, and keeps one about a date only two
+/// days past that date. The broker lists these first and calls it
+/// `BRIEFING_LAST_CALL_MS`.
+const BRIEFING_LAST_CALL_MS: i64 = 4 * 24 * 60 * 60 * 1000;
+
 /// Leaves the first questions in and takes the others out. They are not
 /// acknowledged, so the next briefing asks them. Returns how many wait.
-fn hold_back_questions(items: &mut Vec<BriefingItem>) -> usize {
+fn hold_back_questions(items: &mut Vec<BriefingItem>, now: i64) -> usize {
     let mut asked = 0;
     let before = items.len();
     items.retain(|item| {
@@ -12205,6 +12211,9 @@ fn hold_back_questions(items: &mut Vec<BriefingItem>) -> usize {
         }
         asked += 1;
         asked <= BRIEFING_MAX_QUESTIONS
+            || item
+                .expires_at
+                .is_some_and(|at| at <= now + BRIEFING_LAST_CALL_MS)
     });
     before - items.len()
 }
