@@ -768,6 +768,10 @@ Configure everything live in **Dashboard / Mobile App → Voice Settings** — s
   - **Groq Whisper** (`whisper-large-v3-turbo`)
   - **OpenAI Transcribe** (`gpt-4o-mini-transcribe`) + custom OpenAI-compatible Base URL (`PEERS_STT_BASE_URL`)
   - Automatic browser/OS speech fallback when no cloud key is configured.
+- **TinyASR on the hub itself (no key, nothing sent out)**:
+  - Pick **TinyASR** in Voice Settings and the hub transcribes Korean and English on its own CPU. The web dashboard and the mobile app both use it. Voice calls still use LiveKit.
+  - Build it once on the hub computer: `cd services/tinyasr-stt && cargo build --release --locked`. The hub also needs `ffmpeg`. The model (about 40 MB for Korean) is downloaded and checked the first time you save. The Docker image does not include it yet.
+  - It is a separate GPL-3.0-or-later program that the hub runs once per recording. See [services/tinyasr-stt](./services/tinyasr-stt/README.md).
 - **Custom Cloud TTS & Per-Bot Voices**:
   - **ElevenLabs** (`eleven_multilingual_v2`, 8 contrasting bot presets + your own cloned/library voices via `GET /api/voice/voices`), **OpenAI** (`gpt-4o-mini-tts`), **Google Cloud TTS**, **Deepgram Aura**, or zero-config **`device`** TTS.
   - **Automatic key reuse**: OpenAI, ElevenLabs, and Deepgram automatically share their API key between STT and TTS.
@@ -841,7 +845,7 @@ Every hub ships with **HubBot**, a built-in AI Chief of Staff that works out of 
 | `CLAUDE_PEERS_HUB_TOKEN` | Hub | — | Required for any remote/non-localhost deployment (`chmod 600`) |
 | `CLAUDE_PEERS_DB` / `CLAUDE_PEERS_ATTACHMENT_DIR` | Hub | `~/.claude-peers.db` | Mount `/data` in cloud/Docker (`CLAUDE_PEERS_ATTACHMENT_MAX_BYTES=104857600`, retention `168` h) |
 | `CLAUDE_PEERS_STALE_TIMEOUT_MS` | Hub | `90000` | Heartbeat stale threshold (90 s) |
-| `PEERS_STT_PROVIDER` | Direct STT | auto (`deepgram` \| `elevenlabs` \| `groq` \| `openai`) | Auto-detects `DEEPGRAM_API_KEY` → `ELEVENLABS_API_KEY` → `GROQ_STT_API_KEY` → `OPENAI_STT_API_KEY` |
+| `PEERS_STT_PROVIDER` | Direct STT | auto (`deepgram` \| `elevenlabs` \| `groq` \| `openai` \| `tinyasr`) | Auto-detects `DEEPGRAM_API_KEY` → `ELEVENLABS_API_KEY` → `GROQ_STT_API_KEY` → `OPENAI_STT_API_KEY` |
 | `DEEPGRAM_API_KEY` / `ELEVENLABS_API_KEY` | STT & TTS | — | Reused automatically across STT and TTS (`ELEVEN_API_KEY` also accepted for ElevenLabs) |
 | `GROQ_STT_API_KEY` / `OPENAI_STT_API_KEY` | Direct STT | — | Falls back to `GROQ_API_KEY` / `OPENAI_API_KEY` when matching `PEERS_STT_PROVIDER` is set |
 | `PEERS_STT_MODEL` / `PEERS_STT_LANGUAGE` / `PEERS_STT_BASE_URL` | Direct STT | `nova-3` / `scribe_v2` / `whisper-large-v3-turbo` / `gpt-4o-mini-transcribe` · `ko` | Provider default if omitted |

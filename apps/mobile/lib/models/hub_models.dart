@@ -5455,6 +5455,7 @@ class VoiceSttConfig {
     this.directApiKeySet = false,
     this.directApiKeyHint = '',
     this.directModel = 'nova-3',
+    this.tinyAsrState = '',
     this.ttsProvider = 'device',
     this.ttsEnabled = false,
     this.ttsApiKeySet = false,
@@ -5476,13 +5477,17 @@ class VoiceSttConfig {
   }) : _callEnabled = callEnabled;
 
   final String
-  provider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere' | 'livekit' | 'none'
+  provider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere' | 'tinyasr' | 'livekit' | 'none'
   final bool directSttEnabled;
   final String
-  directProvider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere'
+  directProvider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere' | 'tinyasr'
   final bool directApiKeySet;
   final String directApiKeyHint;
   final String directModel;
+
+  /// TinyASR on the hub: 'ready' | 'missing' | 'downloading' | 'failed' |
+  /// 'no_program', or empty on a hub that does not know it.
+  final String tinyAsrState;
   final String
   ttsProvider; // 'device' | 'openai' | 'elevenlabs' | 'google' | 'deepgram'
   final bool ttsEnabled;
@@ -5530,6 +5535,8 @@ class VoiceSttConfig {
         return 'Whisper';
       case 'cohere':
         return 'Cohere';
+      case 'tinyasr':
+        return 'TinyASR';
       case 'livekit':
         final m = model.toLowerCase();
         if (m.startsWith('elevenlabs/') || m.startsWith('scribe_')) {
@@ -5572,6 +5579,9 @@ class VoiceSttConfig {
       directApiKeySet: json['direct_api_key_set'] == true,
       directApiKeyHint: _stringOrNull(json['direct_api_key_hint']) ?? '',
       directModel: _stringOrNull(json['direct_model']) ?? 'nova-3',
+      tinyAsrState: json['tinyasr'] is Map
+          ? _stringOrNull((json['tinyasr'] as Map)['state']) ?? ''
+          : '',
       ttsProvider: _stringOrNull(json['tts_provider']) ?? 'device',
       ttsEnabled: json['tts_enabled'] == true,
       ttsApiKeySet: json['tts_api_key_set'] == true,

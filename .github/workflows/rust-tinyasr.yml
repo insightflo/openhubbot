@@ -1,0 +1,48 @@
+name: TinyASR speech program CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/tinyasr-stt/**"
+      - ".github/workflows/rust-tinyasr.yml"
+  pull_request:
+    paths:
+      - "services/tinyasr-stt/**"
+      - ".github/workflows/rust-tinyasr.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/tinyasr-stt
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings

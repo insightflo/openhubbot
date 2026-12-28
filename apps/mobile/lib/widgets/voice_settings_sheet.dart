@@ -85,6 +85,8 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
         return 'gpt-4o-mini-transcribe';
       case 'cohere':
         return 'cohere-transcribe-2.0';
+      case 'tinyasr':
+        return 'tinyasr';
       default:
         return 'nova-3';
     }
@@ -126,6 +128,7 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
       'groq',
       'openai',
       'cohere',
+      'tinyasr',
       'livekit',
     ];
     if (validProviders.contains(cfg.provider)) {
@@ -1211,6 +1214,7 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
     final localStatus = widget.controller.localSttStatus;
     final busy = _saving || _testing || _testingTts || _testingLiveKit;
     final isLiveKit = _provider == 'livekit';
+    final isTinyAsr = _provider == 'tinyasr';
     final isCloudTts = _ttsProvider != 'device';
 
     final bool localActive = widget.controller.effectiveVoiceEngine == 'local';
@@ -1359,6 +1363,18 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                   labelText: s.t('음성 인식 서비스', 'Speech recognition service'),
                 ),
                 items: [
+                  // Hubs before TinyASR refuse this choice, so it is hidden there.
+                  if (cur.tinyAsrState.isNotEmpty || _provider == 'tinyasr')
+                    DropdownMenuItem(
+                      value: 'tinyasr',
+                      child: Text(
+                        s.t(
+                          'TinyASR (허브 안에서 처리 · 키 불필요)',
+                          'TinyASR (Runs on your hub · No key)',
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   DropdownMenuItem(
                     value: 'deepgram',
                     child: Text(
@@ -1433,7 +1449,19 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                 },
               ),
               const SizedBox(height: 10),
-              if (!isLiveKit) ...[
+              if (isTinyAsr)
+                Text(
+                  s.t(
+                    '녹음을 다른 회사로 보내지 않고 허브 컴퓨터에서 받아씁니다. 처음 저장할 때 허브가 모델을 한 번 내려받습니다(한국어 약 40MB).',
+                    'Speech is transcribed on your hub and never sent to another company. The hub downloads the model once, when you first save (about 40 MB for Korean).',
+                  ),
+                  key: const ValueKey('voice-tinyasr-note'),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.darkMuted,
+                  ),
+                )
+              else if (!isLiveKit) ...[
                 TextField(
                   key: const ValueKey('voice-direct-key'),
                   controller: _directKeyCtrl,

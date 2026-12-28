@@ -433,6 +433,7 @@
   <label><span id="voiceProviderLabel">음성 인식 서비스</span>
    <select id="voiceProviderSelect">
     <option value="device">디바이스 내장 (기본 · 키 불필요)</option>
+    <option value="tinyasr">TinyASR (허브 안에서 처리 · 키 불필요 · 한국어/영어)</option>
     <option value="deepgram">Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)</option>
     <option value="elevenlabs">ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)</option>
     <option value="groq">Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)</option>
@@ -442,9 +443,10 @@
    </select>
   </label>
   <div id="voiceDirectFields">
-   <label><span id="voiceDirectKeyLabel">API Key</span><input id="voiceDirectKey" type="password" autocomplete="off" spellcheck="false" placeholder="API Key"></label>
+   <p class="form-note" id="voiceTinyAsrNote" hidden>녹음을 다른 회사로 보내지 않고 이 허브 컴퓨터에서 받아씁니다. 처음 저장할 때 모델(한국어 약 40MB)을 한 번 내려받습니다.</p>
+   <label id="voiceDirectKeyField"><span id="voiceDirectKeyLabel">API Key</span><input id="voiceDirectKey" type="password" autocomplete="off" spellcheck="false" placeholder="API Key"></label>
    <div class="group">
-    <label style="flex:1">STT 모델<input id="voiceDirectModel" type="text" value="nova-3" placeholder="nova-3"></label>
+    <label id="voiceDirectModelField" style="flex:1">STT 모델<input id="voiceDirectModel" type="text" value="nova-3" placeholder="nova-3"></label>
     <label style="width:120px">언어<select id="voiceLkLang"><option value="ko">한국어 (ko)</option><option value="multi">다국어 (multi)</option><option value="en">영어 (en)</option></select></label>
    </div>
   </div>
