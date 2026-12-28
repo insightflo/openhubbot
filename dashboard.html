@@ -4771,7 +4771,6 @@ dialog.kt-messenger.job-panel-open[open]{grid-template-columns:276px minmax(0,1f
 dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-height:min(90dvh,820px)}
 .bd-head-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .bd-mode-btn{border:1px solid var(--border);background:var(--panel-2);color:var(--soft);padding:5px 10px;border-radius:var(--r-pill,999px);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
-.bd-mode-btn:hover{border-color:var(--teal);color:var(--text)}
 .bd-wrap{display:flex;flex-direction:column;gap:14px}
 .bd-stepper{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:10px;border-radius:var(--r-sm,12px);background:var(--panel-2);border:1px solid var(--border-subtle,var(--border))}
 @media (max-width:560px){.bd-stepper{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -4802,7 +4801,6 @@ dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-heigh
 .bd-kv-v{font-size:12.5px;font-weight:700;color:var(--text);margin-top:2px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .bd-chip-row{display:flex;flex-wrap:wrap;gap:6px}
 .bd-chip{border:1px solid var(--border);background:var(--panel);color:var(--soft);padding:6px 11px;border-radius:var(--r-pill,999px);font-size:12.5px;font-weight:600;cursor:pointer}
-.bd-chip:hover{border-color:var(--teal);color:var(--text)}
 .bd-chip[aria-pressed="true"]{border-color:var(--teal);background:var(--success-bg);color:var(--success-text,var(--teal))}
 .bd-guide-list{display:flex;flex-direction:column;gap:9px}
 .bd-guide-step{padding:12px 14px;border-radius:var(--r-sm,12px);border:1px solid var(--border);background:var(--panel-2);display:flex;flex-direction:column;gap:8px}
@@ -4812,10 +4810,8 @@ dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-heigh
 .bd-copy-row{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:var(--r-xs,8px);border:1px solid var(--border);background:var(--input-bg)}
 .bd-copy-row code{flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:var(--text);overflow-wrap:anywhere}
 .bd-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 12px;border-radius:var(--r-xs,8px);border:1px solid var(--border);background:var(--btn-bg,var(--panel-2));color:var(--text);font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap}
-.bd-btn:hover:not(:disabled){border-color:var(--teal)}
 .bd-btn:disabled{opacity:.55;cursor:not-allowed}
 .bd-btn.is-primary{background:var(--send-btn-bg,var(--teal));border-color:var(--send-btn-border,var(--teal));color:var(--send-btn-text,#042f2e);font-weight:700}
-.bd-btn.is-primary:hover:not(:disabled){background:var(--send-btn-hover,var(--teal))}
 .bd-btn.is-sm{padding:4px 9px;font-size:11.5px}
 .bd-list{margin:0;padding-left:18px;font-size:12.5px;color:var(--soft)}
 .bd-list li+li{margin-top:3px}
@@ -4823,6 +4819,12 @@ dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-heigh
 .bd-foot-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .bd-muted{font-size:12px;color:var(--muted);margin:0}
 .bd-section{display:flex;flex-direction:column;gap:8px}
+@media (hover: hover){
+ .bd-mode-btn:hover{border-color:var(--teal);color:var(--text)}
+ .bd-chip:hover{border-color:var(--teal);color:var(--text)}
+ .bd-btn:hover:not(:disabled){border-color:var(--teal)}
+ .bd-btn.is-primary:hover:not(:disabled){background:var(--send-btn-hover,var(--teal))}
+}
 </style>
 </head>
 <body>
