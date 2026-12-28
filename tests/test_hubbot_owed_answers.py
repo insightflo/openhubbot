@@ -210,14 +210,16 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.assertIn("30명", self.wait_told(2)[-1])
 
     def test_a_bot_that_only_promised_to_look_counts_as_silent(self) -> None:
-        question = self.ask(self.tube, "구독자 수를 알려 주세요.", 150)
-        nudge = self.ask(self.tube, "답이 없어 다시 여쭙니다.", 145)
         self.engine.answers = [every("waiting")]
+        question = self.ask(self.tube, "구독자 수를 알려 주세요.", 10)
+        nudge = self.ask(self.tube, "답이 없어 다시 여쭙니다.", 5)
         ack = self.reply(self.tube, "확인하겠습니다.", question)
         _wait_for(lambda: self.engine.looks, description="a look at the acknowledgement")
         self.quiet()
         self.engine.answers = [lambda look: verdict({question: "waiting", nudge: "waiting"}, "Tube는 확인하겠다고만 했습니다.")]
-        self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE id = ?", (ago(125), ack))
+        # Only now is the wait over two hours: no look may come before the acknowledgement.
+        for message, minutes in ((question, 150), (nudge, 145), (ack, 125)):
+            self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE id = ?", (ago(minutes), message))
         self.assertEqual(self.wait_told(), ["Tube는 확인하겠다고만 했습니다."])
         # A nudge after that belongs to the same wait.
         self.ask(self.tube, "한 번 더 여쭙니다.", 121)
