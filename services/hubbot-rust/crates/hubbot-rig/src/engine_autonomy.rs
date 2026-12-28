@@ -3,7 +3,8 @@
 use super::*;
 use crate::autonomy::{self, Around, Way};
 
-const READER_TIMEOUT: Duration = Duration::from_secs(40);
+/// A slow answer costs the person less than a card they need not have got.
+const READER_TIMEOUT: Duration = Duration::from_secs(75);
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// Nobody waits for a correction, so a slow model gets its time.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(120);

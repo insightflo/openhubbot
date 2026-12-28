@@ -202,16 +202,27 @@ class HubBotInternalContextPeerIdentityTests(HubBotRustProxyTestCase):
 
     def test_a_person_stays_a_person_however_long_the_list_is(self) -> None:
         # HubBot goes ahead without a card only on a person's own message, and
-        # tells a person from a bot by this role. Registered last on purpose.
-        for count, history_entries in ((35, 1), (60, 6)):
+        # tells people, hosts and outside bots from the owner's own bots by
+        # these fields. All of them registered last on purpose.
+        others = (("person-1", "HUMAN", "peer"), ("host-1", "openbot", "openbot-host"), ("outside-1", "external", "openbot"))
+        for count, history_entries, is_cut in ((35, 1, False), (60, 6, True)):
             with self.subTest(bots=count):
-                self.sqlite_exec("DELETE FROM peers WHERE id LIKE 'bot-%' OR id = 'person-1'")
+                self.sqlite_exec("DELETE FROM peers WHERE id LIKE 'bot-%' OR id LIKE '%-1'")
                 self._seed_child_bots(count=count, history_entries=history_entries)
-                self.sqlite_exec(
-                    """INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen, alias, alias_key, role, managed, status, kind)
-                       VALUES ('person-1', 0, '', '', '2026-11-25T00:00:00.000Z', '2026-11-25T00:00:00.000Z', '대표', '대표', 'human', 0, 'online', 'peer')"""
-                )
+                for peer_id, role, kind in others:
+                    self.sqlite_exec(
+                        """INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen, alias, alias_key, role, managed, status, kind)
+                           VALUES (?, 0, '', '', '2026-11-25T00:00:00.000Z', '2026-11-25T00:00:00.000Z', ?, ?, ?, 0, 'online', ?)""",
+                        (peer_id, peer_id, peer_id, role, kind),
+                    )
                 peers = {str(peer["id"]): peer for peer in self._context_peers()}
                 self.assertNotIn("summary", peers["bot-0000"], "the list must be over its budget")
-                self.assertIn("person-1", peers)
+                self.assertEqual(len(self._seeded_bots(list(peers.values()))) < count, is_cut)
                 self.assertEqual(peers["person-1"].get("role"), "human")
+                for peer in peers.values():
+                    if peer["id"].startswith("bot-"):
+                        self.assertEqual(peer.get("kind"), "openbot")
+                        self.assertNotIn("role", peer)
+                if not is_cut:
+                    self.assertEqual(peers["host-1"].get("kind"), "openbot-host")
+                    self.assertEqual(peers["outside-1"].get("role"), "external")

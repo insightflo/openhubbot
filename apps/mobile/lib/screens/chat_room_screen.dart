@@ -454,12 +454,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   String _stickyDateLabel = '';
   bool _stickyDateVisible = false;
   bool _stickyDateSyncScheduled = false;
-  double _stickySlotShift = 0;
-  late final ScrollPhysics _timelinePhysics = _StickySlotScrollPhysics(() {
-    final shift = _stickySlotShift;
-    _stickySlotShift = 0;
-    return shift;
-  });
+  late final ScrollPhysics _timelinePhysics = _StickySlotScrollPhysics(() => 0);
   List<TimelineMessage> _stickyTimeline = const [];
   TimelineMessage? _stickyTopItem;
   int _jumpGeneration = 0;
@@ -1638,7 +1633,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       _stickyDateIso = '';
       _stickyDateLabel = '';
       _stickyDateVisible = false;
-      _stickySlotShift = 0;
       _stickyTopItem = null;
       _showScrollToBottom = false;
       _pendingNewCount = 0;
@@ -2747,7 +2741,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           : modeLabel;
       if (hubbot?.isWorking == true) {
         final detail = hubbot!.activityDetail.trim();
-        subtitleText = detail.isNotEmpty ? detail : s.t('작업 중…', 'Working…');
+        subtitleText = detail.isNotEmpty
+            ? (detail.contains('작업 중') || detail.contains('Working')
+                  ? detail
+                  : s.t('작업 중 · $detail', 'Working · $detail'))
+            : s.t('작업 중…', 'Working…');
         subtitleColor = isDark ? AppColors.cyan : const Color(0xFF075985);
       } else {
         subtitleText = base;
@@ -2774,7 +2772,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         subtitleText = s.t('API 끊김', 'API Degraded');
         subtitleColor = isDark ? AppColors.amber : const Color(0xFF92400E);
       } else if (typingPeers.any((t) => t.phase == 'working')) {
-        subtitleText = s.t('● 작업 중', '● Working');
+        subtitleText = s.t('작업 중', 'Working');
         subtitleColor = isDark ? AppColors.cyan : const Color(0xFF075985);
       } else if (directPeer.isOnline) {
         subtitleText = s.t('● 온라인', '● Online');
@@ -2809,7 +2807,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         (liveWorkItems.any((item) => !item.isSubAgent) ||
             typingPeers.isNotEmpty);
     // Avoid duplicating typing/working indicators in the chat list when the
-    // unified bottom _LiveWorkStatusBar is already showing active work.
+    // top AppBar is already showing active work.
     final liveWorkKeys = <String>{for (final item in liveWorkItems) item.key};
     final liveWorkNames = <String>{for (final item in liveWorkItems) item.name};
     final filteredTyping = liveWorkItems.isNotEmpty
@@ -3111,35 +3109,15 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ],
                     )
                   else if (isHubBot)
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            hubbot?.isWorking == true
-                                ? subtitleText
-                                : s.t('업무 대화', 'Work chat'),
-                            key: hubbot?.isWorking == true
-                                ? const ValueKey('chat-hubbot-working-pill')
-                                : null,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
-                              color: subtitleColor,
-                            ),
-                          ),
-                        ),
-                        if (hubbot?.isAutonomous == true)
-                          _buildHubVoiceCallLink(
-                            context,
-                            s: s,
-                            color: subtitleColor,
-                            hubbot: hubbot!,
-                            enabled: voiceCallEnabled,
-                          ),
-                      ],
-                    )
+                    Row(children: [
+                      if (hubbot?.isWorking == true || liveWorkItems.isNotEmpty || hasInterruptibleBot)
+                        Flexible(child: _buildRoomAppBarWorkIndicator(context, labelKey: const ValueKey('chat-hubbot-working-pill'), controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s)))
+                      else
+                        Flexible(child: Text(s.t('업무 대화', 'Work chat'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: subtitleColor))),
+                      if (hubbot?.isAutonomous == true) _buildHubVoiceCallLink(context, s: s, color: subtitleColor, hubbot: hubbot!, enabled: voiceCallEnabled),
+                    ])
+                  else if (liveWorkItems.isNotEmpty || hasInterruptibleBot)
+                    _buildRoomAppBarWorkIndicator(context, controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s))
                   else if (isBotPair || isBotRelayGroup)
                     // Bot pair / bot relay rooms lead their subtitle with the
                     // HubBot character icon (18dp) instead of the robot emoji.
@@ -3613,6 +3591,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     if (directPeer != null) {
                       _wakePeer(s, directPeer);
                     }
+                  case 'unanswered_jump':
+                    _cycleUnansweredJump(unansweredIds);
+                  case 'unanswered_clear':
+                    unawaited(_handleClearUnanswered(context, s));
                 }
               },
               itemBuilder: (_) {
@@ -3727,6 +3709,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     const PopupMenuDivider(),
                   ]);
                 }
+                _appendUnansweredMenuItems(items, s: s, amberColor: amberColor, unansweredIds: unansweredIds);
                 items.add(
                   PopupMenuItem(
                     key: const ValueKey('chat-menu-starred'),
@@ -4181,13 +4164,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             ),
           if (_zenMode)
             _buildZenIndicatorBar(context, s: s, isDark: isDark),
-          if (unansweredIds.isNotEmpty && !_isSelectionMode)
-            _buildUnansweredJumpBar(
-              context,
-              s: s,
-              isDark: isDark,
-              unansweredIds: unansweredIds,
-            ),
           if (!_zenMode && _roomGoal.isNotEmpty && !_roomGoalDismissed)
             _buildRoomGoalBanner(context, s: s, isDark: isDark),
           if (!_zenMode && _searchOpen)
@@ -4419,17 +4395,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 },
               ),
             ),
-          if (hasTimelineOrTyping &&
-              _stickyDateVisible &&
-              _stickyDateLabel.isNotEmpty)
-            _buildStickyDateSlot(
-              context,
-              s: s,
-              isDark: isDark,
-              timeline: timeline,
-              leadingOffset: leadingOffset,
-              totalListItems: totalListItems,
-            ),
           Expanded(
             child: !hasTimelineOrTyping
                 ? (loading
@@ -4610,6 +4575,18 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           },
                         ),
                       ),
+                      if (_stickyDateVisible && _stickyDateLabel.isNotEmpty)
+                        Align(
+                          alignment: Alignment.topCenter,
+                          child: _buildStickyDateSlot(
+                            context,
+                            s: s,
+                            isDark: isDark,
+                            timeline: timeline,
+                            leadingOffset: leadingOffset,
+                            totalListItems: totalListItems,
+                          ),
+                        ),
                       Positioned(
                         right: 14,
                         bottom: 14,
@@ -4913,22 +4890,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
             )
           else ...[
-            _LiveWorkStatusBar(
-              controller: widget.controller,
-              roomId: widget.roomId,
-              members: members,
-              interrupting: _interrupting,
-              onInterrupt: () => _interruptWorkingBots(s),
-            ),
-            if (hasInterruptibleBot && liveWorkItems.isEmpty)
-              _buildInterruptBar(
-                context,
-                s: s,
-                isDark: isDark,
-                cs: cs,
-                members: members,
-                typingPeers: typingPeers,
-              ),
             if (pendingOutgoing.isNotEmpty)
               _buildPendingQueueBar(
                 context,

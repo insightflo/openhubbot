@@ -18,8 +18,6 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     });
   }
 
-  bool get _stickySlotWillShift => !_landedAtUnreadDivider || _isUserDragging;
-
   void _applyStickyDateState(
     String dayKey,
     String iso,
@@ -32,22 +30,11 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
         visible == _stickyDateVisible) {
       return;
     }
-    if (visible != _stickyDateVisible) {
-      // A running programmatic animation has a fixed pixel target and would
-      // override the offset shift; wait for its ScrollEndNotification.
-      if (!_isUserDragging &&
-          _scrollCtrl.hasClients &&
-          _scrollCtrl.position.isScrollingNotifier.value) {
-        return;
-      }
-      // Consumed by [_StickySlotScrollPhysics] when the resized list lays out.
-      // Not while resting on the unread landing: keeping the offset moves the
-      // divider down with the list top instead of sliding it under the slot.
-      if (_stickySlotWillShift) {
-        _stickySlotShift += visible
-            ? _kStickyDateSlotHeight
-            : -_kStickyDateSlotHeight;
-      }
+    if (visible != _stickyDateVisible &&
+        !_isUserDragging &&
+        _scrollCtrl.hasClients &&
+        _scrollCtrl.position.isScrollingNotifier.value) {
+      return;
     }
     _mutate(() {
       _stickyDateKey = dayKey;
@@ -71,24 +58,13 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       return;
     }
     final listTop = viewportObj.localToGlobal(Offset.zero).dy;
-    final willShift = _stickySlotWillShift;
-    // When shifting, measure against the invariant collapsed/docked edges so
-    // showing the slot cannot flip the decision back (flicker at a boundary).
-    // When shift is suppressed (resting on unread landing), measure against
-    // the live [listTop] so both states evaluate the exact same scroll offset.
-    final collapsedTop = willShift
-        ? listTop - (_stickyDateVisible ? _kStickyDateSlotHeight : 0.0)
-        : listTop;
-    final dockedTop = willShift
-        ? collapsedTop + _kStickyDateSlotHeight
-        : listTop;
     TimelineMessage? topItem;
     for (final item in timeline) {
       final box = _messageItemKeys[item.primary.id]?.currentContext
           ?.findRenderObject();
       if (box is! RenderBox || !box.attached || !box.hasSize) continue;
       final top = box.localToGlobal(Offset.zero).dy;
-      if (top + box.size.height > dockedTop) {
+      if (top + box.size.height > listTop) {
         topItem = item;
         break;
       }
@@ -125,7 +101,7 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       final anchorTop = anchorBox.localToGlobal(Offset.zero).dy;
       // Item top padding (8) + inline pill (2 + 48 + 6) is 64dp; reveal the
       // sticky pill only once all of it has scrolled past the top edge.
-      show = anchorTop < collapsedTop - 64.0;
+      show = anchorTop < listTop - 64.0;
     }
     final s = AppStrings.of(context, widget.controller);
     final iso = anchorItem.primary.sentAt;
@@ -133,8 +109,8 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     _applyStickyDateState(dayKey, iso, label, show);
   }
 
-  /// Date pill docked above the message list (never overlaid on it), so it
-  /// cannot cover cards or bubbles.
+  /// Floating date pill centered at the top of the message list with
+  /// transparent left/right sides so messages stay visible and interactive.
   Widget _buildStickyDateSlot(
     BuildContext context, {
     required AppStrings s,
@@ -144,94 +120,101 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     required int totalListItems,
   }) {
     final fg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
-    return SizedBox(
+    return Padding(
       key: const ValueKey('sticky-date-slot'),
-      height: _kStickyDateSlotHeight,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Center(
-          child: Semantics(
-            button: true,
-            label: '$_stickyDateLabel · ${s.t('날짜로 이동', 'Jump to date')}',
-            child: Tooltip(
-              message: s.t('날짜로 이동', 'Jump to date'),
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  key: const ValueKey('sticky-date-pill'),
-                  borderRadius: BorderRadius.circular(999),
-                  onTap: () => unawaited(
-                    _openJumpToDateSheet(
-                      s,
-                      timeline,
-                      leadingOffset: leadingOffset,
-                      totalItems: totalListItems,
-                    ),
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: SizedBox(
+        height: _kStickyDateSlotHeight,
+        child: Semantics(
+          button: true,
+          label: '$_stickyDateLabel · ${s.t('날짜로 이동', 'Jump to date')}',
+          child: Tooltip(
+            message: s.t('날짜로 이동', 'Jump to date'),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                key: const ValueKey('sticky-date-pill'),
+                borderRadius: BorderRadius.circular(999),
+                onTap: () => unawaited(
+                  _openJumpToDateSheet(
+                    s,
+                    timeline,
+                    leadingOffset: leadingOffset,
+                    totalItems: totalListItems,
                   ),
-                  // Long-press keeps opening actions for the topmost visible
-                  // message.
-                  onLongPress: () {
-                    final top = _stickyTopItem;
-                    if (top != null) {
-                      _showMessageActions(context, top);
-                    }
-                  },
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      minWidth: 48,
-                      minHeight: 48,
-                    ),
-                    child: Align(
-                      widthFactor: 1.0,
-                      alignment: Alignment.center,
-                      child: Container(
-                        key: const ValueKey('sticky-date-pill-chip'),
-                        constraints: const BoxConstraints(minHeight: 32),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 13,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
+                ),
+                // Long-press keeps opening actions for the topmost visible
+                // message.
+                onLongPress: () {
+                  final top = _stickyTopItem;
+                  if (top != null) {
+                    _showMessageActions(context, top);
+                  }
+                },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: 48,
+                    minHeight: 48,
+                  ),
+                  child: Align(
+                    widthFactor: 1.0,
+                    alignment: Alignment.center,
+                    child: Container(
+                      key: const ValueKey('sticky-date-pill-chip'),
+                      constraints: const BoxConstraints(minHeight: 32),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 13,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? AppColors.darkCard
+                            : AppColors.lightCard,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
                           color: isDark
-                              ? AppColors.darkCard
-                              : AppColors.lightCard,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: isDark
-                                ? AppColors.darkBorder
-                                : AppColors.lightBorder,
-                            width: 0.8,
-                          ),
+                              ? AppColors.darkBorder
+                              : AppColors.lightBorder,
+                          width: 0.8,
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.calendar_today_rounded,
-                              size: 12,
-                              color: fg,
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: isDark ? 0.32 : 0.08,
                             ),
-                            const SizedBox(width: 5),
-                            Flexible(
-                              child: Text(
-                                _stickyDateLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: fg,
-                                ),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.calendar_today_rounded,
+                            size: 12,
+                            color: fg,
+                          ),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              _stickyDateLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: fg,
                               ),
                             ),
-                            const SizedBox(width: 2),
-                            Icon(
-                              Icons.expand_more_rounded,
-                              size: 15,
-                              color: fg,
-                            ),
-                          ],
-                        ),
+                          ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.expand_more_rounded,
+                            size: 15,
+                            color: fg,
+                          ),
+                        ],
                       ),
                     ),
                   ),
