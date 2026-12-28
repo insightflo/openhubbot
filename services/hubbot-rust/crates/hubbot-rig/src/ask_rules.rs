@@ -54,7 +54,7 @@ const ANY_BOT: &str = "정하지 않음";
 
 /// Said on every rule card, so nobody accepts more than they think.
 pub(crate) const STILL_ASKED: &str =
-    "돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴";
+    "돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴·감시";
 
 /// One rule that is on, as the hub sends it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

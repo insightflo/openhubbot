@@ -97,6 +97,16 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
             [{"id": rule["id"], "tool": "send_message_to_bot", "words": WORDS, "bot_ids": [self.alpha]}],
         )
 
+    def test_a_bot_on_a_host_is_known_by_the_name_on_the_card(self) -> None:
+        host = self.register_host("맥 스튜디오")
+        self.sqlite_exec("UPDATE peers SET host_id = ? WHERE id = ?", (host, self.alpha))
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200)
+        name = next(peer["host_name"] for peer in context["peers"] if peer["id"] == self.alpha)
+        self.assertEqual(self.store(self.card(WORDS, bots="알파 (다른 컴퓨터)"))[0], 403)
+        status, payload = self.store(self.card(WORDS, bots=f"알파 ({name})"))
+        self.assertEqual(status, 201, payload)
+
     def test_a_rule_holds_no_always_asked_act_and_no_hidden_text(self) -> None:
         for changes in (
             {"tool": "delete_routine"},

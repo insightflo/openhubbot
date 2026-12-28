@@ -352,34 +352,42 @@ async fn the_second_yes_brings_a_rule_card_once() {
     assert!(requests_to(&broker, "POST", "/api/hubbot/rules").is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_proposal_gives_way_to_a_card_that_came_up_meanwhile() {
-    let turns = AtomicUsize::new(0);
-    let slow = MockHttpServer::start(move |request| {
+    let hubbot: Arc<std::sync::OnceLock<HubBotEngine>> = Arc::default();
+    let (turns, meanwhile) = (AtomicUsize::new(0), Arc::clone(&hubbot));
+    let llm = MockHttpServer::start(move |request| {
         if request.body.contains("JSON 객체 하나만 출력하세요") {
-            std::thread::sleep(Duration::from_millis(400));
+            // While the model thinks of a rule, another card comes up.
+            Cards(&meanwhile.get().unwrap().pool)
+                .stage(&PendingBatch {
+                    id: "meanwhile".to_owned(),
+                    sender_id: "human".to_owned(),
+                    room_id: HUBBOT_ROOM_ID.to_owned(),
+                    created_at_ms: now_ms(),
+                    ..PendingBatch::default()
+                })
+                .unwrap();
             return (200, openai_response_text(WORTH_IT));
         }
-        let act = match turns.fetch_add(1, Ordering::SeqCst) {
-            0 => tell_alpha("오타를 고쳐 주세요"),
-            1 => tell_alpha("띄어쓰기를 고쳐 주세요"),
-            _ => openai_response_tool(&[("delete_routine", json!({"routine_id": 3}))]),
-        };
-        (200, act)
+        let text = ["오타를 고쳐 주세요", "띄어쓰기를 고쳐 주세요"];
+        (
+            200,
+            tell_alpha(text[turns.fetch_add(1, Ordering::SeqCst)]),
+        )
     })
     .await;
     let broker = rule_hub(json!([]), Vec::new(), None).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let engine = proposing(engine);
-    let config = test_config(&slow.url("/v1"));
+    let _ = hubbot.set(engine.clone());
+    let config = test_config(&llm.url("/v1"));
     ask_and_answer(&engine, &config, true).await;
     ask_and_answer(&engine, &config, true).await;
-    eventually("HubBot thinks of a rule", || side_questions(&slow) == 1).await;
-    let other = engine
-        .handle_turn(turn_request("다른 일", config.clone()))
-        .await;
-    assert!(other.staged, "{other:?}");
-    sleep(Duration::from_millis(700)).await;
+    eventually("HubBot has made up its mind", || {
+        side_questions(&llm) == 1 && engine.proposing.try_lock().is_ok()
+    })
+    .await;
     assert!(proposals(&broker).is_empty());
     // Nobody saw it, so it may still come another time.
     assert_eq!(engine.pool.offers_since(0).unwrap(), 0);
