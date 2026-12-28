@@ -331,3 +331,74 @@ async fn runs_side_by_side_share_the_hourly_limit() {
     engine.pool.release_own_send(first).unwrap();
     assert!(claim(3).is_some());
 }
+
+/// Probe with the real model: which of the cards people really got would not
+/// come any more. Acts only through the judge; nothing is sent.
+/// PROBE_IN: `{"config", "peers", "tasks", "cards": [{"id", "batch", "decided"}]}`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real model"]
+async fn probe_cards() {
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let mut config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    config.confirm_before_action = true;
+    config.action_autonomy = "operator".to_owned();
+    let dir = TestTempDir::new();
+    let pool = Arc::new(WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).unwrap());
+    let context = BrokerContext {
+        config,
+        peers: input["peers"].as_array().unwrap().clone(),
+        tasks: input["tasks"].as_array().unwrap().clone(),
+        ..BrokerContext::default()
+    };
+    let peers = parse_peer_infos(&context.peers);
+    let mut out = Vec::new();
+    for card in input["cards"].as_array().unwrap() {
+        let batch: PendingBatch = match serde_json::from_value(card["batch"].clone()) {
+            Ok(batch) => batch,
+            Err(error) => {
+                out.push(json!({"id": card["id"], "error": error.to_string()}));
+                continue;
+            }
+        };
+        for (index, action) in batch.actions.iter().enumerate() {
+            let usage = SharedUsageAccumulator::default();
+            let cancellation = CancellationToken::new();
+            let errand = Errand {
+                pool: &pool,
+                context: &context,
+                usage: &usage,
+                cancellation: &cancellation,
+                person: &batch.sender_id,
+                // A decision card's answer is no order in the person's words.
+                said: (!card["decided"].as_bool().unwrap_or(false)).then_some(batch.request_text.as_str()),
+                job_id: None,
+                reporter: None,
+            };
+            let way = crate::autonomy::way(
+                action,
+                &crate::autonomy::Around {
+                    peers: &peers,
+                    tasks: &context.tasks,
+                    person: &batch.sender_id,
+                    unattended: false,
+                    reporter: None,
+                },
+            );
+            let way = format!("{way:?}");
+            let started = Instant::now();
+            let goes = matches!(errand.clearance(action, &peers).await, Clearance::Go { .. });
+            out.push(json!({
+                "id": card["id"],
+                "act": index,
+                "tool": action.tool_name(),
+                "way": way.split('(').next(),
+                "goes": goes,
+                "ms": started.elapsed().as_millis() as u64,
+                "summary": action_summary_with_context(action, &peers, Some(&context)),
+            }));
+        }
+    }
+    std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
