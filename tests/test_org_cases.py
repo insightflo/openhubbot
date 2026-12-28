@@ -7,6 +7,7 @@ look are both set by the test, so what is tested is what the broker makes of the
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any, Callable
 
@@ -337,3 +338,52 @@ class OffTests(OrgCasesCase):
         self.settle()
         self.assertEqual(self.engine.steps, [])
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM org_case_notes"), [(0,)])
+
+
+class BusyHubTests(OrgCasesCase):
+    """On a hub with many bots and a long history, reading must not hold up everybody else."""
+
+    mode = "record"
+    BOTS = 40
+    MESSAGES = 12_000
+
+    def test_the_hub_keeps_answering_while_a_case_is_read(self) -> None:
+        self.sqlite_exec("UPDATE peers SET host_id = ? WHERE id IN (?, ?)", (self.other, self.worker, self.other))
+        self.sqlite_exec(
+            """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+               INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen, status, kind, host_id)
+               SELECT 'bot' || i, 0, '/tmp', 'helper ' || i, ?, ?, 'online', 'openbot', ? FROM n""", (self.BOTS, ago(hours=90), ago(hours=0), self.other))
+        self.sqlite_exec(
+            """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+               INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id)
+               SELECT 'bot' || (i % 40 + 1), 'bot' || (i % 39 + 1), '성능 평가 기록 ' || i || printf('%.*c', 1500, 'x'), ?, 1, 'direct:bot' || (i % 40 + 1) FROM n""",
+            (self.MESSAGES, ago(hours=30)))
+        task_id = self.stalled_task()
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+
+        def step(kind: str, talk: list[dict[str, Any]]) -> dict[str, Any]:
+            if kind == "pick":
+                return {"text": '{"open":[]}'}
+            return read("search", words="성능 평가") if len(talk) == 1 else read("read_bot", bot=self.worker) if len(talk) == 3 else conclude("waiting")
+        self.engine.step = step
+        self.begin()
+        waits: list[float] = []
+        done = threading.Event()
+
+        def knock() -> None:
+            while not done.is_set():
+                start = time.monotonic()
+                try:
+                    self.request("GET", "/health")
+                except OSError:
+                    pass
+                waits.append(time.monotonic() - start)
+                time.sleep(0.02)
+        thread = threading.Thread(target=knock)
+        thread.start()
+        try:
+            self.note(f"task:{task_id}")
+        finally:
+            done.set()
+            thread.join()
+        self.assertLess(max(waits), 2.0, f"slowest answers: {sorted(waits)[-5:]}")

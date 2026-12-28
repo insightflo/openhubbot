@@ -6577,6 +6577,8 @@ if (unansweredIdxRow && (!unansweredIdxRow.sql || !unansweredIdxRow.sql.includes
   db.run("DROP INDEX IF EXISTS idx_messages_unanswered");
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_messages_sent ON messages(sent_at)");
+// Every view of the peers counts what each of them has not been given yet.
+db.run("CREATE INDEX IF NOT EXISTS idx_messages_undelivered ON messages(to_id) WHERE delivered = 0");
 db.run("CREATE INDEX IF NOT EXISTS idx_messages_unanswered ON messages(to_id, sent_at) WHERE delivered = 1 AND replied_at IS NULL AND unanswered_cleared_at IS NULL");
 db.run("UPDATE messages SET delivered = 1 WHERE delivered = 0 AND replied_at IS NOT NULL");
 
@@ -25807,6 +25809,26 @@ const scheduleFollowups = createScheduleFollowupModule({
   },
 });
 
+/**
+ * The view of all peers counts every peer's messages, which takes a while on a
+ * hub with a long history. The review asks for bots and names line by line, so
+ * one answer serves for a few seconds. Without this the hub stands still.
+ */
+function keptBriefly<T>(build: () => T): () => T {
+  const KEEP_MS = 5_000;
+  let kept: { value: T; at: number } | null = null;
+  return () => {
+    if (!kept || Math.abs(Date.now() - kept.at) >= KEEP_MS) {
+      const value = build();
+      kept = { value, at: Date.now() };
+    }
+    return kept.value;
+  };
+}
+
+const orgReviewNames = keptBriefly(() => new Map(buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>).map((peer) => [peer.id, peerLabel(peer)])));
+const orgReviewName = (id: string): string => orgReviewNames().get((id ?? "").trim()) || id;
+
 /** Bots that can be given work, as the review and its corrections see them. */
 function orgReviewBots() {
   const slims = new Map(slimInternalContextPeers().map((slim) => [String(slim.id ?? ""), slim]));
@@ -25814,7 +25836,7 @@ function orgReviewBots() {
   return botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => ({
     id: peer.id, name: botSchedulePeerName(peer, peer.id), does: String(slims.get(peer.id)?.capability_hint ?? ""),
     online: peer.status !== "offline", muted: isPeerMuted(peer.id), working: peer.activity === "working",
-    runsOn: peer.host_id ? hubBotPeerLabel(peer.host_id) || undefined : undefined,
+    runsOn: peer.host_id ? orgReviewName(peer.host_id) || undefined : undefined,
     outside: services.has(peer.id) || [peer.kind, peer.role, slims.get(peer.id)?.peer_category].some((value) => ["external", "service"].includes(String(value ?? "").trim().toLowerCase())),
   }));
 }
@@ -25994,7 +26016,7 @@ const orgReview = createOrgReviewModule({
   },
   listBots: orgReviewBots,
   isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
-  peerLabel: (id) => hubBotPeerLabel(id) || id,
+  peerLabel: orgReviewName,
   isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
   timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
@@ -26003,9 +26025,9 @@ const orgReview = createOrgReviewModule({
   cases: createOrgCases({
     db,
     ask: readOrgCase,
-    listBots: orgReviewBots,
+    listBots: keptBriefly(orgReviewBots),
     isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
-    peerLabel: (id) => hubBotPeerLabel(id) || id,
+    peerLabel: orgReviewName,
     isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
     redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
     timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
