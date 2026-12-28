@@ -19303,6 +19303,8 @@ function botAddPreset(id) {
 }
 // --- Task #258: Guided bot discovery (ask the bot first, show one tailored path) ---
 // Pure DOM construction only (textContent + createElement); no embedded tokens.
+// Reuses buildPeersOpenBotSnippet / buildPeersHeadlessSnippet / buildPeersHermesSnippet
+// so every shell command matches the real Go peers CLI flags and writes hub.env (0600).
 // Also holds the single-source Claude app connection guide reused by Task #259.
 
 const BOT_DISCOVERY_FIRST_BLOCK_KO = [
@@ -19369,6 +19371,16 @@ const CLAUDE_CONNECT_GUIDE_SOURCE = Object.freeze({
  menuNoteEn: 'Claude menu labels match official docs as of 2026-12-28 and may change.',
 });
 
+const BOT_DISCOVERY_PRODUCT_CHOICES = Object.freeze([
+ Object.freeze({ value: '', ko: '모름 / 기타', en: 'Unknown / other' }),
+ Object.freeze({ value: 'Claude', ko: 'Claude 앱', en: 'Claude app' }),
+ Object.freeze({ value: 'OpenBot', ko: 'OpenBot', en: 'OpenBot' }),
+ Object.freeze({ value: 'Hermes', ko: 'Hermes', en: 'Hermes' }),
+ Object.freeze({ value: 'Claude Code', ko: 'Claude Code · 코딩 CLI', en: 'Claude Code / coding CLI' }),
+ Object.freeze({ value: 'Muse', ko: 'Muse', en: 'Muse' }),
+ Object.freeze({ value: 'GrokBot', ko: 'GrokBot', en: 'GrokBot' }),
+]);
+
 // 5-question fallback diagnostic (mirrors #16257 fields; Q4 is the key safety split).
 const BOT_DISCOVERY_QUESTIONS = Object.freeze([
  Object.freeze({
@@ -19429,9 +19441,16 @@ const BOT_DISCOVERY_QUESTIONS = Object.freeze([
 let bdMode = 'discover';
 let bdStep = 1;
 let bdQuizIdx = 0;
+let bdQuizProduct = '';
 let bdQuizAnswers = {};
 let bdLastResult = null;
 let bdAliasEdited = false;
+// Snapshot captured when the user confirms step 2, so step 4 can tell a newly
+// connected bot apart from an already-existing online bot with the same name.
+let bdBaselinePeerIds = new Set();
+let bdConfirmStartedAt = 0;
+let bdTestSendState = '';
+let bdTestSendNote = '';
 
 function botDiscoveryContainsSecret(raw) {
  const s = String(raw || '');
@@ -19498,7 +19517,7 @@ function parseBotDiscoveryReply(raw) {
 }
 
 function classifyBotDiscovery(fields) {
- if (!fields) return { branch: 'fallback', rule: 'no_fields', baseAlias: 'my-bot', registerKind: 'service', servicePreset: 'web' };
+ if (!fields) return { branch: 'unknown', rule: 'no_fields', baseAlias: 'Bot', registerKind: 'service', servicePreset: 'web' };
  const prod = String(fields.product || '').toLowerCase();
  const surface = fields.surface || 'unknown';
  const mcp = fields.mcp || 'unknown';
@@ -19509,38 +19528,41 @@ function classifyBotDiscovery(fields) {
  const multiBot = fields.multiBot || 'unknown';
 
  if (surface === 'api') {
-  return { branch: 'api', rule: 'Q1=api', baseAlias: 'api-bot', registerKind: 'service', servicePreset: 'openai' };
+  return { branch: 'api', rule: 'Q1=api', baseAlias: 'API-Bot', registerKind: 'service', servicePreset: 'openai' };
  }
  if (prod.includes('openbot') || (alwaysOn === 'yes' && multiBot === 'yes')) {
-  return { branch: 'openbot', rule: 'Q4=yes,Q5=multi', baseAlias: 'openbot-host', registerKind: 'openbot', servicePreset: '' };
+  return { branch: 'openbot', rule: 'Q4=yes,Q5=multi', baseAlias: 'OpenBot-Host', registerKind: 'openbot', servicePreset: '' };
  }
  if (prod.includes('hermes')) {
-  return { branch: 'cli', rule: 'product=hermes', baseAlias: 'hermes-bot', registerKind: 'hermes', servicePreset: '' };
+  return { branch: 'hermes', rule: 'product=hermes', baseAlias: 'Hermes', registerKind: 'hermes', servicePreset: '' };
  }
  // Known AI app or MCP app on ephemeral sandbox (Q4=no prevents PC misrouting).
- if (prod.includes('claude') && surface !== 'terminal' && alwaysOn !== 'yes') {
-  return { branch: 'claude', rule: 'product=claude,Q4!=yes', baseAlias: '듀엣', registerKind: 'service', servicePreset: 'mcp' };
+ // Uses neutral default alias "Claude" so it works for every hub, not one tenant.
+ if (prod.includes('claude') && !prod.includes('claude code') && surface !== 'terminal' && alwaysOn !== 'yes') {
+  return { branch: 'claude', rule: 'product=claude,Q4!=yes', baseAlias: 'Claude', registerKind: 'service', servicePreset: 'mcp' };
+ }
+ if (prod.includes('claude code')) {
+  return { branch: 'cli', rule: 'product=claude-code', baseAlias: 'Coding-CLI-Bot', registerKind: 'peer', servicePreset: '' };
  }
  if (mcp === 'yes' && alwaysOn === 'no') {
-  return prod.includes('claude')
-   ? { branch: 'claude', rule: 'Q2=yes,Q4=no', baseAlias: '듀엣', registerKind: 'service', servicePreset: 'mcp' }
-   : { branch: 'mcp', rule: 'Q2=yes,Q4=no', baseAlias: 'mcp-bot', registerKind: 'service', servicePreset: 'mcp' };
+  return { branch: 'mcp', rule: 'Q2=yes,Q4=no', baseAlias: 'MCP-Bot', registerKind: 'service', servicePreset: 'mcp' };
  }
  if (surface === 'terminal' || (cmd === 'yes' && alwaysOn === 'yes')) {
-  return { branch: 'cli', rule: 'Q1=terminal|Q3=yes,Q4=yes', baseAlias: 'cli-bot', registerKind: 'peer', servicePreset: '' };
+  return { branch: 'cli', rule: 'Q1=terminal|Q3=yes,Q4=yes', baseAlias: 'Coding-CLI-Bot', registerKind: 'peer', servicePreset: '' };
  }
  if (mcp === 'yes' && cmd !== 'yes') {
-  return { branch: 'mcp', rule: 'Q2=yes,Q3!=yes', baseAlias: 'mcp-bot', registerKind: 'service', servicePreset: 'mcp' };
+  return { branch: 'mcp', rule: 'Q2=yes,Q3!=yes', baseAlias: 'MCP-Bot', registerKind: 'service', servicePreset: 'mcp' };
  }
  if (secretStore === 'yes' || scheduled === 'yes' || prod.includes('muse') || prod.includes('grok')) {
   const preset = prod.includes('muse') ? 'muse' : (prod.includes('grok') ? 'grokbot' : 'web');
-  return { branch: 'rest', rule: 'Q5=secret|scheduled', baseAlias: preset === 'muse' ? '뮤즈' : (preset === 'grokbot' ? '그록봇' : 'cloud-bot'), registerKind: 'service', servicePreset: preset };
+  return { branch: 'rest', rule: 'Q5=secret|scheduled', baseAlias: preset === 'muse' ? 'Muse' : (preset === 'grokbot' ? 'GrokBot' : 'Cloud-Bot'), registerKind: 'service', servicePreset: preset };
  }
- return { branch: 'fallback', rule: 'ambiguous', baseAlias: 'my-bot', registerKind: 'service', servicePreset: 'web' };
+ // Honest uncertainty: never pretend "all unknown" is a cloud REST bot.
+ return { branch: 'unknown', rule: 'insufficient_signals', baseAlias: 'Bot', registerKind: 'service', servicePreset: 'web' };
 }
 
 function suggestUniqueBotAlias(baseAlias) {
- const raw = String(baseAlias || 'bot').trim() || 'bot';
+ const raw = String(baseAlias || 'Bot').trim() || 'Bot';
  const taken = new Set();
  const list = typeof peers === 'function' ? peers() : [];
  for (const p of list) {
@@ -19555,9 +19577,37 @@ function suggestUniqueBotAlias(baseAlias) {
  return `${raw}-${Date.now().toString().slice(-3)}`;
 }
 
+// Pure completion evaluator: distinguishes a brand-new online peer from a
+// pre-existing online peer that merely shares the requested alias.
+function evaluateBotDiscoveryConnection(opts = {}) {
+ const targetAlias = String(opts.targetAlias || '').trim().toLowerCase();
+ const peerList = Array.isArray(opts.peers) ? opts.peers : [];
+ const baselineIds = opts.baselineIds instanceof Set ? opts.baselineIds : new Set();
+ const startedAt = Number(opts.startedAt || 0);
+ if (!targetAlias) return { state: 'waiting', peer: null };
+ const matches = peerList.filter(p => String(p && p.alias ? p.alias : '').trim().toLowerCase() === targetAlias);
+ if (!matches.length) return { state: 'waiting', peer: null };
+ const isNew = p => {
+  if (!baselineIds.has(String(p.id || ''))) return true;
+  const regMs = Date.parse(String(p.registered_at || ''));
+  return startedAt > 0 && Number.isFinite(regMs) && regMs >= startedAt - 5000;
+ };
+ const freshOnline = matches.find(p => isNew(p) && p.status === 'online');
+ if (freshOnline) return { state: 'connected_new', peer: freshOnline };
+ const freshOffline = matches.find(p => isNew(p));
+ if (freshOffline) return { state: 'registered_offline', peer: freshOffline };
+ const existing = matches.find(p => p.status === 'online') || matches[0];
+ return { state: 'collision_existing', peer: existing };
+}
+
 function bdHubOrigin() {
  try { return String(window.location && window.location.origin ? window.location.origin : '').replace(/\/+$/, ''); }
  catch { return 'https://<your-hub>'; }
+}
+
+function bdHubAuthNeeded() {
+ if (typeof hasHubAuthConfigured === 'function') return Boolean(hasHubAuthConfigured());
+ return true;
 }
 
 function bdClear(el) {
@@ -19583,9 +19633,58 @@ function bdCopyValue(value, okMsg) {
  }
 }
 
+async function bdCopyHubToken() {
+ try {
+  if (typeof ensureMcpTokenLoaded === 'function') await ensureMcpTokenLoaded();
+  const raw = typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '';
+  const tok = typeof stripBearerPrefix === 'function' ? stripBearerPrefix(raw) : String(raw || '').replace(/^Bearer\s+/i, '').trim();
+  if (!tok) {
+   if (typeof status === 'function') status('bdInlineStatus', t('저장된 허브 토큰이 없습니다. 허브 서버의 ~/.peers-bridge/hub.env에서 확인해 주세요.', 'No saved hub token in this browser. Check ~/.peers-bridge/hub.env on the hub server.'));
+   return;
+  }
+  bdCopyValue(tok, t('허브 토큰을 복사했습니다. 프롬프트 본문이 아닌 비밀 입력란에만 붙여넣으세요.', 'Hub token copied. Paste only into a secret field or env file.'));
+ } catch {
+  if (typeof status === 'function') status('bdInlineStatus', t('허브 토큰을 읽지 못했습니다.', 'Could not read the hub token.'));
+ }
+}
+
+function bdBuildInstallCommand(kind, origin, alias) {
+ const authOn = bdHubAuthNeeded();
+ const opts = { origin, label: alias, includeToken: false, token: authOn ? '<YOUR_HUB_TOKEN>' : '' };
+ if (kind === 'openbot' && typeof buildPeersOpenBotSnippet === 'function') {
+  return buildPeersOpenBotSnippet(opts);
+ }
+ if (kind === 'hermes' && typeof buildPeersHermesSnippet === 'function') {
+  return buildPeersHermesSnippet(opts);
+ }
+ if (typeof buildPeersHeadlessSnippet === 'function') {
+  return buildPeersHeadlessSnippet({ ...opts, cli: 'auto' });
+ }
+ // Standalone fallback matching exact Go peers CLI flags (never --hub / --host).
+ const flag = kind === 'openbot' ? '--openbot' : (kind === 'hermes' ? '--hermes' : '--headless auto --setup-mcp');
+ const envLines = [`CLAUDE_PEERS_BROKER_URL=${origin}`];
+ if (authOn) envLines.push('CLAUDE_PEERS_BROKER_AUTH=<YOUR_HUB_TOKEN>');
+ const printfLine = 'printf \'%s\\n\' ' + envLines.map(v => `'${String(v).replace(/'/g, "'\\''")}'`).join(' ') + ' > ~/.peers-bridge/hub.env';
+ const safeAlias = `'${String(alias).replace(/'/g, "'\\''")}'`;
+ return [
+  '# 1) Write ~/.peers-bridge/hub.env (chmod 600), 2) install peers CLI, 3) connect',
+  'mkdir -p ~/.peers-bridge &&',
+  'touch ~/.peers-bridge/hub.env &&',
+  'chmod 600 ~/.peers-bridge/hub.env &&',
+  printfLine + ' &&',
+  'curl -fsSL ' + origin + '/api/bundle/install.sh | sh &&',
+  'PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")" &&',
+  `"$PEERS_BIN" connect --env-file ~/.peers-bridge/hub.env ${flag} --name ${safeAlias}`,
+ ].join('\n');
+}
+
 function bdBranchSummary(res) {
  const origin = bdHubOrigin() || 'https://<your-hub>';
- const alias = (res && res.suggestedAlias) || 'my-bot';
+ const alias = (res && res.suggestedAlias) || 'Bot';
+ const authOn = bdHubAuthNeeded();
+ const guideCurl = authOn
+  ? `curl -sS -H "Authorization: Bearer <YOUR_HUB_TOKEN>" -H "User-Agent: peers-bridge/1.0" "${origin}/guide?format=md"`
+  : `curl -sS -H "User-Agent: peers-bridge/1.0" "${origin}/guide?format=md"`;
  const map = {
   claude: {
    headlineKo: `Claude 앱이에요. 내 컴퓨터에 설치할 것은 없어요. 이름은 ${alias}로 할게요.`,
@@ -19613,31 +19712,69 @@ function bdBranchSummary(res) {
    reasonEn: 'Always-on multi-bot host: register once to discover child bots automatically.',
    methodKo: 'OpenBot 호스트',
    methodEn: 'OpenBot Host',
-   installKo: 'PC 명령 1회',
-   installEn: '1 PC command',
-   sourceKo: '호스트 자동 등록',
-   sourceEn: 'Host auto-discovery',
+   installKo: '설치 + 토큰 + 연결',
+   installEn: 'Install + token + connect',
+   sourceKo: 'peers connect --openbot',
+   sourceEn: 'peers connect --openbot',
    steps: [
-    { title: t('1. 해당 PC 터미널에서 호스트 연결 명령 실행', '1. Run the host connect command on that PC'), code: `peers connect --host --hub ${origin}`, note: t('OpenBot 주소와 설치된 도구는 실행 명령이 자동으로 수집합니다.', 'The CLI collects the OpenBot URL and installed tools automatically.') },
-    { title: t('2. 허브가 하위 봇을 읽어오면 다음 단계에서 온라인 확인', '2. Verify discovered bots online in the next step'), code: '', note: '' },
+    {
+     title: t('1. 아래 명령으로 접속정보(hub.env 600) 저장 → 설치 → OpenBot 연결', '1. Save hub.env (600), install peers CLI, and connect OpenBot'),
+     code: bdBuildInstallCommand('openbot', origin, alias),
+     note: authOn
+      ? t('실행 전 <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꾸세요. 토큰 값은 아래 버튼으로 별도 복사할 수 있습니다.', 'Replace <YOUR_HUB_TOKEN> with your real hub token before running. Use the button below to copy it separately.')
+      : t('이 허브는 인증이 꺼져 있어 토큰 줄을 생략했습니다.', 'Hub auth is off, so the token line is omitted.'),
+     copyToken: authOn,
+    },
+    { title: t('2. 허브가 새 호스트와 하위 봇을 등록하면 다음 단계에서 온라인 확인', '2. Verify the new host and child bots in the next step'), code: '', note: '' },
+   ],
+   limits: [],
+   extraNote: '',
+  },
+  hermes: {
+   headlineKo: `Hermes 에이전트예요. 로컬 API 브리지로 바로 붙일 수 있어요.`,
+   headlineEn: `This is a Hermes agent. Connect via its local API bridge.`,
+   reasonKo: 'Hermes 제품으로 확인되어 기존 검증된 설치·토큰·연결 스크립트를 안내합니다.',
+   reasonEn: 'Detected Hermes: uses the verified install, hub.env, and connect script.',
+   methodKo: 'Hermes 브리지 (--hermes)',
+   methodEn: 'Hermes bridge (--hermes)',
+   installKo: '설치 + 토큰 + 연결',
+   installEn: 'Install + token + connect',
+   sourceKo: 'peers connect --hermes',
+   sourceEn: 'peers connect --hermes',
+   steps: [
+    {
+     title: t('1. 아래 명령으로 접속정보(hub.env 600) 저장 → 설치 → Hermes 연결', '1. Save hub.env (600), install peers CLI, and connect Hermes'),
+     code: bdBuildInstallCommand('hermes', origin, alias),
+     note: authOn
+      ? t('Hermes API Server(127.0.0.1:8642)를 먼저 켜고, <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꿔 실행하세요.', 'Enable Hermes API Server (127.0.0.1:8642) first, and replace <YOUR_HUB_TOKEN> before running.')
+      : t('Hermes API Server(127.0.0.1:8642)를 먼저 켠 뒤 실행하세요.', 'Enable Hermes API Server (127.0.0.1:8642) first.'),
+     copyToken: authOn,
+    },
    ],
    limits: [],
    extraNote: '',
   },
   cli: {
-   headlineKo: `터미널 코딩 봇이에요. 명령 1줄만 실행하면 연결되고 재시작해도 이어져요.`,
-   headlineEn: `This is a headless CLI bot. Run one line to connect and keep the same ID across restarts.`,
+   headlineKo: `터미널 코딩 봇이에요. 설치·토큰 저장·연결을 한 번에 진행하면 재시작해도 이어져요.`,
+   headlineEn: `This is a headless CLI bot. Install, save hub.env, and connect to keep the same ID across restarts.`,
    reasonKo: '상시 켜진 터미널/서버 환경의 단일 봇으로 Go peers CLI 연결이 가장 안정적입니다.',
    reasonEn: 'Always-on terminal environment: Go peers CLI provides persistent reconnects.',
-   methodKo: 'CLI 헤드리스 (peers connect)',
-   methodEn: 'CLI headless (peers connect)',
-   installKo: 'CLI 명령 1회',
-   installEn: '1 CLI command',
+   methodKo: 'CLI 헤드리스 (--headless auto)',
+   methodEn: 'CLI headless (--headless auto)',
+   installKo: '설치 + 토큰 + 연결',
+   installEn: 'Install + token + connect',
    sourceKo: 'v0.8.85 이어받기 지원',
    sourceEn: 'v0.8.85 resume key',
    steps: [
-    { title: t('1. 작업 폴더 터미널에서 아래 명령 실행', '1. Run this line inside your project terminal'), code: `peers connect --name ${alias} --hub ${origin}`, note: t('봇 전용 토큰과 이어받기 키가 자동으로 준비됩니다.', 'A dedicated peer token and resume key are prepared automatically.') },
-    { title: t('2. 연결 확인 단계에서 온라인 상태 확인', '2. Check online status in the final step'), code: '', note: '' },
+    {
+     title: t('1. 작업 폴더 터미널에서 hub.env(600) 저장 → 설치 → 연결 실행', '1. In your project terminal, save hub.env (600), install, and connect'),
+     code: bdBuildInstallCommand('cli', origin, alias),
+     note: authOn
+      ? t('실행 전 <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꾸세요. (토큰은 화면 프롬프트에 자동 포함하지 않습니다.)', 'Replace <YOUR_HUB_TOKEN> with your real hub token before running.')
+      : t('이 허브는 인증이 꺼져 있어 토큰 줄을 생략했습니다.', 'Hub auth is off, so the token line is omitted.'),
+     copyToken: authOn,
+    },
+    { title: t('2. 연결 확인 단계에서 새 온라인 봇과 시험 글 왕복 확인', '2. Verify the new online bot and test message in the final step'), code: '', note: '' },
    ],
    limits: [],
    extraNote: '',
@@ -19661,8 +19798,8 @@ function bdBranchSummary(res) {
    extraNote: '',
   },
   rest: {
-   headlineKo: `클라우드 REST 폴링 봇이에요. 설치 없이 허브 가이드로 바로 연동해요.`,
-   headlineEn: `This is a cloud REST polling bot. Connect directly using the hub guide.`,
+   headlineKo: `클라우드 REST 폴링 봇이에요. 토큰을 먼저 안전하게 전달한 뒤 가이드를 열면 됩니다.`,
+   headlineEn: `This is a cloud REST polling bot. Share the token safely first, then fetch the guide.`,
    reasonKo: '주기 실행 또는 외부 비밀 저장이 가능해 HTTP REST + 5분 폴링 경로를 권장합니다.',
    reasonEn: 'Supports scheduling or secret storage; HTTP REST + 5-min polling is recommended.',
    methodKo: 'HTTP REST + 폴링',
@@ -19672,8 +19809,20 @@ function bdBranchSummary(res) {
    sourceKo: '/guide?format=md',
    sourceEn: '/guide?format=md',
    steps: [
-    { title: t('1. 봇에게 REST 체크리스트 및 curl 5종 가이드 열기', '1. Give the bot the REST checklist & 5 curl examples'), code: `${origin}/guide?format=md`, note: t('커스텀 User-Agent와 정확한 id / from_id 필드를 안내합니다.', 'Covers custom User-Agent and exact id / from_id fields.') },
-    { title: t('2. 연결 확인 단계에서 온라인 여부 점검', '2. Check online status in the final step'), code: '', note: '' },
+    {
+     title: t('1. 먼저 봇의 비밀 환경변수(예: HUB_TOKEN)에 토큰을 저장', '1. Save the hub token into the bot secret store first'),
+     code: '',
+     note: authOn
+      ? t('/guide?format=md는 토큰 없이 열면 401입니다. 아래 [허브 토큰 복사]로 복사해 채팅 본문이 아닌 봇의 비밀 설정 칸에만 저장하세요.', '/guide?format=md returns 401 without a Bearer token. Copy it via the button below and store it only in the bot secret store.')
+      : t('이 허브는 인증이 꺼져 있어 토큰 없이 바로 가이드를 열 수 있습니다.', 'Hub auth is off, so the guide opens without a token.'),
+     copyToken: authOn,
+    },
+    {
+     title: t('2. Bearer 헤더를 붙여 REST 체크리스트 · curl 5종 가이드 조회', '2. Fetch the REST checklist & 5 curl examples with the Bearer header'),
+     code: guideCurl,
+     note: t('커스텀 User-Agent와 정확한 id / from_id 필드가 들어 있습니다.', 'Includes custom User-Agent and exact id / from_id field guidance.'),
+    },
+    { title: t('3. 연결 확인 단계에서 새 온라인 봇과 시험 글 왕복 확인', '3. Verify the new online bot and test message in the final step'), code: '', note: '' },
    ],
    limits: [],
    extraNote: '',
@@ -19695,8 +19844,23 @@ function bdBranchSummary(res) {
    limits: [],
    extraNote: '',
   },
+  unknown: {
+   headlineKo: `아직 종류를 확정하지 못했어요.`,
+   headlineEn: `Could not determine the bot type yet.`,
+   reasonKo: '답이 모두 모름이거나 신호가 부족해 임의로 클라우드 봇 등으로 단정하지 않습니다.',
+   reasonEn: 'Because the signals are missing or all unknown, the hub will not guess a wrong setup path.',
+   methodKo: '미확정',
+   methodEn: 'Undetermined',
+   installKo: '확인 필요',
+   installEn: 'Needs check',
+   sourceKo: '직접 고르기',
+   sourceEn: 'Choose manually',
+   steps: [],
+   limits: [],
+   extraNote: '',
+  },
  };
- return map[res && res.branch] || map.claude;
+ return map[res && res.branch] || map.unknown;
 }
 
 function setRegisterDialogMode(mode) {
@@ -19728,21 +19892,26 @@ function setRegisterDialogMode(mode) {
 function resetBotDiscovery() {
  bdStep = 1;
  bdQuizIdx = 0;
+ bdQuizProduct = '';
  bdQuizAnswers = {};
  bdLastResult = null;
  bdAliasEdited = false;
+ bdBaselinePeerIds = new Set();
+ bdConfirmStartedAt = 0;
+ bdTestSendState = '';
+ bdTestSendNote = '';
 }
 
 function bdEvaluateQuiz() {
  const fields = {
-  product: '',
+  product: bdQuizProduct || '',
   surface: bdQuizAnswers.surface || 'unknown',
   mcp: bdQuizAnswers.mcp || 'unknown',
   cmd: bdQuizAnswers.cmd || 'unknown',
   alwaysOn: bdQuizAnswers.alwaysOn || 'unknown',
-  multiBot: bdQuizAnswers.extras === 'multi' ? 'yes' : 'no',
-  scheduled: bdQuizAnswers.extras === 'scheduled' ? 'yes' : 'no',
-  secretStore: bdQuizAnswers.extras === 'secret' ? 'yes' : 'no',
+  multiBot: bdQuizAnswers.extras === 'multi' ? 'yes' : 'unknown',
+  scheduled: bdQuizAnswers.extras === 'scheduled' ? 'yes' : 'unknown',
+  secretStore: bdQuizAnswers.extras === 'secret' ? 'yes' : 'unknown',
  };
  const classified = classifyBotDiscovery(fields);
  bdLastResult = {
@@ -19750,13 +19919,27 @@ function bdEvaluateQuiz() {
   fields,
   suggestedAlias: suggestUniqueBotAlias(classified.baseAlias),
   secretBlocked: false,
-  fallback: classified.branch === 'fallback',
+  fallback: false,
+  undetermined: classified.branch === 'unknown',
  };
- if (bdLastResult.branch === 'fallback') {
-  bdLastResult.branch = 'rest';
-  bdLastResult.fallback = false;
- }
  bdStep = 2;
+ renderBotDiscovery();
+}
+
+async function bdSendTestMessage(peer) {
+ if (!peer || !peer.id) return;
+ bdTestSendState = 'sending';
+ bdTestSendNote = t('시험 글을 보내는 중입니다...', 'Sending test message...');
+ renderBotDiscovery();
+ try {
+  const msgText = t('연결 확인 시험 메시지입니다. 수신되면 짧게 답해 주세요.', 'Connection test message. Please reply briefly if received.');
+  await api('/api/messages', { method: 'POST', body: JSON.stringify({ to_id: peer.id, text: msgText }) });
+  bdTestSendState = 'sent';
+  bdTestSendNote = t('시험 글을 보냈습니다. 대화방에서 답장이 오는지 확인하면 왕복 검증까지 완료됩니다.', 'Test message sent. Check the chat room for a reply to finish round-trip verification.');
+ } catch {
+  bdTestSendState = 'error';
+  bdTestSendNote = t('시험 글 전송에 실패했습니다. 잠시 후 다시 시도하거나 대화방에서 보내 보세요.', 'Failed to send test message. Try again or send from the chat room.');
+ }
  renderBotDiscovery();
 }
 
@@ -19784,7 +19967,8 @@ function renderBotDiscovery() {
   if (n === bdStep) pill.setAttribute('aria-current', 'step');
   pill.append(bdEl('span', 'bd-step-num', String(n)), bdEl('span', '', lbl));
   pill.addEventListener('click', () => {
-   if (n <= bdStep || (n === 3 && bdLastResult && !bdLastResult.secretBlocked && !bdLastResult.fallback)) {
+   const canJump3 = n === 3 && bdLastResult && !bdLastResult.secretBlocked && !bdLastResult.fallback && !bdLastResult.undetermined;
+   if (n <= bdStep || canJump3) {
     bdStep = n;
     renderBotDiscovery();
    }
@@ -19830,7 +20014,7 @@ function renderBotDiscovery() {
   wrap.appendChild(sec2);
  }
 
- // Step 2: Confirmation / Secret guard / 1-question fallback quiz
+ // Step 2: Confirmation / Secret guard / Undetermined / 1-question fallback quiz (with product picker)
  if (bdStep === 2) {
   if (bdLastResult && bdLastResult.secretBlocked) {
    const errBox = bdEl('div', 'bd-callout is-err');
@@ -19840,6 +20024,13 @@ function renderBotDiscovery() {
     bdEl('span', '', t('토큰·API 키·비밀번호·이메일 줄을 지우고 다시 붙여넣어 주세요.', 'Remove any token, API key, password, or email lines and try again.')),
    );
    wrap.appendChild(errBox);
+  } else if (bdLastResult && bdLastResult.undetermined) {
+   const unk = bdEl('div', 'bd-callout is-warn');
+   unk.append(
+    bdEl('strong', '', t('아직 종류를 확정하지 못했어요.', 'Could not determine the bot type yet.')),
+    bdEl('span', '', t('다음 할 일 하나: 아래 버튼으로 기존 목록에서 연결할 종류를 고르거나, 봇 설정에서 제품 이름과 MCP 지원 여부를 먼저 확인해 주세요.', 'Next step: open the manual list below to pick your bot type, or check the product name and MCP setting in your bot first.')),
+   );
+   wrap.appendChild(unk);
   } else if (!bdLastResult || bdLastResult.fallback) {
    const warn = bdEl('div', 'bd-callout is-warn');
    warn.append(
@@ -19847,6 +20038,23 @@ function renderBotDiscovery() {
     bdEl('span', '', t('대화창이 없는 API 봇도 이 길로 바로 안내합니다.', 'API bots without a chat window also take this path.')),
    );
    wrap.appendChild(warn);
+
+   // Product name picker so Claude / OpenBot / Hermes are recognized even in fallback mode.
+   const prodSec = bdEl('div', 'bd-section');
+   prodSec.append(bdEl('span', 'bd-muted', t('제품 이름을 알면 먼저 골라 주세요 (선택 · 모르면 건너뛰기)', 'Product name (optional · improves accuracy)')));
+   const prodChips = bdEl('div', 'bd-chip-row');
+   BOT_DISCOVERY_PRODUCT_CHOICES.forEach(item => {
+    const pb = bdEl('button', 'bd-chip', lang === 'en' ? item.en : item.ko);
+    pb.type = 'button';
+    pb.setAttribute('aria-pressed', String(bdQuizProduct === item.value));
+    pb.addEventListener('click', () => {
+     bdQuizProduct = item.value;
+     renderBotDiscovery();
+    });
+    prodChips.appendChild(pb);
+   });
+   prodSec.appendChild(prodChips);
+   wrap.appendChild(prodSec);
 
    const q = BOT_DISCOVERY_QUESTIONS[Math.min(bdQuizIdx, BOT_DISCOVERY_QUESTIONS.length - 1)];
    const qSec = bdEl('div', 'bd-confirm');
@@ -19911,7 +20119,7 @@ function renderBotDiscovery() {
   const banner = bdEl('div', 'bd-callout is-teal');
   banner.append(
    bdEl('strong', '', `${lang === 'en' ? info.methodEn : info.methodKo} (${t('한 번에 한 단계', 'One step at a time')})`),
-   bdEl('span', '', t('허브 주소는 자동으로 채웠습니다. 여기서는 허브 토큰을 넣지 않습니다.', 'The hub URL is pre-filled. Never embed a hub token in pasted prompts.')),
+   bdEl('span', '', t('허브 주소는 자동으로 채웠습니다. 허브 토큰은 안내 글에 자동 포함하지 않으며 필요 시 별도 복사 버튼으로만 전달합니다.', 'The hub URL is pre-filled. Tokens are never embedded automatically; use the separate copy button when needed.')),
   );
   wrap.appendChild(banner);
 
@@ -19927,6 +20135,12 @@ function renderBotDiscovery() {
     btn.addEventListener('click', () => bdCopyValue(st.code, t('값을 복사했습니다.', 'Value copied.')));
     row.appendChild(btn);
     card.appendChild(row);
+   }
+   if (st.copyToken) {
+    const tokBtn = bdEl('button', 'bd-btn is-sm', t('허브 토큰 별도 복사', 'Copy hub token separately'));
+    tokBtn.type = 'button';
+    tokBtn.addEventListener('click', () => void bdCopyHubToken());
+    card.appendChild(tokBtn);
    }
    if (st.note) card.append(bdEl('p', 'bd-guide-step-note', st.note));
    list.appendChild(card);
@@ -19944,23 +20158,49 @@ function renderBotDiscovery() {
   }
  }
 
- // Step 4: Completion check against live peers()
+ // Step 4: Confirm a NEW peer connected (not a pre-existing bot with same name) + test message
  if (bdStep === 4 && bdLastResult) {
-  const targetAlias = (bdLastResult.suggestedAlias || '').trim().toLowerCase();
-  const matchedPeer = (typeof peers === 'function' ? peers() : []).find(
-   p => String(p && p.alias ? p.alias : '').trim().toLowerCase() === targetAlias
-  );
-  const online = Boolean(matchedPeer && matchedPeer.status === 'online');
-  const box = bdEl('div', 'bd-callout ' + (online ? 'is-teal' : 'is-warn'));
-  box.append(
-   bdEl('strong', '', online
-    ? t(`${bdLastResult.suggestedAlias} 연결 완료 (온라인 확인됨)`, `${bdLastResult.suggestedAlias} connected (online)`)
-    : t(`${bdLastResult.suggestedAlias} 연결 대기 중`, `Waiting for ${bdLastResult.suggestedAlias} to connect`)),
-   bdEl('span', '', online
-    ? t('봇 목록에서 온라인 상태를 확인했습니다. 이제 대화방에서 바로 말을 걸 수 있습니다.', 'Confirmed online in the hub. You can message it right away.')
-    : t('3단계 절차를 마친 뒤 [다시 확인]을 누르세요. 실패 시 어느 단계에서 멈췄는지 확인합니다.', 'Complete step 3 and press Check again to confirm online status.')),
-  );
+  const conn = evaluateBotDiscoveryConnection({
+   targetAlias: bdLastResult.suggestedAlias || '',
+   peers: typeof peers === 'function' ? peers() : [],
+   baselineIds: bdBaselinePeerIds,
+   startedAt: bdConfirmStartedAt,
+  });
+  const cls = conn.state === 'connected_new' ? 'is-teal' : (conn.state === 'collision_existing' ? 'is-err' : 'is-warn');
+  const box = bdEl('div', 'bd-callout ' + cls);
+  if (conn.state === 'connected_new') {
+   box.append(
+    bdEl('strong', '', t(`${bdLastResult.suggestedAlias} 새 연결 완료 (온라인 확인됨)`, `${bdLastResult.suggestedAlias} newly connected (online)`)),
+    bdEl('span', '', t(`확인 시각 이후 새로 등록된 봇(ID: ${conn.peer.id})이 온라인입니다. 아래 버튼으로 시험 글을 보내 왕복까지 확인하세요.`, `Newly registered bot (ID: ${conn.peer.id}) is online. Send a test message below to verify round-trip delivery.`)),
+   );
+  } else if (conn.state === 'collision_existing') {
+   box.append(
+    bdEl('strong', '', t(`이미 있던 봇 이름입니다 (${bdLastResult.suggestedAlias})`, `Pre-existing bot name (${bdLastResult.suggestedAlias})`)),
+    bdEl('span', '', t(`ID ${conn.peer.id}는 연결 시작 전부터 있던 봇입니다. 새 봇이 따로 붙지 않았거나 이름이 겹쳤습니다. 2단계로 돌아가 다른 이름을 쓰세요.`, `ID ${conn.peer.id} existed before setup started. Go back to step 2 and choose a unique name.`)),
+   );
+  } else if (conn.state === 'registered_offline') {
+   box.append(
+    bdEl('strong', '', t(`${bdLastResult.suggestedAlias} 등록됨 (아직 오프라인)`, `${bdLastResult.suggestedAlias} registered (currently offline)`)),
+    bdEl('span', '', t('봇이 아직 접속하지 않았습니다. 3단계의 실행/승인 과정을 마친 뒤 [다시 확인]을 누르세요.', 'The bot has not connected yet. Complete step 3 and press Check again.')),
+   );
+  } else {
+   box.append(
+    bdEl('strong', '', t(`${bdLastResult.suggestedAlias} 새 연결 대기 중`, `Waiting for new bot ${bdLastResult.suggestedAlias}`)),
+    bdEl('span', '', t('3단계 절차를 마친 뒤 [다시 확인]을 누르세요. 실패 시 어느 단계에서 멈췄는지 확인합니다.', 'Complete step 3 and press Check again to confirm the new bot is online.')),
+   );
+  }
   wrap.appendChild(box);
+
+  if (conn.state === 'connected_new') {
+   const testBtn = bdEl('button', 'bd-btn is-primary is-sm', bdTestSendState === 'sending' ? t('전송 중...', 'Sending...') : t('시험 글 보내기', 'Send test message'));
+   testBtn.type = 'button';
+   testBtn.disabled = bdTestSendState === 'sending';
+   testBtn.addEventListener('click', () => void bdSendTestMessage(conn.peer));
+   wrap.appendChild(testBtn);
+   if (bdTestSendNote) {
+    wrap.appendChild(bdEl('p', 'bd-muted', bdTestSendNote));
+   }
+  }
  }
 
  // Inline status feedback (aria-live)
@@ -19975,7 +20215,7 @@ function renderBotDiscovery() {
  const hint = bdEl('p', 'bd-muted', bdStep === 1
   ? t('아직 봇이 등록되지 않았습니다.', 'Nothing registered yet.')
   : (bdStep === 2
-   ? t('[맞아요]를 누른 뒤 연결 안내가 시작됩니다.', 'Press Looks right to continue to the tailored guide.')
+   ? (bdLastResult && bdLastResult.undetermined ? t('종류를 확정하지 못했습니다.', 'Bot type undetermined.') : t('[맞아요]를 누른 뒤 연결 안내가 시작됩니다.', 'Press Looks right to continue to the tailored guide.'))
    : (bdStep === 3 ? t('이 안내만 따라가면 한 번에 연결됩니다.', 'Follow this single path to finish.') : '')));
  const btns = bdEl('div', 'bd-foot-btns');
 
@@ -19985,6 +20225,10 @@ function renderBotDiscovery() {
   prevBtn.addEventListener('click', () => {
    if (bdStep === 2 && bdLastResult && bdLastResult.fallback && bdQuizIdx > 0) {
     bdQuizIdx -= 1;
+   } else if (bdStep === 2 && bdLastResult && bdLastResult.undetermined) {
+    bdQuizIdx = 0;
+    bdQuizAnswers = {};
+    bdLastResult = { branch: 'fallback', fallback: true, undetermined: false, secretBlocked: false };
    } else {
     bdStep -= 1;
    }
@@ -19998,8 +20242,9 @@ function renderBotDiscovery() {
   noReplyBtn.type = 'button';
   noReplyBtn.addEventListener('click', () => {
    bdQuizIdx = 0;
+   bdQuizProduct = '';
    bdQuizAnswers = {};
-   bdLastResult = { branch: 'fallback', fallback: true, secretBlocked: false };
+   bdLastResult = { branch: 'fallback', fallback: true, undetermined: false, secretBlocked: false };
    bdStep = 2;
    renderBotDiscovery();
   });
@@ -20009,7 +20254,7 @@ function renderBotDiscovery() {
    const ta = $('bdReplyInput');
    const raw = ta ? ta.value : '';
    if (botDiscoveryContainsSecret(raw)) {
-    bdLastResult = { branch: 'blocked', secretBlocked: true, fallback: false };
+    bdLastResult = { branch: 'blocked', secretBlocked: true, fallback: false, undetermined: false };
     bdStep = 2;
     renderBotDiscovery();
     return;
@@ -20017,8 +20262,9 @@ function renderBotDiscovery() {
    const parsed = parseBotDiscoveryReply(raw);
    if (!parsed.ok) {
     bdQuizIdx = 0;
+    bdQuizProduct = '';
     bdQuizAnswers = {};
-    bdLastResult = { branch: 'fallback', fallback: true, secretBlocked: false };
+    bdLastResult = { branch: 'fallback', fallback: true, undetermined: false, secretBlocked: false };
     bdStep = 2;
     renderBotDiscovery();
     return;
@@ -20029,16 +20275,27 @@ function renderBotDiscovery() {
     fields: parsed.fields,
     suggestedAlias: suggestUniqueBotAlias(classified.baseAlias),
     secretBlocked: false,
-    fallback: classified.branch === 'fallback',
+    fallback: false,
+    undetermined: classified.branch === 'unknown',
    };
    bdStep = 2;
    renderBotDiscovery();
   });
   btns.append(noReplyBtn, readBtn);
+ } else if (bdStep === 2 && bdLastResult && bdLastResult.undetermined) {
+  const manualBtn = bdEl('button', 'bd-btn is-primary', t('직접 고르기 열기', 'Choose manually'));
+  manualBtn.type = 'button';
+  manualBtn.addEventListener('click', () => setRegisterDialogMode('manual'));
+  btns.appendChild(manualBtn);
  } else if (bdStep === 2 && bdLastResult && !bdLastResult.secretBlocked && !bdLastResult.fallback) {
   const okBtn = bdEl('button', 'bd-btn is-primary', t('맞아요 (맞춤 안내 보기)', 'Looks right (show guide)'));
   okBtn.type = 'button';
   okBtn.addEventListener('click', () => {
+   const list = typeof peers === 'function' ? peers() : [];
+   bdBaselinePeerIds = new Set(list.map(p => String(p && p.id ? p.id : '')));
+   bdConfirmStartedAt = Date.now();
+   bdTestSendState = '';
+   bdTestSendNote = '';
    if (bdLastResult && bdLastResult.branch === 'api') {
     const alias = bdLastResult.suggestedAlias || '';
     setRegisterDialogMode('manual');
