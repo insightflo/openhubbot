@@ -896,13 +896,20 @@ class McpOAuthTests(unittest.TestCase):
         self.assertIn('value="Claude-2"', warn_html)
         self.assertNotIn(self.token, warn_html)
 
-        # Approving the same nonce with suggested unique name succeeds (302).
+        # Warning HTML offers explicit New account vs Reconnect existing radio choices.
+        self.assertIn('name="connect_mode" value="new" checked', warn_html)
+        self.assertIn('name="connect_mode" value="reconnect"', warn_html)
+        self.assertIn('name="existing_bot_name" value="Claude"', warn_html)
+
+        # Approving the same nonce with suggested unique name (new mode) succeeds (302).
         status2, headers2, _ = self._approve(warn_html, bot_name="Claude-2")
         self.assertEqual(status2, 302)
         loc = urllib.parse.urlparse(headers2.get("location", headers2.get("Location", "")))
-        self.assertIn("code", urllib.parse.parse_qs(loc.query))
+        code_new = urllib.parse.parse_qs(loc.query)["code"][0]
 
-        # Explicit confirm_duplicate=1 allows intentional merge (302).
+        # Even if bot_name still holds "Claude-2", choosing reconnect (or confirm_duplicate=1)
+        # MUST resolve to the existing bot name "Claude", never creating a brand-new "Claude-2".
+        import sqlite3
         _, _, html2 = self._authorize_get(client["client_id"], "e" * 50, resource=f"{self.base_url}/mcp")
         match = re.search(r'name="nonce" value="([^"]+)"', html2)
         self.assertIsNotNone(match)
@@ -910,11 +917,23 @@ class McpOAuthTests(unittest.TestCase):
             "nonce": match.group(1),
             "hub_token": self.token,
             "decision": "approve",
-            "bot_name": "Claude",
-            "confirm_duplicate": "1",
+            "bot_name": "Claude-2",
+            "existing_bot_name": "Claude",
+            "connect_mode": "reconnect",
         })
         self.assertEqual(status3, 302)
-        self.assertIn("code", urllib.parse.parse_qs(urllib.parse.urlparse(headers3.get("location", headers3.get("Location", ""))).query))
+        code_re = urllib.parse.parse_qs(urllib.parse.urlparse(headers3.get("location", headers3.get("Location", ""))).query)["code"][0]
+        self.assertTrue(code_new and code_re)
+        with sqlite3.connect(self.db_path) as conn:
+            aliases = dict(conn.execute("SELECT code_hash, alias FROM mcp_oauth_codes").fetchall())
+        self.assertIn("Claude-2", aliases.values())
+        self.assertIn("Claude", aliases.values())
+        # Verify the reconnect code specifically stored "Claude" (not "Claude-2")
+        import hashlib
+        re_hash = hashlib.sha256(code_re.encode("utf-8")).hexdigest()
+        new_hash = hashlib.sha256(code_new.encode("utf-8")).hexdigest()
+        self.assertEqual(aliases[re_hash], "Claude")
+        self.assertEqual(aliases[new_hash], "Claude-2")
 
     def test_expired_access_token_rejected_with_injected_clock(self) -> None:
         script = r'''

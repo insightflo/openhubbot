@@ -355,6 +355,35 @@ console.log(JSON.stringify({
         self.assertTrue(res["cliHasCopyTokenCmd"])
         self.assertTrue(res["openbotHasCopyTokenCmd"])
 
+    def test_r4_cookie_session_prompts_for_master_token(self) -> None:
+        src = JS_PATH.read_text(encoding="utf-8")
+        script = f"""
+const lang = 'ko';
+function t(ko, en) {{ return lang === 'en' ? en : ko; }}
+const window = {{ location: {{ origin: 'https://hub.example.com' }} }};
+const navigator = {{}};
+const document = {{}};
+function $(id) {{ return null; }}
+function hasHubAuthConfigured() {{ return true; }}
+function peers() {{ return []; }}
+let prompted = 0;
+let ensureCalls = 0;
+function isCookieOnlyHubSession() {{ return true; }}
+function promptForMasterToken() {{ prompted += 1; }}
+async function ensureMcpTokenLoaded() {{ ensureCalls += 1; }}
+function effectiveMcpToken() {{ return ''; }}
+{src}
+(async () => {{
+  await bdCopyHubToken();
+  await bdCopyInstallCommandWithToken('cli', 'https://hub.example.com', 'Coding-CLI-Bot');
+  console.log(JSON.stringify({{ prompted, ensureCalls }}));
+}})();
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["prompted"], 2)
+        self.assertEqual(out["ensureCalls"], 0)
+
     def test_dashboard_wiring_and_hygiene(self) -> None:
         js = JS_PATH.read_text(encoding="utf-8")
         css = CSS_PATH.read_text(encoding="utf-8")

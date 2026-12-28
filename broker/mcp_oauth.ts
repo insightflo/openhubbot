@@ -872,10 +872,14 @@ button:active{transform:scale(.98)}
   }): Response {
     const botName = input.botNameValue ?? input.clientName;
     const dupHtml = input.duplicateWarning
-      ? `<p class="err"><strong>이미 있는 봇 이름입니다: ${escapeHtml(input.duplicateWarning.existing)}</strong><br>
-계정 2개를 따로 쓰려면 아래 칸의 새 이름(예: <code>${escapeHtml(input.duplicateWarning.suggested)}</code>)으로 승인하세요. 허브 토큰을 다시 입력해 주세요.<br>
-<span lang="en">This bot name already exists. Use a different name (e.g. <code>${escapeHtml(input.duplicateWarning.suggested)}</code>) to keep accounts separate, and re-enter the hub token.</span></p>
-<label style="display:flex;align-items:center;gap:8px;font-weight:500"><input type="checkbox" name="confirm_duplicate" value="1"> 기존 봇과 같은 이름으로 합쳐 연결 / Merge with existing bot</label>`
+      ? `<div class="err"><strong>이미 있는 봇 이름입니다: ${escapeHtml(input.duplicateWarning.existing)}</strong><br>
+새 계정이면 <b>새 계정 연결</b>을, 30일 뒤 재로그인 등 같은 계정이면 <b>다시 로그인</b>을 고르고 허브 토큰을 다시 입력해 주세요.<br>
+<span lang="en">This bot name already exists. Choose <b>New account</b> (keeps accounts separate) or <b>Reconnect existing</b> (same account), and re-enter the hub token.</span></div>
+<input type="hidden" name="existing_bot_name" value="${escapeHtml(input.duplicateWarning.existing)}">
+<div style="display:flex;flex-direction:column;gap:6px;margin:10px 0 4px">
+ <label style="display:flex;align-items:center;gap:8px;font-weight:600;margin:0"><input type="radio" name="connect_mode" value="new" checked> 새 계정 연결 (아래 제안 이름 <code>${escapeHtml(input.duplicateWarning.suggested)}</code> 사용) / New account</label>
+ <label style="display:flex;align-items:center;gap:8px;font-weight:600;margin:0"><input type="radio" name="connect_mode" value="reconnect"> 다시 로그인 (기존 <code>${escapeHtml(input.duplicateWarning.existing)}</code> 봇으로 이어서 연결) / Reconnect existing</label>
+</div>`
       : "";
     const body = `<h1>허브 연결 승인</h1>
 <p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.</p>
@@ -1047,26 +1051,35 @@ button:active{transform:scale(.98)}
 
     const client = getClient(pending.client_id);
     if (!client) return errorPage(400, "invalid_client", "client no longer exists");
-    const alias = (botNameRaw || client.client_name || "MCP Client").slice(0, 80);
+    let alias = (botNameRaw || client.client_name || "MCP Client").slice(0, 80);
 
     // Checked ONLY after the hub token passed so unauthenticated callers cannot
     // enumerate peer names. Nonce stays unconsumed so the user can approve with
-    // the suggested unique name (or explicitly opt into merging) without restarting.
-    if (decision === "approve" && (params.confirm_duplicate ?? "") !== "1") {
-      const dup = existingPeerAliasInfo(alias);
-      if (dup) {
-        const redirectTarget = new URL(pending.redirect_uri);
-        return renderAuthorizePage({
-          nonce,
-          clientName: client.client_name,
-          redirectHost: redirectTarget.host,
-          redirectOrigin: redirectTarget.origin,
-          resource: pending.resource,
-          scope: pending.scope,
-          botNameValue: dup.suggested,
-          duplicateWarning: dup,
-          status: 409,
-        });
+    // the suggested unique name or choose reconnect without restarting.
+    const wantsReconnect = (params.connect_mode ?? "") === "reconnect" || (params.confirm_duplicate ?? "") === "1";
+    if (decision === "approve") {
+      if (wantsReconnect) {
+        const existingName = (params.existing_bot_name ?? "").trim();
+        if (existingName) {
+          const hit = existingPeerAliasInfo(existingName);
+          alias = (hit ? hit.existing : existingName).slice(0, 80);
+        }
+      } else {
+        const dup = existingPeerAliasInfo(alias);
+        if (dup) {
+          const redirectTarget = new URL(pending.redirect_uri);
+          return renderAuthorizePage({
+            nonce,
+            clientName: client.client_name,
+            redirectHost: redirectTarget.host,
+            redirectOrigin: redirectTarget.origin,
+            resource: pending.resource,
+            scope: pending.scope,
+            botNameValue: dup.suggested,
+            duplicateWarning: dup,
+            status: 409,
+          });
+        }
       }
     }
 

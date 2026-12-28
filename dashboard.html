@@ -19646,10 +19646,18 @@ function bdCopyValue(value, okMsg) {
 
 async function bdCopyHubToken() {
  try {
+  if (typeof isCookieOnlyHubSession === 'function' && isCookieOnlyHubSession() && typeof promptForMasterToken === 'function') {
+   promptForMasterToken();
+   return;
+  }
   if (typeof ensureMcpTokenLoaded === 'function') await ensureMcpTokenLoaded();
   const raw = typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '';
   const tok = typeof stripBearerPrefix === 'function' ? stripBearerPrefix(raw) : String(raw || '').replace(/^Bearer\s+/i, '').trim();
   if (!tok) {
+   if (typeof promptForMasterToken === 'function' && typeof isCookieOnlyHubSession === 'function' && isCookieOnlyHubSession()) {
+    promptForMasterToken();
+    return;
+   }
    if (typeof status === 'function') status('bdInlineStatus', t('저장된 허브 토큰이 없습니다. 허브 서버의 ~/.peers-bridge/hub.env에서 확인해 주세요.', 'No saved hub token in this browser. Check ~/.peers-bridge/hub.env on the hub server.'));
    return;
   }
@@ -19694,6 +19702,10 @@ function bdBuildInstallCommand(kind, origin, alias, tokenOverride) {
 
 async function bdCopyInstallCommandWithToken(kind, origin, alias) {
  try {
+  if (typeof isCookieOnlyHubSession === 'function' && isCookieOnlyHubSession() && typeof promptForMasterToken === 'function') {
+   promptForMasterToken();
+   return;
+  }
   if (typeof ensureMcpTokenLoaded === 'function') await ensureMcpTokenLoaded();
   const raw = typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '';
   const tok = typeof stripBearerPrefix === 'function' ? stripBearerPrefix(raw) : String(raw || '').replace(/^Bearer\s+/i, '').trim();
