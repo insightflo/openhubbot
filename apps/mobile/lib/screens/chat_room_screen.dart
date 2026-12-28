@@ -2747,7 +2747,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           : modeLabel;
       if (hubbot?.isWorking == true) {
         final detail = hubbot!.activityDetail.trim();
-        subtitleText = detail.isNotEmpty ? detail : s.t('작업 중…', 'Working…');
+        subtitleText = detail.isNotEmpty
+            ? (detail.contains('작업 중') || detail.contains('Working')
+                  ? detail
+                  : s.t('작업 중 · $detail', 'Working · $detail'))
+            : s.t('작업 중…', 'Working…');
         subtitleColor = isDark ? AppColors.cyan : const Color(0xFF075985);
       } else {
         subtitleText = base;
@@ -2774,7 +2778,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         subtitleText = s.t('API 끊김', 'API Degraded');
         subtitleColor = isDark ? AppColors.amber : const Color(0xFF92400E);
       } else if (typingPeers.any((t) => t.phase == 'working')) {
-        subtitleText = s.t('● 작업 중', '● Working');
+        subtitleText = s.t('작업 중', 'Working');
         subtitleColor = isDark ? AppColors.cyan : const Color(0xFF075985);
       } else if (directPeer.isOnline) {
         subtitleText = s.t('● 온라인', '● Online');
@@ -2809,7 +2813,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         (liveWorkItems.any((item) => !item.isSubAgent) ||
             typingPeers.isNotEmpty);
     // Avoid duplicating typing/working indicators in the chat list when the
-    // unified bottom _LiveWorkStatusBar is already showing active work.
+    // top AppBar is already showing active work.
     final liveWorkKeys = <String>{for (final item in liveWorkItems) item.key};
     final liveWorkNames = <String>{for (final item in liveWorkItems) item.name};
     final filteredTyping = liveWorkItems.isNotEmpty
@@ -3111,35 +3115,15 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ],
                     )
                   else if (isHubBot)
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            hubbot?.isWorking == true
-                                ? subtitleText
-                                : s.t('업무 대화', 'Work chat'),
-                            key: hubbot?.isWorking == true
-                                ? const ValueKey('chat-hubbot-working-pill')
-                                : null,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w500,
-                              color: subtitleColor,
-                            ),
-                          ),
-                        ),
-                        if (hubbot?.isAutonomous == true)
-                          _buildHubVoiceCallLink(
-                            context,
-                            s: s,
-                            color: subtitleColor,
-                            hubbot: hubbot!,
-                            enabled: voiceCallEnabled,
-                          ),
-                      ],
-                    )
+                    Row(children: [
+                      if (hubbot?.isWorking == true || liveWorkItems.isNotEmpty || hasInterruptibleBot)
+                        Flexible(child: _buildRoomAppBarWorkIndicator(context, labelKey: const ValueKey('chat-hubbot-working-pill'), controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s)))
+                      else
+                        Flexible(child: Text(s.t('업무 대화', 'Work chat'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: subtitleColor))),
+                      if (hubbot?.isAutonomous == true) _buildHubVoiceCallLink(context, s: s, color: subtitleColor, hubbot: hubbot!, enabled: voiceCallEnabled),
+                    ])
+                  else if (liveWorkItems.isNotEmpty || hasInterruptibleBot)
+                    _buildRoomAppBarWorkIndicator(context, controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s))
                   else if (isBotPair || isBotRelayGroup)
                     // Bot pair / bot relay rooms lead their subtitle with the
                     // HubBot character icon (18dp) instead of the robot emoji.
@@ -4913,22 +4897,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
             )
           else ...[
-            _LiveWorkStatusBar(
-              controller: widget.controller,
-              roomId: widget.roomId,
-              members: members,
-              interrupting: _interrupting,
-              onInterrupt: () => _interruptWorkingBots(s),
-            ),
-            if (hasInterruptibleBot && liveWorkItems.isEmpty)
-              _buildInterruptBar(
-                context,
-                s: s,
-                isDark: isDark,
-                cs: cs,
-                members: members,
-                typingPeers: typingPeers,
-              ),
             if (pendingOutgoing.isNotEmpty)
               _buildPendingQueueBar(
                 context,
