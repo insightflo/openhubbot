@@ -231,7 +231,7 @@ class HubBotAskRulesTogetherTests(HubBotOpsTestCase):
         texts = ["제목 오타를 고쳐 주세요", "표가 잘리는 문제를 고쳐 주세요", "맺음말 띄어쓰기를 고쳐 주세요", "그림 순서를 바로잡아 주세요"]
         model = AskRuleModel(alpha, list(texts), {
             "승인한 카드": {"offer": True, "words": WORDS},
-            "<규칙>": {"rule": 1, "always_asks": False},
+            "<규칙>": {"beyond": [], "rule": 1, "always_asks": False},
         })
         self.addCleanup(model.close)
         status, payload = self.put_config({"provider": "openai", "auth_type": "api_key", "api_key": "k", "model": "m", "base_url": model.base_url})

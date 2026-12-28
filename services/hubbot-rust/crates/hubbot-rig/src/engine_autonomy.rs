@@ -126,11 +126,12 @@ impl Errand<'_> {
             return Clearance::Wait(ALREADY_SENT);
         }
         let facts = ask_rules::rule_facts(&rules, &what, &text);
-        let Some(rule) = self
-            .read(ask_rules::RULE_READER_PROMPT, &facts)
-            .await
-            .and_then(|answer| ask_rules::rule_that_covers(&answer, &rules))
-        else {
+        // Read twice, side by side: one answer in about thirty let something
+        // through that the next one stopped. Both have to name the same rule.
+        let read = || self.read(ask_rules::RULE_READER_PROMPT, &facts);
+        let (first, second) = tokio::join!(read(), read());
+        let covers = |answer: Option<String>| ask_rules::rule_that_covers(&answer?, &rules);
+        let Some(rule) = covers(first).filter(|rule| covers(second) == Some(*rule)) else {
             return Clearance::Person;
         };
         match self.claim(action, around.peers, Some(rule)) {
