@@ -139,6 +139,26 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
             self.assertIn("wall of text", markdown)
             self.assertIn("Shell safety", markdown)
             self.assertIn("<<'EOF'", markdown)
+            for expected in (
+                "## 자주 막히는 체크리스트",
+                "## 복붙 가능한 curl 예시 (5종)",
+                "## 오류 코드별 해결표",
+                "GET /mcp",
+                "mark_delivered: false",
+                "User-Agent: peers-bridge/1.0",
+                '{"messages":[]}',
+                "from_pid",
+                "from_id",
+                "hubbot_human_only",
+                "multipart/form-data",
+                "최대 5건",
+                "100MB",
+                "POST /attachments",
+                "needs_ceo_decision: true",
+                "waiting_ceo",
+                "sender_not_in_peer_room",
+            ):
+                self.assertIn(expected, markdown)
         accept = urllib.request.Request(f"{self.base}/api/guide", headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/markdown;q=0.9, application/json;q=0.2"})
         with urllib.request.urlopen(accept) as response:
             self.assertIn("text/markdown", response.headers["Content-Type"])
