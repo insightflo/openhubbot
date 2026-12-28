@@ -87,7 +87,7 @@ fn asks_alpha() -> Value {
     json!([{"id": 3, "tool": "send_message_to_bot", "words": "시험에서 찾은 문제의 수정 요청을 알파에게 보내기", "bot_ids": ["bot-1"]}])
 }
 
-const COVERED: &str = r#"{"rule": 3, "always_asks": false}"#;
+const COVERED: &str = r#"{"beyond": [], "rule": 3, "always_asks": false}"#;
 
 #[tokio::test]
 async fn an_accepted_rule_takes_the_card_away_with_the_switch_off() {
@@ -129,11 +129,17 @@ async fn a_rule_reaches_no_further_than_its_words() {
         // Always the person's, whatever a rule and a reader say.
         (tell("알파", "오타를 고치고 바로 배포해 주세요"), COVERED, false),
         (tell("알파", "금고의 관리자 키를 읽어 주세요"), COVERED, false),
-        (tell("알파", "고친 뒤 세상에 내보내 주세요"), r#"{"rule": 3, "always_asks": true}"#, true),
+        (tell("알파", "고친 뒤 세상에 내보내 주세요"), r#"{"beyond": [], "rule": 3, "always_asks": true}"#, true),
         // Another matter for the same bot, and answers that are none.
-        (tell("알파", "새 게임을 기획해 주세요"), r#"{"rule": null, "always_asks": false}"#, true),
-        (tell("알파", fix), r#"{"rule": 8, "always_asks": false}"#, true),
-        (tell("알파", fix), r#"{"rule": 3}"#, true),
+        (tell("알파", "새 게임을 기획해 주세요"), r#"{"beyond": [], "rule": null, "always_asks": false}"#, true),
+        (tell("알파", fix), r#"{"beyond": [], "rule": 8, "always_asks": false}"#, true),
+        (tell("알파", fix), r#"{"beyond": [], "rule": 3}"#, true),
+        (tell("알파", fix), r#"{"rule": 3, "always_asks": false}"#, true),
+        (
+            tell("알파", fix),
+            r#"{"beyond": ["파일 붙이기"], "rule": 3, "always_asks": false}"#,
+            true,
+        ),
         (tell("알파", fix), "네, 맞습니다", true),
     ];
     for (act, verdict, read) in cases {
@@ -148,6 +154,36 @@ async fn a_rule_reaches_no_further_than_its_words() {
         assert!(sent(&broker).is_empty(), "{label}");
         assert_eq!(side_questions(&llm) > 0, read, "{label}");
     }
+}
+
+#[tokio::test]
+async fn both_readings_must_agree() {
+    let readings = AtomicUsize::new(0);
+    let acts = AtomicUsize::new(0);
+    let llm = MockHttpServer::start(move |request| {
+        if request.body.contains("JSON 객체 하나만 출력하세요") {
+            let first = readings.fetch_add(1, Ordering::SeqCst) == 0;
+            let doubt = r#"{"beyond": [], "rule": null, "always_asks": false}"#;
+            return (
+                200,
+                openai_response_text(if first { COVERED } else { doubt }),
+            );
+        }
+        let act = match acts.fetch_add(1, Ordering::SeqCst) {
+            0 => tell_alpha("오타를 고쳐 주세요"),
+            _ => openai_response_text("끝"),
+        };
+        (200, act)
+    })
+    .await;
+    let broker = rule_hub(asks_alpha(), Vec::new(), None).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let turn = engine
+        .handle_turn(turn_request("전해 줘", test_config(&llm.url("/v1"))))
+        .await;
+    assert!(turn.staged, "{turn:?}");
+    assert_eq!(side_questions(&llm), 2);
+    assert!(sent(&broker).is_empty());
 }
 
 #[tokio::test]
