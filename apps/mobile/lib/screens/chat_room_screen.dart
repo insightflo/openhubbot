@@ -3613,6 +3613,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     if (directPeer != null) {
                       _wakePeer(s, directPeer);
                     }
+                  case 'unanswered_jump':
+                    _cycleUnansweredJump(unansweredIds);
+                  case 'unanswered_clear':
+                    unawaited(_handleClearUnanswered(context, s));
                 }
               },
               itemBuilder: (_) {
@@ -3722,6 +3726,38 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                         icon: KubaiIconName.refresh,
                         color: accentColor,
                         label: s.t('새로고침', 'Refresh'),
+                      ),
+                    ),
+                    const PopupMenuDivider(),
+                  ]);
+                }
+                if (unansweredIds.isNotEmpty && !_isSelectionMode) {
+                  final total = unansweredIds.length;
+                  final pos = (_unansweredJumpIndex.clamp(0, total - 1)) + 1;
+                  items.addAll([
+                    PopupMenuItem(
+                      key: const ValueKey('chat-unanswered-jump-menu-item'),
+                      value: 'unanswered_jump',
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.history,
+                        color: amberColor,
+                        active: true,
+                        label: s.t(
+                          '봇 답장 대기 $total건 이동 ($pos/$total)',
+                          'Awaiting bot ($total) · Jump ($pos/$total)',
+                        ),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      key: const ValueKey('chat-unanswered-clear-menu-item'),
+                      value: 'unanswered_clear',
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.check,
+                        color: amberColor,
+                        label: s.t(
+                          '답장 대기 표시 해제',
+                          'Clear awaiting-bot alerts',
+                        ),
                       ),
                     ),
                     const PopupMenuDivider(),
@@ -4181,13 +4217,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             ),
           if (_zenMode)
             _buildZenIndicatorBar(context, s: s, isDark: isDark),
-          if (unansweredIds.isNotEmpty && !_isSelectionMode)
-            _buildUnansweredJumpBar(
-              context,
-              s: s,
-              isDark: isDark,
-              unansweredIds: unansweredIds,
-            ),
           if (!_zenMode && _roomGoal.isNotEmpty && !_roomGoalDismissed)
             _buildRoomGoalBanner(context, s: s, isDark: isDark),
           if (!_zenMode && _searchOpen)

@@ -500,28 +500,24 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(
-          find.text('⏳ 봇 답장 대기 2건 · 이동 (1/2)'),
-          findsOneWidget,
+        expect(find.byKey(const Key('chat-unanswered-jump-chip')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
+        final clearBtn = find.byKey(
+          const ValueKey('chat-unanswered-clear-menu-item'),
         );
-        final clearBtn = find.byKey(const ValueKey('chat-unanswered-clear-btn'));
         expect(clearBtn, findsOneWidget);
-        final clearSize = tester.getSize(clearBtn);
-        expect(clearSize.width, greaterThanOrEqualTo(48.0));
-        expect(clearSize.height, greaterThanOrEqualTo(48.0));
 
         await tester.tap(clearBtn);
         await tester.pumpAndSettle();
 
-        // API called, banner gone, non-persistent confirmation snackbar shown.
+        // API called, menu item gone, non-persistent confirmation snackbar shown.
         expect(fake.clearRequests.length, 1);
-        expect(
-          find.byKey(const Key('chat-unanswered-jump-chip')),
-          findsNothing,
-        );
-        expect(clearBtn, findsNothing);
         expect(find.byType(SnackBar), findsOneWidget);
         expect(find.textContaining('해제했습니다'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
+        expect(clearBtn, findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
@@ -550,18 +546,17 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final clearBtn = find.byKey(const ValueKey('chat-unanswered-clear-btn'));
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
+        final clearBtn = find.byKey(
+          const ValueKey('chat-unanswered-clear-menu-item'),
+        );
         expect(clearBtn, findsOneWidget);
 
         await tester.tap(clearBtn);
         await tester.pumpAndSettle();
 
-        // Rolled back: banner is still visible, and actionable error snackbar is shown.
-        expect(
-          find.byKey(const Key('chat-unanswered-jump-chip')),
-          findsOneWidget,
-        );
-        expect(clearBtn, findsOneWidget);
+        // Rolled back: actionable error snackbar is shown.
         expect(find.byType(SnackBar), findsOneWidget);
         expect(find.textContaining('실패했습니다'), findsOneWidget);
         final retryFinder = find.text('다시 시도');
@@ -572,10 +567,8 @@ void main() {
         await tester.tap(retryFinder);
         await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const Key('chat-unanswered-jump-chip')),
-          findsNothing,
-        );
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
         expect(clearBtn, findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
@@ -693,25 +686,19 @@ void main() {
           );
           await tester.pumpAndSettle();
 
+          expect(
+            find.byKey(const ValueKey('chat-unanswered-clear-btn')),
+            findsNothing,
+            reason: entry.name,
+          );
+          await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+          await tester.pumpAndSettle();
           final clearBtn = find.byKey(
-            const ValueKey('chat-unanswered-clear-btn'),
+            const ValueKey('chat-unanswered-clear-menu-item'),
           );
           expect(clearBtn, findsOneWidget, reason: entry.name);
-          final size = tester.getSize(clearBtn);
-          expect(size.width, greaterThanOrEqualTo(48.0), reason: entry.name);
-          expect(size.height, greaterThanOrEqualTo(48.0), reason: entry.name);
-
-          final clearTextWidget = tester.widget<Text>(
-            find.descendant(
-              of: clearBtn,
-              matching: find.text(entry.expectedClearText),
-            ),
-          );
-          expect(
-            _contrastRatio(clearTextWidget.style!.color!, entry.bg),
-            greaterThanOrEqualTo(4.5),
-            reason: '${entry.name} Clear button WCAG AA >= 4.5:1',
-          );
+          await tester.tapAt(const Offset(10, 10));
+          await tester.pumpAndSettle();
 
           // Drain ChatRoomScreen's 1.2s highlight timer before switching widgets.
           await tester.pump(const Duration(milliseconds: 1300));

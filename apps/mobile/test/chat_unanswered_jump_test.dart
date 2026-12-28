@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -153,22 +152,6 @@ Future<HubController> _createController(
     token: 'tok',
   );
   return controller;
-}
-
-double _relativeLuminance(Color c) {
-  double lin(double channel) => channel <= 0.03928
-      ? channel / 12.92
-      : math.pow((channel + 0.055) / 1.055, 2.4).toDouble();
-  return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.722 * lin(c.b);
-}
-
-double _contrastRatio(Color fg, Color bg) {
-  final blendedFg = Color.alphaBlend(fg, bg);
-  final l1 = _relativeLuminance(blendedFg);
-  final l2 = _relativeLuminance(bg);
-  final lighter = math.max(l1, l2);
-  final darker = math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
 }
 
 void main() {
@@ -481,19 +464,8 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Chip is visible with tabular figures & initial (1/3) counter.
-        final chipFinder = find.byKey(const Key('chat-unanswered-jump-chip'));
-        expect(chipFinder, findsOneWidget);
-        expect(tester.getSize(chipFinder).height, greaterThanOrEqualTo(48.0));
-        expect(find.text('⏳ 봇 답장 대기 3건 · 이동 (1/3)'), findsOneWidget);
-
-        final labelText = tester.widget<Text>(
-          find.byKey(const Key('chat-unanswered-jump-label')),
-        );
-        expect(
-          labelText.style?.fontFeatures,
-          contains(const FontFeature.tabularFigures()),
-        );
+        // Banner strip is removed; jump action lives in the overflow menu.
+        expect(find.byKey(const Key('chat-unanswered-jump-chip')), findsNothing);
 
         // Oldest unanswered message (#51) is mounted & highlighted, not bottom (#90).
         final msg51Finder = find.byKey(const ValueKey('msg-bubble-51'));
@@ -505,10 +477,14 @@ void main() {
           Border.all(color: AppColors.lightTeal, width: 1.8),
         );
 
-        // Tap 1 -> jumps to second unanswered (#66) and updates label to (2/3).
-        await tester.tap(chipFinder);
+        // Menu Tap 1 -> jumps to second unanswered (#66).
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
         await tester.pumpAndSettle();
-        expect(find.text('⏳ 봇 답장 대기 3건 · 이동 (2/3)'), findsOneWidget);
+        expect(find.text('봇 답장 대기 3건 이동 (1/3)'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('chat-unanswered-jump-menu-item')),
+        );
+        await tester.pumpAndSettle();
         final msg66Finder = find.byKey(const ValueKey('msg-bubble-66'));
         expect(msg66Finder, findsOneWidget);
         final bubble66 = tester.widget<AnimatedContainer>(msg66Finder);
@@ -517,10 +493,14 @@ void main() {
           Border.all(color: AppColors.lightTeal, width: 1.8),
         );
 
-        // Tap 2 -> jumps to third unanswered (#79) and updates label to (3/3).
-        await tester.tap(chipFinder);
+        // Menu Tap 2 -> jumps to third unanswered (#79).
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
         await tester.pumpAndSettle();
-        expect(find.text('⏳ 봇 답장 대기 3건 · 이동 (3/3)'), findsOneWidget);
+        expect(find.text('봇 답장 대기 3건 이동 (2/3)'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('chat-unanswered-jump-menu-item')),
+        );
+        await tester.pumpAndSettle();
         final msg79Finder = find.byKey(const ValueKey('msg-bubble-79'));
         expect(msg79Finder, findsOneWidget);
         final bubble79 = tester.widget<AnimatedContainer>(msg79Finder);
@@ -529,10 +509,14 @@ void main() {
           Border.all(color: AppColors.lightTeal, width: 1.8),
         );
 
-        // Tap 3 -> wraps back to oldest unanswered (#51) and updates label to (1/3).
-        await tester.tap(chipFinder);
+        // Menu Tap 3 -> wraps back to oldest unanswered (#51).
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
         await tester.pumpAndSettle();
-        expect(find.text('⏳ 봇 답장 대기 3건 · 이동 (1/3)'), findsOneWidget);
+        expect(find.text('봇 답장 대기 3건 이동 (3/3)'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('chat-unanswered-jump-menu-item')),
+        );
+        await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('msg-bubble-51')), findsOneWidget);
 
         // Highlight timer clears cleanly after 1.2s.
@@ -582,21 +566,26 @@ void main() {
           Border.all(color: AppColors.teal, width: 1.8),
         );
 
-        // Jump chip is still shown in EN and first tap jumps to oldest unanswered (#51).
-        final chipFinder = find.byKey(const Key('chat-unanswered-jump-chip'));
-        expect(chipFinder, findsOneWidget);
-        expect(find.text('⏳ Awaiting bot (3) · Jump (1/3)'), findsOneWidget);
-
-        await tester.tap(chipFinder);
+        // Banner is removed; EN jump action lives in the overflow menu.
+        expect(find.byKey(const Key('chat-unanswered-jump-chip')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('Awaiting bot (3) · Jump (1/3)'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('chat-unanswered-jump-menu-item')),
+        );
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('msg-bubble-51')), findsOneWidget);
-        expect(find.text('⏳ Awaiting bot (3) · Jump (1/3)'), findsOneWidget);
 
         // Next tap advances to #66 (2/3).
-        await tester.tap(chipFinder);
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('Awaiting bot (3) · Jump (1/3)'), findsOneWidget);
+        await tester.tap(
+          find.byKey(const ValueKey('chat-unanswered-jump-menu-item')),
+        );
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('msg-bubble-66')), findsOneWidget);
-        expect(find.text('⏳ Awaiting bot (3) · Jump (2/3)'), findsOneWidget);
 
         await tester.pump(const Duration(milliseconds: 1300));
         await tester.pumpWidget(const SizedBox.shrink());
@@ -655,14 +644,14 @@ void main() {
             theme: buildLightTheme(),
             lang: AppLanguage.ko,
             chipBg: const Color(0xFFFFFBEB),
-            expectedText: '⏳ 봇 답장 대기 2건 · 이동 (1/2)',
+            expectedText: '봇 답장 대기 2건 이동 (1/2)',
           ),
           (
             name: 'dark-en',
             theme: buildDarkTheme(),
             lang: AppLanguage.en,
             chipBg: const Color(0xFF2B2110),
-            expectedText: '⏳ Awaiting bot (2) · Jump (1/2)',
+            expectedText: 'Awaiting bot (2) · Jump (1/2)',
           ),
         ]) {
           final fake = _UnansweredFakeHub(messages: msgs);
@@ -682,40 +671,20 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          final chipFinder = find.byKey(const Key('chat-unanswered-jump-chip'));
-          expect(chipFinder, findsOneWidget, reason: entry.name);
+          // Banner strip is removed; open overflow menu to access jump action at 360x640 @ 1.3x.
+          expect(
+            find.byKey(const Key('chat-unanswered-jump-chip')),
+            findsNothing,
+            reason: entry.name,
+          );
+          await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+          await tester.pumpAndSettle();
+          final menuJump = find.byKey(
+            const ValueKey('chat-unanswered-jump-menu-item'),
+          );
+          expect(menuJump, findsOneWidget, reason: entry.name);
           expect(find.text(entry.expectedText), findsOneWidget, reason: entry.name);
-
-          final chipSize = tester.getSize(chipFinder);
-          expect(
-            chipSize.height,
-            greaterThanOrEqualTo(48.0),
-            reason: '${entry.name} chip touch height >= 48dp',
-          );
-
-          final labelWidget = tester.widget<Text>(
-            find.byKey(const Key('chat-unanswered-jump-label')),
-          );
-          expect(
-            _contrastRatio(labelWidget.style!.color!, entry.chipBg),
-            greaterThanOrEqualTo(4.5),
-            reason: '${entry.name} chip label WCAG AA >= 4.5:1',
-          );
-
-          final iconWidget = tester.widget<Icon>(
-            find.descendant(of: chipFinder, matching: find.byType(Icon)),
-          );
-          expect(
-            _contrastRatio(iconWidget.color!, entry.chipBg),
-            greaterThanOrEqualTo(4.5),
-            reason: '${entry.name} chip icon WCAG AA >= 4.5:1',
-          );
-
-          final semantics = tester.getSemantics(chipFinder);
-          expect(semantics.label, contains(entry.expectedText));
-
-          // Tap chip at 360x640 @ 1.3x -> cycles cleanly with zero overflow.
-          await tester.tap(chipFinder);
+          await tester.tap(menuJump);
           await tester.pumpAndSettle();
 
           await tester.pump(const Duration(milliseconds: 1300));
