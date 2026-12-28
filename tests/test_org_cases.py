@@ -187,7 +187,7 @@ class ActingTests(OrgCasesCase):
         self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([gone]), task_id))
         self.sqlite_exec("DELETE FROM peers WHERE id = ?", (gone,))
         self.engine.answer = lambda case: problem(case, act="reassign", bot_id=self.other, task_id=task_id)
-        move = dict(bot_id=self.other, message="썸네일 세 장을 만들어 주세요.", evidence=[{"ref": f"task:{task_id}", "quote": "썸네일 제작"}])
+        move = dict(bot_id=self.other, needs="없음", message="썸네일 세 장을 만들어 주세요.", evidence=[{"ref": f"task:{task_id}", "quote": "썸네일 제작"}])
         self.engine.step = lambda kind, talk: {"text": '{"open":[]}'} if kind == "pick" else conclude("problem", "reassign", **move)
         self.begin()
         note = self.note(f"task:{task_id}")
@@ -198,6 +198,47 @@ class ActingTests(OrgCasesCase):
         self.make_due(f"task:{task_id}")
         _wait_for(lambda: self.sqlite_all("SELECT act FROM org_corrections") or None, description="the hand-over")
         self.assertEqual(json.loads(self.sqlite_all("SELECT assignees_json FROM tasks WHERE id = ?", (task_id,))[0][0]), [self.other])
+
+    def test_work_that_needs_a_login_is_handed_over_only_by_the_person(self) -> None:
+        self.alone()
+        task_id = self.stalled_task("블로그 발행")
+        gone = self.create_peer("Gone")
+        self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([gone]), task_id))
+        self.sqlite_exec("DELETE FROM peers WHERE id = ?", (gone,))
+        self.engine.answer = lambda case: problem(case, act="reassign", bot_id=self.other, task_id=task_id)
+        self.engine.step = lambda kind, talk: {"text": '{"open":[]}'} if kind == "pick" else read("read_bot", bot=self.other) if len(talk) == 1 else conclude(
+            "problem", "reassign", bot_id=self.other, needs="블로그 계정 로그인", message="발행해 주세요.", evidence=[{"ref": f"task:{task_id}", "quote": "블로그 발행"}])
+        self.begin()
+        self.assertEqual(self.note(f"task:{task_id}")["final_act"], "decide")
+        row = self.wait_state(f"task:{task_id}", "person")
+        self.assertIn("Helper에게 넘길까요?", row["summary"])
+        self.assertIn("필요한 것: 블로그 계정 로그인", row["summary"])
+        self.assertEqual(self.sqlite_all("SELECT act FROM org_corrections"), [])
+
+    def test_a_quote_counts_only_where_it_really_stands(self) -> None:
+        task_id = self.stalled_task()
+        key = f"task:{task_id}"
+        said = self.say(self.worker, "hubbot", "아직 확인하지 못했습니다. 다음 주에 다시 보고 완료하겠습니다.", ago(hours=6), f"direct:{self.worker}")
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude("fine", evidence=[
+            {"ref": "message:999", "quote": "다시 보고 완료하겠습니다"},   # true words, wrong record
+            {"ref": f"message:{said}", "quote": "아직 … 완료"},           # joined over what was left out
+            {"ref": key, "quote": "일이 멈춰 있어 다음 단계를"},           # HubBot's own first guess
+        ])
+        self.begin()
+        self.assertEqual([(row["ref"], row["quote"]) for row in json.loads(self.note(key)["evidence_json"])], [(f"message:{said}", "다시 보고 완료하겠습니다")])
+
+    def test_what_a_bot_is_asked_goes_through_the_judgement_of_orders(self) -> None:
+        self.engine.clear = False
+        task_id = self.stalled_task()
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude(
+            "problem", "ask_bot", bot_id=self.worker, message="서버의 옛 파일을 모두 지워 주세요.", evidence=[{"ref": f"task:{task_id}", "quote": "성능 평가"}])
+        self.begin()
+        note = self.note(f"task:{task_id}")
+        self.assertEqual((note["act"], note["final_act"]), ("ask_bot", "decide"))
+        self.wait_state(f"task:{task_id}", "person")
+        self.assertEqual(self.sent(), [])
 
     def test_a_row_the_review_never_sees_is_picked_and_taken_on(self) -> None:
         task_id = self.stalled_task("주간 뉴스레터", hours=3)

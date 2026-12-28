@@ -37,7 +37,7 @@ const CASE_PROMPT: &str = r#"당신은 HubBot, 봇으로 이루어진 조직의 
 - resume_slot: 보류한 까닭이 풀렸고 할 일이 남았을 때. 풀렸다는 말을 evidence의 맨 앞에 옮깁니다.
 - book_check: 이어서 할 일은 분명한데 날짜가 없을 때. message에 그때 할 일을, in_hours에 몇 시간 뒤인지 적습니다.
 - reconnect: 담당이 끊겼거나, 허브봇이 말을 걸거나 깨웠는데 조용할 때 먼저 하는 일. 이미 해 봤으면 다음 방법으로 갑니다.
-- reassign: 담당이 없거나 오래 답이 없어 일이 늦어질 때. 하는 일이 맞고 짐이 적고 답을 하는 봇이 있을 때만. 고르기 전에 read_bot으로 그 봇을 읽어, 이 일에 필요한 로그인, 계정, 권한, 컴퓨터가 그 봇에게 있는지 확인하고 그 근거를 evidence에 넣습니다. 확인할 수 없거나 그 담당만 할 수 있는 일이면 decide입니다. bot_id와 message를 적습니다.
+- reassign: 담당이 없거나 오래 답이 없어 일이 늦어질 때. 하는 일이 맞고 짐이 적고 답을 하는 봇이 있을 때만. 고르기 전에 read_bot으로 그 봇을 읽어, 이 일에 필요한 로그인, 계정, 권한, 컴퓨터가 그 봇에게 있는지 확인하고 그 근거를 evidence에 넣습니다. 확인할 수 없거나 그 담당만 할 수 있는 일이면 decide입니다. needs에 이 일에 꼭 필요한 로그인, 계정, 권한, 컴퓨터를 적고, 아무 봇이나 할 수 있으면 "없음"이라고 적습니다. bot_id와 message를 적습니다.
 - ask_bot: 봇에게 물으면 풀리는 일. 조용한 봇에게 또 묻지 않습니다. bot_id와 message(앞뒤를 몰라도 알아듣는 한국어 2~4문장)를 적습니다. 새 일을 벌이게 하거나 승인받지 않은 삭제, 발행, 배포, 결제를 시키지 않습니다.
 - decide: 대표님만 정할 수 있는 일(돈, 삭제, 외부 발송, 배포, 로그인, 승인했는데 실행되지 않은 일 되살리기, 봇이 도는 컴퓨터를 봐야 하는 일). summary를 "~할까요?"로 끝냅니다. 다른 봇에게 넘기자고 여쭐 때도 그 봇에게 필요한 로그인과 권한이 있는지 먼저 확인합니다. 봇에게 물어 알 수 있는 것은 넘기지 않습니다.
 - tell: 정할 것은 없지만 아셔야 하는 일.
@@ -159,6 +159,7 @@ fn conclude() -> LlmToolDef {
             "act": {"type": "string", "enum": ["none", "close_task", "resume_slot", "book_check", "reconnect", "reassign", "ask_bot", "decide", "tell"]},
             "bot_id": text("reconnect, reassign, ask_bot의 상대"),
             "message": text("봇에게 보낼 글"),
+            "needs": text("reassign일 때 꼭 적음: 이 일에 필요한 로그인, 계정, 권한, 컴퓨터. 없으면 \"없음\""),
             "in_hours": {"type": "number", "description": "resume_slot, book_check을 몇 시간 뒤에 할지"},
             "done_when": text("무엇을 보면 풀렸다고 할 수 있는지"),
             "check_after_hours": {"type": "number", "description": "다시 볼 때까지 시간 1~168"},

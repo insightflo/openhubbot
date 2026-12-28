@@ -25814,6 +25814,7 @@ function orgReviewBots() {
   return botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => ({
     id: peer.id, name: botSchedulePeerName(peer, peer.id), does: String(slims.get(peer.id)?.capability_hint ?? ""),
     online: peer.status !== "offline", muted: isPeerMuted(peer.id), working: peer.activity === "working",
+    runsOn: peer.host_id ? hubBotPeerLabel(peer.host_id) || undefined : undefined,
     outside: services.has(peer.id) || [peer.kind, peer.role, slims.get(peer.id)?.peer_category].some((value) => ["external", "service"].includes(String(value ?? "").trim().toLowerCase())),
   }));
 }
@@ -25959,9 +25960,9 @@ const orgCorrections = createOrgCorrections({
   hubBotId: HUBBOT_ID,
 });
 
-async function readOrgCase(step: CaseStep, messages: CaseMessage[]) {
+async function readOrgCase(step: CaseStep, messages: CaseMessage[], timeoutMs: number) {
   const result = await callRustHubBot<{ ok?: unknown; text?: unknown; tool_calls?: unknown; input_tokens?: unknown; cached_tokens?: unknown; output_tokens?: unknown; error?: unknown }>(
-    "POST", "/internal/org-case", { step, messages, config: loadHubBotConfig(hubBotSettingStore) }, { timeoutMs: hubBotRustRoutineTimeoutMs() });
+    "POST", "/internal/org-case", { step, messages, config: loadHubBotConfig(hubBotSettingStore) }, { timeoutMs: Math.min(timeoutMs, hubBotRustRoutineTimeoutMs()) });
   if (!result.ok || result.status < 200 || result.status >= 300) return null;
   const { data } = result;
   const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -26005,6 +26006,7 @@ const orgReview = createOrgReviewModule({
     listBots: orgReviewBots,
     isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
     peerLabel: (id) => hubBotPeerLabel(id) || id,
+    isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
     redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
     timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
     hubBotId: HUBBOT_ID,
