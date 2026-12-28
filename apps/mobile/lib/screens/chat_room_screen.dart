@@ -3591,6 +3591,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     if (directPeer != null) {
                       _wakePeer(s, directPeer);
                     }
+                  case 'unanswered_jump':
+                    _cycleUnansweredJump(unansweredIds);
+                  case 'unanswered_clear':
+                    unawaited(_handleClearUnanswered(context, s));
                 }
               },
               itemBuilder: (_) {
@@ -3705,6 +3709,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     const PopupMenuDivider(),
                   ]);
                 }
+                _appendUnansweredMenuItems(items, s: s, amberColor: amberColor, unansweredIds: unansweredIds);
                 items.add(
                   PopupMenuItem(
                     key: const ValueKey('chat-menu-starred'),
@@ -4159,13 +4164,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             ),
           if (_zenMode)
             _buildZenIndicatorBar(context, s: s, isDark: isDark),
-          if (unansweredIds.isNotEmpty && !_isSelectionMode)
-            _buildUnansweredJumpBar(
-              context,
-              s: s,
-              isDark: isDark,
-              unansweredIds: unansweredIds,
-            ),
           if (!_zenMode && _roomGoal.isNotEmpty && !_roomGoalDismissed)
             _buildRoomGoalBanner(context, s: s, isDark: isDark),
           if (!_zenMode && _searchOpen)
