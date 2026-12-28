@@ -108,8 +108,8 @@ export function createOrgCases(deps: CaseDeps) {
   function at(value: string | number | null): string {
     const ms = typeof value === "number" ? value : Date.parse(value ?? "");
     if (!Number.isFinite(ms)) return "";
-    // "sv-SE" writes ISO order only with the year in it.
-    return new Intl.DateTimeFormat("sv-SE", { timeZone: deps.timeZone(), year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(ms)).slice(5);
+    // "sv-SE" writes ISO order only with the year in it. Another year than this one is always shown.
+    return new Intl.DateTimeFormat("sv-SE", { timeZone: deps.timeZone(), year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(ms)).replace(new RegExp(`^${new Date(deps.now()).getUTCFullYear()}-`), "");
   }
   const all = (sql: string, ...args: any[]) => db.query(sql).all(...args) as Row[];
   const one = (sql: string, ...args: any[]) => db.query(sql).get(...args) as Row | null;
