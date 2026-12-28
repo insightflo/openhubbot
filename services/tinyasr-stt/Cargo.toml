@@ -1,0 +1,22 @@
+[package]
+name = "peers-tinyasr"
+version = "0.1.0"
+edition = "2024"
+description = "Speech to text on this computer, with tinyasr: one WAV on stdin, one JSON line on stdout"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/insightflo/openhubbot"
+publish = false
+
+# This program is GPL-3.0-or-later because it links tinyasr. The hub only runs
+# it as a separate process; nothing outside this folder links it.
+[dependencies]
+serde_json = "1"
+tinyasr = "=0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace]
