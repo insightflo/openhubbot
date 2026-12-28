@@ -8,6 +8,7 @@ import '../models/hub_models.dart';
 import '../models/hubbot_provider_logic.dart';
 part 'hub_api_client/hub_api_client_fcm.dart';
 
+part 'hub_api_client/hub_api_client_ask_rules.dart';
 part 'hub_api_client/hub_api_client_vault_admin_key.dart';
 
 class HubApiException implements Exception {
@@ -1478,23 +1479,7 @@ class HubApiClient {
     return HubBotBriefing.fromJson(_firstMapPayload(data, const ['briefing']));
   }
 
-  /// What HubBot no longer asks about (`GET /hubbot/rules`), or `null` for a
-  /// hub without such rules.
-  Future<List<HubBotAskRule>?> fetchHubBotAskRules() async {
-    try {
-      final data = await _requestHubBot('GET', '/hubbot/rules');
-      return HubBotAskRule.parseAll(data['rules']);
-    } on HubApiException catch (e) {
-      if (e.statusCode == 404 || e.statusCode == 405) return null;
-      rethrow;
-    }
-  }
-
-  Future<void> setHubBotAskRule(int id, {required bool enabled}) =>
-      _requestHubBot('PATCH', '/hubbot/rules/$id', body: {'enabled': enabled});
-
-  Future<void> deleteHubBotAskRule(int id) =>
-      _requestHubBot('DELETE', '/hubbot/rules/$id');
+  Future<List<HubBotAskRule>?> fetchHubBotAskRules() => _fetchAskRules();
 
   /// Lists shared decision-memory rules (`GET /hubbot/memories`).
   Future<List<HubBotMemory>> fetchHubBotMemories() async {

@@ -202,6 +202,14 @@ async fn a_rule_is_stored_only_by_the_press_on_its_card() {
         for part in [words, "대상 봇: 알파", "계속 여쭙는 일: 돈, 삭제", "그 규칙 꺼 줘"] {
             assert!(card.text.contains(part), "{part}: {}", card.text);
         }
+        // The hub looks for these three lines before it stores the rule.
+        assert!(
+            card.text.contains(&format!(
+                "\n앞으로 묻지 않기: {words}\n일의 종류: 봇에게 메시지 보내기\n대상 봇: 알파\n"
+            )),
+            "{}",
+            card.text
+        );
         assert!(requests_to(&broker, "POST", "/api/hubbot/rules").is_empty());
         let done = engine.handle_turn(press_on(&card.text, config)).await;
         assert!(done.text.contains("묻지 않고 하겠습니다"), "{}", done.text);
@@ -210,6 +218,11 @@ async fn a_rule_is_stored_only_by_the_press_on_its_card() {
         assert_eq!(stored[0]["ceo_confirm_message_id"], json!(9_001));
         assert_eq!(stored[0]["bot_ids"], json!(["bot-1"]));
         assert_eq!(stored[0]["words"], json!(words));
+        // Gone from the list later, it is not proposed again; and it took no
+        // place from today's proposals.
+        let key = "rule:send_message_to_bot:bot-1";
+        assert!(engine.pool.was_offered(key, 0).unwrap());
+        assert_eq!(engine.pool.offers_since(1_000).unwrap(), 0);
     }
 }
 
@@ -219,6 +232,7 @@ async fn what_is_always_asked_never_gets_a_rule_card() {
         json!({"tool": "send_message_to_bot", "words": "글을 발행해 달라고 알파에게 요청하기", "bot_ids": ["알파"]}),
         json!({"tool": "send_message_to_bot", "words": "배포 요청을 알파에게 보내기", "bot_ids": ["알파"]}),
         json!({"tool": "delete_routine", "words": "안 쓰는 루틴 치우기"}),
+        json!({"tool": "run_routine_now", "words": "아침 점검 루틴 바로 돌리기"}),
         json!({"tool": "decide_approval", "words": "봇의 승인 요청 받아들이기"}),
         json!({"tool": "create_custom_skill", "words": "스킬 만들기"}),
         json!({"tool": "propose_no_ask_rule", "words": "규칙을 스스로 만들기"}),
@@ -338,6 +352,39 @@ async fn the_second_yes_brings_a_rule_card_once() {
     assert!(requests_to(&broker, "POST", "/api/hubbot/rules").is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_gives_way_to_a_card_that_came_up_meanwhile() {
+    let turns = AtomicUsize::new(0);
+    let slow = MockHttpServer::start(move |request| {
+        if request.body.contains("JSON 객체 하나만 출력하세요") {
+            std::thread::sleep(Duration::from_millis(400));
+            return (200, openai_response_text(WORTH_IT));
+        }
+        let act = match turns.fetch_add(1, Ordering::SeqCst) {
+            0 => tell_alpha("오타를 고쳐 주세요"),
+            1 => tell_alpha("띄어쓰기를 고쳐 주세요"),
+            _ => openai_response_tool(&[("delete_routine", json!({"routine_id": 3}))]),
+        };
+        (200, act)
+    })
+    .await;
+    let broker = rule_hub(json!([]), Vec::new(), None).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = proposing(engine);
+    let config = test_config(&slow.url("/v1"));
+    ask_and_answer(&engine, &config, true).await;
+    ask_and_answer(&engine, &config, true).await;
+    eventually("HubBot thinks of a rule", || side_questions(&slow) == 1).await;
+    let other = engine
+        .handle_turn(turn_request("다른 일", config.clone()))
+        .await;
+    assert!(other.staged, "{other:?}");
+    sleep(Duration::from_millis(700)).await;
+    assert!(proposals(&broker).is_empty());
+    // Nobody saw it, so it may still come another time.
+    assert_eq!(engine.pool.offers_since(0).unwrap(), 0);
+}
+
 #[tokio::test]
 async fn no_rule_is_proposed_that_would_not_help_or_was_not_always_a_yes() {
     let two = |one: &str, two: &str| vec![tell_alpha(one), tell_alpha(two)];
@@ -374,9 +421,15 @@ async fn every_ten_turns_a_lesson_of_the_person_becomes_a_skill_card() {
         ]
     };
     let idea = r#"{"act": "update", "slug": "weekly-report", "prompt": "주간 보고를 쓸 때 결론을 맨 앞에 쓴다. 바쁜 사람이 첫 줄만 읽기 때문이다. 나머지는 표로 정리한다.", "quote": "주간 보고는 항상 결론부터 써 줘", "why": "주간 보고 순서를 바로잡으셔서요"}"#;
-    // Only the person teaches: the same words from a bot change nothing.
-    for (from, comes) in [("human", 1), ("bot-1", 0)] {
-        let llm = rule_model(vec![openai_response_text("네.")], idea).await;
+    // Only the person teaches: the same words from a bot change nothing. While
+    // HubBot's own question is open, nothing is put below it.
+    for (from, answer, comes) in [
+        ("human", "네.", 1),
+        ("bot-1", "네.", 0),
+        ("human", "알파에게 보낼까요?", 0),
+    ] {
+        let looks = usize::from(!answer.ends_with('?'));
+        let llm = rule_model(vec![openai_response_text(answer)], idea).await;
         let broker = rule_hub(json!([]), talk(from), None).await;
         let (engine, _dir) = test_engine(broker.base_url.clone()).await;
         let engine = proposing(engine);
@@ -393,10 +446,11 @@ async fn every_ten_turns_a_lesson_of_the_person_becomes_a_skill_card() {
                 .await;
             }
         }
-        eventually("HubBot looks back", || side_questions(&llm) == 1).await;
+        eventually("HubBot looks back", || side_questions(&llm) == looks).await;
         sleep(Duration::from_millis(200)).await;
         let cards = proposals(&broker);
-        assert_eq!(cards.len(), comes, "{from}");
+        assert_eq!(side_questions(&llm), looks, "{answer}");
+        assert_eq!(cards.len(), comes, "{from}: {answer}");
         if let Some(card) = cards.first() {
             assert!(card.contains("weekly-report"), "{card}");
             assert!(card.contains("결론을 맨 앞에 쓴다"), "{card}");

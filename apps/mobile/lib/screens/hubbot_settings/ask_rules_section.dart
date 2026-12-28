@@ -119,7 +119,11 @@ class _HubBotAskRulesSectionState extends State<HubBotAskRulesSection> {
             contentPadding: EdgeInsets.zero,
             title: Text(rule.words, style: const TextStyle(fontSize: 13)),
             subtitle: Text(
-              [...rule.botNames, used].join(' · '),
+              [
+                if (rule.kind.isNotEmpty) rule.kind,
+                ...rule.botNames,
+                used,
+              ].join(' · '),
               style: small,
             ),
             value: rule.enabled,

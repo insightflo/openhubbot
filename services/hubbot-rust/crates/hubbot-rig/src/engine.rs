@@ -6142,6 +6142,7 @@ pub struct HubBotEngine {
     /// How long after a turn HubBot may propose a rule or a skill by itself.
     /// `None`: never.
     propose_after_turn: Option<Duration>,
+    proposing: Arc<tokio::sync::Mutex<()>>,
     /// In-memory map of queued bot-report digestion `job_id` -> origin metadata
     /// so completion routing knows whether a report had a user-initiated origin room.
     digest_origins: Arc<Mutex<HashMap<i64, DigestOriginMeta>>>,
@@ -6456,6 +6457,7 @@ impl HubBotEngine {
                 llm_failure_cooldown_from_env(),
             )),
             propose_after_turn: None,
+            proposing: Arc::default(),
             digest_origins: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -12054,6 +12056,16 @@ impl HubBotEngine {
                     self.defect_sink.report_broker_tool_failure(action, &result);
                     if let HubBotAction::StartBackgroundJob { .. } = action {
                         last_job_id = extract_job_id(&result.data).or(last_job_id);
+                    }
+                    if result.ok
+                        && let HubBotAction::ProposeNoAskRule {
+                            tool,
+                            words,
+                            bot_ids,
+                            ..
+                        } = action
+                    {
+                        self.remember_rule(tool, bot_ids, words, &peers);
                     }
                     if result.ok
                         && let Some((bot_id, outreach_text, was_status_inquiry)) =

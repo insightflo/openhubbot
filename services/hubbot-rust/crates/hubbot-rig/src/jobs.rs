@@ -3011,10 +3011,11 @@ impl WorkSessionPool {
         Ok(())
     }
 
-    pub(crate) fn was_offered(&self, key: &str) -> Result<bool, JobsError> {
+    /// `since_ms` 0: ever.
+    pub(crate) fn was_offered(&self, key: &str, since_ms: i64) -> Result<bool, JobsError> {
         Ok(self.inner.lock_db().query_row(
-            "SELECT EXISTS (SELECT 1 FROM hubbot_offers WHERE key = ? AND at_ms > 0)",
-            params![key],
+            "SELECT EXISTS (SELECT 1 FROM hubbot_offers WHERE key = ? AND at_ms > ?)",
+            params![key, since_ms],
             |row| row.get(0),
         )?)
     }

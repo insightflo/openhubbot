@@ -6600,19 +6600,15 @@ pub fn action_preview_lines_with_context(
         return lines;
     }
     if let HubBotAction::ProposeNoAskRule {
-        bot_ids, replaces, ..
+        tool,
+        bot_ids,
+        replaces,
+        ..
     } = action
     {
-        let mut lines = vec![
-            action_summary_with_context(action, peers, ctx),
-            "수락하시면 이 일은 카드 없이 하고 결과만 알려 드립니다.".to_owned(),
-        ];
-        if !bot_ids.is_empty() {
-            lines.push(format!(
-                "대상 봇: {}",
-                crate::ask_rules::bot_names(bot_ids, peers)
-            ));
-        }
+        let mut lines = vec![action_summary_with_context(action, peers, ctx)];
+        lines.extend(crate::ask_rules::scope_lines(tool, bot_ids, peers));
+        lines.push("수락하시면 이 일은 카드 없이 하고 결과만 알려 드립니다.".to_owned());
         if let Some(old) = replaces {
             lines.push(format!("지금 규칙 {old}번은 끄고 이것으로 바꿉니다."));
         }

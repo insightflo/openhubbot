@@ -34,9 +34,10 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
             )
             return int(cur.lastrowid or 0)
 
-    def card(self, words: str, minutes: float = 1) -> int:
+    def card(self, words: str, minutes: float = 1, kind: str = "봇에게 메시지 보내기", bots: str = "알파") -> int:
         """HubBot's card, and the owner's press on it."""
-        self.message("hubbot", self.owner, f"🔎 실행 전 확인이 필요합니다.\n앞으로 묻지 않기: {words}\n\n[선택지]\n✅ 확인", minutes)
+        self.message("hubbot", self.owner, "🔎 실행 전 확인이 필요합니다. (총 2건 일괄 실행)\n"
+                     f"1. 앞으로 묻지 않기: {words}\n일의 종류: {kind}\n대상 봇: {bots}\n2. 다른 일\n\n[선택지]\n✅ 확인", minutes)
         return self.message(self.owner, "hubbot", "✅ 확인 · 바로 실행")
 
     def store(self, answer: int | None, **changes: Any) -> tuple[int, dict[str, Any]]:
@@ -59,12 +60,23 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
     def test_only_the_owners_press_on_the_card_with_these_words_stores_a_rule(self) -> None:
         other = self.card("다른 일 하기")
         stale = self.card(WORDS, minutes=60 * 25)
+        part = self.card(f"{WORDS}와 베타에게 보내기")
+        kind = self.card(WORDS, kind="업무 만들어 맡기기")
+        bots = self.card(WORDS, bots="알파, 베타")
+        none = self.card(WORDS, bots="정하지 않음")
+        quoted = self.message("hubbot", self.owner, f"🔎 실행 전 확인이 필요합니다.\n알파에게 전달: 앞으로 묻지 않기: {WORDS}", 1)
+        quoted = self.message(self.owner, "hubbot", "네")
         # Nobody's answer, another card, an old card, and bots in every shape.
         for answer, changes in (
             (None, {}),
             (999_999, {}),
             (other, {}),
             (stale, {}),
+            (part, {}),
+            (kind, {}),
+            (bots, {}),
+            (none, {}),
+            (quoted, {}),
             (self.message(self.alpha, "hubbot", "✅ 확인"), {}),
         ):
             status, payload = self.store(answer, **changes)
@@ -89,6 +101,8 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
         for changes in (
             {"tool": "delete_routine"},
             {"tool": "create_custom_skill"},
+            {"tool": "run_routine_now"},
+            {"tool": "constructor"},
             {"tool": "decide_approval"},
             {"words": "짧다"[:2]},
             {"words": "가" * 161},
@@ -98,18 +112,21 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
             {"bot_ids": ["nobody-here"]},
             {"bot_ids": [self.owner]},
             {"bot_ids": ["hubbot"]},
+            {"bot_ids": [self.create_peer("바깥봇", "external")]},
         ):
             status, payload = self.store(self.card(changes.get("words", WORDS)), **changes)
             self.assertEqual((status, payload.get("error")), (400, "invalid_rule"), changes)
         self.assertEqual(self.rules(), [])
 
     def test_anyone_may_stop_a_rule_and_only_a_person_starts_or_deletes_it(self) -> None:
-        status, payload = self.store(self.card(WORDS))
+        answer = self.card(WORDS)
+        status, payload = self.store(answer)
         self.assertEqual(status, 201, payload)
         path = f"/api/hubbot/rules/{payload['rule']['id']}"
         self.request("POST", f"{path}/used", {"actor": "hubbot"})
         self.assertEqual(self.rules()[0]["used_count"], 1)
 
+        self.assertEqual(self.request("POST", "/api/hubbot/rules/0/used", {"actor": "hubbot"})[0], 404)
         status, payload = self.request("PATCH", path, {"actor": "hubbot", "enabled": False})
         self.assertEqual((status, payload["rule"]["enabled"]), (200, False), payload)
         self.assertEqual(self.told_to_hubbot(), [])
@@ -118,6 +135,8 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
             self.assertEqual((status, payload["error"]), (403, "human_only"), payload)
             status, payload = self.request("DELETE", path, {"actor": bot})
             self.assertEqual((status, payload["error"]), (403, "human_only"), payload)
+        # The answer from before it was switched off does not switch it on.
+        self.assertEqual(self.store(answer)[0], 403)
         self.assertEqual(self.request("PATCH", path, {"enabled": "yes"})[0], 400)
         self.assertEqual(self.request("PATCH", path, {"enabled": True})[0], 200)
         self.assertEqual(len(self.told_to_hubbot()), 1)
@@ -128,7 +147,7 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
     def test_a_changed_rule_takes_the_place_of_the_old_one(self) -> None:
         _, first = self.store(self.card(WORDS))
         wider = "시험에서 찾은 문제의 수정 요청을 알파나 베타에게 보내기"
-        status, second = self.store(self.card(wider), words=wider, bot_ids=[self.beta, self.alpha], replaces=first["rule"]["id"])
+        status, second = self.store(self.card(wider, bots="베타, 알파"), words=wider, bot_ids=[self.beta, self.alpha], replaces=first["rule"]["id"])
         self.assertEqual(status, 201, second)
         self.assertEqual([(rule["words"], rule["enabled"]) for rule in self.rules()], [(wider, True), (WORDS, False)])
         # The old words again switch the old rule on, without a second row.
@@ -143,11 +162,16 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
             self.assertEqual(status, 201, payload)
         status, payload = self.store(self.card(WORDS))
         self.assertEqual((status, payload["error"]), (409, "rule_limit"), payload)
+        first = f"/api/hubbot/rules/{self.rules()[0]['id']}"
+        self.request("PATCH", first, {"enabled": False})
+        self.assertEqual(self.store(self.card(WORDS))[0], 201)
+        status, payload = self.request("PATCH", first, {"enabled": True})
+        self.assertEqual((status, payload["error"]), (409, "rule_limit"), payload)
 
     def test_both_sides_know_the_same_kinds_of_act(self) -> None:
         source = (REPO_ROOT / "broker/ask_rules.ts").read_text(encoding="utf-8")
-        listed = set(re.findall(r'^  "([a-z_]+)",$', source, re.M))
+        kinds = dict(re.findall(r'^  ([a-z_]+): "(.+)",$', source, re.M))
         rust = RUST.read_text(encoding="utf-8")
         block = rust.split("COVERABLE", 1)[1].split("];", 1)[0]
-        self.assertEqual(listed, set(re.findall(r'"([a-z_]+)"', block)))
-        self.assertGreater(len(listed), 10)
+        self.assertEqual(set(kinds), set(re.findall(r'"([a-z_]+)"', block)))
+        self.assertEqual(kinds, dict(re.findall(r'"([a-z_]+)" => "(.+)",', rust)))

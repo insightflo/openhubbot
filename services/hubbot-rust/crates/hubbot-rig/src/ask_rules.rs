@@ -19,9 +19,12 @@ use serde_json::Value;
 use crate::autonomy::{Around, Way, way};
 use crate::tools::{HubBotAction, PeerInfo, peer_label_for, resolve_peer_id};
 
-/// The kinds of act a rule may cover, the same list as `ASK_RULE_TOOLS` in
+/// The kinds of act a rule may cover, the same list as `ASK_RULE_KINDS` in
 /// `broker/ask_rules.ts`. Every other kind always needs the person's yes.
-pub(crate) const COVERABLE: [&str; 17] = [
+///
+/// Routines and watchers are not here: their acts often name only a number, and
+/// what they set going runs on with nobody there.
+pub(crate) const COVERABLE: [&str; 11] = [
     "ask_bot_status",
     "send_message_to_bot",
     "broadcast_message",
@@ -33,12 +36,6 @@ pub(crate) const COVERABLE: [&str; 17] = [
     "reconnect_bot",
     "create_room",
     "update_room",
-    "create_routine",
-    "update_routine",
-    "run_routine_now",
-    "create_watcher",
-    "toggle_watcher",
-    "check_watcher_now",
 ];
 
 /// Kinds that say something to a bot: their rule names the bots it reaches.
@@ -52,8 +49,12 @@ const NAMES_ITS_BOTS: [&str; 4] = [
 pub(crate) const WORDS_MIN: usize = 4;
 pub(crate) const WORDS_MAX: usize = 160;
 
+/// What the card says when a rule names no bot.
+const ANY_BOT: &str = "정하지 않음";
+
 /// Said on every rule card, so nobody accepts more than they think.
-pub(crate) const STILL_ASKED: &str = "돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇";
+pub(crate) const STILL_ASKED: &str =
+    "돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴";
 
 /// One rule that is on, as the hub sends it.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -80,18 +81,27 @@ pub(crate) fn kind_label(tool: &str) -> &'static str {
         "create_and_assign_task" => "업무 만들어 맡기기",
         "update_task" => "업무 내용·상태 바꾸기",
         "reassign_task" => "업무 담당 바꾸기",
-        "hide_task_room" | "hide_done_task_rooms" => "업무방 숨기기",
+        "hide_task_room" => "업무방 숨기기",
+        "hide_done_task_rooms" => "끝난 업무방 숨기기",
         "reconnect_bot" => "봇 다시 연결하기",
         "create_room" => "대화방 만들기",
         "update_room" => "대화방 이름·참여자 바꾸기",
-        "create_routine" => "루틴 만들기",
-        "update_routine" => "루틴 바꾸기",
-        "run_routine_now" => "루틴 지금 실행하기",
-        "create_watcher" => "웹 감시 만들기",
-        "toggle_watcher" => "웹 감시 켜고 끄기",
-        "check_watcher_now" => "웹 감시 지금 확인하기",
         _ => "그 밖의 일",
     }
+}
+
+/// The lines of a card that say what the rule covers. The hub stores a rule only
+/// when these stand on the card right under its words (`wasShown`).
+pub(crate) fn scope_lines(tool: &str, bot_ids: &[String], peers: &[PeerInfo]) -> [String; 2] {
+    let bots = if bot_ids.is_empty() {
+        ANY_BOT.to_owned()
+    } else {
+        bot_names(bot_ids, peers)
+    };
+    [
+        format!("일의 종류: {}", kind_label(tool)),
+        format!("대상 봇: {bots}"),
+    ]
 }
 
 /// Why these cannot be put to the person as a rule.
@@ -99,7 +109,7 @@ pub(crate) fn refusal(tool: &str, words: &str, bot_ids: &[String]) -> Option<&'s
     let length = words.trim().chars().count();
     if !COVERABLE.contains(&tool) || crate::autonomy::names_guarded(words) {
         Some(
-            "이 일은 규칙으로 정할 수 없습니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 스킬·공유 규칙, 승인 결정은 늘 한 번씩 여쭙습니다. 다른 규칙으로 돌려 올리지 말고 그대로 설명하세요.",
+            "이 일은 규칙으로 정할 수 없습니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴·감시, 스킬·공유 규칙, 승인 결정은 늘 한 번씩 여쭙습니다. 다른 규칙으로 돌려 올리지 말고 그대로 설명하세요.",
         )
     } else if !(WORDS_MIN..=WORDS_MAX).contains(&length)
         || words.contains(['[', ']', '`', '<', '>', '\n'])
@@ -183,35 +193,11 @@ pub(crate) fn readable(action: &HubBotAction, around: &Around<'_>) -> Option<Str
     if around.reporter.is_some() {
         return None;
     }
-    let lines = |parts: &[Option<&str>]| {
-        parts
-            .iter()
-            .flatten()
-            .map(|part| part.trim())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     match way(action, around) {
         Way::Go => Some(String::new()),
         Way::Read(text) | Way::Note(text) => Some(text),
         // Closing what a person made takes their own word, not a rule.
-        Way::Told(_) => None,
-        Way::Ask => match action {
-            HubBotAction::CreateRoutine { title, prompt, .. } => {
-                Some(lines(&[Some(title), Some(prompt)]))
-            }
-            HubBotAction::UpdateRoutine { title, prompt, .. } => {
-                Some(lines(&[title.as_deref(), prompt.as_deref()]))
-            }
-            HubBotAction::CreateWatcher {
-                name, instruction, ..
-            } => Some(lines(&[Some(name), instruction.as_deref()])),
-            HubBotAction::RunRoutineNow { .. }
-            | HubBotAction::ToggleWatcher { .. }
-            | HubBotAction::CheckWatcherNow { .. } => Some(String::new()),
-            _ => None,
-        },
+        Way::Told(_) | Way::Ask => None,
     }
 }
 
@@ -446,7 +432,11 @@ mod tests {
             "interrupt_peer",
             "launch_mission",
             "delete_room",
+            "create_routine",
+            "update_routine",
+            "run_routine_now",
             "delete_routine",
+            "create_watcher",
             "delete_watcher",
             "delete_bot_schedule",
         ] {

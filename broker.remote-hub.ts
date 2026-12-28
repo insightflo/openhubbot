@@ -1536,7 +1536,9 @@ const askRules = createAskRules({
     return peer && {
       id: peer.id,
       name: peer.display_name || peer.alias || peer.id,
-      isBot: peer.id !== HUBBOT_ID && (peer.role ?? "").toLowerCase() !== "human",
+      names: [peer.display_name, peer.agent_name, peer.alias, peer.id].filter((name): name is string => Boolean(name)),
+      isOwnBot: peer.id !== HUBBOT_ID
+        && ![peer.kind, peer.role].some((value) => ["human", "external", "service"].includes((value ?? "").toLowerCase())),
     };
   },
   runtimeSecrets: () => hubBotRustSecretValues(),
