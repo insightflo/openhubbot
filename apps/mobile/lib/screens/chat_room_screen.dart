@@ -454,12 +454,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   String _stickyDateLabel = '';
   bool _stickyDateVisible = false;
   bool _stickyDateSyncScheduled = false;
-  double _stickySlotShift = 0;
-  late final ScrollPhysics _timelinePhysics = _StickySlotScrollPhysics(() {
-    final shift = _stickySlotShift;
-    _stickySlotShift = 0;
-    return shift;
-  });
+  late final ScrollPhysics _timelinePhysics = _StickySlotScrollPhysics(() => 0);
   List<TimelineMessage> _stickyTimeline = const [];
   TimelineMessage? _stickyTopItem;
   int _jumpGeneration = 0;
@@ -1638,7 +1633,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       _stickyDateIso = '';
       _stickyDateLabel = '';
       _stickyDateVisible = false;
-      _stickySlotShift = 0;
       _stickyTopItem = null;
       _showScrollToBottom = false;
       _pendingNewCount = 0;
@@ -4403,17 +4397,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 },
               ),
             ),
-          if (hasTimelineOrTyping &&
-              _stickyDateVisible &&
-              _stickyDateLabel.isNotEmpty)
-            _buildStickyDateSlot(
-              context,
-              s: s,
-              isDark: isDark,
-              timeline: timeline,
-              leadingOffset: leadingOffset,
-              totalListItems: totalListItems,
-            ),
           Expanded(
             child: !hasTimelineOrTyping
                 ? (loading
@@ -4594,6 +4577,18 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           },
                         ),
                       ),
+                      if (_stickyDateVisible && _stickyDateLabel.isNotEmpty)
+                        Align(
+                          alignment: Alignment.topCenter,
+                          child: _buildStickyDateSlot(
+                            context,
+                            s: s,
+                            isDark: isDark,
+                            timeline: timeline,
+                            leadingOffset: leadingOffset,
+                            totalListItems: totalListItems,
+                          ),
+                        ),
                       Positioned(
                         right: 14,
                         bottom: 14,
