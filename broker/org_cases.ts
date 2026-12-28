@@ -1,0 +1,585 @@
+// Cases that HubBot looks into for itself.
+//
+// The organization review (`org_review`) shows HubBot what plain code found
+// suspicious, once, without tools. Two things go wrong there: it misreads a
+// scrap of the records, and it never sees what the code did not flag. This
+// module gives it both:
+//
+//   board        Everything that is open, one line each. HubBot picks a few rows
+//                that the review does not see.
+//   investigate  One case, read with tools that only read, until HubBot can say
+//                what is wrong and which words show it.
+//   notes        What it looked at, what is still open, when it is done, when to
+//                look again. The next look at the same case starts from there.
+//
+// Nothing is changed from here. The review takes a conclusion through the same
+// checks and the same acts as its own (`org_corrections`).
+//
+//   mode "record"  Conclusions are only written down, next to what the review did.
+//   mode "act"     The review follows the conclusion instead of its first guess.
+//   mode "off"     None of this happens.
+//
+// A day has a limit on cases and on tokens, the review's own included. Above it
+// the review goes on alone, as without this module.
+
+import type { Database } from "bun:sqlite";
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+/** One tool answer. Longer ones are cut, and say so. */
+const TOOL_CHARS = 7_000;
+const MAX_ROUNDS = 8;
+const MAX_CALLS_PER_ROUND = 4;
+/** One case never holds up the review for longer than this. */
+const MAX_CASE_MS = 6 * MINUTE_MS;
+export const MAX_PICKS = 4;
+/** After an answer that was cut off or unusable, fewer rows are asked for. */
+const RETRY_PICKS = 2;
+/** Rows of the board may use at most this share of a day's cases. */
+const BOARD_SHARE = 0.4;
+/** A picked row that has not moved is not read again for this long. */
+const SAME_ROW_MS = DAY_MS;
+
+export type OrgCasesMode = "off" | "record" | "act";
+export type CaseSource = "review" | "follow" | "board";
+export type CaseStep = "pick" | "read" | "conclude";
+export type ToolCall = { id: string; name: string; arguments: Record<string, unknown> };
+export type Round = { ok: boolean; text: string; toolCalls: ToolCall[]; input: number; cached: number; output: number; error?: string | null };
+export type Message = { role: "user" | "assistant" | "tool"; content: string; tool_calls?: ToolCall[]; tool_results?: Array<{ call_id: string; tool_name: string; content: string; is_error: boolean }> };
+export interface CaseBot { id: string; name: string; does: string; online: boolean; muted: boolean; outside: boolean }
+export interface OrgCasesDeps {
+  db: Database;
+  /** Null when no answer came. */
+  ask: (step: CaseStep, messages: Message[]) => Promise<Round | null>;
+  listBots: () => CaseBot[];
+  isHuman: (id: string) => boolean;
+  peerLabel: (id: string) => string;
+  redact: (text: string) => string;
+  timeZone: () => string;
+  hubBotId: string;
+  settings: { mode: OrgCasesMode; casesPerDay: number; tokensPerDay: number; pickGapMs: number };
+}
+
+export type Conclusion = {
+  verdict: "fine" | "waiting" | "problem";
+  act: string;
+  cause: string;
+  bot_id: string;
+  message: string;
+  in_hours: number | null;
+  done_when: string;
+  check_after_hours: number | null;
+  summary: string;
+  checked: string;
+  missing: string;
+  /** Only quotes that stand in what was read. */
+  evidence: Array<{ ref: string; quote: string }>;
+};
+
+export interface CaseAsk {
+  key: string;
+  source: CaseSource;
+  /** What to find out, and what is known so far. */
+  what: string;
+  /** Corrections the code offers right now, in words. */
+  canFix?: string[];
+  /** Records for a kind of case that has no reader here. */
+  records?: string;
+  /** What was concluded about other cases in the same look. */
+  others?: string[];
+}
+
+export interface CaseFinding {
+  key: string;
+  conclusion: Conclusion | null;
+  /** The bots HubBot really read, by id. */
+  botsRead: Set<string>;
+  rounds: number;
+  input: number;
+  cached: number;
+  output: number;
+  seconds: number;
+  error?: string;
+}
+
+/** One look at one case. The newest row of a key is the case's file. */
+export interface CaseNote {
+  id: number;
+  at: string;
+  key: string;
+  title: string;
+  source: CaseSource;
+  mode: OrgCasesMode;
+  /** What the review alone made of it. */
+  first_verdict: string;
+  first_act: string;
+  first_summary: string;
+  verdict: string;
+  act: string;
+  bot_id: string;
+  cause: string;
+  summary: string;
+  message: string;
+  done_when: string;
+  checked: string;
+  missing: string;
+  evidence_json: string;
+  /** What the code made of the conclusion, and why. */
+  final_verdict: string;
+  final_act: string;
+  guard: string;
+  /** The board's line at the time, to see whether the row moved since. */
+  line: string;
+  next_at: string;
+  rounds: number;
+  input_tokens: number;
+  cached_tokens: number;
+  output_tokens: number;
+  seconds: number;
+  error: string;
+}
+
+type Row = Record<string, any>;
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const list = (raw: unknown): any[] => { try { const value = JSON.parse(String(raw || "[]")); return Array.isArray(value) ? value : []; } catch { return []; } };
+const flat = (value: string) => value.replace(/\s+/g, " ").trim();
+
+const NOTE_COLUMNS = [
+  "at", "key", "title", "source", "mode", "first_verdict", "first_act", "first_summary", "verdict", "act", "bot_id", "cause", "summary", "message", "done_when",
+  "checked", "missing", "evidence_json", "final_verdict", "final_act", "guard", "line", "next_at", "rounds", "input_tokens", "cached_tokens", "output_tokens", "seconds", "error",
+] as const satisfies ReadonlyArray<keyof CaseNote>;
+
+export function ensureOrgCasesSchema(db: Database): void {
+  const numbers = new Set(["rounds", "input_tokens", "cached_tokens", "output_tokens", "seconds"]);
+  db.run(`CREATE TABLE IF NOT EXISTS org_case_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ${NOTE_COLUMNS.map((name) => numbers.has(name) ? `${name} INTEGER NOT NULL DEFAULT 0` : `${name} TEXT NOT NULL DEFAULT ''`).join(",\n    ")}
+  )`);
+  db.run("CREATE INDEX IF NOT EXISTS idx_org_case_notes_key ON org_case_notes(key, id)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_org_case_notes_at ON org_case_notes(at)");
+}
+
+/**
+ * Keeps the evidence that really stands in what was read. Models join two
+ * places with an ellipsis, so each part is looked for by itself.
+ */
+export function groundedEvidence(evidence: unknown, read: string): Array<{ ref: string; quote: string }> {
+  const plain = (value: string) => flat(value.replace(/["“”‘’'`*]/g, ""));
+  const seen = plain(read);
+  if (!Array.isArray(evidence)) return [];
+  return evidence.flatMap((row): Array<{ ref: string; quote: string }> => {
+    if (!row || typeof row !== "object") return [];
+    const { ref, quote } = row as Record<string, unknown>;
+    const words = flat(typeof quote === "string" ? quote : "");
+    const parts = words.split(/…|\.{3,}/).map(plain).filter((part) => part.length >= 4);
+    if (!parts.length || !parts.every((part) => seen.includes(part))) return [];
+    return [{ ref: typeof ref === "string" ? flat(ref).slice(0, 80) : "", quote: words.slice(0, 200) }];
+  });
+}
+
+export function createOrgCases(deps: OrgCasesDeps) {
+  const { db, settings } = deps;
+  const clip = (value: unknown, max: number) => { const line = flat(deps.redact(String(value ?? ""))); return line.length <= max ? line : `${line.slice(0, max - 1)}…`; };
+  const ends = (value: unknown, head: number, tail: number) => { const line = flat(deps.redact(String(value ?? ""))); return line.length <= head + tail ? line : `${line.slice(0, head)} … ${line.slice(-tail)}`; };
+  const who = (id: string | null) => !id ? "" : deps.isHuman(id) ? "대표님" : id === deps.hubBotId ? "허브봇" : deps.peerLabel(id);
+  function at(value: string | number | null): string {
+    const ms = typeof value === "number" ? value : Date.parse(value ?? "");
+    if (!Number.isFinite(ms)) return "";
+    // "sv-SE" writes ISO order only with the year in it. Another year than this one is always shown.
+    return new Intl.DateTimeFormat("sv-SE", { timeZone: deps.timeZone(), year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(ms)).replace(new RegExp(`^${new Date(Date.now()).getUTCFullYear()}-`), "");
+  }
+  const all = (sql: string, ...args: any[]) => db.query(sql).all(...args) as Row[];
+  const one = (sql: string, ...args: any[]) => db.query(sql).get(...args) as Row | null;
+  const table = (name: string) => one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name) !== null;
+  const NOT_SYSTEM = "COALESCE(from_kind, '') != 'system'";
+
+  /** When a bot last said anything to anybody. */
+  function lastHeard(botId: string): string {
+    return [one(`SELECT MAX(sent_at) AS at FROM messages WHERE from_id = ? AND ${NOT_SYSTEM}`, botId)?.at, one("SELECT MAX(updated_at) AS at FROM shared_states WHERE bot_id = ?", botId)?.at]
+      .filter(Boolean).sort().at(-1) ?? "";
+  }
+  const unanswered = (botId: string) => all("SELECT id, sent_at, text FROM messages WHERE from_id = ? AND to_id = ? AND sent_at > ? AND sent_at > ? ORDER BY id LIMIT 10",
+    deps.hubBotId, botId, lastHeard(botId), iso(Date.now() - 14 * DAY_MS)).filter((row) => String(row.text ?? "").trim());
+  /** Silent for over an hour. A bot that was only just written to is not. */
+  const silent = (rows: Row[]) => rows.length > 0 && rows[0]!.sent_at < iso(Date.now() - HOUR_MS);
+
+  function slotLine(slot: Row): string {
+    const woken = slot.wakeup_count > 0 ? `, ${slot.wakeup_count}번 깨움${slot.last_wakeup_reply_message_id ? "(답함)" : "(답 없음)"}` : "";
+    const past = slot.status !== "done" && slot.scheduled_at < iso(Date.now()) ? ", 때가 지남" : "";
+    return `slot:${slot.id} ${at(slot.scheduled_at)} ${slot.status}${past}${woken} ${clip(slot.title, 50)}`;
+  }
+
+  function openTasksOf(): Map<string, number> {
+    const load = new Map<string, number>();
+    for (const task of all("SELECT assignees_json FROM tasks WHERE status IN ('queued', 'in_progress')")) for (const id of list(task.assignees_json).map(String)) load.set(id, (load.get(id) ?? 0) + 1);
+    return load;
+  }
+
+  function botLines(load = openTasksOf()): string[] {
+    return deps.listBots().filter((bot) => !bot.muted).map((bot) => {
+      const waiting = unanswered(bot.id);
+      return `${bot.id} ${bot.name} | ${bot.online ? "연결됨" : "끊김"} | 업무 ${load.get(bot.id) ?? 0}건 | 마지막 말 ${at(lastHeard(bot.id)) || "없음"}${silent(waiting) ? ` | 허브봇 글 ${waiting.length}통에 답 없음(${at(waiting[0]!.sent_at)}부터)` : ""} | ${clip(bot.does, 50)}`;
+    });
+  }
+
+  /** Everything that is open, one line each. Nothing is left out for looking fine. */
+  function board(): { now: string; bots: string[]; lines: Array<{ key: string; line: string }> } {
+    const nowMs = Date.now();
+    const now = iso(nowMs);
+    const bots = new Map(deps.listBots().map((bot) => [bot.id, bot]));
+    const quiet = new Map([...bots.keys()].map((id) => [id, unanswered(id)]));
+    const lines: Array<{ key: string; line: string }> = [];
+    const slots = all("SELECT * FROM bot_schedules WHERE task_id IS NOT NULL AND status != 'done' ORDER BY scheduled_at");
+    const series = new Set(all("SELECT DISTINCT task_id FROM bot_schedule_series WHERE active = 1 AND task_id IS NOT NULL").map((row) => row.task_id));
+    const load = openTasksOf();
+    for (const task of all("SELECT * FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY id")) {
+      const owners = list(task.assignees_json).map(String);
+      const said = (list(task.updates_json) as Row[]).filter((entry) => owners.includes(entry.by) && entry.kind !== "status" && entry.text).at(-1);
+      const own = slots.filter((slot) => slot.task_id === task.id);
+      lines.push({ key: `task:${task.id}`, line: [
+        clip(task.title, 70), `담당 ${owners.map((id) => { const bot = bots.get(id); return `${who(id)}${id === deps.hubBotId || bot?.online ? "" : "(끊김)"}${silent(quiet.get(id) ?? []) ? "(답 없음)" : ""}`; }).join(", ") || "없음"}`,
+        `만든 때 ${at(task.created_at)}`, task.due_at ? `기한 ${at(task.due_at)}${task.due_at < now ? "(지남)" : ""}` : "",
+        own.length ? own.slice(0, 3).map(slotLine).join("; ") + (own.length > 3 ? ` 외 ${own.length - 3}개` : "") : "일정 없음", series.has(task.id) ? "되풀이 일정 있음" : "",
+        said ? `담당의 마지막 말 ${at(said.at)}: ${ends(said.text, 60, 60)}` : "담당이 이 업무에 남긴 말 없음",
+      ].filter(Boolean).join(" | ") });
+    }
+    for (const row of all("SELECT * FROM human_approvals WHERE (status = 'pending' AND created_at > ?) OR (status = 'approved' AND decided_at > ? AND decided_at < ? AND vault_lease_meta_json IS NULL) ORDER BY id",
+      iso(nowMs - 5 * DAY_MS), iso(nowMs - 2 * DAY_MS), iso(nowMs - 45 * 60_000))) {
+      lines.push({ key: `approval:${row.id}`, line: `${who(row.requester_id)}의 요청 “${clip(row.title, 80)}” | ${row.status === "pending" ? `${at(row.created_at)}부터 대표님 답을 기다림` : `${at(row.decided_at)} 승인${row.selected_option ? `: ${clip(row.selected_option, 60)}` : ""}. 실행됐는지는 안 적혀 있음`}` });
+    }
+    const hubRoom = `direct:${deps.hubBotId}`;
+    for (const row of all(`SELECT m.* FROM messages m WHERE sent_at BETWEEN ? AND ? AND ${NOT_SYSTEM} AND room_id IS NOT NULL
+        AND (from_id = 'dashboard' OR from_id IN (SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human')) ORDER BY id DESC LIMIT 60`, iso(nowMs - DAY_MS), iso(nowMs - HOUR_MS)).reverse()) {
+      if (flat(row.text ?? "").length < 6) continue;
+      const after = one(`SELECT text, sent_at FROM messages WHERE room_id = ? AND id > ? AND from_id != ? AND ${NOT_SYSTEM} ORDER BY id LIMIT 1`, row.room_id, row.id, row.from_id);
+      lines.push({ key: `request:${row.id}`, line: `${at(row.sent_at)} 대표님이 ${row.room_id === hubRoom ? "허브봇" : clip(who(String(row.room_id).replace(/^direct:/, "")), 30)}에게: ${clip(row.text, 100)} | ${after ? `첫 답 ${at(after.sent_at)}: ${clip(after.text, 60)}` : "답이 없음"}` });
+    }
+    for (const row of all("SELECT * FROM chat_rooms WHERE id LIKE 'grp:%' AND deleted = 0 AND COALESCE(status, 'active') = 'active'")) {
+      const last = one(`SELECT * FROM messages WHERE room_id = ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 1`, row.id);
+      if ((last?.sent_at ?? row.created_at) < iso(nowMs - 7 * DAY_MS)) continue;
+      const tasks = Number(one("SELECT COUNT(*) AS n FROM tasks WHERE parent_room_id = ?1 OR room_id = ?1 OR source_room_id = ?1", row.id)!.n);
+      lines.push({ key: `room:${row.id}`, line: `방 “${clip(row.name, 50)}” | 봇 ${list(row.members_json).filter((id) => bots.has(id)).map(who).join(", ") || "없음"} | 연결된 업무 ${tasks}건 | ${last ? `마지막 글 ${at(last.sent_at)} ${who(last.from_id)}: ${clip(last.text, 60)}` : "글 없음"}` });
+    }
+    for (const row of all("SELECT * FROM hub_open_incidents WHERE state = 'open' ORDER BY opened_at DESC LIMIT 15")) lines.push({ key: `incident:${row.target_key}`, line: `장애 “${clip(row.title, 80)}” ${at(row.opened_at)}부터 안 풀림` });
+    for (const row of all(`SELECT r.id, r.title, COUNT(*) AS runs, SUM(u.status = 'error') AS errors FROM hubbot_routines r JOIN hubbot_routine_runs u ON u.routine_id = r.id AND u.started_at >= ?
+        WHERE r.enabled = 1 GROUP BY r.id HAVING errors > 0`, nowMs - 2 * DAY_MS)) lines.push({ key: `routine:${row.id}`, line: `루틴 “${clip(row.title, 60)}” 이틀 동안 ${row.runs}번 중 ${row.errors}번 실패` });
+    if (table("org_corrections")) for (const row of all("SELECT * FROM org_corrections WHERE state = 'failed' AND at > ?", iso(nowMs - 2 * DAY_MS))) lines.push({ key: `task:${row.task_id}`, line: `허브봇이 ${at(row.at)}에 ${row.act}를 해 봤지만 안 풀림: ${clip(row.outcome, 60)}` });
+    return { now: at(nowMs), lines, bots: botLines(load) };
+  }
+
+  const messageLine = (row: Row, head = 260, tail = 200) => `message:${row.id} ${at(row.sent_at)} ${who(row.from_id)} → ${who(row.to_id)}${row.reply_to_id ? ` (message:${row.reply_to_id}에 답)` : ""}: ${ends(row.text, head, tail)}`;
+  const stateLine = (row: Row) => `state:${row.id} ${at(row.updated_at)} ${who(row.bot_id)} [${row.status}${row.superseded_by ? ", 옛것" : ""}] ${clip(row.topic, 70)}: ${ends(row.summary, 160, 120)}${row.next_action ? ` / 다음: ${clip(row.next_action, 100)}` : ""}`;
+
+  function readTask(id: number): string {
+    const task = one("SELECT * FROM tasks WHERE id = ?", id);
+    if (!task) return "그런 업무가 없음";
+    const owners = list(task.assignees_json).map(String);
+    const workers = owners.filter((bot) => bot !== deps.hubBotId);
+    const online = new Map(deps.listBots().map((bot) => [bot.id, bot.online]));
+    const near = workers.length ? all(`SELECT * FROM messages WHERE ((from_id = ?1 AND to_id IN (SELECT value FROM json_each(?2))) OR (to_id = ?1 AND from_id IN (SELECT value FROM json_each(?2)))) AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 5`,
+      deps.hubBotId, JSON.stringify(workers)).reverse() : [];
+    return [
+      `task:${id} “${clip(task.title, 140)}” 상태 ${task.status}, 만든 이 ${task.auto_created === 1 ? "허브봇" : "대표님"} ${at(task.created_at)}${task.due_at ? `, 기한 ${at(task.due_at)}` : ""}`,
+      `담당: ${owners.map((bot) => `${who(bot)}(${bot}, ${bot === deps.hubBotId || online.get(bot) ? "연결됨" : "끊김"})`).join(", ") || "없음"}`,
+      `내용: ${clip(task.description, 500) || "없음"}`,
+      "[일정]", ...all("SELECT * FROM bot_schedules WHERE task_id = ? ORDER BY scheduled_at DESC LIMIT 8", id).reverse().map((slot) => `${slotLine(slot)} (${who(slot.bot_id)}, 바뀐 때 ${at(slot.updated_at)} ${who(slot.updated_by)})${slot.why ? ` 까닭: ${clip(slot.why, 120)}` : ""}${slot.details ? ` 내용: ${ends(slot.details, 100, 140)}` : ""}`),
+      "[업무 기록]", ...(list(task.updates_json) as Row[]).slice(-7).map((entry) => `${at(entry.at)} ${who(entry.by)}${entry.kind ? `(${entry.kind})` : ""}: ${ends(entry.text, 220, 200)}`),
+      "[업무 방의 글]", ...all(`SELECT * FROM messages WHERE room_id = ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 5`, `task:${id}`).reverse().map((row) => messageLine(row)),
+      "[허브봇과 담당 사이의 최근 글, 다른 일일 수도 있음]", ...near.map((row) => messageLine(row, 140, 120)),
+      "[원장]", ...all("SELECT * FROM shared_states WHERE task_id = ? AND poison_flagged = 0 ORDER BY updated_at DESC LIMIT 4", id).map(stateLine),
+      ...(table("org_corrections") ? all("SELECT * FROM org_corrections WHERE task_id = ? ORDER BY id DESC LIMIT 4", id).map((row) => `[바로잡은 이력] ${at(row.at)} ${row.act} → ${row.state}: ${clip(row.outcome, 100)}`) : []),
+    ].join("\n");
+  }
+
+  function readItem(key: string): string {
+    const [kind, ...rest] = key.trim().split(":");
+    const id = rest.join(":");
+    if (kind === "task") return readTask(Number(id));
+    if (kind === "request" || kind === "message") return readMessages(Number(id), 2, 12);
+    if (kind === "approval") {
+      const row = one("SELECT * FROM human_approvals WHERE id = ?", Number(id));
+      if (!row) return "그런 승인이 없음";
+      const after = all(`SELECT * FROM messages WHERE (from_id = ?1 OR to_id = ?1) AND sent_at > ?2 AND ${NOT_SYSTEM} ORDER BY id LIMIT 8`, row.requester_id, row.decided_at ?? row.created_at);
+      return [`approval:${id} “${clip(row.title, 160)}” 요청한 이 ${who(row.requester_id)} ${at(row.created_at)}, 상태 ${row.status}${row.decided_at ? ` ${at(row.decided_at)}` : ""}`, `내용: ${ends(row.summary, 600, 300)}`,
+        `고른 것: ${clip(row.selected_option ?? row.decision_note, 200) || "없음"}`, "[그 뒤 요청한 이의 글, 다른 일일 수도 있음]", ...after.map((item) => messageLine(item, 180, 120))].join("\n");
+    }
+    if (kind === "room") {
+      const row = one("SELECT * FROM chat_rooms WHERE id = ?", id);
+      if (!row) return "그런 방이 없음";
+      return [`room:${id} “${clip(row.name, 80)}” 만든 때 ${at(row.created_at)}, 들어 있는 이: ${list(row.members_json).map(String).map(who).join(", ")}`,
+        ...all("SELECT id, title, status FROM tasks WHERE parent_room_id = ?1 OR room_id = ?1 OR source_room_id = ?1 ORDER BY id DESC LIMIT 8", id).map((task) => `task:${task.id} ${task.status} ${clip(task.title, 80)}`),
+        "[글]", ...all(`SELECT * FROM messages WHERE room_id = ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 12`, id).reverse().map((item) => messageLine(item, 180, 140))].join("\n");
+    }
+    if (kind === "incident") return all("SELECT * FROM hub_open_incidents WHERE target_key = ?", id).map((row) => `장애 “${clip(row.title, 160)}” ${row.state}, ${at(row.opened_at)}부터${row.last_message_id ? `\n${readMessages(row.last_message_id, 1, 3)}` : ""}`).join("\n") || "그런 장애가 없음";
+    if (kind === "routine") return all("SELECT * FROM hubbot_routine_runs WHERE routine_id = ? ORDER BY id DESC LIMIT 6", Number(id)).map((row) => `${at(row.started_at)} ${row.status}: ${clip(row.summary, 200)}`).join("\n");
+    if (kind === "ledger") return all("SELECT * FROM shared_states WHERE bot_id = ? AND superseded_by IS NULL AND poison_flagged = 0 AND status IN ('in_progress', 'blocked') ORDER BY updated_at LIMIT 10", id).map(stateLine).join("\n");
+    return "모르는 종류임";
+  }
+
+  function findBot(name: string): CaseBot | undefined {
+    const wanted = name.trim().toLowerCase();
+    const bots = deps.listBots();
+    return bots.find((item) => item.id === name.trim()) ?? bots.find((item) => item.name.toLowerCase() === wanted) ?? (wanted ? bots.find((item) => item.name.toLowerCase().includes(wanted)) : undefined);
+  }
+
+  function readBot(name: string): string {
+    const bot = findBot(name);
+    if (!bot) return `그런 봇이 없음. 있는 봇: ${deps.listBots().map((item) => item.name).join(", ")}`;
+    const waiting = unanswered(bot.id);
+    return [
+      `${bot.name}(${bot.id}) ${bot.online ? "연결됨" : "끊김"}${bot.muted ? ", 알림 꺼짐" : ""}${bot.outside ? ", 외부 서비스의 봇" : ""}: ${clip(bot.does, 200)}`,
+      `마지막 말: ${at(lastHeard(bot.id)) || "없음"}`,
+      "[맡은 열린 업무]", ...all("SELECT id, title, status, assignees_json FROM tasks WHERE status IN ('queued', 'in_progress')").filter((task) => list(task.assignees_json).includes(bot.id)).slice(0, 15).map((task) => `task:${task.id} ${task.status} ${clip(task.title, 80)}`),
+      "[다음 일정]", ...all("SELECT * FROM bot_schedules WHERE bot_id = ? AND status != 'done' ORDER BY scheduled_at LIMIT 6", bot.id).map(slotLine),
+      "[허브봇이 보냈는데 그 뒤로 말이 없음]", ...waiting.map((row) => `message:${row.id} ${at(row.sent_at)}: ${clip(row.text, 160)}`),
+      "[최근에 한 말]", ...all(`SELECT * FROM messages WHERE from_id = ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 6`, bot.id).reverse().map((row) => messageLine(row, 200, 160)),
+    ].join("\n");
+  }
+
+  function search(raw: string, days: number): string {
+    const words = [...new Set(flat(raw).toLowerCase().split(" ").map((word) => word.replace(/^[#"'“”]+|["'“”]+$/g, "")).filter((word) => word.length > 1))].slice(0, 6);
+    if (!words.length) return "찾을 낱말이 없음";
+    const since = iso(Date.now() - Math.min(30, Math.max(1, days)) * DAY_MS);
+    const score = (value: string) => { const lower = value.toLowerCase(); return words.filter((word) => lower.includes(word)).length; };
+    const like = (column: string) => `(${words.map(() => `LOWER(${column}) LIKE ?`).join(" OR ")})`;
+    const args = words.map((word) => `%${word}%`);
+    const best = (rows: Row[], get: (row: Row) => string, max: number) => rows.map((row) => ({ row, hits: score(get(row)) })).sort((a, b) => b.hits - a.hits).slice(0, max).map((item) => item.row);
+    const messages = best(all(`SELECT * FROM messages WHERE ${like("text")} AND sent_at > ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 200`, ...args, since), (row) => row.text, 8);
+    const states = best(all(`SELECT * FROM shared_states WHERE ${like("topic || ' ' || summary")} AND updated_at > ? AND poison_flagged = 0 ORDER BY id DESC LIMIT 100`, ...args, since), (row) => `${row.topic} ${row.summary}`, 4);
+    const tasks = best(all(`SELECT * FROM tasks WHERE ${like("title || ' ' || description")} ORDER BY id DESC LIMIT 100`, ...args), (row) => `${row.title} ${row.description}`, 5);
+    const approvals = best(all(`SELECT * FROM human_approvals WHERE ${like("title || ' ' || summary")} AND created_at > ? ORDER BY id DESC LIMIT 50`, ...args, since), (row) => `${row.title} ${row.summary}`, 3);
+    const out = [...tasks.map((row) => `task:${row.id} ${row.status} ${clip(row.title, 90)} (바뀐 때 ${at(row.updated_at)})`), ...approvals.map((row) => `approval:${row.id} ${row.status} ${clip(row.title, 90)}`),
+      ...states.map(stateLine), ...messages.sort((a, b) => a.id - b.id).map((row) => messageLine(row, 160, 140))];
+    return out.join("\n") || `“${words.join(" ")}”로는 ${days}일 안에 나온 것이 없음`;
+  }
+
+  function readMessages(id: number, before: number, after: number): string {
+    const row = one("SELECT * FROM messages WHERE id = ?", id);
+    if (!row) return "그런 글이 없음";
+    const room = row.room_id;
+    const around = room ? [...all("SELECT * FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?", room, id, Math.min(10, Math.max(0, before))).reverse(), row, ...all("SELECT * FROM messages WHERE room_id = ? AND id > ? ORDER BY id LIMIT ?", room, id, Math.min(15, Math.max(0, after)))] : [row];
+    return [`방 ${room ?? "없음"}`, ...around.map((item) => item.id === id ? messageLine(item, 1500, 500) : messageLine(item, 200, 160))].join("\n");
+  }
+
+  const cut = (out: string) => out.length <= TOOL_CHARS ? out : `${out.slice(0, TOOL_CHARS)}\n(길어서 여기서 자름)`;
+
+  function run(call: ToolCall, botsRead: Set<string>): string {
+    const args = call.arguments ?? {};
+    const number = (value: unknown, fallback: number) => Number.isFinite(Number(value)) && value !== undefined && value !== null ? Number(value) : fallback;
+    try {
+      switch (call.name) {
+        case "read_item": return cut(readItem(String(args.key ?? "")));
+        case "read_bot": {
+          const bot = findBot(String(args.bot ?? ""));
+          if (bot) botsRead.add(bot.id);
+          return cut(readBot(String(args.bot ?? "")));
+        }
+        case "search": return cut(search(String(args.words ?? ""), number(args.days, 5)));
+        case "read_messages": return cut(readMessages(number(args.message_id, 0), number(args.before, 4), number(args.after, 6)));
+        default: return "없는 도구임";
+      }
+    } catch (error) {
+      return `읽지 못함: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  // -- Limits --------------------------------------------------------------
+
+  function used(nowMs: number): { cases: number; board: number; tokens: number } {
+    const since = iso(nowMs - DAY_MS);
+    const own = one("SELECT COALESCE(SUM(key != ''), 0) AS cases, COALESCE(SUM(key != '' AND source = 'board'), 0) AS board, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens FROM org_case_notes WHERE at > ?", since)!;
+    const review = one("SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS tokens FROM org_review_looks WHERE at > ?", since)!;
+    return { cases: Number(own.cases), board: Number(own.board), tokens: Number(own.tokens) + Number(review.tokens) };
+  }
+
+  /** Is there room for one more case today? */
+  function mayRead(source: CaseSource, nowMs: number): boolean {
+    if (settings.mode === "off") return false;
+    const { cases, board, tokens } = used(nowMs);
+    return cases < settings.casesPerDay && tokens < settings.tokensPerDay && (source !== "board" || board < Math.floor(settings.casesPerDay * BOARD_SHARE));
+  }
+
+  // -- Notes ---------------------------------------------------------------
+
+  function lastNote(key: string): CaseNote | null {
+    return one("SELECT * FROM org_case_notes WHERE key = ? AND error = '' ORDER BY id DESC LIMIT 1", key) as CaseNote | null;
+  }
+
+  const KEEP_MS = 60 * DAY_MS;
+
+  function write(note: Partial<CaseNote> & Pick<CaseNote, "key" | "source">): void {
+    const row = { at: iso(Date.now()), mode: settings.mode, evidence_json: "[]", ...note } as Record<string, unknown>;
+    const names = NOTE_COLUMNS.filter((name) => row[name] !== undefined);
+    db.run(`INSERT INTO org_case_notes (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, names.map((name) => row[name] as string | number));
+  }
+
+  /** Decisions that could not wait for the briefing. Kept here, so that a restart does not lift their limit. */
+  const askedNow = (sinceIso: string) => Number(one("SELECT COUNT(*) AS n FROM org_case_notes WHERE key = '' AND guard = 'asked now' AND at > ?", sinceIso)!.n);
+  const noteAsked = (title: string) => write({ key: "", source: "review", guard: "asked now", title });
+
+  /** Cases that HubBot took on and has not finished. */
+  function openKeys(nowMs: number): Map<string, CaseNote> {
+    const rows = all(`SELECT * FROM org_case_notes WHERE id IN (SELECT MAX(id) FROM org_case_notes WHERE key != '' AND error = '' AND mode = 'act' GROUP BY key)
+        AND final_verdict IN ('waiting', 'problem') AND at > ?`, iso(nowMs - 14 * DAY_MS)) as CaseNote[];
+    return new Map(rows.map((row) => [row.key, row]));
+  }
+
+  function before(key: string): string {
+    const rows = all("SELECT * FROM org_case_notes WHERE key = ? AND error = '' AND at > ? ORDER BY id DESC LIMIT 3", key, iso(Date.now() - 14 * DAY_MS)).reverse() as CaseNote[];
+    const last = rows.at(-1);
+    if (!last) return "";
+    const act = (row: CaseNote) => `${row.final_act || row.act}${row.bot_id ? ` (${who(row.bot_id)})` : ""}`;
+    return [
+      ...rows.slice(0, -1).map((row) => `${at(row.at)}: ${row.final_verdict || row.verdict}, ${act(row)}. ${row.summary}`),
+      `본 때: ${at(last.at)}`, `판단: ${last.final_verdict || last.verdict}. ${last.cause}`,
+      `하기로 한 일: ${act(last)}${last.message ? ` “${last.message}”` : ""}. ${last.mode === "act" ? "실제로 했는지는 기록에서 확인할 것" : "적어 두기만 했고 하지는 않았음"}`,
+      `끝난 기준: ${last.done_when}`, `찾아본 것: ${last.checked}`, last.missing ? `아직 모르는 것: ${last.missing}` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  /** When the newest of these records was written. "" when none can be found. */
+  function newest(evidence: Conclusion["evidence"]): string {
+    return evidence.flatMap(({ ref }): string[] => {
+      const match = /^(message|request|state|slot|approval)[:#\s]*(\d+)/iu.exec(ref);
+      if (!match) return [];
+      const id = Number(match[2]);
+      const kind = match[1]!.toLowerCase();
+      const row = kind === "message" || kind === "request" ? one("SELECT sent_at AS at FROM messages WHERE id = ?", id)
+        : kind === "state" ? one("SELECT updated_at AS at FROM shared_states WHERE id = ?", id)
+        : kind === "slot" ? one("SELECT updated_at AS at FROM bot_schedules WHERE id = ?", id)
+        : one("SELECT COALESCE(decided_at, created_at) AS at FROM human_approvals WHERE id = ?", id);
+      return row?.at ? [String(row.at)] : [];
+    }).sort().at(-1) ?? "";
+  }
+
+  // -- Picking -------------------------------------------------------------
+
+  function pickDue(nowMs: number): boolean {
+    const last = one("SELECT MAX(at) AS at FROM org_case_notes WHERE key = '' AND source = 'board'")?.at;
+    return (!last || last < iso(nowMs - settings.pickGapMs)) && mayRead("board", nowMs);
+  }
+
+  function parsePicks(raw: string, lines: Map<string, string>, max: number): Array<{ key: string; what: string }> | null {
+    const rows: Array<{ key?: unknown; what?: unknown }> = [];
+    try {
+      const parsed = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1)) as { open?: unknown };
+      if (!Array.isArray(parsed.open)) return null;
+      rows.push(...parsed.open);
+    } catch {
+      // Cut off in the middle: what stands complete still counts.
+      for (const match of raw.matchAll(/\{[^{}]*"key"[^{}]*\}/g)) try { rows.push(JSON.parse(match[0])); } catch { /* not one of them */ }
+      if (!rows.length) return null;
+    }
+    const out = new Map<string, string>();
+    for (const row of rows) if (row && typeof row.key === "string" && lines.has(row.key) && !out.has(row.key)) out.set(row.key, clip(row.what, 200));
+    return [...out].slice(0, max).map(([key, what]) => ({ key, what }));
+  }
+
+  /** Rows that deserve a look, most pressing first. `skip`: what the review reads anyway. */
+  async function pick(skip: Set<string>): Promise<Array<{ key: string; what: string; line: string }>> {
+    const nowMs = Date.now();
+    const whole = board();
+    const lines = new Map(whole.lines.filter((row) => {
+      if (skip.has(row.key)) return false;
+      const last = lastNote(row.key);
+      return !last || (last.line !== row.line && last.next_at <= iso(nowMs)) || last.at < iso(nowMs - SAME_ROW_MS);
+    }).map((row) => [row.key, row.line]));
+    const use = { input: 0, cached: 0, output: 0 };
+    let picked: Array<{ key: string; what: string }> | null = lines.size ? null : [];
+    let error = "";
+    for (const max of [MAX_PICKS, RETRY_PICKS]) {
+      if (picked) break;
+      const body = JSON.stringify({ now: whole.now, time_zone: deps.timeZone(), max, board: [...lines].map(([key, line]) => `${key} | ${line}`), bots: whole.bots });
+      const round = await deps.ask("pick", [{ role: "user", content: body }]).catch(() => null);
+      if (!round?.ok) { error = round?.error ?? "no answer"; break; }
+      use.input += round.input; use.cached += round.cached; use.output += round.output;
+      picked = parsePicks(round.text, lines, max);
+      error = picked ? "" : `unusable pick: ${clip(round.text, 120)}`;
+    }
+    db.run("DELETE FROM org_case_notes WHERE at < ?", [iso(nowMs - KEEP_MS)]);
+    // Written also when it failed: the next try waits its time.
+    write({
+      key: "", source: "board", summary: (picked ?? []).map((row) => row.key).join(", "), checked: `${lines.size} rows`, error: clip(error, 200),
+      input_tokens: use.input, cached_tokens: use.cached, output_tokens: use.output, seconds: Math.round((Date.now() - nowMs) / 1000),
+    });
+    return (picked ?? []).map((row) => ({ ...row, line: lines.get(row.key)! }));
+  }
+
+  // -- One case ------------------------------------------------------------
+
+  function conclusionOf(raw: Record<string, unknown>, read: string): Conclusion | null {
+    const { verdict } = raw;
+    if (verdict !== "fine" && verdict !== "waiting" && verdict !== "problem") return null;
+    const line = (value: unknown, max: number) => clip(typeof value === "string" ? value : "", max);
+    const hours = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+    return {
+      verdict, act: line(raw.act, 20) || "none", cause: line(raw.cause, 240), bot_id: line(raw.bot_id, 80), message: line(raw.message, 600), in_hours: hours(raw.in_hours),
+      done_when: line(raw.done_when, 160), check_after_hours: hours(raw.check_after_hours), summary: line(raw.summary, 200), checked: line(raw.checked, 400), missing: line(raw.missing, 200),
+      evidence: groundedEvidence(raw.evidence, read),
+    };
+  }
+
+  /** One case, read by HubBot itself. Never throws, and changes nothing. */
+  async function investigate(item: CaseAsk): Promise<CaseFinding> {
+    const startMs = Date.now();
+    const known = ["task", "approval", "request", "room", "incident", "routine"].includes(item.key.split(":")[0]!);
+    const first = [known ? cut(readItem(item.key)) : "", item.records ? cut(item.records) : ""].filter(Boolean).join("\n");
+    const past = before(item.key);
+    const read = [item.what, past, first];
+    const botsRead = new Set<string>();
+    const messages: Message[] = [{ role: "user", content: [
+      `지금 ${at(startMs)} (${deps.timeZone()})`, `사건 ${item.key}. 확인할 것: ${item.what}`, past ? `[지난번에 본 결과]\n${past}` : "", `[기록]\n${first}`,
+      `[지금 바로잡을 수 있는 것]\n${item.canFix?.join("\n") || "없음. ask_bot, decide, tell만 고를 수 있음"}`, `[봇]\n${botLines().join("\n")}`,
+      item.others?.length ? `[같이 본 사건]\n${item.others.join("\n")}` : "",
+    ].filter(Boolean).join("\n\n") }];
+    const sum = { input: 0, cached: 0, output: 0 };
+    const end = (conclusion: Conclusion | null, rounds: number, error?: string): CaseFinding =>
+      ({ key: item.key, conclusion, botsRead, rounds, ...sum, seconds: Math.round((Date.now() - startMs) / 1000), ...(error ? { error: clip(error, 200) } : {}) });
+    let retried = false;
+    for (let round = 1; round <= MAX_ROUNDS; round += 1) {
+      const last = round === MAX_ROUNDS || Date.now() - startMs > MAX_CASE_MS;
+      const answer = await deps.ask(last ? "conclude" : "read", messages).catch(() => null);
+      if (!answer?.ok) {
+        // One hiccup does not throw away what was read so far.
+        if (retried || Date.now() - startMs > MAX_CASE_MS) return end(null, round, answer?.error ?? "no answer");
+        retried = true;
+        continue;
+      }
+      sum.input += answer.input; sum.cached += answer.cached; sum.output += answer.output;
+      const done = answer.toolCalls.find((call) => call.name === "conclude");
+      if (done) {
+        const conclusion = conclusionOf(done.arguments ?? {}, read.join("\n"));
+        return end(conclusion, round, conclusion ? undefined : "unusable conclusion");
+      }
+      if (last) return end(null, round, "no conclusion");
+      if (!answer.toolCalls.length) {
+        messages.push({ role: "assistant", content: answer.text || "(빈 답)" }, { role: "user", content: "결론은 conclude 도구로 적어 주세요." });
+        continue;
+      }
+      messages.push({ role: "assistant", content: answer.text, tool_calls: answer.toolCalls });
+      messages.push({ role: "tool", content: "", tool_results: answer.toolCalls.map((call, index) => {
+        const out = index < MAX_CALLS_PER_ROUND ? run(call, botsRead) : "한 번에 네 개까지만 읽습니다. 필요하면 다음에 다시 부르세요.";
+        read.push(out);
+        return { call_id: call.id, tool_name: call.name, content: `${out}${round === MAX_ROUNDS - 1 ? "\n(다음에는 결론만 적을 수 있습니다.)" : ""}`, is_error: false };
+      }) });
+    }
+    return end(null, MAX_ROUNDS, "no conclusion");
+  }
+
+  /** What it costs and how often its conclusion differed, for HubBot's own audit and for people. */
+  function report(): Record<string, unknown> {
+    const nowMs = Date.now();
+    const rows = all("SELECT * FROM org_case_notes WHERE key != '' AND at > ? ORDER BY id DESC", iso(nowMs - DAY_MS)) as CaseNote[];
+    return {
+      mode: settings.mode, last_day: { ...used(nowMs), failed: rows.filter((row) => row.error).length, limits: { cases: settings.casesPerDay, tokens: settings.tokensPerDay } },
+      changed: rows.filter((row) => !row.error && row.first_verdict && (row.first_verdict !== row.final_verdict || row.first_act !== row.final_act)).slice(0, 20)
+        .map((row) => ({ at: row.at, key: row.key, title: row.title, first: `${row.first_verdict} ${row.first_act}`.trim(), then: `${row.final_verdict} ${row.final_act}`.trim(), summary: row.summary })),
+    };
+  }
+
+  return { mode: settings.mode, mayRead, pickDue, pick, investigate, write, lastNote, openKeys, newest, askedNow, noteAsked, report };
+}
+
+export type OrgCases = ReturnType<typeof createOrgCases>;

@@ -53,6 +53,7 @@ use crate::llm::{
 };
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
+use crate::org_case::{OrgCaseResponse, OrgCaseStep, case_messages};
 use crate::org_review::{ORG_REVIEW_SYSTEM_PROMPT, OrgReviewResponse, parse_org_review};
 use crate::owed_answers::{
     OWED_ANSWERS_SYSTEM_PROMPT, OwedAnswersResponse, owed_answers_user_prompt, parse_owed_answers,
@@ -1085,6 +1086,16 @@ pub struct OwedAnswersRequest {
 pub struct OrgReviewRequest {
     #[serde(default)]
     pub look: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
+/// One round of a case that HubBot looks into for itself. The broker holds the
+/// talk and runs the read-only tools.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OrgCaseRequest {
+    pub step: OrgCaseStep,
+    pub messages: Vec<LlmMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -7674,6 +7685,38 @@ impl HubBotEngine {
                 }
             }
             Err(error) => OrgReviewResponse::failed(error.to_string()),
+        }
+    }
+
+    /// One round of a case. No state here, and any failure is "no answer".
+    pub async fn read_case(&self, request: OrgCaseRequest) -> OrgCaseResponse {
+        if request.messages.is_empty() {
+            return OrgCaseResponse::failed("nothing to read");
+        }
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return OrgCaseResponse::failed(error),
+        };
+        let messages = case_messages(request.step, request.messages);
+        match llm
+            .complete(
+                &messages,
+                &request.step.tools(),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(response) => OrgCaseResponse {
+                ok: true,
+                text: response.text,
+                tool_calls: response.tool_calls,
+                input_tokens: response.input_tokens,
+                cached_tokens: response.cached_tokens,
+                output_tokens: response.output_tokens,
+                error: None,
+            },
+            Err(error) => OrgCaseResponse::failed(error.to_string()),
         }
     }
 

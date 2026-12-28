@@ -11,6 +11,8 @@
 //   2. Diagnose. Only new signals and cases that are due go to HubBot (Rust
 //      `/internal/org-review`, no tools), a few at a time, each with its records.
 //      It answers: fine, waiting, or a problem with a cause and one act.
+//      With `org_cases` on, what it calls a problem is then looked into with
+//      tools that only read, and so are a few things the code did not flag.
 //   3. Fix. The broker checks the answer against what it offered. Records among
 //      the owner's own bots (a status, a slot, an assignee, a connection) are
 //      corrected on the spot (`org_corrections`). Otherwise a bot is asked, inside
@@ -27,6 +29,7 @@
 
 import type { Database } from "bun:sqlite";
 import { continuesRequest } from "./hubbot_request_thread";
+import { MAX_PICKS, type CaseFinding, type CaseNote, type CaseSource, type OrgCases } from "./org_cases";
 import { CORRECTION_ACTS, CORRECTION_LABEL, type CorrectionAct, type CorrectionOffer, type CorrectionRow, type OrgCorrections } from "./org_corrections";
 
 export const ORG_REVIEW_MESSAGE_PREFIX = "[조직 점검]";
@@ -78,6 +81,14 @@ const BRIEFING_RECHECK_MS = 150 * MINUTE_MS;
 const MAX_TOLD_PER_BRIEFING = 3;
 /** Nothing new is likely while a person thinks it over, so do not pay for looks. */
 const PERSON_CHECK_HOURS = 24;
+/** Cases taken on before are followed a few at a time. The next look goes on with the rest. */
+const MAX_FOLLOWED = 3;
+/** Looking into cases stops here, so that the next look and the briefing are not held up. */
+const STUDY_MS = 20 * MINUTE_MS;
+/** Waking a person is for outages. A decision is asked from this hour on, until that one. */
+const ASK_FROM_HOUR = 7;
+const ASK_UNTIL_HOUR = 23;
+const MAX_ASKED_NOW_PER_DAY = 3;
 
 const EVENT_LOOKBACK_MS = 2 * DAY_MS;
 /** An event that is still open is followed longer than a new one is picked up. */
@@ -140,6 +151,10 @@ export interface OrgReviewDeps {
   /** Sends as HubBot and returns the message id, or null when it did not go out. */
   sendToBot: (botId: string, text: string) => number | null;
   corrections: OrgCorrections;
+  /** Lets HubBot look into a case by itself. Without it the review stands alone. */
+  cases?: OrgCases;
+  /** Asks the person at once, for what cannot wait for the briefing. False when it did not go out. */
+  askNow?: (item: { title: string; summary: string }) => boolean;
   /** Rust judges a text that would set a bot to work: false when a person has to decide first, null when no judgement came. */
   mayGoAhead: (what: string, text: string) => Promise<boolean | null>;
   queueBriefing: (item: { key: string; decision: boolean; botId: string | null; title: string; summary: string }) => void;
@@ -208,6 +223,14 @@ type Signal = {
   news?: string;
   /** Longest wait before the next look, in hours. */
   within?: number;
+  /** Owners that left HubBot's messages without a word. */
+  quiet?: string[];
+  /** Due soon while its owner says nothing: waiting for the date is not an answer. */
+  pressing?: boolean;
+  /** When the next step or the whole is due. */
+  dueAt?: string;
+  /** Something the code saw that only a closer look can judge. */
+  hint?: string;
 };
 
 type Case = { signal: Signal; row: CaseRow | null; payload: Record<string, unknown>; text: string; offers: CorrectionOffer[] };
@@ -452,7 +475,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     && slot.last_wakeup_at !== null && slot.last_wakeup_at < iso(nowMs - HOUR_MS);
 
   /** Open work that nothing carries on: no next step, past its time, or nobody there to do it. */
-  function taskSignals(nowMs: number, bots: Map<string, OrgReviewBot>): Signal[] {
+  function taskSignals(nowMs: number, bots: Map<string, OrgReviewBot>, wanted: Map<string, string>): Signal[] {
     const now = iso(nowMs);
     const tasks = db.query("SELECT * FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY id").all() as TaskRow[];
     const slots = db.query("SELECT * FROM bot_schedules WHERE task_id IS NOT NULL AND status != 'done' ORDER BY scheduled_at").all() as SlotRow[];
@@ -536,6 +559,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         seen.push(`허브봇이 ${localTime(silent.map((item) => item.since).sort()[0]!)}부터 보낸 글 ${count}통에 ${who} 아무 말이 없음`);
         rank = Math.min(rank, soon ? 0 : 1);
       }
+      const asked = wanted.get(`task:${task.id}`);
+      if (!seen.length && asked) seen.push(asked);
       if (!seen.length) continue;
       const offers: CorrectionOffer[] = [];
       // A slot that is still to come is work that has not happened yet.
@@ -581,7 +606,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       }
       out.push({
         key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}${woken ? `|woken ${woken.id}` : ""}`, again: 24, seen,
-        offers, news: said.at(-1)?.at, trouble: woken !== undefined, ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
+        offers, news: said.at(-1)?.at, trouble: woken !== undefined,
+        quiet: silent.map((item) => item.bot.id),
+        // While a reconnection is being watched, somebody is on it.
+        pressing: soon && silent.length > 0 && !deps.corrections.history(task.id).some((row) => row.state === "watching"),
+        dueAt: [task.due_at, next?.scheduled_at].filter((at): at is string => Boolean(at) && at! > now).sort()[0], ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
         records: () => ({
           made_by: task.auto_created === 1 ? "허브봇" : "대표님",
           ...(silent.length ? { unanswered: silent.flatMap((item) => item.messages.slice(-2)).map((row) => ({ ...messageView(row, 120, 0), to: deps.peerLabel(row.to_id ?? "") })) } : {}),
@@ -685,6 +714,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       id: number; requester_id: string; title: string; summary: string; decision_note: string | null; selected_option: string | null; decided_at: string;
     }>;
     const known = openKeys("approval:");
+    const cards = db.query("SELECT id, room_id, text, sent_at FROM messages WHERE from_id = ? AND sent_at > ? AND text LIKE '%실행 전 확인이 필요합니다%' ORDER BY id")
+      .all(deps.hubBotId, iso(nowMs - EVENT_FOLLOW_MS)) as MessageRow[];
+    const answered = db.query("SELECT 1 FROM messages WHERE from_id = ? AND room_id = ? AND id > ? AND (text LIKE '%확인된 %건%' OR text LIKE '%취소했습니다%') LIMIT 1");
     return rows.flatMap((row): Signal[] => {
       if (row.decided_at < iso(nowMs - EVENT_LOOKBACK_MS) && !known.has(`approval:${row.id}`)) return [];
       const own = row.requester_id === deps.hubBotId;
@@ -696,6 +728,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       return [{
         key: `approval:${row.id}`, area: "promise", title: text(row.title, 120), rank: 1, fingerprint: row.decided_at, again: "never",
         seen: [own ? "대표님이 승인함. 그 뒤 실제로 실행됐는지 확인할 차례" : "승인된 뒤 요청한 봇이 아무 말이 없음"],
+        // The person already said yes. A second card that nobody pressed stops the work without a sound.
+        ...(cards.some((card) => card.sent_at > row.decided_at && card.sent_at < iso(nowMs - EVENT_SETTLE_MS) && overlap(words(row.title), card.text) > 1
+          && !answered.get(deps.hubBotId, card.room_id, card.id)) ? { hint: "승인하신 뒤에 뜬 실행 확인 카드가 아직 눌리지 않은 것으로 보임. 그 카드가 이 승인의 것인지, 일이 실제로 나갔는지 확인" } : {}),
         records: () => ({
           title: text(row.title, 160), asked_by: deps.peerLabel(row.requester_id), summary: text(row.summary, 420),
           chosen: text(row.selected_option ?? row.decision_note, 200), approved_at: localTime(row.decided_at),
@@ -962,12 +997,31 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return false;
   }
 
-  function collect(nowMs: number): Signal[] {
+  /** `wanted`: cases to read even when the code sees nothing wrong with them, with the reason. */
+  function collect(nowMs: number, wanted: Map<string, string> = new Map()): Signal[] {
     const bots = new Map(deps.listBots().map((bot) => [bot.id, bot]));
-    return [
-      ...taskSignals(nowMs, bots), ...approvalSignals(nowMs), ...requestSignals(nowMs),
+    const signals = [
+      ...taskSignals(nowMs, bots, wanted), ...approvalSignals(nowMs), ...requestSignals(nowMs),
       ...roomSignals(nowMs, bots), ...failureSignals(nowMs), ...loadSignals(bots), ...ledgerSignals(nowMs, bots),
     ];
+    const known = new Set(signals.map((signal) => signal.key));
+    return [...signals, ...[...wanted].filter(([key]) => !known.has(key) && !key.startsWith("task:")).map(([key, why]) => wantedSignal(key, why))];
+  }
+
+  function wantedSignal(key: string, why: string): Signal {
+    const row = getCase(key);
+    const area = row?.area ?? (key.startsWith("incident:") || key.startsWith("routine:") ? "failure" : key.startsWith("room:") ? "owner" : "promise");
+    return { key, area, title: row?.title || titleOf(key), rank: 3, fingerprint: row?.fingerprint ?? "", again: "never", seen: [why], records: () => ({}) };
+  }
+
+  /** What a person would call this. */
+  function titleOf(key: string): string {
+    const [kind, ...rest] = key.split(":");
+    const id = rest.join(":");
+    const [sql, value] = kind === "approval" ? ["SELECT title AS name FROM human_approvals WHERE id = ?", Number(id)] : kind === "request" ? ["SELECT text AS name FROM messages WHERE id = ?", Number(id)]
+      : kind === "room" ? ["SELECT name FROM chat_rooms WHERE id = ?", id] : kind === "routine" ? ["SELECT title AS name FROM hubbot_routines WHERE id = ?", Number(id)]
+      : ["SELECT title AS name FROM hub_open_incidents WHERE target_key = ? ORDER BY opened_at DESC LIMIT 1", id];
+    return text((db.query(sql as string).get(value as string) as { name: string } | null)?.name, 100) || key;
   }
 
   /** The signals to read now, most pressing first. Also settles cases whose subject is over. */
@@ -1153,8 +1207,26 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       next_at: hoursFrom(nowMs, Math.max(PERSON_CHECK_HOURS, answer.hours ?? 48), 48),
       pending: recent ? "" : clip(`${answer.summary}${note ? ` ${note}` : ""}`, 240), decision: decision ? 1 : 0,
     });
+    if (decision && !recent && tellNow(signal, nowMs)) return;
     // Without a daily briefing there is nothing to wait for.
     if (deps.nextBriefingAt() === null) queuePending(nowMs, Number.MAX_SAFE_INTEGER);
+  }
+
+  /** The next briefing would come too late for this one. At night it waits for the morning. */
+  function tellNow(signal: Signal, nowMs: number): boolean {
+    const briefingAt = deps.nextBriefingAt();
+    if (deps.cases?.mode !== "act" || !deps.askNow || briefingAt === null || !signal.dueAt || signal.dueAt >= iso(briefingAt)) return false;
+    const row = getCase(signal.key)!;
+    const hour = Number(localTime(iso(nowMs)).slice(11, 13));
+    if (hour < ASK_FROM_HOUR || hour >= ASK_UNTIL_HOUR) {
+      const hours = (ASK_FROM_HOUR - hour + 24) % 24;
+      saveCase(row.key, { ...row, next_at: iso(nowMs + hours * HOUR_MS - Number(localTime(iso(nowMs)).slice(14, 16)) * MINUTE_MS) });
+      return true;
+    }
+    if (deps.cases.askedNow(iso(nowMs - DAY_MS)) >= MAX_ASKED_NOW_PER_DAY || !deps.askNow({ title: clip(row.title, 100), summary: row.pending })) return false;
+    deps.cases.noteAsked(row.title);
+    saveCase(row.key, { ...row, pending: "", told_at: iso(nowMs) });
+    return true;
   }
 
   /** Chooses what the coming briefing says: decisions first, promises and work before old records. */
@@ -1337,6 +1409,105 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return true;
   }
 
+  // -- Looking into a case ---------------------------------------------------
+
+  /** A first guess that is worth a closer look before anything follows from it. */
+  function needsStudy(item: Case, first: Verdict): boolean {
+    // Asking a bot to tidy its own old notes harms nothing.
+    if (!deps.cases || deps.cases.mode === "off" || item.signal.key.startsWith("ledger:")) return false;
+    return first.verdict === "problem" || item.signal.within !== undefined || item.signal.hint !== undefined;
+  }
+
+  const lineOf = (signal: Signal): string => `${signal.fingerprint}|${signal.news ?? ""}`;
+
+  /** Looked into a short while ago, and nothing moved since. */
+  function justStudied(signal: Signal, nowMs: number): CaseNote | null {
+    const last = deps.cases?.lastNote(signal.key) ?? null;
+    return last && last.line === lineOf(signal) && last.at > iso(nowMs - (signal.pressing ? SOON_HOURS : SILENT_HOURS) * HOUR_MS) ? last : null;
+  }
+
+  function study(item: Case, source: CaseSource, first: Verdict | null, others: string[]): Promise<CaseFinding> {
+    const { signal, payload } = item;
+    return deps.cases!.investigate({
+      key: signal.key, source, others,
+      what: [
+        first ? `한 번 훑어본 짐작: ${first.summary || first.cause || "없음"} (판단 ${first.verdict}${first.verdict === "problem" ? `, 하려는 일 ${first.act}` : ""}). 짐작이 맞는지, 그 일이 맞는 방법인지 확인.` : "",
+        source === "follow" ? "맡은 일을 이어서 봄. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지." : "",
+        signal.seen.length ? `코드가 본 것: ${signal.seen.join(" / ")}` : "", signal.hint ?? "",
+        signal.pressing ? "기한이 하루 안인데 담당이 답이 없으므로 기다린다는 결론은 낼 수 없음." : "",
+      ].filter(Boolean).join(" "),
+      canFix: item.offers.map((offer) => `${offer.act}: ${offer.what}`),
+      // These kinds have no reader of their own.
+      ...(/^(load|defect):/.test(signal.key) ? { records: JSON.stringify(payload) } : {}),
+    });
+  }
+
+  /**
+   * Takes a conclusion through the checks of the review's own answers. What a
+   * reader gets wrong however much it reads is settled here, by code.
+   */
+  function weigh(item: Case, finding: CaseFinding): { answer: Verdict; guard: string } | null {
+    const found = finding.conclusion;
+    if (!found) return null;
+    const { signal, row, offers } = item;
+    const quotes = found.evidence.map((one) => one.quote);
+    const offerOf = (act: string) => offers.find((one) => one.act === act);
+    const grounds = (act: string) => {
+      const allowed = offerOf(act)?.words?.map((word) => deps.redact(word));
+      return (allowed ? quotes.find((quote) => saysSo(allowed, quote, act === "close_task")) : quotes[0]) ?? "";
+    };
+    const as = (patch: Record<string, unknown>, guard = ""): { answer: Verdict; guard: string } => {
+      const act = String(patch.act ?? found.act);
+      const answer = { ...parse(item, { ...found, key: signal.key, quote: grounds(act), ...patch })!, quoted: quotes.length > 0 };
+      const untilDue = signal.dueAt ? Math.max(SOON_HOURS, (Date.parse(signal.dueAt) - Date.now()) / HOUR_MS + 0.5) : Number.POSITIVE_INFINITY;
+      return { answer: { ...answer, hours: Math.min(answer.hours ?? (answer.verdict === "waiting" ? 12 : 6), untilDue) }, guard };
+    };
+    const quiet = signal.quiet ?? [];
+    const name = (id: string) => deps.listBots().find((bot) => bot.id === id)?.name ?? "";
+    const reconnect = (guard: string) => as({ verdict: "problem", act: "reconnect", cause: found.cause || "허브봇이 말을 걸었지만 담당이 아무 말이 없음", bot_id: "" }, guard);
+    const silentAsk = (guard: string) => as({
+      verdict: "problem", act: "decide", cause: found.cause || "담당이 답이 없음",
+      summary: `${clip(quiet.map(name).filter(Boolean).join(", ") || "담당 봇", 60)}의 답이 없는데 ${signal.dueAt ? `${localTime(signal.dueAt).slice(5)}까지인` : "기한이 가까운"} 일이 있습니다. 그 봇이 도는 컴퓨터를 봐 주시겠어요?`,
+    }, guard);
+
+    if (found.verdict !== "problem") {
+      if (signal.pressing) return offerOf("reconnect") ? reconnect("기한이 가까운데 담당이 조용해 기다리지 않음: 먼저 다시 연결") : silentAsk("기한이 가까운데 담당이 조용해 기다리지 않음: 여쭘");
+      const fixedAt = [row?.asked_at ?? "", ...(signal.key.startsWith("task:") ? deps.corrections.history(Number(signal.key.slice(5))).map((past) => past.at) : [])].sort().at(-1)!;
+      // What was true before the fix does not show that the fix worked.
+      if (found.verdict === "fine" && (row?.state === "problem" || row?.state === "person") && fixedAt && deps.cases!.newest(found.evidence) <= fixedAt)
+        return as({ verdict: "waiting", check_after_hours: SOON_HOURS }, "고친 뒤에 나온 증거가 없어 아직 닫지 않음");
+      return as({});
+    }
+    if (found.act === "none") return as({ verdict: "waiting" }, "할 일을 고르지 않아 기다림으로 봄");
+    // First the way that costs nobody anything. What is left is asked after it failed.
+    if (quiet.length && offerOf("reconnect") && (found.act === "decide" || found.act === "tell" || (found.act === "ask_bot" && quiet.includes(found.bot_id)))) return reconnect("여쭙거나 또 묻기 전에 먼저 다시 연결");
+    if (found.act === "ask_bot" && silence(found.bot_id, Date.now())) return signal.pressing ? silentAsk("조용한 봇에게 또 묻지 않고 여쭘") : as({ act: "tell" }, "조용한 봇에게 또 묻지 않음");
+    if (found.act === "reassign" && !(offerOf("reassign") && finding.botsRead.has(found.bot_id))) {
+      const next = name(found.bot_id);
+      return as({ act: "decide", summary: `${clip(found.cause || found.summary, 140)} ${next ? `${next}에게 넘길까요?` : "다른 봇에게 넘길까요?"}` },
+        offerOf("reassign") ? "넘길 봇의 로그인·권한을 확인하지 않아 여쭘" : "지금 스스로 넘길 수 없는 일이라 여쭘");
+    }
+    if (found.act === "decide" && !/[?？]\s*$/u.test(found.summary)) return as({ summary: `${clip(found.summary, 180)} 어떻게 할까요?` });
+    return as({}, quotes.length ? "" : "근거로 든 말이 기록에 없음");
+  }
+
+  function noteCase(item: Case, source: CaseSource, first: Verdict | null, finding: CaseFinding | null, final: { answer: Verdict; guard: string } | null): void {
+    if (!finding) return;
+    const found = finding.conclusion;
+    const hours = final?.answer.hours ?? 6;
+    deps.cases!.write({
+      key: item.signal.key, title: clip(item.signal.title, 120), source, line: lineOf(item.signal),
+      first_verdict: first?.verdict ?? "", first_act: first?.verdict === "problem" ? first.act : "", first_summary: first?.summary ?? "",
+      ...(found ? {
+        verdict: found.verdict, act: found.act, bot_id: found.bot_id, cause: found.cause, summary: found.summary, message: found.message, done_when: found.done_when,
+        checked: found.checked, missing: found.missing, evidence_json: JSON.stringify(found.evidence),
+      } : {}),
+      final_verdict: final?.answer.verdict ?? "", final_act: final?.answer.verdict === "problem" ? final.answer.act : "", guard: final?.guard ?? "",
+      next_at: final && final.answer.verdict !== "fine" ? iso(Date.now() + hours * HOUR_MS) : "",
+      rounds: finding.rounds, input_tokens: finding.input, cached_tokens: finding.cached, output_tokens: finding.output, seconds: finding.seconds, error: finding.error ?? "",
+    });
+  }
+
   /** What HubBot put right by itself since yesterday, so that a wrong one can be taken back. */
   function queueCorrected(since: string): void {
     const rows = deps.corrections.since(since);
@@ -1388,6 +1559,66 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return row ? Date.parse(row.at) : 0;
   }
 
+  /** What this look did so far, and the limits it has to keep. */
+  type Look = { id: number; sent: number; fixes: number };
+
+  /** Written before anything goes out, and counted with each message: a restart must not lift the limits. */
+  function openLook(startMs: number, cases: number, answer: OrgReviewAnswer | null): Look {
+    const id = Number(db.run(
+      "INSERT INTO org_review_looks (at, ok, cases, problems, messages, input_tokens, output_tokens, duration_ms) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+      [iso(Date.now()), answer ? 1 : 0, cases, answer?.inputTokens ?? null, answer?.outputTokens ?? null, Date.now() - startMs],
+    ).lastInsertRowid);
+    return { id, sent: 0, fixes: 0 };
+  }
+
+  const looked = (item: Case, nowMs: number) => ({
+    state: "waiting" as CaseState, ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint, looked_at: iso(nowMs),
+  });
+
+  async function carryOut(item: Case, verdict: Verdict, look: Look): Promise<void> {
+    const nowMs = Date.now();
+    const outcome = !verdict.offer ? "person" : look.fixes < MAX_FIXES_PER_LOOK ? await correct(item, verdict, nowMs) : "later";
+    if (outcome === "done") {
+      look.fixes += 1;
+      corrected(item, verdict, nowMs);
+      db.run("UPDATE org_review_looks SET problems = problems + 1, fixes = fixes + 1 WHERE id = ?", [look.id]);
+      return;
+    }
+    if (outcome === "later") {
+      // The records moved while HubBot was reading, or this look did enough.
+      saveCase(item.signal.key, { ...looked(item, nowMs), next_at: iso(nowMs + HOUR_MS), waits: (item.row?.waits ?? 0) + 1 });
+      return;
+    }
+    const went = apply(item, verdict, nowMs, look.sent);
+    if (went) look.sent += 1;
+    db.run("UPDATE org_review_looks SET problems = problems + ?, messages = messages + ? WHERE id = ?", [verdict.verdict === "problem" ? 1 : 0, went ? 1 : 0, look.id]);
+  }
+
+  /** Reads one case closely, then follows the conclusion or, in "record" mode, only writes it down. */
+  async function takeOn(item: Case, source: CaseSource, first: Verdict | null, look: Look, others: string[], wanted: Map<string, string>): Promise<void> {
+    const act = deps.cases!.mode === "act";
+    const startMs = Date.now();
+    const finding = await study(item, source, first, others);
+    if (!act) {
+      noteCase(item, source, first, finding, weigh(item, finding));
+      if (first) await carryOut(item, first, look);
+      return;
+    }
+    // Reading took minutes. The records are looked at once more before anything follows.
+    const signal = collect(Date.now(), wanted).find((one) => one.key === item.signal.key);
+    // The closer look says itself when to look again, at the latest when the work is due.
+    const fresh = signal ? build({ signal: { ...signal, within: undefined }, row: item.row }) : item;
+    const moved = !signal && !wanted.has(item.signal.key) && item.row === null || (signal?.news ?? "") > iso(startMs);
+    const final = weigh(fresh, finding);
+    noteCase(fresh, source, first, finding, final);
+    if (final) others.push(`${item.signal.key} “${clip(item.signal.title, 60)}”: ${final.answer.verdict}. ${final.answer.summary}`);
+    if (moved) saveCase(item.signal.key, { ...looked(item, Date.now()), next_at: iso(Date.now() + ANSWER_SETTLE_MS) });
+    else if (final) await carryOut(fresh, final.answer, look);
+    // No conclusion came. The first guess stands, as it did before cases were looked into.
+    else if (first) await carryOut(fresh, first, look);
+    else saveCase(item.signal.key, { ...looked(item, Date.now()), next_at: iso(Date.now() + HOUR_MS) });
+  }
+
   /** One look. Safe to call at any time; overlapping calls return at once. */
   async function sweep(): Promise<{ checked: number }> {
     if (running || settings.tickMs <= 0) return { checked: 0 };
@@ -1400,71 +1631,88 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     if (startMs < notBefore || startMs - lastLookAt() < Math.min(settings.gapMs, BACKLOG_GAP_MS)) return { checked: 0 };
     running = true;
     try {
-      const waiting = due(collect(startMs), startMs);
-      if (!waiting.length) {
-        leftOut.clear();
-        notBefore = startMs + Math.min(settings.gapMs, BACKLOG_GAP_MS);
-        return { checked: 0 };
+      const cases = deps.cases;
+      const mayStudy = (source: CaseSource) => Boolean(cases?.mayRead(source, Date.now())) && Date.now() - startMs < STUDY_MS;
+      // What HubBot took on it follows to the end, also when the code sees nothing wrong any more.
+      const wanted = new Map<string, string>(cases?.mode === "act"
+        ? [...cases.openKeys(startMs)].filter(([key]) => getCase(key) !== null).map(([key, note]) => [key, `허브봇이 맡아 보고 있는 일: ${clip(note.summary, 120)}`]) : []);
+      const waiting = due(collect(startMs, wanted), startMs);
+      const followed = cases?.mode === "act" && mayStudy("follow")
+        ? waiting.filter((item) => wanted.has(item.signal.key) && item.row !== null && item.row.state !== "fine" && item.row.state !== "fixed") : [];
+      const reading = waiting.filter((item) => !followed.includes(item));
+      const others: string[] = [];
+      let checked = 0;
+      let late = false;
+      let look: Look | null = null;
+      if (reading.length) {
+        // What was passed over among others gets a look of its own.
+        for (const key of leftOut.keys()) if (!reading.some((item) => item.signal.key === key)) leftOut.delete(key);
+        const again = reading.filter((item) => leftOut.has(item.signal.key));
+        const batch = (again.length ? again.slice(0, 1) : reading.slice(0, failures ? RETRY_CASES : MAX_CASES)).map(build);
+        const answer = await deps.askHubBot({ ...overview(startMs, batch.map((item) => item.signal.key)), cases: batch.map((item) => item.payload) }).catch(() => null);
+        look = openLook(startMs, batch.length, answer);
+        checked = batch.length;
+        for (const item of answer ? batch : []) {
+          const verdict = answer!.cases.map((raw) => parse(item, raw)).find((parsed) => parsed !== null) ?? null;
+          if (!verdict) {
+            const times = (leftOut.get(item.signal.key) ?? 0) + 1;
+            console.warn(`[org-review] look #${look.id}: no verdict for ${item.signal.key} (${times}), answered: ${answer!.cases.map((raw) => {
+              const row = (raw ?? {}) as Record<string, unknown>;
+              return `${clip(String(row.key ?? "?"), 40)}=${clip(String(row.verdict ?? "?"), 20)}`;
+            }).join(", ") || "nothing"}`);
+            if (times < MAX_LEFT_OUT) leftOut.set(item.signal.key, times);
+            else leftOut.delete(item.signal.key);
+            saveCase(item.signal.key, { ...looked(item, Date.now()), next_at: iso(times < MAX_LEFT_OUT ? Date.now() : Date.now() + 3 * HOUR_MS) });
+            continue;
+          }
+          leftOut.delete(item.signal.key);
+          if (needsStudy(item, verdict) && cases!.mode === "act" && Date.now() - startMs >= STUDY_MS) {
+            // No time left to read it closely. Nothing is written, so it is still due in the next look.
+            late = true;
+            continue;
+          }
+          if (!needsStudy(item, verdict) || !mayStudy("review")) {
+            await carryOut(item, verdict, look);
+            continue;
+          }
+          const last = justStudied(item.signal, Date.now());
+          if (!last) await takeOn(item, "review", verdict, look, others, wanted);
+          // A closer look at the very same records outweighs a new glance at them.
+          else await carryOut(item, cases!.mode === "act" && last.final_verdict !== "problem" ? { ...verdict, verdict: "waiting", offer: null, hours: SILENT_HOURS } : verdict, look);
+        }
+        if (!answer) {
+          failures = Math.min(failures + 1, MAX_ATTEMPTS);
+          notBefore = Date.now() + Math.min(settings.gapMs, BACKLOG_GAP_MS) * 2 ** (failures - 1);
+          return { checked };
+        }
+        failures = 0;
+      } else leftOut.clear();
+      const now = followed.slice(0, MAX_FOLLOWED).filter(() => mayStudy("follow"));
+      for (const item of now) {
+        look ??= openLook(startMs, 0, { cases: [] });
+        checked += 1;
+        await takeOn(build(item), "follow", null, look, others, wanted);
       }
-      // What was passed over among others gets a look of its own.
-      for (const key of leftOut.keys()) if (!waiting.some((item) => item.signal.key === key)) leftOut.delete(key);
-      const again = waiting.filter((item) => leftOut.has(item.signal.key));
-      const cases = (again.length ? again.slice(0, 1) : waiting.slice(0, failures ? RETRY_CASES : MAX_CASES)).map(build);
-      const answer = await deps.askHubBot({ ...overview(startMs, cases.map((item) => item.signal.key)), cases: cases.map((item) => item.payload) }).catch(() => null);
+      const backlog = late || waiting.length > checked || leftOut.size > 0;
+      // The board is read when nothing else waits, a few times a day.
+      if (!backlog && cases?.pickDue(startMs) && mayStudy("board")) {
+        const picked = await cases.pick(new Set([...waiting.map((item) => item.signal.key), ...collect(Date.now()).map((signal) => signal.key),
+          ...(db.query("SELECT key FROM org_review_cases WHERE state IN ('problem', 'person')").all() as Array<{ key: string }>).map((row) => row.key)]));
+        for (const row of picked) {
+          if (!mayStudy("board")) break;
+          const why = new Map([[row.key, `허브봇이 열린 일 전체를 훑어보고 고른 일: ${row.what || "놔두면 늦어질 것 같음"}`]]);
+          const signal = collect(Date.now(), why).find((one) => one.key === row.key);
+          if (!signal) continue;
+          look ??= openLook(startMs, 0, { cases: [] });
+          checked += 1;
+          await takeOn(build({ signal, row: getCase(row.key) }), "board", null, look, others, why);
+        }
+      }
       const nowMs = Date.now();
-      // Written before anything goes out, and counted with each message: a restart must not lift the limits.
-      const lookId = Number(db.run(
-        "INSERT INTO org_review_looks (at, ok, cases, problems, messages, input_tokens, output_tokens, duration_ms) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
-        [iso(nowMs), answer ? 1 : 0, cases.length, answer?.inputTokens ?? null, answer?.outputTokens ?? null, nowMs - startMs],
-      ).lastInsertRowid);
-      let sent = 0;
-      let fixes = 0;
-      for (const item of answer ? cases : []) {
-        const verdict = answer!.cases.map((raw) => parse(item, raw)).find((parsed) => parsed !== null) ?? null;
-        if (!verdict) {
-          const times = (leftOut.get(item.signal.key) ?? 0) + 1;
-          console.warn(`[org-review] look #${lookId}: no verdict for ${item.signal.key} (${times}), answered: ${answer!.cases.map((raw) => {
-            const row = (raw ?? {}) as Record<string, unknown>;
-            return `${clip(String(row.key ?? "?"), 40)}=${clip(String(row.verdict ?? "?"), 20)}`;
-          }).join(", ") || "nothing"}`);
-          if (times < MAX_LEFT_OUT) leftOut.set(item.signal.key, times);
-          else leftOut.delete(item.signal.key);
-          saveCase(item.signal.key, {
-            state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
-            looked_at: iso(nowMs), next_at: iso(times < MAX_LEFT_OUT ? nowMs : nowMs + 3 * HOUR_MS),
-          });
-          continue;
-        }
-        leftOut.delete(item.signal.key);
-        const outcome = !verdict.offer ? "person" : fixes < MAX_FIXES_PER_LOOK ? await correct(item, verdict, nowMs) : "later";
-        if (outcome === "done") {
-          fixes += 1;
-          corrected(item, verdict, nowMs);
-          db.run("UPDATE org_review_looks SET problems = problems + 1, fixes = fixes + 1 WHERE id = ?", [lookId]);
-          continue;
-        }
-        if (outcome === "later") {
-          // The records moved while HubBot was reading, or this look did enough.
-          saveCase(item.signal.key, {
-            state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
-            looked_at: iso(nowMs), next_at: iso(nowMs + HOUR_MS), waits: (item.row?.waits ?? 0) + 1,
-          });
-          continue;
-        }
-        const went = apply(item, verdict, nowMs, sent);
-        if (went) sent += 1;
-        db.run("UPDATE org_review_looks SET problems = problems + ?, messages = messages + ? WHERE id = ?", [verdict.verdict === "problem" ? 1 : 0, went ? 1 : 0, lookId]);
-      }
-      if (!answer) {
-        failures = Math.min(failures + 1, MAX_ATTEMPTS);
-        notBefore = nowMs + Math.min(settings.gapMs, BACKLOG_GAP_MS) * 2 ** (failures - 1);
-        return { checked: cases.length };
-      }
-      failures = 0;
       // More to read: go on soon. Otherwise the hour is enough.
-      notBefore = nowMs + (waiting.length > cases.length || leftOut.size ? Math.min(settings.gapMs, BACKLOG_GAP_MS) : settings.gapMs);
-      if (beforeBriefing) prepareBriefing(nowMs);
-      return { checked: cases.length };
+      notBefore = nowMs + (backlog || !checked ? Math.min(settings.gapMs, BACKLOG_GAP_MS) : settings.gapMs);
+      if (beforeBriefing && checked) prepareBriefing(nowMs);
+      return { checked };
     } finally {
       running = false;
     }
@@ -1493,6 +1741,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       })),
       last_look_at: lastLookAt() ? iso(lastLookAt()) : null,
       last_day: cost,
+      ...(deps.cases && deps.cases.mode !== "off" ? { looked_into: deps.cases.report() } : {}),
       cases: rows.map((row) => ({
         key: row.key, area: AREA_LABEL[row.area], title: row.title, state: row.state, found_at: row.opened_at, fixed_at: row.fixed_at || null,
         summary: row.summary, cause: row.cause, stage: row.stage, done_when: row.done_when, tries: row.tries,

@@ -223,6 +223,26 @@
         }
     }
 
+    // A case is read with tools that only read; picking has none at all.
+    #[tokio::test]
+    async fn a_case_offers_its_tools_and_a_failure_is_no_answer() {
+        for (step, tools) in [(OrgCaseStep::Pick, 0), (OrgCaseStep::Read, 5), (OrgCaseStep::Conclude, 1)] {
+            let llm = MockHttpServer::start(|_| (200, openai_response_text("{\"open\":[]}"))).await;
+            let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+            let request = OrgCaseRequest { step, messages: vec![LlmMessage::user("사건 task:4")], config: Some(test_config(&llm.base_url)) };
+            let response = engine.read_case(request).await;
+            assert!(response.ok, "{response:?}");
+            let wire: Value = serde_json::from_str(&llm.requests()[0].body).expect("wire json");
+            assert_eq!(wire.get("tools").and_then(Value::as_array).map_or(0, Vec::len), tools);
+            assert!(wire["messages"].to_string().contains("사건 task:4"));
+        }
+        let llm = MockHttpServer::start(|_| (400, json!({"error": {"message": "bad request"}}))).await;
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let request = OrgCaseRequest { step: OrgCaseStep::Read, messages: vec![LlmMessage::user("사건")], config: Some(test_config(&llm.base_url)) };
+        let response = engine.read_case(request).await;
+        assert!(!response.ok && response.error.is_some());
+    }
+
     // A correction that sets a bot to work goes through the same two readings
     // as HubBot's own unattended acts.
     #[tokio::test]

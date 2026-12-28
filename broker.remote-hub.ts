@@ -61,6 +61,7 @@ import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
+import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { ORG_REVIEW_MESSAGE_PREFIX, createOrgReviewModule, ensureOrgReviewSchema } from "./broker/org_review";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema } from "./broker/schedule_followups";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
@@ -8694,6 +8695,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedul
 ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
 ensureOrgReviewSchema(db);
+ensureOrgCasesSchema(db);
 ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
 
@@ -25957,6 +25959,24 @@ const orgCorrections = createOrgCorrections({
   hubBotId: HUBBOT_ID,
 });
 
+async function readOrgCase(step: CaseStep, messages: CaseMessage[]) {
+  const result = await callRustHubBot<{ ok?: unknown; text?: unknown; tool_calls?: unknown; input_tokens?: unknown; cached_tokens?: unknown; output_tokens?: unknown; error?: unknown }>(
+    "POST", "/internal/org-case", { step, messages, config: loadHubBotConfig(hubBotSettingStore) }, { timeoutMs: hubBotRustRoutineTimeoutMs() });
+  if (!result.ok || result.status < 200 || result.status >= 300) return null;
+  const { data } = result;
+  const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return {
+    ok: data?.ok === true, text: typeof data?.text === "string" ? data.text : "", toolCalls: Array.isArray(data?.tool_calls) ? data.tool_calls as CaseToolCall[] : [],
+    input: count(data?.input_tokens), cached: count(data?.cached_tokens), output: count(data?.output_tokens), error: typeof data?.error === "string" ? data.error : null,
+  };
+}
+
+/** `PEERS_ORG_CASES`: "off" (default), "record" (looks into cases, changes nothing) or "act" (the review follows what it finds). */
+function orgCasesMode(): OrgCasesMode {
+  const mode = (process.env.PEERS_ORG_CASES ?? "").trim().toLowerCase();
+  return mode === "record" || mode === "act" ? mode : "off";
+}
+
 const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -25979,6 +25999,30 @@ const orgReview = createOrgReviewModule({
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   sendToBot: sendAsHubBot,
   corrections: orgCorrections,
+  cases: createOrgCases({
+    db,
+    ask: readOrgCase,
+    listBots: orgReviewBots,
+    isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
+    peerLabel: (id) => hubBotPeerLabel(id) || id,
+    redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+    timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+    hubBotId: HUBBOT_ID,
+    settings: {
+      mode: orgCasesMode(),
+      casesPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PER_DAY", 30),
+      // The review's own tokens count too. Above this the review goes on alone.
+      tokensPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_TOKENS_PER_DAY", 3_000_000),
+      pickGapMs: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PICK_GAP_MS", 6 * 60 * 60_000),
+    },
+  }),
+  askNow: ({ title, summary }) => {
+    try {
+      return postHubBotInternalMessage({ text: `[결정 필요] ${title}\n${summary}`, decision_needed: true }).ok;
+    } catch {
+      return false;
+    }
+  },
   mayGoAhead: async (what, text) => {
     const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
       what, text, config: loadHubBotConfig(hubBotSettingStore),
