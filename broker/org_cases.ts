@@ -384,7 +384,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     const approvals = best(all(`SELECT * FROM human_approvals WHERE ${like("title || ' ' || summary")} AND created_at > ? ORDER BY id DESC LIMIT 50`, ...args, since), (row) => `${row.title} ${row.summary}`, 3);
     const out = [...tasks.map((row) => `task:${row.id} ${row.status} ${clip(row.title, 90)} (바뀐 때 ${at(row.updated_at)})`), ...approvals.map((row) => `approval:${row.id} ${row.status} ${clip(row.title, 90)}`),
       ...states.map((row) => stamped(stateLine(row), row.bot_id, row.updated_at)), ...messages.sort((a, b) => a.id - b.id).map((row) => messageLine(row, 160, 140))];
-    return out.join("\n") || `“${words.join(" ")}”로는 ${days}일 안에 나온 것이 없음`;
+    return out.join("\n") || "그 낱말로는 나온 것이 없음";
   }
 
   function readMessages(id: number, before: number, after: number): string {
@@ -538,7 +538,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     return {
       verdict, act: line(raw.act, 20) || "none", cause: line(raw.cause, 240), bot_id: line(raw.bot_id, 80), message: line(raw.message, 600), in_hours: hours(raw.in_hours),
       done_when: line(raw.done_when, 160), check_after_hours: hours(raw.check_after_hours), summary: line(raw.summary, 200), checked: line(raw.checked, 400), missing: line(raw.missing, 200),
-      needs: typeof raw.needs === "string" ? line(raw.needs, 160).replace(/^(없음|없습니다|none|-)[.]?$/iu, "") : null,
+      needs: typeof raw.needs === "string" && raw.needs.trim() ? line(raw.needs, 160).replace(/^(없음|없습니다|none|-)[.]?$/iu, "") : null,
       evidence: groundedEvidence(raw.evidence, read),
     };
   }
