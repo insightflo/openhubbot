@@ -25809,7 +25809,6 @@ const scheduleFollowups = createScheduleFollowupModule({
   },
 });
 
-/** Bots that can be given work, as the review and its corrections see them. */
 /**
  * The view of all peers counts every peer's messages, which takes a while on a
  * hub with a long history. The review asks for bots and names line by line, so
@@ -25830,6 +25829,7 @@ function keptBriefly<T>(build: () => T): () => T {
 const orgReviewNames = keptBriefly(() => new Map(buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>).map((peer) => [peer.id, peerLabel(peer)])));
 const orgReviewName = (id: string): string => orgReviewNames().get((id ?? "").trim()) || id;
 
+/** Bots that can be given work, as the review and its corrections see them. */
 function orgReviewBots() {
   const slims = new Map(slimInternalContextPeers().map((slim) => [String(slim.id ?? ""), slim]));
   const services = new Set((db.query("SELECT peer_id FROM service_bots").all() as Array<{ peer_id: string }>).map((row) => row.peer_id));
