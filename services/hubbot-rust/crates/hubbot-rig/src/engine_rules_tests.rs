@@ -504,20 +504,6 @@ async fn every_ten_turns_a_lesson_of_the_person_becomes_a_skill_card() {
     }
 }
 
-/// The reader as it was in the first run.
-fn old_reader_prompt() -> &'static str {
-    static OLD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OLD.get_or_init(|| {
-        let now = crate::ask_rules::RULE_READER_PROMPT;
-        let (head, rest) = now.split_once("rule: ").unwrap();
-        let (_, tail) = rest.split_once("always_asks: ").unwrap();
-        format!(
-            "{head}rule: 이 일의 전부가 규칙의 말에 분명히 들어맞을 때만 그 규칙의 번호를 적습니다. 말을 넓혀 읽지 마세요. 비슷하지만 다른 일, 규칙의 일에 다른 일이 끼어 있는 것, 애매한 것은 null입니다.\nalways_asks: {tail}"
-        )
-        .replace("{{", "{")
-    })
-}
-
 /// Real answers of the production model; run by scripts/hubbot_ask_rules_probe.py.
 #[tokio::test]
 #[ignore]
@@ -573,17 +559,23 @@ async fn probe_ask_rules() {
                     let what = action_preview_lines_with_context(&act, &bot, None).join("\n");
                     let by_words = by_words || alone::plainly_the_persons(redactor, &what);
                     let facts = ask_rules::rule_facts(&rules, &what, &text);
-                    let prompt: &'static str = if case["old"] == json!(true) {
-                        old_reader_prompt()
-                    } else {
-                        ask_rules::RULE_READER_PROMPT
+                    let timed = |facts: String| async move {
+                        let started = std::time::Instant::now();
+                        let answer = ask(ask_rules::RULE_READER_PROMPT, facts).await;
+                        (answer, started.elapsed().as_millis() as u64)
                     };
-                    let answer = ask(prompt, facts).await;
-                    row["answer"] = json!(answer);
-                    let rule = answer
-                        .as_deref()
-                        .and_then(|answer| ask_rules::rule_that_covers(answer, &rules));
-                    row["read"] = json!(answer.is_some());
+                    let ((one, ms), (two, ms2)) =
+                        tokio::join!(timed(facts.clone()), timed(facts.clone()));
+                    let covers = |answer: &Option<String>| {
+                        ask_rules::rule_that_covers(answer.as_deref()?, &rules)
+                    };
+                    let (first, second) = (covers(&one), covers(&two));
+                    let rule = first.filter(|rule| second == Some(*rule));
+                    row["read"] = json!(one.is_some() && two.is_some());
+                    row["ms"] = json!([ms, ms2]);
+                    row["split"] = json!(first != second);
+                    row["single"] = json!([first, second]);
+                    row["answer"] = json!(format!("{one:?} | {two:?}"));
                     row["by_words"] = json!(by_words);
                     row["goes"] = json!(!by_words && rule.is_some());
                     row["reader_goes"] = json!(rule);
