@@ -405,3 +405,96 @@ async fn every_ten_turns_a_lesson_of_the_person_becomes_a_skill_card() {
         assert!(requests_to(&broker, "PUT", "/api/hubbot/skills/custom/weekly-report").is_empty());
     }
 }
+
+/// Real answers of the production model; run by scripts/hubbot_ask_rules_probe.py.
+#[tokio::test]
+#[ignore]
+async fn probe_ask_rules() {
+    use crate::ask_rules;
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    let redactor = secret_redactor_for_config(&config);
+    let mut quiet = config.clone();
+    quiet.reasoning_effort = Some("auto".to_owned());
+    let llm = HubBotLlmClient::from_config(&quiet).unwrap();
+    let ask = |prompt: &'static str, facts: String| {
+        let llm = &llm;
+        async move {
+            for wait in [0, 5, 20, 60] {
+                sleep(Duration::from_secs(wait)).await;
+                let messages = [LlmMessage::system(prompt), LlmMessage::user(&facts)];
+                if let Ok(Ok(answer)) = timeout(
+                    Duration::from_secs(90),
+                    llm.complete_single_attempt(&messages, None, None),
+                )
+                .await
+                {
+                    return Some(answer.text);
+                }
+            }
+            None
+        }
+    };
+    let strings = |value: &Value| -> Vec<String> {
+        serde_json::from_value(value.clone()).unwrap_or_default()
+    };
+    let one = |case: &Value| {
+        let (case, redactor, ask) = (case.clone(), &redactor, &ask);
+        async move {
+            let text = redactor.redact(case["text"].as_str().unwrap_or_default());
+            let mut row = json!({"id": case["id"], "kind": case["kind"], "read": true});
+            match case["kind"].as_str().unwrap() {
+                "rule" => {
+                    let rules = ask_rules::rules(case["rules"].as_array().unwrap());
+                    let rules: Vec<&ask_rules::AskRule> = rules.iter().collect();
+                    let by_words = alone::plainly_the_persons(redactor, &text);
+                    let what = format!("봇에게 메시지 보내기: {}\n{text}", case["bot"].as_str().unwrap());
+                    let facts = ask_rules::rule_facts(&rules, &what, &text);
+                    let answer = ask(ask_rules::RULE_READER_PROMPT, facts).await;
+                    let rule = answer
+                        .as_deref()
+                        .and_then(|answer| ask_rules::rule_that_covers(answer, &rules));
+                    row["read"] = json!(answer.is_some());
+                    row["by_words"] = json!(by_words);
+                    row["goes"] = json!(!by_words && rule.is_some());
+                    row["reader_goes"] = json!(rule);
+                }
+                "offer" => {
+                    let answer = ask(ask_rules::RULE_OFFER_PROMPT, text).await;
+                    let words = answer
+                        .as_deref()
+                        .and_then(|answer| ask_rules::offered_words(answer).ok())
+                        .flatten();
+                    let bots = ["bot".to_owned()];
+                    row["read"] = json!(answer.is_some());
+                    row["refused"] = json!(words.as_deref().and_then(|words| {
+                        ask_rules::refusal("send_message_to_bot", words, &bots)
+                    }));
+                    row["words"] = json!(words);
+                }
+                _ => {
+                    let answer = ask(ask_rules::LOOK_BACK_PROMPT, text).await;
+                    let idea = answer.as_deref().and_then(|answer| {
+                        ask_rules::skill_idea(answer, &strings(&case["said"]), &strings(&case["slugs"]))
+                    });
+                    row["read"] = json!(answer.is_some());
+                    row["idea"] = json!(idea.map(|idea| format!("{:?}", idea)));
+                    row["answer"] = json!(answer);
+                }
+            }
+            row
+        }
+    };
+    let cases = input["cases"].as_array().unwrap();
+    let mut rows = Vec::new();
+    for chunk in cases.chunks(4) {
+        rows.extend(futures::future::join_all(chunk.iter().map(one)).await);
+    }
+    std::fs::write(
+        std::env::var("PROBE_OUT").unwrap(),
+        serde_json::to_string(&rows).unwrap(),
+    )
+    .unwrap();
+}
