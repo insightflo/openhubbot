@@ -47,14 +47,16 @@ export type CaseStep = "pick" | "read" | "conclude";
 export type ToolCall = { id: string; name: string; arguments: Record<string, unknown> };
 export type Round = { ok: boolean; text: string; toolCalls: ToolCall[]; input: number; cached: number; output: number; error?: string | null };
 export type Message = { role: "user" | "assistant" | "tool"; content: string; tool_calls?: ToolCall[]; tool_results?: Array<{ call_id: string; tool_name: string; content: string; is_error: boolean }> };
-export interface CaseBot { id: string; name: string; does: string; online: boolean; muted: boolean; outside: boolean }
+export interface CaseBot { id: string; name: string; does: string; online: boolean; muted: boolean; outside: boolean; /** The computer it runs on. */ runsOn?: string }
 export interface OrgCasesDeps {
   db: Database;
-  /** Null when no answer came. */
-  ask: (step: CaseStep, messages: Message[]) => Promise<Round | null>;
+  /** Null when no answer came within `timeoutMs`. */
+  ask: (step: CaseStep, messages: Message[], timeoutMs: number) => Promise<Round | null>;
   listBots: () => CaseBot[];
   isHuman: (id: string) => boolean;
   peerLabel: (id: string) => string;
+  /** Progress fillers and relayed cards that are nobody's own words. */
+  isNoise: (fromId: string, text: string) => boolean;
   redact: (text: string) => string;
   timeZone: () => string;
   hubBotId: string;
@@ -73,15 +75,22 @@ export type Conclusion = {
   summary: string;
   checked: string;
   missing: string;
+  /** Null when HubBot did not say what the work takes. "" when it takes nothing special. */
+  needs: string | null;
   /** Only quotes that stand in what was read. */
-  evidence: Array<{ ref: string; quote: string }>;
+  evidence: Evidence[];
 };
+
+/** A quote with the record it stands in, as the code found it. `at` is "" when that record has no time. */
+export type Evidence = { ref: string; quote: string; at: string };
 
 export interface CaseAsk {
   key: string;
   source: CaseSource;
   /** What to find out, and what is known so far. */
   what: string;
+  /** What plain code saw. Grounds like any record, unlike HubBot's own guesses. */
+  seen?: string[];
   /** Corrections the code offers right now, in words. */
   canFix?: string[];
   /** Records for a kind of case that has no reader here. */
@@ -161,21 +170,32 @@ export function ensureOrgCasesSchema(db: Database): void {
   db.run("CREATE INDEX IF NOT EXISTS idx_org_case_notes_at ON org_case_notes(at)");
 }
 
+/** One line of what was read, and when it was written. */
+export type ReadLine = { text: string; at: string };
+
 /**
- * Keeps the evidence that really stands in what was read. Models join two
- * places with an ellipsis, so each part is looked for by itself.
+ * Keeps the evidence that really stands in one of these lines, and takes the
+ * record and its time from that line, never from the answer. A quote is one
+ * unbroken piece. Of one joined with an ellipsis only a long piece counts:
+ * what was left out may have said the opposite.
  */
-export function groundedEvidence(evidence: unknown, read: string): Array<{ ref: string; quote: string }> {
+export function groundedEvidence(evidence: unknown, lines: ReadLine[]): Evidence[] {
   const plain = (value: string) => flat(value.replace(/["“”‘’'`*]/g, ""));
-  const seen = plain(read);
+  const read = lines.map((line) => ({ ...line, plain: plain(line.text) }));
   if (!Array.isArray(evidence)) return [];
-  return evidence.flatMap((row): Array<{ ref: string; quote: string }> => {
+  return evidence.flatMap((row): Evidence[] => {
     if (!row || typeof row !== "object") return [];
     const { ref, quote } = row as Record<string, unknown>;
     const words = flat(typeof quote === "string" ? quote : "");
-    const parts = words.split(/…|\.{3,}/).map(plain).filter((part) => part.length >= 4);
-    if (!parts.length || !parts.every((part) => seen.includes(part))) return [];
-    return [{ ref: typeof ref === "string" ? flat(ref).slice(0, 80) : "", quote: words.slice(0, 200) }];
+    const parts = words.split(/\s*(?:…|\.{3,})\s*/).filter(Boolean).sort((a, b) => b.length - a.length);
+    const piece = [words, ...(parts.length > 1 ? parts.slice(0, 1).filter((part) => part.length >= 10) : [])]
+      .find((part) => plain(part).length >= 4 && read.some((line) => line.plain.includes(plain(part))));
+    if (piece === undefined) return [];
+    const found = read.filter((line) => line.plain.includes(plain(piece)));
+    const named = typeof ref === "string" ? flat(ref) : "";
+    // The same words may stand in several records. The one that was named counts if they do stand there.
+    const line = found.find((one) => named && one.plain.startsWith(`${named} `)) ?? found[0]!;
+    return [{ ref: /^[a-z]+:\S+/u.exec(line.plain)?.[0] ?? "", quote: piece.slice(0, 200), at: line.at }];
   });
 }
 
@@ -192,6 +212,12 @@ export function createOrgCases(deps: OrgCasesDeps) {
   }
   const all = (sql: string, ...args: any[]) => db.query(sql).all(...args) as Row[];
   const one = (sql: string, ...args: any[]) => db.query(sql).get(...args) as Row | null;
+  /**
+   * When each line was written. Filled while a case is read, so that a quote can
+   * be dated. HubBot's own words get no date: they never show that a fix worked.
+   */
+  let stamps: Map<string, string> | null = null;
+  const stamped = (line: string, by: string | null | undefined, when: string | null | undefined) => { if (when && by !== deps.hubBotId) stamps?.set(flat(line), when); return line; };
   const table = (name: string) => one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name) !== null;
   const NOT_SYSTEM = "COALESCE(from_kind, '') != 'system'";
 
@@ -201,7 +227,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
       .filter(Boolean).sort().at(-1) ?? "";
   }
   const unanswered = (botId: string) => all("SELECT id, sent_at, text FROM messages WHERE from_id = ? AND to_id = ? AND sent_at > ? AND sent_at > ? ORDER BY id LIMIT 10",
-    deps.hubBotId, botId, lastHeard(botId), iso(Date.now() - 14 * DAY_MS)).filter((row) => String(row.text ?? "").trim());
+    deps.hubBotId, botId, lastHeard(botId), iso(Date.now() - 14 * DAY_MS)).filter((row) => String(row.text ?? "").trim() && !deps.isNoise(deps.hubBotId, row.text));
   /** Silent for over an hour. A bot that was only just written to is not. */
   const silent = (rows: Row[]) => rows.length > 0 && rows[0]!.sent_at < iso(Date.now() - HOUR_MS);
 
@@ -265,11 +291,14 @@ export function createOrgCases(deps: OrgCasesDeps) {
     for (const row of all("SELECT * FROM hub_open_incidents WHERE state = 'open' ORDER BY opened_at DESC LIMIT 15")) lines.push({ key: `incident:${row.target_key}`, line: `장애 “${clip(row.title, 80)}” ${at(row.opened_at)}부터 안 풀림` });
     for (const row of all(`SELECT r.id, r.title, COUNT(*) AS runs, SUM(u.status = 'error') AS errors FROM hubbot_routines r JOIN hubbot_routine_runs u ON u.routine_id = r.id AND u.started_at >= ?
         WHERE r.enabled = 1 GROUP BY r.id HAVING errors > 0`, nowMs - 2 * DAY_MS)) lines.push({ key: `routine:${row.id}`, line: `루틴 “${clip(row.title, 60)}” 이틀 동안 ${row.runs}번 중 ${row.errors}번 실패` });
-    if (table("org_corrections")) for (const row of all("SELECT * FROM org_corrections WHERE state = 'failed' AND at > ?", iso(nowMs - 2 * DAY_MS))) lines.push({ key: `task:${row.task_id}`, line: `허브봇이 ${at(row.at)}에 ${row.act}를 해 봤지만 안 풀림: ${clip(row.outcome, 60)}` });
+    if (table("org_corrections")) for (const row of all("SELECT * FROM org_corrections WHERE state = 'failed' AND at > ?", iso(nowMs - 2 * DAY_MS))) {
+      const line = lines.find((one) => one.key === `task:${row.task_id}`);
+      if (line) line.line += ` | 허브봇이 ${at(row.at)}에 ${row.act}를 해 봤지만 안 풀림: ${clip(row.outcome, 60)}`;
+    }
     return { now: at(nowMs), lines, bots: botLines(load) };
   }
 
-  const messageLine = (row: Row, head = 260, tail = 200) => `message:${row.id} ${at(row.sent_at)} ${who(row.from_id)} → ${who(row.to_id)}${row.reply_to_id ? ` (message:${row.reply_to_id}에 답)` : ""}: ${ends(row.text, head, tail)}`;
+  const messageLine = (row: Row, head = 260, tail = 200) => stamped(`message:${row.id} ${at(row.sent_at)} ${who(row.from_id)} → ${who(row.to_id)}${row.reply_to_id ? ` (message:${row.reply_to_id}에 답)` : ""}: ${ends(row.text, head, tail)}`, row.from_id, row.sent_at);
   const stateLine = (row: Row) => `state:${row.id} ${at(row.updated_at)} ${who(row.bot_id)} [${row.status}${row.superseded_by ? ", 옛것" : ""}] ${clip(row.topic, 70)}: ${ends(row.summary, 160, 120)}${row.next_action ? ` / 다음: ${clip(row.next_action, 100)}` : ""}`;
 
   function readTask(id: number): string {
@@ -284,11 +313,11 @@ export function createOrgCases(deps: OrgCasesDeps) {
       `task:${id} “${clip(task.title, 140)}” 상태 ${task.status}, 만든 이 ${task.auto_created === 1 ? "허브봇" : "대표님"} ${at(task.created_at)}${task.due_at ? `, 기한 ${at(task.due_at)}` : ""}`,
       `담당: ${owners.map((bot) => `${who(bot)}(${bot}, ${bot === deps.hubBotId || online.get(bot) ? "연결됨" : "끊김"})`).join(", ") || "없음"}`,
       `내용: ${clip(task.description, 500) || "없음"}`,
-      "[일정]", ...all("SELECT * FROM bot_schedules WHERE task_id = ? ORDER BY scheduled_at DESC LIMIT 8", id).reverse().map((slot) => `${slotLine(slot)} (${who(slot.bot_id)}, 바뀐 때 ${at(slot.updated_at)} ${who(slot.updated_by)})${slot.why ? ` 까닭: ${clip(slot.why, 120)}` : ""}${slot.details ? ` 내용: ${ends(slot.details, 100, 140)}` : ""}`),
-      "[업무 기록]", ...(list(task.updates_json) as Row[]).slice(-7).map((entry) => `${at(entry.at)} ${who(entry.by)}${entry.kind ? `(${entry.kind})` : ""}: ${ends(entry.text, 220, 200)}`),
+      "[일정]", ...all("SELECT * FROM bot_schedules WHERE task_id = ? ORDER BY scheduled_at DESC LIMIT 8", id).reverse().map((slot) => stamped(`${slotLine(slot)} (${who(slot.bot_id)}, 바뀐 때 ${at(slot.updated_at)} ${who(slot.updated_by)})${slot.why ? ` 까닭: ${clip(slot.why, 120)}` : ""}${slot.details ? ` 내용: ${ends(slot.details, 100, 140)}` : ""}`, slot.updated_by, slot.updated_at)),
+      "[업무 기록]", ...(list(task.updates_json) as Row[]).slice(-7).map((entry) => stamped(`${at(entry.at)} ${who(entry.by)}${entry.kind ? `(${entry.kind})` : ""}: ${ends(entry.text, 220, 200)}`, entry.by, entry.at)),
       "[업무 방의 글]", ...all(`SELECT * FROM messages WHERE room_id = ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 5`, `task:${id}`).reverse().map((row) => messageLine(row)),
       "[허브봇과 담당 사이의 최근 글, 다른 일일 수도 있음]", ...near.map((row) => messageLine(row, 140, 120)),
-      "[원장]", ...all("SELECT * FROM shared_states WHERE task_id = ? AND poison_flagged = 0 ORDER BY updated_at DESC LIMIT 4", id).map(stateLine),
+      "[원장]", ...all("SELECT * FROM shared_states WHERE task_id = ? AND poison_flagged = 0 ORDER BY updated_at DESC LIMIT 4", id).map((row) => stamped(stateLine(row), row.bot_id, row.updated_at)),
       ...(table("org_corrections") ? all("SELECT * FROM org_corrections WHERE task_id = ? ORDER BY id DESC LIMIT 4", id).map((row) => `[바로잡은 이력] ${at(row.at)} ${row.act} → ${row.state}: ${clip(row.outcome, 100)}`) : []),
     ].join("\n");
   }
@@ -321,7 +350,10 @@ export function createOrgCases(deps: OrgCasesDeps) {
   function findBot(name: string): CaseBot | undefined {
     const wanted = name.trim().toLowerCase();
     const bots = deps.listBots();
-    return bots.find((item) => item.id === name.trim()) ?? bots.find((item) => item.name.toLowerCase() === wanted) ?? (wanted ? bots.find((item) => item.name.toLowerCase().includes(wanted)) : undefined);
+    const exact = bots.find((item) => item.id === name.trim()) ?? bots.find((item) => item.name.toLowerCase() === wanted);
+    // Part of a name is enough only when it can mean one bot.
+    const near = wanted ? bots.filter((item) => item.name.toLowerCase().includes(wanted)) : [];
+    return exact ?? (near.length === 1 ? near[0] : undefined);
   }
 
   function readBot(name: string): string {
@@ -329,7 +361,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     if (!bot) return `그런 봇이 없음. 있는 봇: ${deps.listBots().map((item) => item.name).join(", ")}`;
     const waiting = unanswered(bot.id);
     return [
-      `${bot.name}(${bot.id}) ${bot.online ? "연결됨" : "끊김"}${bot.muted ? ", 알림 꺼짐" : ""}${bot.outside ? ", 외부 서비스의 봇" : ""}: ${clip(bot.does, 200)}`,
+      `${bot.name}(${bot.id}) ${bot.online ? "연결됨" : "끊김"}${bot.muted ? ", 알림 꺼짐" : ""}${bot.outside ? ", 외부 서비스의 봇" : ""}${bot.runsOn ? `, 도는 컴퓨터 ${bot.runsOn}` : ""}: ${clip(bot.does, 200)}`,
       `마지막 말: ${at(lastHeard(bot.id)) || "없음"}`,
       "[맡은 열린 업무]", ...all("SELECT id, title, status, assignees_json FROM tasks WHERE status IN ('queued', 'in_progress')").filter((task) => list(task.assignees_json).includes(bot.id)).slice(0, 15).map((task) => `task:${task.id} ${task.status} ${clip(task.title, 80)}`),
       "[다음 일정]", ...all("SELECT * FROM bot_schedules WHERE bot_id = ? AND status != 'done' ORDER BY scheduled_at LIMIT 6", bot.id).map(slotLine),
@@ -351,7 +383,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     const tasks = best(all(`SELECT * FROM tasks WHERE ${like("title || ' ' || description")} ORDER BY id DESC LIMIT 100`, ...args), (row) => `${row.title} ${row.description}`, 5);
     const approvals = best(all(`SELECT * FROM human_approvals WHERE ${like("title || ' ' || summary")} AND created_at > ? ORDER BY id DESC LIMIT 50`, ...args, since), (row) => `${row.title} ${row.summary}`, 3);
     const out = [...tasks.map((row) => `task:${row.id} ${row.status} ${clip(row.title, 90)} (바뀐 때 ${at(row.updated_at)})`), ...approvals.map((row) => `approval:${row.id} ${row.status} ${clip(row.title, 90)}`),
-      ...states.map(stateLine), ...messages.sort((a, b) => a.id - b.id).map((row) => messageLine(row, 160, 140))];
+      ...states.map((row) => stamped(stateLine(row), row.bot_id, row.updated_at)), ...messages.sort((a, b) => a.id - b.id).map((row) => messageLine(row, 160, 140))];
     return out.join("\n") || `“${words.join(" ")}”로는 ${days}일 안에 나온 것이 없음`;
   }
 
@@ -365,7 +397,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
 
   const cut = (out: string) => out.length <= TOOL_CHARS ? out : `${out.slice(0, TOOL_CHARS)}\n(길어서 여기서 자름)`;
 
-  function run(call: ToolCall, botsRead: Set<string>): string {
+  function run(call: ToolCall, botsRead: Set<string>): string | null {
     const args = call.arguments ?? {};
     const number = (value: unknown, fallback: number) => Number.isFinite(Number(value)) && value !== undefined && value !== null ? Number(value) : fallback;
     try {
@@ -381,7 +413,8 @@ export function createOrgCases(deps: OrgCasesDeps) {
         default: return "없는 도구임";
       }
     } catch (error) {
-      return `읽지 못함: ${error instanceof Error ? error.message : String(error)}`;
+      console.warn(`[org-cases] ${call.name}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
     }
   }
 
@@ -411,6 +444,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
 
   function write(note: Partial<CaseNote> & Pick<CaseNote, "key" | "source">): void {
     const row = { at: iso(Date.now()), mode: settings.mode, evidence_json: "[]", ...note } as Record<string, unknown>;
+    db.run("DELETE FROM org_case_notes WHERE at < ?", [iso(Date.now() - KEEP_MS)]);
     const names = NOTE_COLUMNS.filter((name) => row[name] !== undefined);
     db.run(`INSERT INTO org_case_notes (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, names.map((name) => row[name] as string | number));
   }
@@ -439,20 +473,8 @@ export function createOrgCases(deps: OrgCasesDeps) {
     ].filter(Boolean).join("\n");
   }
 
-  /** When the newest of these records was written. "" when none can be found. */
-  function newest(evidence: Conclusion["evidence"]): string {
-    return evidence.flatMap(({ ref }): string[] => {
-      const match = /^(message|request|state|slot|approval)[:#\s]*(\d+)/iu.exec(ref);
-      if (!match) return [];
-      const id = Number(match[2]);
-      const kind = match[1]!.toLowerCase();
-      const row = kind === "message" || kind === "request" ? one("SELECT sent_at AS at FROM messages WHERE id = ?", id)
-        : kind === "state" ? one("SELECT updated_at AS at FROM shared_states WHERE id = ?", id)
-        : kind === "slot" ? one("SELECT updated_at AS at FROM bot_schedules WHERE id = ?", id)
-        : one("SELECT COALESCE(decided_at, created_at) AS at FROM human_approvals WHERE id = ?", id);
-      return row?.at ? [String(row.at)] : [];
-    }).sort().at(-1) ?? "";
-  }
+  /** When the newest record behind this evidence was written. "" when none has a time. */
+  const newest = (evidence: Evidence[]): string => evidence.map((one) => one.at).sort().at(-1) ?? "";
 
   // -- Picking -------------------------------------------------------------
 
@@ -492,13 +514,12 @@ export function createOrgCases(deps: OrgCasesDeps) {
     for (const max of [MAX_PICKS, RETRY_PICKS]) {
       if (picked) break;
       const body = JSON.stringify({ now: whole.now, time_zone: deps.timeZone(), max, board: [...lines].map(([key, line]) => `${key} | ${line}`), bots: whole.bots });
-      const round = await deps.ask("pick", [{ role: "user", content: body }]).catch(() => null);
+      const round = await deps.ask("pick", [{ role: "user", content: body }], MAX_CASE_MS).catch(() => null);
       if (!round?.ok) { error = round?.error ?? "no answer"; break; }
       use.input += round.input; use.cached += round.cached; use.output += round.output;
       picked = parsePicks(round.text, lines, max);
       error = picked ? "" : `unusable pick: ${clip(round.text, 120)}`;
     }
-    db.run("DELETE FROM org_case_notes WHERE at < ?", [iso(nowMs - KEEP_MS)]);
     // Written also when it failed: the next try waits its time.
     write({
       key: "", source: "board", summary: (picked ?? []).map((row) => row.key).join(", "), checked: `${lines.size} rows`, error: clip(error, 200),
@@ -509,7 +530,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
 
   // -- One case ------------------------------------------------------------
 
-  function conclusionOf(raw: Record<string, unknown>, read: string): Conclusion | null {
+  function conclusionOf(raw: Record<string, unknown>, read: ReadLine[]): Conclusion | null {
     const { verdict } = raw;
     if (verdict !== "fine" && verdict !== "waiting" && verdict !== "problem") return null;
     const line = (value: unknown, max: number) => clip(typeof value === "string" ? value : "", max);
@@ -517,6 +538,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     return {
       verdict, act: line(raw.act, 20) || "none", cause: line(raw.cause, 240), bot_id: line(raw.bot_id, 80), message: line(raw.message, 600), in_hours: hours(raw.in_hours),
       done_when: line(raw.done_when, 160), check_after_hours: hours(raw.check_after_hours), summary: line(raw.summary, 200), checked: line(raw.checked, 400), missing: line(raw.missing, 200),
+      needs: typeof raw.needs === "string" ? line(raw.needs, 160).replace(/^(없음|없습니다|none|-)[.]?$/iu, "") : null,
       evidence: groundedEvidence(raw.evidence, read),
     };
   }
@@ -525,22 +547,38 @@ export function createOrgCases(deps: OrgCasesDeps) {
   async function investigate(item: CaseAsk): Promise<CaseFinding> {
     const startMs = Date.now();
     const known = ["task", "approval", "request", "room", "incident", "routine"].includes(item.key.split(":")[0]!);
-    const first = [known ? cut(readItem(item.key)) : "", item.records ? cut(item.records) : ""].filter(Boolean).join("\n");
+    // HubBot's own guesses and notes are not among these: they prove nothing.
+    const read: ReadLine[] = (item.seen ?? []).map((text) => ({ text: flat(text), at: "" }));
+    const reading = (look: () => string | null): string | null => {
+      stamps = new Map();
+      try {
+        const out = look();
+        if (out !== null) for (const line of out.split("\n").map(flat).filter(Boolean)) read.push({ text: line, at: stamps.get(line) ?? "" });
+        return out;
+      } finally {
+        stamps = null;
+      }
+    };
+    const first = reading(() => [known ? cut(readItem(item.key)) : "", item.records ? cut(deps.redact(item.records)) : ""].filter(Boolean).join("\n"))!;
     const past = before(item.key);
-    const read = [item.what, past, first];
+    const bots = botLines();
+    read.push(...bots.map((line) => ({ text: flat(line), at: "" })));
     const botsRead = new Set<string>();
     const messages: Message[] = [{ role: "user", content: [
-      `지금 ${at(startMs)} (${deps.timeZone()})`, `사건 ${item.key}. 확인할 것: ${item.what}`, past ? `[지난번에 본 결과]\n${past}` : "", `[기록]\n${first}`,
-      `[지금 바로잡을 수 있는 것]\n${item.canFix?.join("\n") || "없음. ask_bot, decide, tell만 고를 수 있음"}`, `[봇]\n${botLines().join("\n")}`,
+      `지금 ${at(startMs)} (${deps.timeZone()})`, `사건 ${item.key}. 확인할 것: ${item.what}`, item.seen?.length ? `[코드가 본 것]\n${item.seen.join("\n")}` : "", past ? `[지난번에 본 결과]\n${past}` : "", `[기록]\n${first}`,
+      `[지금 바로잡을 수 있는 것]\n${item.canFix?.join("\n") || "없음. ask_bot, decide, tell만 고를 수 있음"}`, `[봇]\n${bots.join("\n")}`,
       item.others?.length ? `[같이 본 사건]\n${item.others.join("\n")}` : "",
     ].filter(Boolean).join("\n\n") }];
     const sum = { input: 0, cached: 0, output: 0 };
+    const already = used(startMs).tokens;
     const end = (conclusion: Conclusion | null, rounds: number, error?: string): CaseFinding =>
       ({ key: item.key, conclusion, botsRead, rounds, ...sum, seconds: Math.round((Date.now() - startMs) / 1000), ...(error ? { error: clip(error, 200) } : {}) });
     let retried = false;
     for (let round = 1; round <= MAX_ROUNDS; round += 1) {
-      const last = round === MAX_ROUNDS || Date.now() - startMs > MAX_CASE_MS;
-      const answer = await deps.ask(last ? "conclude" : "read", messages).catch(() => null);
+      const spent = already + sum.input + sum.output >= settings.tokensPerDay;
+      const last = round === MAX_ROUNDS || spent || Date.now() - startMs > MAX_CASE_MS;
+      // The conclusion still gets its minute when the time is up.
+      const answer = await deps.ask(last ? "conclude" : "read", messages, Math.max(MINUTE_MS, MAX_CASE_MS - (Date.now() - startMs))).catch(() => null);
       if (!answer?.ok) {
         // One hiccup does not throw away what was read so far.
         if (retried || Date.now() - startMs > MAX_CASE_MS) return end(null, round, answer?.error ?? "no answer");
@@ -550,7 +588,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
       sum.input += answer.input; sum.cached += answer.cached; sum.output += answer.output;
       const done = answer.toolCalls.find((call) => call.name === "conclude");
       if (done) {
-        const conclusion = conclusionOf(done.arguments ?? {}, read.join("\n"));
+        const conclusion = conclusionOf(done.arguments ?? {}, read);
         return end(conclusion, round, conclusion ? undefined : "unusable conclusion");
       }
       if (last) return end(null, round, "no conclusion");
@@ -560,9 +598,8 @@ export function createOrgCases(deps: OrgCasesDeps) {
       }
       messages.push({ role: "assistant", content: answer.text, tool_calls: answer.toolCalls });
       messages.push({ role: "tool", content: "", tool_results: answer.toolCalls.map((call, index) => {
-        const out = index < MAX_CALLS_PER_ROUND ? run(call, botsRead) : "한 번에 네 개까지만 읽습니다. 필요하면 다음에 다시 부르세요.";
-        read.push(out);
-        return { call_id: call.id, tool_name: call.name, content: `${out}${round === MAX_ROUNDS - 1 ? "\n(다음에는 결론만 적을 수 있습니다.)" : ""}`, is_error: false };
+        const out = index < MAX_CALLS_PER_ROUND ? reading(() => run(call, botsRead)) : "한 번에 네 개까지만 읽습니다. 필요하면 다음에 다시 부르세요.";
+        return { call_id: call.id, tool_name: call.name, content: `${out ?? "읽지 못했습니다."}${round === MAX_ROUNDS - 1 ? "\n(다음에는 결론만 적을 수 있습니다.)" : ""}`, is_error: out === null };
       }) });
     }
     return end(null, MAX_ROUNDS, "no conclusion");

@@ -29,7 +29,7 @@
 
 import type { Database } from "bun:sqlite";
 import { continuesRequest } from "./hubbot_request_thread";
-import { MAX_PICKS, type CaseFinding, type CaseNote, type CaseSource, type OrgCases } from "./org_cases";
+import { type CaseFinding, type CaseNote, type CaseSource, type OrgCases } from "./org_cases";
 import { CORRECTION_ACTS, CORRECTION_LABEL, type CorrectionAct, type CorrectionOffer, type CorrectionRow, type OrgCorrections } from "./org_corrections";
 
 export const ORG_REVIEW_MESSAGE_PREFIX = "[조직 점검]";
@@ -231,6 +231,10 @@ type Signal = {
   dueAt?: string;
   /** Something the code saw that only a closer look can judge. */
   hint?: string;
+  /** Why HubBot wants to read it, in its own words. Not something the code saw. */
+  why?: string;
+  /** The sign that opened this case is gone. */
+  over?: boolean;
 };
 
 type Case = { signal: Signal; row: CaseRow | null; payload: Record<string, unknown>; text: string; offers: CorrectionOffer[] };
@@ -250,6 +254,8 @@ type Verdict = {
   doneWhen: string;
   summary: string;
   quoted: boolean;
+  /** Rests on a closer look, not on the first glance. */
+  studied?: boolean;
 };
 
 type TaskRow = {
@@ -560,7 +566,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         rank = Math.min(rank, soon ? 0 : 1);
       }
       const asked = wanted.get(`task:${task.id}`);
-      if (!seen.length && asked) seen.push(asked);
+      const why = seen.length ? undefined : asked;
+      if (why) seen.push(why);
       if (!seen.length) continue;
       const offers: CorrectionOffer[] = [];
       // A slot that is still to come is work that has not happened yet.
@@ -606,11 +613,12 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       }
       out.push({
         key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}${woken ? `|woken ${woken.id}` : ""}`, again: 24, seen,
-        offers, news: said.at(-1)?.at, trouble: woken !== undefined,
+        offers, why, news: said.at(-1)?.at, trouble: woken !== undefined,
         quiet: silent.map((item) => item.bot.id),
         // While a reconnection is being watched, somebody is on it.
         pressing: soon && silent.length > 0 && !deps.corrections.history(task.id).some((row) => row.state === "watching"),
-        dueAt: [task.due_at, next?.scheduled_at].filter((at): at is string => Boolean(at) && at! > now).sort()[0], ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
+        // What ran out today is as pressing as what runs out next.
+        dueAt: [task.due_at, next?.scheduled_at].filter((at): at is string => Boolean(at) && at! > iso(nowMs - DAY_MS)).sort()[0], ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
         records: () => ({
           made_by: task.auto_created === 1 ? "허브봇" : "대표님",
           ...(silent.length ? { unanswered: silent.flatMap((item) => item.messages.slice(-2)).map((row) => ({ ...messageView(row, 120, 0), to: deps.peerLabel(row.to_id ?? "") })) } : {}),
@@ -1011,7 +1019,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   function wantedSignal(key: string, why: string): Signal {
     const row = getCase(key);
     const area = row?.area ?? (key.startsWith("incident:") || key.startsWith("routine:") ? "failure" : key.startsWith("room:") ? "owner" : "promise");
-    return { key, area, title: row?.title || titleOf(key), rank: 3, fingerprint: row?.fingerprint ?? "", again: "never", seen: [why], records: () => ({}) };
+    return { key, area, title: row?.title || titleOf(key), rank: 3, fingerprint: row?.fingerprint ?? "", again: "never", seen: [why], why, records: () => ({}) };
   }
 
   /** What a person would call this. */
@@ -1080,7 +1088,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const taskId = row.key.startsWith("task:") ? Number(row.key.slice(5)) : null;
     return {
       key: row.key, area: row.area, title: row.title, rank: 1, fingerprint: row.fingerprint, again: 24,
-      seen: ["처음 보였던 신호는 지금 없음. 정말 해결됐는지 확인할 차례"],
+      seen: ["처음 보였던 신호는 지금 없음. 정말 해결됐는지 확인할 차례"], over: true,
       records: () => ({ ledger: latestLedger(row.bot_id ? [row.bot_id] : [], taskId, 3).map(ledgerView) }),
     };
   }
@@ -1207,7 +1215,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       next_at: hoursFrom(nowMs, Math.max(PERSON_CHECK_HOURS, answer.hours ?? 48), 48),
       pending: recent ? "" : clip(`${answer.summary}${note ? ` ${note}` : ""}`, 240), decision: decision ? 1 : 0,
     });
-    if (decision && !recent && tellNow(signal, nowMs)) return;
+    if (decision && !recent && answer.studied && tellNow(signal, nowMs)) return;
     // Without a daily briefing there is nothing to wait for.
     if (deps.nextBriefingAt() === null) queuePending(nowMs, Number.MAX_SAFE_INTEGER);
   }
@@ -1423,7 +1431,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   /** Looked into a short while ago, and nothing moved since. */
   function justStudied(signal: Signal, nowMs: number): CaseNote | null {
     const last = deps.cases?.lastNote(signal.key) ?? null;
-    return last && last.line === lineOf(signal) && last.at > iso(nowMs - (signal.pressing ? SOON_HOURS : SILENT_HOURS) * HOUR_MS) ? last : null;
+    return last && last.mode === deps.cases!.mode && last.line === lineOf(signal) && last.at > iso(nowMs - (signal.pressing ? SOON_HOURS : SILENT_HOURS) * HOUR_MS) ? last : null;
   }
 
   function study(item: Case, source: CaseSource, first: Verdict | null, others: string[]): Promise<CaseFinding> {
@@ -1432,10 +1440,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       key: signal.key, source, others,
       what: [
         first ? `한 번 훑어본 짐작: ${first.summary || first.cause || "없음"} (판단 ${first.verdict}${first.verdict === "problem" ? `, 하려는 일 ${first.act}` : ""}). 짐작이 맞는지, 그 일이 맞는 방법인지 확인.` : "",
-        source === "follow" ? "맡은 일을 이어서 봄. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지." : "",
-        signal.seen.length ? `코드가 본 것: ${signal.seen.join(" / ")}` : "", signal.hint ?? "",
+        source === "follow" ? "맡은 일을 이어서 봄. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지." : "", signal.why ?? "", signal.hint ?? "",
         signal.pressing ? "기한이 하루 안인데 담당이 답이 없으므로 기다린다는 결론은 낼 수 없음." : "",
       ].filter(Boolean).join(" "),
+      seen: signal.seen.filter((line) => line !== signal.why),
       canFix: item.offers.map((offer) => `${offer.act}: ${offer.what}`),
       // These kinds have no reader of their own.
       ...(/^(load|defect):/.test(signal.key) ? { records: JSON.stringify(payload) } : {}),
@@ -1458,17 +1466,21 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     };
     const as = (patch: Record<string, unknown>, guard = ""): { answer: Verdict; guard: string } => {
       const act = String(patch.act ?? found.act);
-      const answer = { ...parse(item, { ...found, key: signal.key, quote: grounds(act), ...patch })!, quoted: quotes.length > 0 };
+      const answer = { ...parse(item, { ...found, key: signal.key, quote: grounds(act), ...patch })!, quoted: quotes.length > 0, studied: true };
       const untilDue = signal.dueAt ? Math.max(SOON_HOURS, (Date.parse(signal.dueAt) - Date.now()) / HOUR_MS + 0.5) : Number.POSITIVE_INFINITY;
       return { answer: { ...answer, hours: Math.min(answer.hours ?? (answer.verdict === "waiting" ? 12 : 6), untilDue) }, guard };
     };
     const quiet = signal.quiet ?? [];
     const name = (id: string) => deps.listBots().find((bot) => bot.id === id)?.name ?? "";
-    const reconnect = (guard: string) => as({ verdict: "problem", act: "reconnect", cause: found.cause || "허브봇이 말을 걸었지만 담당이 아무 말이 없음", bot_id: "" }, guard);
-    const silentAsk = (guard: string) => as({
+    // These two rest on what the code itself saw: a bot that says nothing.
+    const sure = (made: { answer: Verdict; guard: string }) => ({ ...made, answer: { ...made.answer, quoted: true } });
+    const reconnect = (guard: string) => sure(as({
+      verdict: "problem", act: "reconnect", cause: found.cause || "허브봇이 말을 걸었지만 담당이 아무 말이 없음", summary: found.summary || "담당 봇의 답이 없어 다시 연결합니다.", bot_id: "",
+    }, guard));
+    const silentAsk = (guard: string) => sure(as({
       verdict: "problem", act: "decide", cause: found.cause || "담당이 답이 없음",
       summary: `${clip(quiet.map(name).filter(Boolean).join(", ") || "담당 봇", 60)}의 답이 없는데 ${signal.dueAt ? `${localTime(signal.dueAt).slice(5)}까지인` : "기한이 가까운"} 일이 있습니다. 그 봇이 도는 컴퓨터를 봐 주시겠어요?`,
-    }, guard);
+    }, guard));
 
     if (found.verdict !== "problem") {
       if (signal.pressing) return offerOf("reconnect") ? reconnect("기한이 가까운데 담당이 조용해 기다리지 않음: 먼저 다시 연결") : silentAsk("기한이 가까운데 담당이 조용해 기다리지 않음: 여쭘");
@@ -1482,10 +1494,13 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     // First the way that costs nobody anything. What is left is asked after it failed.
     if (quiet.length && offerOf("reconnect") && (found.act === "decide" || found.act === "tell" || (found.act === "ask_bot" && quiet.includes(found.bot_id)))) return reconnect("여쭙거나 또 묻기 전에 먼저 다시 연결");
     if (found.act === "ask_bot" && silence(found.bot_id, Date.now())) return signal.pressing ? silentAsk("조용한 봇에게 또 묻지 않고 여쭘") : as({ act: "tell" }, "조용한 봇에게 또 묻지 않음");
-    if (found.act === "reassign" && !(offerOf("reassign") && finding.botsRead.has(found.bot_id))) {
+    if ((found.act === "close_task" || found.act === "resume_slot") && !grounds(found.act)) return as({ verdict: "waiting", check_after_hours: SOON_HOURS }, "끝났거나 풀렸다는 말이 기록에 없음");
+    // A login or a computer cannot be seen from the records, so work that needs one is handed over only by the person.
+    const fits = found.needs === "" && finding.botsRead.has(found.bot_id) && deps.corrections.successors().some((bot) => bot.id === found.bot_id) && !silence(found.bot_id, Date.now());
+    if (found.act === "reassign" && !(offerOf("reassign") && fits)) {
       const next = name(found.bot_id);
-      return as({ act: "decide", summary: `${clip(found.cause || found.summary, 140)} ${next ? `${next}에게 넘길까요?` : "다른 봇에게 넘길까요?"}` },
-        offerOf("reassign") ? "넘길 봇의 로그인·권한을 확인하지 않아 여쭘" : "지금 스스로 넘길 수 없는 일이라 여쭘");
+      return as({ act: "decide", summary: `${clip(found.cause || found.summary, 140)} ${next ? `${next}에게 넘길까요?` : "다른 봇에게 넘길까요?"}${found.needs ? ` 필요한 것: ${clip(found.needs, 60)}` : ""}` },
+        offerOf("reassign") ? "넘길 봇의 로그인·권한을 코드로 확인할 수 없어 여쭘" : "지금 스스로 넘길 수 없는 일이라 여쭘");
     }
     if (found.act === "decide" && !/[?？]\s*$/u.test(found.summary)) return as({ summary: `${clip(found.summary, 180)} 어떻게 할까요?` });
     return as({}, quotes.length ? "" : "근거로 든 말이 기록에 없음");
@@ -1594,30 +1609,79 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     db.run("UPDATE org_review_looks SET problems = problems + ?, messages = messages + ? WHERE id = ?", [verdict.verdict === "problem" ? 1 : 0, went ? 1 : 0, look.id]);
   }
 
-  /** Reads one case closely, then follows the conclusion or, in "record" mode, only writes it down. */
+  /** Reads one case closely and follows the conclusion. */
   async function takeOn(item: Case, source: CaseSource, first: Verdict | null, look: Look, others: string[], wanted: Map<string, string>): Promise<void> {
-    const act = deps.cases!.mode === "act";
+    const { key } = item.signal;
     const startMs = Date.now();
     const finding = await study(item, source, first, others);
-    if (!act) {
-      noteCase(item, source, first, finding, weigh(item, finding));
-      if (first) await carryOut(item, first, look);
-      return;
-    }
     // Reading took minutes. The records are looked at once more before anything follows.
-    const signal = collect(Date.now(), wanted).find((one) => one.key === item.signal.key);
+    const signal = collect(Date.now(), wanted).find((one) => one.key === key);
+    const moved = (!signal && !item.signal.over) || (signal?.news ?? "") > iso(startMs) || (item.row !== null && subjectGone(item.row));
     // The closer look says itself when to look again, at the latest when the work is due.
     const fresh = signal ? build({ signal: { ...signal, within: undefined }, row: item.row }) : item;
-    const moved = !signal && !wanted.has(item.signal.key) && item.row === null || (signal?.news ?? "") > iso(startMs);
-    const final = weigh(fresh, finding);
+    let final = weigh(fresh, finding);
+    if (moved && final) final = { answer: { ...final.answer, verdict: "waiting", offer: null, hours: 1 }, guard: "조사하는 동안 기록이 바뀌어 다시 봄" };
+    else if (final) final = await cleared(fresh, final);
     noteCase(fresh, source, first, finding, final);
-    if (final) others.push(`${item.signal.key} “${clip(item.signal.title, 60)}”: ${final.answer.verdict}. ${final.answer.summary}`);
-    if (moved) saveCase(item.signal.key, { ...looked(item, Date.now()), next_at: iso(Date.now() + ANSWER_SETTLE_MS) });
+    if (final) others.push(`${key} “${clip(item.signal.title, 60)}”: ${final.answer.verdict}. ${final.answer.summary}`);
+    if (moved) saveCase(key, { ...looked(item, Date.now()), next_at: iso(Date.now() + ANSWER_SETTLE_MS) });
     else if (final) await carryOut(fresh, final.answer, look);
     // No conclusion came. The first guess stands, as it did before cases were looked into.
     else if (first) await carryOut(fresh, first, look);
-    else saveCase(item.signal.key, { ...looked(item, Date.now()), next_at: iso(Date.now() + HOUR_MS) });
+    else saveCase(key, { ...looked(item, Date.now()), next_at: iso(Date.now() + HOUR_MS) });
   }
+
+  /** What a bot is asked was worded after reading many rooms, so it goes through the same judgement as an order. */
+  async function cleared(item: Case, final: { answer: Verdict; guard: string }): Promise<{ answer: Verdict; guard: string }> {
+    const { answer } = final;
+    if (answer.verdict !== "problem" || answer.act !== "ask_bot" || !answer.message || !answer.quoted) return final;
+    const all = [answer.message, answer.doneWhen].filter(Boolean).join("\n");
+    const clear = deps.redact(all) !== all ? false : await deps.mayGoAhead(`봇에게 묻기: ${clip(item.signal.title, 120)}`, all).catch(() => null);
+    if (clear) return final;
+    if (clear === null) return { answer: { ...answer, verdict: "waiting", hours: 1 }, guard: "보낼 글의 판정이 오지 않아 잠시 뒤 다시 봄" };
+    const name = deps.listBots().find((bot) => bot.id === answer.botId)?.name;
+    return { answer: { ...answer, act: "decide", summary: `${clip(answer.cause || answer.summary, 140)} ${name ? `${name}에게` : "담당 봇에게"} 맡겨도 될까요?` }, guard: "대표님이 정하실 일이 섞여 있어 여쭘" };
+  }
+
+  // In "record" mode the review does not wait for any of this. It reads on the
+  // side, one case after the other, and only writes down what it found.
+  const toRecord: Array<{ item: Case; source: CaseSource; first: Verdict | null }> = [];
+  let recording = false;
+
+  async function recordAside(startMs: number, quiet: boolean): Promise<void> {
+    if (recording || !deps.cases) return;
+    recording = true;
+    try {
+      const others: string[] = [];
+      const one = async (item: Case, source: CaseSource, first: Verdict | null) => {
+        const finding = await study(item, source, first, others);
+        const final = weigh(item, finding);
+        noteCase(item, source, first, finding, final);
+        if (final) others.push(`${item.signal.key} “${clip(item.signal.title, 60)}”: ${final.answer.verdict}. ${final.answer.summary}`);
+      };
+      while (toRecord.length) {
+        const next = toRecord.shift()!;
+        if (deps.cases.mayRead(next.source, Date.now())) await one(next.item, next.source, next.first);
+      }
+      if (!quiet || !deps.cases.pickDue(startMs)) return;
+      for (const row of await deps.cases.pick(seenAnyway())) {
+        if (!deps.cases.mayRead("board", Date.now())) break;
+        const signal = pickedSignal(row);
+        if (signal) await one(build({ signal, row: null }), "board", null);
+      }
+    } finally {
+      recording = false;
+    }
+  }
+
+  /** What the review reads by itself or has open already. */
+  function seenAnyway(): Set<string> {
+    return new Set([...collect(Date.now()).map((signal) => signal.key),
+      ...(db.query("SELECT key FROM org_review_cases WHERE state IN ('problem', 'person')").all() as Array<{ key: string }>).map((row) => row.key)]);
+  }
+
+  const pickedWhy = (row: { key: string; what: string }) => new Map([[row.key, `허브봇이 열린 일 전체를 훑어보고 고른 일: ${row.what || "놔두면 늦어질 것 같음"}`]]);
+  const pickedSignal = (row: { key: string; what: string }): Signal | undefined => collect(Date.now(), pickedWhy(row)).find((one) => one.key === row.key);
 
   /** One look. Safe to call at any time; overlapping calls return at once. */
   async function sweep(): Promise<{ checked: number }> {
@@ -1632,12 +1696,13 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     running = true;
     try {
       const cases = deps.cases;
+      const acting = cases?.mode === "act";
       const mayStudy = (source: CaseSource) => Boolean(cases?.mayRead(source, Date.now())) && Date.now() - startMs < STUDY_MS;
       // What HubBot took on it follows to the end, also when the code sees nothing wrong any more.
-      const wanted = new Map<string, string>(cases?.mode === "act"
+      const wanted = new Map<string, string>(acting && cases
         ? [...cases.openKeys(startMs)].filter(([key]) => getCase(key) !== null).map(([key, note]) => [key, `허브봇이 맡아 보고 있는 일: ${clip(note.summary, 120)}`]) : []);
       const waiting = due(collect(startMs, wanted), startMs);
-      const followed = cases?.mode === "act" && mayStudy("follow")
+      const followed = acting && mayStudy("follow")
         ? waiting.filter((item) => wanted.has(item.signal.key) && item.row !== null && item.row.state !== "fine" && item.row.state !== "fixed") : [];
       const reading = waiting.filter((item) => !followed.includes(item));
       const others: string[] = [];
@@ -1666,19 +1731,22 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
             continue;
           }
           leftOut.delete(item.signal.key);
-          if (needsStudy(item, verdict) && cases!.mode === "act" && Date.now() - startMs >= STUDY_MS) {
+          const close = needsStudy(item, verdict);
+          if (!acting) {
+            await carryOut(item, verdict, look);
+            if (close && toRecord.length < 2 * MAX_CASES && !toRecord.some((one) => one.item.signal.key === item.signal.key) && !justStudied(item.signal, Date.now())) toRecord.push({ item, source: "review", first: verdict });
+            continue;
+          }
+          if (close && Date.now() - startMs >= STUDY_MS) {
             // No time left to read it closely. Nothing is written, so it is still due in the next look.
             late = true;
             continue;
           }
-          if (!needsStudy(item, verdict) || !mayStudy("review")) {
-            await carryOut(item, verdict, look);
-            continue;
-          }
-          const last = justStudied(item.signal, Date.now());
-          if (!last) await takeOn(item, "review", verdict, look, others, wanted);
+          const last = close ? justStudied(item.signal, Date.now()) : null;
           // A closer look at the very same records outweighs a new glance at them.
-          else await carryOut(item, cases!.mode === "act" && last.final_verdict !== "problem" ? { ...verdict, verdict: "waiting", offer: null, hours: SILENT_HOURS } : verdict, look);
+          if (last && last.final_verdict !== "problem") await carryOut(item, { ...verdict, verdict: "waiting", offer: null, hours: SILENT_HOURS }, look);
+          else if (close && mayStudy("review")) await takeOn(item, "review", verdict, look, others, wanted);
+          else await carryOut(item, verdict, look);
         }
         if (!answer) {
           failures = Math.min(failures + 1, MAX_ATTEMPTS);
@@ -1687,27 +1755,25 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         }
         failures = 0;
       } else leftOut.clear();
-      const now = followed.slice(0, MAX_FOLLOWED).filter(() => mayStudy("follow"));
-      for (const item of now) {
-        look ??= openLook(startMs, 0, { cases: [] });
+      for (const item of followed.slice(0, MAX_FOLLOWED)) {
+        if (!mayStudy("follow")) break;
+        look ??= openLook(startMs, 1, { cases: [] });
         checked += 1;
         await takeOn(build(item), "follow", null, look, others, wanted);
       }
       const backlog = late || waiting.length > checked || leftOut.size > 0;
       // The board is read when nothing else waits, a few times a day.
-      if (!backlog && cases?.pickDue(startMs) && mayStudy("board")) {
-        const picked = await cases.pick(new Set([...waiting.map((item) => item.signal.key), ...collect(Date.now()).map((signal) => signal.key),
-          ...(db.query("SELECT key FROM org_review_cases WHERE state IN ('problem', 'person')").all() as Array<{ key: string }>).map((row) => row.key)]));
-        for (const row of picked) {
+      if (acting && !backlog && cases?.pickDue(startMs) && mayStudy("board")) {
+        for (const row of await cases.pick(seenAnyway())) {
           if (!mayStudy("board")) break;
-          const why = new Map([[row.key, `허브봇이 열린 일 전체를 훑어보고 고른 일: ${row.what || "놔두면 늦어질 것 같음"}`]]);
-          const signal = collect(Date.now(), why).find((one) => one.key === row.key);
+          const signal = pickedSignal(row);
           if (!signal) continue;
-          look ??= openLook(startMs, 0, { cases: [] });
+          look ??= openLook(startMs, 1, { cases: [] });
           checked += 1;
-          await takeOn(build({ signal, row: getCase(row.key) }), "board", null, look, others, why);
+          await takeOn(build({ signal, row: getCase(row.key) }), "board", null, look, others, pickedWhy(row));
         }
       }
+      if (cases?.mode === "record") void recordAside(startMs, !backlog).catch((error) => console.warn(`[org-cases] ${error instanceof Error ? error.message : String(error)}`));
       const nowMs = Date.now();
       // More to read: go on soon. Otherwise the hour is enough.
       notBefore = nowMs + (backlog || !checked ? Math.min(settings.gapMs, BACKLOG_GAP_MS) : settings.gapMs);
