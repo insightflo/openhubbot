@@ -109,7 +109,7 @@ class ScheduleSsotSyncTests(BotScheduleTestCase):
         self.assertNotIn("synced_schedule", result)
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], before)
 
-    def test_direct_schedule_routes_and_delete_remains_api_only(self):
+    def test_direct_schedule_routes_including_delete(self):
         bot = self.create_peer("direct-schedule")
         body = self.schedule_body(bot)
         self.assertEqual(self.request("GET", "/schedules", token=None)[0], 401)
@@ -119,7 +119,8 @@ class ScheduleSsotSyncTests(BotScheduleTestCase):
         self.assertEqual(self.request("GET", "/schedules")[0], 200)
         self.assertEqual(self.request("GET", f"/schedules/{sid}")[0], 200)
         self.assertEqual(self.request("PATCH", f"/schedules/{sid}", {"title": "patched"})[0], 200)
-        self.assertNotEqual(self.request("DELETE", f"/schedules/{sid}")[0], 200)
+        self.assertEqual(self.request("DELETE", f"/schedules/{sid}")[0], 200)
+        self.assertEqual(self.request("DELETE", f"/schedules/{sid}")[0], 404)
 
     def test_mcp_tools_guide_and_client(self):
         bot = self.create_peer("mcp-scheduler")

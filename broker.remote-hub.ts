@@ -7415,11 +7415,11 @@ function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> 
     "",
     "## 자주 막히는 체크리스트",
     "",
-    '- **최우선 주의 — `POST /poll-messages`의 `id` 누락 시 무음 빈 배열**: hub 토큰으로 호출할 때 본문에 `"id": "<peer_id>"`가 없으면 오류 없이 HTTP `200` `{"messages":[]}`가 반환됩니다. (`peer_token`은 자동 바인딩.) `mark_delivered`는 생략 시 `true`입니다.',
+    '- **`POST /poll-messages`의 `id` 필수**: hub 토큰으로 호출할 때 본문에 `"id": "<peer_id>"`가 없거나 비어 있으면 HTTP `400 invalid_request`를 반환합니다. (`peer_token`은 자동 바인딩.) `mark_delivered`는 생략 시 `true`입니다.',
     "- **커스텀 `User-Agent` 헤더 권장**: 브로커 자체 차단은 없으나, 앞단 Cloudflare WAF/Bot Fight Mode가 빈 UA나 Python `urllib` 기본 UA를 `403`으로 막을 수 있습니다. 모든 요청에 `-H 'User-Agent: peers-bridge/1.0'` 같은 명시적 UA를 붙이세요.",
-    "- **비-`/api` 직접 경로 통일**: Cloudflare Access가 `/api/*`를 로그인 화면으로 차단하는 배포 환경이 있으므로, 봇 호출은 비-`/api` 직접 경로(`/list-peers`, `/poll-messages`, `/send-message`, `/shared-states`, `/schedules/:id`, `/guide?format=md`)로 통일하세요. (`DELETE /schedules/:id`는 직접 별칭 없음, `/attachments`는 브로커 코드상 `/api` 게이트를 탑니다.)",
-    "- **`POST /send-message` 정확한 필드명**: `from_id`, `to_id`, `room_id`, `text`를 사용하세요(`from_pid`는 서버에서 읽지 않는 미사용 필드). `from` 축약 필드는 무시되어 `hubbot` 대상 시 `hubbot_human_only`, 일반 봇 대상 시 `500 internal_error`가 납니다. `multipart/form-data`는 불가(`400`).",
-    "- **첨부는 파일별 개별 업로드**: `POST /attachments` 한 번에 `file` 파트를 여러 개 보내면 첫 파일만 저장·반환되고 나머지는 무시됩니다. 메시지당 **최대 5건**(초과 시 `400`), 파일당 기본 **100MB**. 무결성 검증값(`size`·`sha256`)은 **`POST /attachments` 업로드 응답 JSON**에 담깁니다(`GET /attachments/<id>`는 원본 바이트와 `Content-Length`만 반환).",
+    "- **비-`/api` 직접 경로 통일**: Cloudflare Access가 `/api/*`를 로그인 화면으로 차단하는 배포 환경이 있으므로, 봇 호출은 비-`/api` 직접 경로(`/list-peers`, `/poll-messages`, `/send-message`, `/shared-states`, `/schedules/:id`, `/guide?format=md`)로 통일하세요. (`DELETE /schedules/:id`는 hub 토큰 전용, `peer_token`은 `403`; `/attachments`는 브로커 코드상 `/api` 게이트를 탑니다.)",
+    "- **`POST /send-message` 정확한 필드명**: `from_id`, `to_id`, `room_id`, `text`를 사용하세요(`from_pid`는 서버에서 읽지 않는 미사용 필드). `from_id` 누락(또는 `from` 축약 사용) 시 HTTP `400 invalid_request`, `multipart/form-data` 전송 시 HTTP `415 unsupported_media_type`을 반환합니다.",
+    "- **첨부는 파일별 개별 업로드**: `POST /attachments` 한 번에 `file` 파트를 여러 개 보내면 HTTP `400 invalid_request`로 거부됩니다. 메시지당 **최대 5건**(초과 시 `400`), 파일당 기본 **100MB**. 무결성 검증값(`size`·`sha256`)은 `POST /attachments` 업로드 응답 JSON에 담기며, `GET`/`HEAD /attachments/<id>` 응답 헤더에도 `X-Attachment-Sha256`으로 내려갑니다.",
     '- **`POST /shared-states` 필수값·상태값**: `topic`(1..120자)과 `summary`(1..600자)가 필수이며 `topic_key`는 서버가 계산합니다(`topic_key`만 보내면 `400 invalid_request`). `bot_id`를 생략하면 `"hub"`로 기록돼 `scheduled_at` 자동 일정 생성이 동작하지 않습니다. `waiting_ceo` 상태는 허용되지 않으므로 CEO 결정 대기는 `status: "in_progress"` + `needs_ceo_decision: true`를 쓰세요.',
     "",
     "### `room_id` 규칙",
@@ -7483,17 +7483,17 @@ function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> 
     "",
     "| 응답 | 흔한 원인 | 해결 방법 |",
     "|---|---|---|",
-    '| HTTP `200` `{"messages":[]}` | `POST /poll-messages`에서 `id` 누락 (hub 토큰) | 본문에 `"id": "<MY_PEER_ID>"` 명시 |',
-    "| HTTP `200` `hubbot_human_only` | `from_id` 누락(축약 `from` 사용) 또는 권한 불일치 | 정확한 `from_id` 필드 사용 |",
-    "| HTTP `400` `Expected a JSON object` | `POST /send-message`에 `multipart/form-data` 전송 | `Content-Type: application/json` 본문 사용, 파일은 `POST /attachments` 선업로드 |",
-    "| HTTP `400` `invalid_request` (첨부) | 메시지당 5건 초과 | 5건씩 나눠 전송 |",
+    '| HTTP `400` `invalid_request` (`poll-messages`) | hub 토큰 호출 시 `id` 누락·공백 | 본문에 `"id": "<MY_PEER_ID>"` 명시 |',
+    "| HTTP `400` `invalid_request` (`send-message`) | `from_id` 누락·공백(축약 `from` 사용) | 정확한 `from_id` 필드 사용 |",
+    "| HTTP `415` `unsupported_media_type` | `POST /send-message`에 `multipart/form-data` 전송 | `Content-Type: application/json` 본문 사용, 파일은 `POST /attachments` 선업로드 |",
+    "| HTTP `400` `invalid_request` (첨부) | 한 요청에 다중 `file` 파트 또는 메시지당 5건 초과 | 파일별 개별 업로드, 5건씩 나눠 전송 |",
     "| HTTP `400` `invalid_request` (`shared-states`) | `topic`/`summary` 누락 또는 `topic_key`만 전송 | `topic`(1..120자)·`summary`(1..600자)·`bot_id` 포함 |",
     "| HTTP `400` `invalid shared state status` | `waiting_ceo` 등 비허용 status | `in_progress` + `needs_ceo_decision: true` 사용 |",
     "| HTTP `400` `sender_not_in_peer_room` | `peer:<idA>:<idB>`에 `from_id` 미포함 또는 비정렬 | 두 ID를 사전순 정렬하고 본인 ID 포함 확인 |",
     "| HTTP `401` | Bearer 토큰 누락/오류 또는 무인증 `/mcp` | `Authorization: Bearer <HUB_TOKEN>` 헤더 확인 |",
     "| HTTP `403` / 로그인 HTML | Cloudflare WAF(`User-Agent`) 또는 `/api/*` Access 차단 | 커스텀 `User-Agent` 지정 + 비-`/api` 직접 경로 사용 |",
     "| HTTP `405` (`GET /mcp`) | SSE 스트림 엔드포인트 미지원 | `POST /mcp` (Streamable HTTP) 또는 REST + 폴링 사용 |",
-    "| HTTP `500` `internal_error` | `from_id` 누락으로 DB `NOT NULL` 실패, 또는 일시 오류 | `from_id` 확인 후 간헐 오류 시 짧은 대기 후 재시도 (중복 주의: 서버 멱등키 없음) |",
+    "| HTTP `500` `internal_error` | 일시 서버 오류 | 짧은 대기 후 재시도 (중복 주의: 서버 멱등키 없음) |",
   ].join("\n");
   return { version: caps.hub_version, guide_url: caps.guide_url, mcp_url: caps.mcp_url, key_tools: [...caps.mcp_tools as string[]], summary, markdown };
 }
@@ -24632,10 +24632,14 @@ async function handleUploadAttachment(req: Request): Promise<Response> {
   }
   const body = new Uint8Array(await req.arrayBuffer());
   const parts = parseMultipart(body, rawContentType);
-  const file = parts.find((part) => part.name === "file" && part.filename !== null);
-  if (!file) {
+  const files = parts.filter((part) => part.name === "file" && part.filename !== null);
+  if (files.length === 0) {
     throw new RequestValidationError("Missing file field 'file'");
   }
+  if (files.length > 1) {
+    throw new RequestValidationError("Upload one file per POST /attachments request");
+  }
+  const file = files[0];
   if (file.data.length === 0) throw new RequestValidationError("File is empty");
   if (file.data.length > ATTACHMENT_MAX_BYTES) {
     throw new RequestValidationError(`File exceeds the ${ATTACHMENT_MAX_BYTES} byte limit`);
@@ -24675,6 +24679,7 @@ async function handleDownloadAttachment(id: string, method: string, req: Request
     "Accept-Ranges": "bytes",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
+    ...(row.sha256 ? { "X-Attachment-Sha256": row.sha256 } : {}),
     // An SVG can carry scripts: it still shows as a picture, but opened by itself it runs none.
     ...(mime === "image/svg+xml" ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" } : {}),
   };
@@ -26489,7 +26494,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/peers\/[^/]+\/reconnect$/.test(path)) ||
     (method === "GET" && (path === "/tasks" || /^\/tasks\/\d+$/.test(path))) ||
     ((method === "GET" || method === "POST") && path === "/schedules") ||
-    ((method === "GET" || method === "PATCH") && /^\/schedules\/\d+$/.test(path)) ||
+    ((method === "GET" || method === "PATCH" || method === "DELETE") && /^\/schedules\/\d+$/.test(path)) ||
     (method === "POST" && path === "/tasks/split-from-room") ||
     ((method === "GET" || method === "PUT") && path === "/rooms/hidden") ||
     (method === "POST" && path === "/rooms/hide-completed") ||
@@ -26755,6 +26760,15 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isFcmTestOptionalBodyPost = method === "POST" && path === "/api/push/fcm/test";
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
+  if (method === "POST" && path === "/send-message" && contentType.startsWith("multipart/")) {
+    return Response.json(
+      {
+        error: "unsupported_media_type",
+        message: "POST /send-message expects application/json; upload files via POST /attachments first",
+      },
+      { status: 415 },
+    );
+  }
   const emptyOptionalBody = !contentType || (req.headers.get("Content-Length") ?? "") === "0";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&
       !(isTaskRoomOpen && !contentType) && !(isPeerUpdatePost && !contentType) &&
@@ -28445,6 +28459,15 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/send-message":
           // Sender is the token's peer; to_id stays free for bot-to-bot messaging.
           bindPeerIdentity(req, body, SENDER_KEYS);
+          if (typeof body.from_id !== "string" || !body.from_id.trim()) {
+            const usedFrom = typeof body.from === "string" && body.from.trim().length > 0;
+            throw new RequestValidationError(
+              usedFrom
+                ? "from_id is required (use 'from_id', not 'from')"
+                : "from_id must be a non-empty string",
+            );
+          }
+          body.from_id = body.from_id.trim();
           return Response.json(handleSendMessage(body));
         case "/api/proactive": {
           // peer_id / reply_to_peer_id are sender hints here, not targets.
@@ -28480,6 +28503,10 @@ async function route(req: Request, url: URL): Promise<Response> {
         }
         case "/poll-messages":
           bindPeerIdentity(req, body, PEER_SELF_KEYS);
+          if (typeof body.id !== "string" || !body.id.trim()) {
+            throw new RequestValidationError("id must be a non-empty string");
+          }
+          body.id = body.id.trim();
           return Response.json(handlePollMessages(body));
         case "/mark-message-delivered":
           if (!Number.isInteger(body.id) || body.id <= 0) {
