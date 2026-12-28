@@ -74,10 +74,10 @@ const out: Record<string, unknown> = { at, variant };
     reconnect: (id) => fixed("reconnect", { bot: label.get(id) }), sendToBot: (botId, text) => { sent.push({ to: label.get(botId), text }); return 8_000_000; },
   });
   const cases = createOrgCases({
-    db, listBots, isHuman, peerLabel: (id) => label.get(id) ?? id, redact: (text) => text, timeZone: () => zone, hubBotId: HUB,
+    db, listBots, isHuman, peerLabel: (id) => label.get(id) ?? id, isNoise: () => false, redact: (text) => text, timeZone: () => zone, hubBotId: HUB,
     settings: { mode: variant === "R" ? "record" : "act", casesPerDay: 30, tokensPerDay: 3_000_000, pickGapMs: 3_600_000 },
-    ask: async (step, messages) => {
-      const data = await call<any>("org-case", { step, messages, config }, 300_000);
+    ask: async (step, messages, timeout) => {
+      const data = await call<any>("org-case", { step, messages, config }, timeout);
       return data && { ok: data.ok === true, text: data.text ?? "", toolCalls: data.tool_calls ?? [], input: data.input_tokens ?? 0, cached: data.cached_tokens ?? 0, output: data.output_tokens ?? 0, error: data.error ?? null };
     },
   });
