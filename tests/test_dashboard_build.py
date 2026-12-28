@@ -70,7 +70,7 @@ class DashboardModulesTest(unittest.TestCase):
             self.assertTrue(files, f"no module files found in {directory}")
             modules.extend(files)
 
-        # 49 modules: 7 styles + 3 markup + 39 js, including 08-home-axis.js,
+        # 50 modules: 7 styles + 3 markup + 40 js, including 08-home-axis.js,
         # 12-approval-forms.js interactive approval form module,
         # 42-board-settings.js (board settings popover / auto-register toggle),
         # 71-hubbot-reports.js / 72-hubbot-telegram-watchers.js pair,
@@ -79,8 +79,9 @@ class DashboardModulesTest(unittest.TestCase):
         # 80-secret-vault.js (in-memory Vault admin UI), and
         # 44-peer-tokens.js (per-bot API token management in the inspector), and
         # 68-unified-search-inbox.js (unified search & inbox switcher tabs), and
-        # 76-messenger-job-cards.js with 37-job-cards.css (job cards in chat).
-        self.assertEqual(len(modules), 49)
+        # 76-messenger-job-cards.js with 37-job-cards.css (job cards in chat), and
+        # 75-hubbot-ask-rules.js (what HubBot no longer asks about).
+        self.assertEqual(len(modules), 50)
         self.assertTrue(TEMPLATE_PATH.is_file(), "missing index.template.html")
 
         for module in modules:
