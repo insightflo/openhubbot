@@ -314,6 +314,27 @@ String _formatWorkMmSs(DateTime? since) {
   return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
 }
 
+Widget _buildRoomAppBarWorkIndicator(
+  BuildContext context, {
+  Key? labelKey,
+  required HubController controller,
+  required String roomId,
+  required List<_LiveWorkItem> items,
+  required bool interrupting,
+  required bool hasInterruptible,
+  required VoidCallback onStop,
+}) => _AppBarWorkStopIndicator(
+  labelKey: labelKey, controller: controller, items: items,
+  interrupting: interrupting, onStop: onStop,
+  onOpenDetail: () => unawaited(showModalBottomSheet<void>(
+    context: context, isScrollControlled: true, backgroundColor: Colors.transparent,
+    builder: (_) => _LiveWorkDetailSheet(
+      controller: controller, roomId: roomId, interrupting: interrupting,
+      hasInterruptible: hasInterruptible, onInterrupt: onStop,
+    ),
+  )),
+);
+
 class _AppBarWorkStopIndicator extends StatefulWidget {
   const _AppBarWorkStopIndicator({
     this.labelKey,

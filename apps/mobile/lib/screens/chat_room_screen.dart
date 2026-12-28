@@ -3115,80 +3115,15 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ],
                     )
                   else if (isHubBot)
-                    Row(
-                      children: [
-                        if (hubbot?.isWorking == true ||
-                            liveWorkItems.isNotEmpty ||
-                            hasInterruptibleBot)
-                          Flexible(
-                            child: _AppBarWorkStopIndicator(
-                              labelKey: const ValueKey(
-                                'chat-hubbot-working-pill',
-                              ),
-                              controller: widget.controller,
-                              items: liveWorkItems,
-                              interrupting: _interrupting,
-                              onStop: () => _interruptWorkingBots(s),
-                              onOpenDetail: () => unawaited(
-                                showModalBottomSheet<void>(
-                                  context: context,
-                                  isScrollControlled: true,
-                                  backgroundColor: Colors.transparent,
-                                  builder: (_) => _LiveWorkDetailSheet(
-                                    controller: widget.controller,
-                                    roomId: widget.roomId,
-                                    interrupting: _interrupting,
-                                    hasInterruptible: hasInterruptibleBot,
-                                    onInterrupt: () => _interruptWorkingBots(s),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          Flexible(
-                            child: Text(
-                              s.t('업무 대화', 'Work chat'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                                color: subtitleColor,
-                              ),
-                            ),
-                          ),
-                        if (hubbot?.isAutonomous == true)
-                          _buildHubVoiceCallLink(
-                            context,
-                            s: s,
-                            color: subtitleColor,
-                            hubbot: hubbot!,
-                            enabled: voiceCallEnabled,
-                          ),
-                      ],
-                    )
+                    Row(children: [
+                      if (hubbot?.isWorking == true || liveWorkItems.isNotEmpty || hasInterruptibleBot)
+                        Flexible(child: _buildRoomAppBarWorkIndicator(context, labelKey: const ValueKey('chat-hubbot-working-pill'), controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s)))
+                      else
+                        Flexible(child: Text(s.t('업무 대화', 'Work chat'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: subtitleColor))),
+                      if (hubbot?.isAutonomous == true) _buildHubVoiceCallLink(context, s: s, color: subtitleColor, hubbot: hubbot!, enabled: voiceCallEnabled),
+                    ])
                   else if (liveWorkItems.isNotEmpty || hasInterruptibleBot)
-                    _AppBarWorkStopIndicator(
-                      controller: widget.controller,
-                      items: liveWorkItems,
-                      interrupting: _interrupting,
-                      onStop: () => _interruptWorkingBots(s),
-                      onOpenDetail: () => unawaited(
-                        showModalBottomSheet<void>(
-                          context: context,
-                          isScrollControlled: true,
-                          backgroundColor: Colors.transparent,
-                          builder: (_) => _LiveWorkDetailSheet(
-                            controller: widget.controller,
-                            roomId: widget.roomId,
-                            interrupting: _interrupting,
-                            hasInterruptible: hasInterruptibleBot,
-                            onInterrupt: () => _interruptWorkingBots(s),
-                          ),
-                        ),
-                      ),
-                    )
+                    _buildRoomAppBarWorkIndicator(context, controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s))
                   else if (isBotPair || isBotRelayGroup)
                     // Bot pair / bot relay rooms lead their subtitle with the
                     // HubBot character icon (18dp) instead of the robot emoji.
