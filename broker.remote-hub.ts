@@ -2705,9 +2705,16 @@ function internalContextPeerClass(peer: Record<string, unknown>): Record<string,
   const kept: Record<string, unknown> = {};
   for (const key of ["role", "peer_category"] as const) {
     const value = peer[key];
-    if (typeof value === "string" && INTERNAL_CONTEXT_PEER_CLASSES.has(value.trim().toLowerCase())) kept[key] = value;
+    const named = typeof value === "string" ? value.trim().toLowerCase() : "";
+    if (INTERNAL_CONTEXT_PEER_CLASSES.has(named)) kept[key] = named;
   }
   return kept;
+}
+
+/** The tail is what a cut takes off, so the few people go first. */
+function peopleFirst(peers: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const isPerson = (peer: Record<string, unknown>) => Object.values(internalContextPeerClass(peer)).includes("human");
+  return [...peers.filter(isPerson), ...peers.filter((peer) => !isPerson(peer))];
 }
 
 function compactInternalContextPeerForBudget(
@@ -2791,10 +2798,7 @@ function capInternalContextPeersByBytes(
     compacted = peers.map((peer) => compactInternalContextPeerForBudget(peer, hintMaxChars));
     if (internalContextJsonBytes(compacted) <= maxBytes) return compacted;
   }
-  // The tail is cut off here, so the few people go first.
-  const people = (peer: Record<string, unknown>) => (internalContextPeerClass(peer).role ?? internalContextPeerClass(peer).peer_category) === "human";
-  const ordered = [...peers.filter(people), ...peers.filter((peer) => !people(peer))];
-  return capInternalContextArrayByBytes(ordered.map(coreInternalContextPeer), maxBytes);
+  return capInternalContextArrayByBytes(peopleFirst(peers).map(coreInternalContextPeer), maxBytes);
 }
 
 function slimInternalContextApproval(approval: HumanApprovalPublic): Record<string, unknown> {
@@ -3089,11 +3093,11 @@ function enforceHubBotInternalContextByteBudget(
 
   const peers = arrayAt("peers");
   if (peers && overBudget()) {
-    const trimmed = peers.map((peer) =>
+    const trimmed = peopleFirst(peers.map((peer) =>
       peer && typeof peer === "object" && !Array.isArray(peer)
         ? coreInternalContextPeer(peer as Record<string, unknown>)
         : { id: undefined, status: undefined },
-    );
+    ));
     const changed = JSON.stringify(trimmed) !== JSON.stringify(peers);
     payload.peers = trimmed;
     if (changed) mutated = true;
