@@ -6,13 +6,23 @@ one) is tested in services/hubbot-rust `engine_rules_tests.rs`.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from tests.test_hubbot_ops import REPO_ROOT, HubBotOpsTestCase
+from tests.test_hubbot_ops import (
+    HUBBOT_BIN,
+    REPO_ROOT,
+    HubBotOpsTestCase,
+    MockLLMServer,
+    _openai_text,
+    _openai_tool_call,
+    _wait_for,
+)
 
 WORDS = "시험에서 찾은 문제의 수정 요청을 알파에게 보내기"
 RUST = REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/ask_rules.rs"
@@ -185,3 +195,76 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
         block = rust.split("COVERABLE", 1)[1].split("];", 1)[0]
         self.assertEqual(set(kinds), set(re.findall(r'"([a-z_]+)"', block)))
         self.assertEqual(kinds, dict(re.findall(r'"([a-z_]+)" => "(.+)",', rust)))
+
+
+class AskRuleModel(MockLLMServer):
+    """HubBot tells the bot the next of `texts`; side questions get `verdicts`."""
+
+    def __init__(self, bot: str, texts: list[str], verdicts: dict[str, dict[str, Any]]) -> None:
+        super().__init__()
+        self.bot, self.texts, self.verdicts = bot, texts, verdicts
+        self.asked: list[str] = []
+        self.responses = self  # type: ignore[assignment]
+
+    def __bool__(self) -> bool:
+        return True
+
+    def pop(self, _index: int) -> dict[str, Any]:
+        prompt = json.dumps(self.requests[-1], ensure_ascii=False)
+        for tag, verdict in self.verdicts.items():
+            if tag in prompt and "JSON 객체 하나만 출력하세요" in prompt:
+                self.asked.append(tag)
+                return _openai_text(json.dumps(verdict, ensure_ascii=False))
+        if '"role": "tool"' in prompt or not self.texts:
+            return _openai_text("처리했습니다.")
+        return _openai_tool_call("call", "send_message_to_bot", {"bot_id": self.bot, "text": self.texts.pop(0)})
+
+
+@unittest.skipIf(HUBBOT_BIN is None, "peers-hubbot binary not built")
+class HubBotAskRulesTogetherTests(HubBotOpsTestCase):
+    def test_from_the_second_yes_to_work_without_a_card(self) -> None:
+        """The hub and HubBot together: propose, accept, keep, switch off."""
+        owner = self.create_peer("대표", "human")
+        alpha = self.create_peer("알파")
+        host = self.register_host("맥 스튜디오")
+        self.sqlite_exec("UPDATE peers SET host_id = ? WHERE id = ?", (host, alpha))
+        texts = ["제목 오타를 고쳐 주세요", "표가 잘리는 문제를 고쳐 주세요", "맺음말 띄어쓰기를 고쳐 주세요", "그림 순서를 바로잡아 주세요"]
+        model = AskRuleModel(alpha, list(texts), {
+            "승인한 카드": {"offer": True, "words": WORDS},
+            "<규칙>": {"rule": 1, "always_asks": False},
+        })
+        self.addCleanup(model.close)
+        status, payload = self.put_config({"provider": "openai", "auth_type": "api_key", "api_key": "k", "model": "m", "base_url": model.base_url})
+        self.assertEqual(status, 200, payload)
+
+        def sent() -> list[str]:
+            return [row[0] for row in self.sqlite_all("SELECT text FROM messages WHERE to_id = ? ORDER BY id", (alpha,))]
+
+        def press(card: dict[str, Any]) -> dict[str, Any]:
+            _, answer = self.request("POST", "/api/messages", {
+                "from_id": owner, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "✅ 확인 · 바로 실행", "reply_to_id": card["id"]})
+            return self.wait_hub_reply(answer["id"], timeout=15)
+
+        for text in ("첫 오타도 전해 줘", "표도 전해 줘"):
+            card = self.ask_hubbot(owner, text, timeout=15)
+            self.assertIn("실행 전 확인이 필요합니다", card["text"])
+            press(card)
+        self.assertEqual(len(sent()), 2)
+        offer = _wait_for(
+            lambda: next((m for m in self.messages() if m["from_id"] == "hubbot" and "앞으로 묻지 않기" in m["text"]), None),
+            timeout=15, description="a proposed rule")
+        self.assertIn("대상 봇: 알파 (맥 스튜디오)", offer["text"])
+        self.assertIn("묻지 않고 하겠습니다", press(offer)["text"])
+        _, listed = self.request("GET", "/api/hubbot/rules")
+        self.assertEqual([(rule["words"], rule["enabled"]) for rule in listed["rules"]], [(WORDS, True)])
+
+        done = self.ask_hubbot(owner, "맺음말도 전해 줘", timeout=15)
+        self.assertNotIn("실행 전 확인이 필요합니다", done["text"])
+        self.assertEqual(len(sent()), 3)
+        self.assertIn("맺음말", sent()[-1])
+        self.assertIn("<규칙>", model.asked)
+
+        self.assertEqual(self.request("PATCH", f"/api/hubbot/rules/{listed['rules'][0]['id']}", {"enabled": False})[0], 200)
+        asked = self.ask_hubbot(owner, "그림도 전해 줘", timeout=15)
+        self.assertIn("실행 전 확인이 필요합니다", asked["text"])
+        self.assertEqual(len(sent()), 3)
