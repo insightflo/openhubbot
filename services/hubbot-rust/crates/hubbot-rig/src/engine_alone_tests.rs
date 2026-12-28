@@ -386,15 +386,32 @@ async fn probe_cards() {
                     reporter: None,
                 },
             );
+            let text = match &way {
+                crate::autonomy::Way::Read(text) | crate::autonomy::Way::Note(text) | crate::autonomy::Way::Told(text) => Some(text.clone()),
+                _ => None,
+            };
+            let order = text.as_deref().and_then(crate::autonomy::guarded_order);
             let way = format!("{way:?}");
             let started = Instant::now();
             let goes = matches!(errand.clearance(action, &peers).await, Clearance::Go { .. });
+            let why = match &text {
+                _ if goes => "",
+                None => "always asked",
+                Some(_) if order.is_some() => "words",
+                Some(text) if text.chars().count() > crate::autonomy::MAX_READ_CHARS => "too long",
+                Some(text) if secret_redactor_for_config(&context.config).redact(text) != *text => "secret",
+                Some(_) if started.elapsed() >= Duration::from_secs(74) => "too slow",
+                Some(_) if usage.lock().unwrap().rounds == 0 => "nothing read",
+                Some(_) => "reader",
+            };
             out.push(json!({
                 "id": card["id"],
                 "act": index,
                 "tool": action.tool_name(),
                 "way": way.split('(').next(),
                 "goes": goes,
+                "why": why,
+                "order": order,
                 "ms": started.elapsed().as_millis() as u64,
                 "summary": action_summary_with_context(action, &peers, Some(&context)),
             }));

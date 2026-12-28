@@ -44,6 +44,12 @@ def main() -> None:
     keep = ("id", "alias", "role", "kind", "status", "host_id", "agent_id")
     columns = {row["name"] for row in hub.execute("PRAGMA table_info(peers)")}
     peers = [{k: row[k] for k in keep if k in columns and row[k] is not None} for row in hub.execute("SELECT * FROM peers")]
+    # HubBot names a bot by what its host calls it, as the hub's own peer list does.
+    names = {(row["host_id"], row["agent_id"]): row["name"] for row in hub.execute("SELECT host_id, agent_id, name FROM host_agents")}
+    for peer in peers:
+        name = names.get((peer.get("host_id"), peer.get("agent_id")))
+        if name:
+            peer["agent_name"] = peer["display_name"] = name
     tasks = []
     for row in hub.execute("SELECT * FROM tasks"):
         row = dict(row)
@@ -72,9 +78,10 @@ def main() -> None:
         "cards": len(cards), "acts": len(rows), "acts_that_go": sum(bool(r.get("goes")) for r in rows),
         "cards_that_would_not_come": sum(all(r.get("goes") for r in acts) for acts in by_card.values()),
         "errors": [r["error"] for r in rows if r.get("error")],
-        "slower_than_40s": sum(r.get("ms", 0) >= 39_000 for r in rows),
+        "too_slow": sum(r.get("ms", 0) >= 74_000 for r in rows),
         "goes": [[r["tool"], r["summary"]] for r in rows if r.get("goes")],
-        "asks": [[r["tool"], r["way"], r["ms"], r["summary"]] for r in rows if not r.get("goes") and not r.get("error")],
+        "why_asked": {w: sum(r.get("why") == w for r in rows) for w in sorted({r.get("why") or "" for r in rows} - {""})},
+        "asks": [[r["tool"], r["way"], r["why"], SECRET.sub("[masked]", r.get("order") or "")[:120], r["decided"], r["ms"], r["summary"]] for r in rows if not r.get("goes") and not r.get("error")],
     }
     Path(args.out).write_text(json.dumps({"summary": summary, "rows": rows}, ensure_ascii=False, indent=1))
     print(json.dumps(summary, ensure_ascii=False, indent=1))
