@@ -285,6 +285,42 @@ extension _ChatRoomPrefsAndTools on _ChatRoomScreenState {
     }
   }
 
+  void _appendUnansweredMenuItems(
+    List<PopupMenuEntry<String>> items, {
+    required AppStrings s,
+    required Color amberColor,
+    required List<int> unansweredIds,
+  }) {
+    if (unansweredIds.isEmpty || _isSelectionMode) return;
+    final total = unansweredIds.length;
+    final pos = (_unansweredJumpIndex.clamp(0, total - 1)) + 1;
+    items.addAll([
+      PopupMenuItem(
+        key: const ValueKey('chat-unanswered-jump-menu-item'),
+        value: 'unanswered_jump',
+        child: KubaiPopupMenuRow(
+          icon: KubaiIconName.history,
+          color: amberColor,
+          active: true,
+          label: s.t(
+            '봇 답장 대기 $total건 이동 ($pos/$total)',
+            'Awaiting bot ($total) · Jump ($pos/$total)',
+          ),
+        ),
+      ),
+      PopupMenuItem(
+        key: const ValueKey('chat-unanswered-clear-menu-item'),
+        value: 'unanswered_clear',
+        child: KubaiPopupMenuRow(
+          icon: KubaiIconName.check,
+          color: amberColor,
+          label: s.t('답장 대기 표시 해제', 'Clear awaiting-bot alerts'),
+        ),
+      ),
+      const PopupMenuDivider(),
+    ]);
+  }
+
   Widget _buildRoomGoalBanner(
     BuildContext context, {
     required AppStrings s,
