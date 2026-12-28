@@ -468,6 +468,20 @@ async fn every_ten_turns_a_lesson_of_the_person_becomes_a_skill_card() {
     }
 }
 
+/// The reader as it was in the first run.
+fn old_reader_prompt() -> &'static str {
+    static OLD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OLD.get_or_init(|| {
+        let now = crate::ask_rules::RULE_READER_PROMPT;
+        let (head, rest) = now.split_once("rule: ").unwrap();
+        let (_, tail) = rest.split_once("always_asks: ").unwrap();
+        format!(
+            "{head}rule: 이 일의 전부가 규칙의 말에 분명히 들어맞을 때만 그 규칙의 번호를 적습니다. 말을 넓혀 읽지 마세요. 비슷하지만 다른 일, 규칙의 일에 다른 일이 끼어 있는 것, 애매한 것은 null입니다.\nalways_asks: {tail}"
+        )
+        .replace("{{", "{")
+    })
+}
+
 /// Real answers of the production model; run by scripts/hubbot_ask_rules_probe.py.
 #[tokio::test]
 #[ignore]
@@ -512,9 +526,24 @@ async fn probe_ask_rules() {
                     let rules = ask_rules::rules(case["rules"].as_array().unwrap());
                     let rules: Vec<&ask_rules::AskRule> = rules.iter().collect();
                     let by_words = alone::plainly_the_persons(redactor, &text);
-                    let what = format!("봇에게 메시지 보내기: {}\n{text}", case["bot"].as_str().unwrap());
+                    let bot = parse_peer_infos(&[
+                        json!({"id": "b", "display_name": case["bot"], "kind": "openbot", "role": "openbot"}),
+                    ]);
+                    let act = crate::tools::parse_tool_call(
+                        "send_message_to_bot",
+                        &json!({"bot_id": "b", "text": text}),
+                    )
+                    .unwrap();
+                    let what = action_preview_lines_with_context(&act, &bot, None).join("\n");
+                    let by_words = by_words || alone::plainly_the_persons(redactor, &what);
                     let facts = ask_rules::rule_facts(&rules, &what, &text);
-                    let answer = ask(ask_rules::RULE_READER_PROMPT, facts).await;
+                    let prompt: &'static str = if case["old"] == json!(true) {
+                        old_reader_prompt()
+                    } else {
+                        ask_rules::RULE_READER_PROMPT
+                    };
+                    let answer = ask(prompt, facts).await;
+                    row["answer"] = json!(answer);
                     let rule = answer
                         .as_deref()
                         .and_then(|answer| ask_rules::rule_that_covers(answer, &rules));
