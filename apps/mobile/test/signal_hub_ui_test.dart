@@ -832,8 +832,12 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
 
-      // Bottom working strip is removed; working indicator lives in the top AppBar.
+      // Bottom working strip is removed; top AppBar shows circular stop ring + elapsed time only + +N count.
       expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
+      final stopBtnFinder = find.byKey(
+        const ValueKey('chat-interrupt-bot-btn'),
+      );
+      expect(stopBtnFinder, findsOneWidget);
       final triggerFinder = find.byKey(
         const ValueKey('chat-appbar-work-status-trigger'),
       );
@@ -842,7 +846,7 @@ void main() {
       expect(
         find.descendant(
           of: triggerFinder,
-          matching: find.text('작업 중'),
+          matching: find.textContaining(RegExp(r'^\d{1,2}:\d{2}(:\d{2})?$')),
         ),
         findsOneWidget,
       );

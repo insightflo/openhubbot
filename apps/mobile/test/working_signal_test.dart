@@ -305,23 +305,25 @@ void main() {
       tester,
       ChatRoomScreen(controller: controller, roomId: 'direct:b1'),
     );
-    expect(find.text('작업 중'), findsOneWidget);
-    expect(find.text('● 온라인'), findsNothing);
     expect(
       find.byKey(const ValueKey('chat-work-status-bar')),
       findsNothing,
     );
     expect(
-      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
+      find.byKey(const ValueKey('chat-interrupt-bot-btn')),
       findsOneWidget,
     );
+    final trigger = find.byKey(
+      const ValueKey('chat-appbar-work-status-trigger'),
+    );
+    expect(trigger, findsOneWidget);
+    expect(tester.getTopLeft(trigger).dy, lessThan(120));
     expect(tester.takeException(), isNull);
     await _shot(tester, 'app-10-working-chat');
 
-    await tester.tap(
-      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
-    );
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(trigger);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
     expect(find.textContaining('가격표를 읽고 있어요'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
@@ -335,20 +337,25 @@ void main() {
       tester,
       ChatRoomScreen(controller: controller, roomId: 'direct:hubbot'),
     );
-    expect(find.textContaining('작업 중…'), findsWidgets);
     expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
     expect(
       find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
       findsOneWidget,
     );
+    expect(
+      find.byKey(const ValueKey('chat-interrupt-bot-btn')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('chat-hubbot-working-pill')))
+          .data,
+      matches(RegExp(r'^\d{1,2}:\d{2}(:\d{2})?$')),
+    );
     expect(tester.takeException(), isNull);
     await _shot(tester, 'app-11-working-hubbot');
 
-    await tester.tap(
-      find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    // Direct 1-tap stop on the circular loading ring with centered square.
     await tester.tap(find.byKey(const ValueKey('chat-interrupt-bot-btn')));
     await tester.pump(const Duration(milliseconds: 100));
     expect(hub.interrupted, ['hubbot']);

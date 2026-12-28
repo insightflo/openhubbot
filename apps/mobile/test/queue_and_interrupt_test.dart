@@ -402,8 +402,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Bottom working/interrupt bars are removed; status lives in the top AppBar
-      // and tapping it opens the detail sheet with the Stop button.
+      // Bottom working/interrupt bars are removed; circular stop ring + timer live in the top AppBar.
       expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
       expect(find.byKey(const ValueKey('chat-interrupt-bar')), findsNothing);
       expect(find.byKey(const ValueKey('typing-b1')), findsNothing);
@@ -412,18 +411,14 @@ void main() {
       );
       expect(workTrigger, findsOneWidget);
       expect(tester.getTopLeft(workTrigger).dy, lessThan(120));
-
-      await tester.tap(workTrigger);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
       final stopBtn = find.byKey(const ValueKey('chat-interrupt-bot-btn'));
       expect(stopBtn, findsOneWidget);
-      // Redesign: soft coral-bordered pill reads '■ 중지'.
-      expect(find.text('■ 중지'), findsOneWidget);
+      expect(tester.getTopLeft(stopBtn).dy, lessThan(120));
 
+      // Single tap directly on the circular loading ring with centered square stops the bot.
       await tester.tap(stopBtn);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 100));
 
       expect(
         fake.requests.any(
@@ -511,18 +506,12 @@ void main() {
             find.byKey(const ValueKey('chat-interrupt-bar')),
             findsNothing,
           );
-          final workTrigger = find.byKey(
-            const ValueKey('chat-appbar-work-status-trigger'),
-          );
-          expect(workTrigger, findsOneWidget);
-          await tester.tap(workTrigger);
-          await tester.pump(const Duration(milliseconds: 300));
           expect(
             find.byKey(const ValueKey('chat-interrupt-bot-btn')),
             findsOneWidget,
           );
           expect(
-            find.text(lang == AppLanguage.ko ? '■ 중지' : '■ Stop'),
+            find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
             findsOneWidget,
           );
 

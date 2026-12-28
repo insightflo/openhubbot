@@ -3117,103 +3117,47 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                   else if (isHubBot)
                     Row(
                       children: [
-                        Flexible(
-                          child: InkWell(
-                            key: (liveWorkItems.isNotEmpty ||
-                                    hasInterruptibleBot)
-                                ? const ValueKey(
-                                    'chat-appbar-work-status-trigger',
-                                  )
-                                : null,
-                            borderRadius: BorderRadius.circular(6),
-                            onTap: (liveWorkItems.isNotEmpty ||
-                                    hasInterruptibleBot)
-                                ? () => unawaited(
-                                    showModalBottomSheet<void>(
-                                      context: context,
-                                      isScrollControlled: true,
-                                      backgroundColor: Colors.transparent,
-                                      builder: (_) => _LiveWorkDetailSheet(
-                                        controller: widget.controller,
-                                        roomId: widget.roomId,
-                                        interrupting: _interrupting,
-                                        hasInterruptible: hasInterruptibleBot,
-                                        onInterrupt: () =>
-                                            _interruptWorkingBots(s),
-                                      ),
-                                    ),
-                                  )
-                                : null,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hubbot?.isWorking == true ||
-                                    liveWorkItems.isNotEmpty) ...[
-                                  SizedBox(
-                                    width: 10,
-                                    height: 10,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 1.7,
-                                      valueColor: AlwaysStoppedAnimation<Color>(
-                                        liveWorkItems.any((i) => i.isWaiting)
-                                            ? AppColors.amber
-                                            : (isDark
-                                                  ? AppColors.teal
-                                                  : AppColors.lightTeal),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 5),
-                                ],
-                                Flexible(
-                                  child: Text(
-                                    hubbot?.isWorking == true
-                                        ? subtitleText
-                                        : s.t('업무 대화', 'Work chat'),
-                                    key: hubbot?.isWorking == true
-                                        ? const ValueKey(
-                                            'chat-hubbot-working-pill',
-                                          )
-                                        : null,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w500,
-                                      color: subtitleColor,
-                                    ),
+                        if (hubbot?.isWorking == true ||
+                            liveWorkItems.isNotEmpty ||
+                            hasInterruptibleBot)
+                          Flexible(
+                            child: _AppBarWorkStopIndicator(
+                              labelKey: const ValueKey(
+                                'chat-hubbot-working-pill',
+                              ),
+                              controller: widget.controller,
+                              items: liveWorkItems,
+                              interrupting: _interrupting,
+                              onStop: () => _interruptWorkingBots(s),
+                              onOpenDetail: () => unawaited(
+                                showModalBottomSheet<void>(
+                                  context: context,
+                                  isScrollControlled: true,
+                                  backgroundColor: Colors.transparent,
+                                  builder: (_) => _LiveWorkDetailSheet(
+                                    controller: widget.controller,
+                                    roomId: widget.roomId,
+                                    interrupting: _interrupting,
+                                    hasInterruptible: hasInterruptibleBot,
+                                    onInterrupt: () => _interruptWorkingBots(s),
                                   ),
                                 ),
-                                if (liveWorkItems.length > 1) ...[
-                                  const SizedBox(width: 4),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 4,
-                                      vertical: 0.5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: (isDark
-                                              ? AppColors.teal
-                                              : AppColors.lightTeal)
-                                          .withValues(alpha: 0.16),
-                                      borderRadius: BorderRadius.circular(999),
-                                    ),
-                                    child: Text(
-                                      '+${liveWorkItems.length - 1}',
-                                      style: TextStyle(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.w800,
-                                        color: isDark
-                                            ? AppColors.teal
-                                            : AppColors.lightTeal,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
+                              ),
+                            ),
+                          )
+                        else
+                          Flexible(
+                            child: Text(
+                              s.t('업무 대화', 'Work chat'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: subtitleColor,
+                              ),
                             ),
                           ),
-                        ),
                         if (hubbot?.isAutonomous == true)
                           _buildHubVoiceCallLink(
                             context,
@@ -3224,106 +3168,13 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           ),
                       ],
                     )
-                  else if (isBotPair || isBotRelayGroup)
-                    // Bot pair / bot relay rooms lead their subtitle with the
-                    // HubBot character icon (18dp) instead of the robot emoji.
-                    InkWell(
-                      key: (liveWorkItems.isNotEmpty || hasInterruptibleBot)
-                          ? const ValueKey('chat-appbar-work-status-trigger')
-                          : null,
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: (liveWorkItems.isNotEmpty || hasInterruptibleBot)
-                          ? () => unawaited(
-                              showModalBottomSheet<void>(
-                                context: context,
-                                isScrollControlled: true,
-                                backgroundColor: Colors.transparent,
-                                builder: (_) => _LiveWorkDetailSheet(
-                                  controller: widget.controller,
-                                  roomId: widget.roomId,
-                                  interrupting: _interrupting,
-                                  hasInterruptible: hasInterruptibleBot,
-                                  onInterrupt: () => _interruptWorkingBots(s),
-                                ),
-                              ),
-                            )
-                          : null,
-                      child: Row(
-                        key: const ValueKey('chat-appbar-room-subtitle-row'),
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (liveWorkItems.isNotEmpty) ...[
-                            SizedBox(
-                              width: 10,
-                              height: 10,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 1.7,
-                                valueColor: AlwaysStoppedAnimation<Color>(
-                                  liveWorkItems.any((i) => i.isWaiting)
-                                      ? AppColors.amber
-                                      : (isDark
-                                            ? AppColors.teal
-                                            : AppColors.lightTeal),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 5),
-                          ] else ...[
-                            const BotAvatarWidget(
-                              key: ValueKey('chat-appbar-hubbot-inline-icon'),
-                              peerId: 'hubbot',
-                              size: 18,
-                              animate: false,
-                            ),
-                            const SizedBox(width: 5),
-                          ],
-                          Flexible(
-                            child: Text(
-                              subtitleText,
-                              key: const ValueKey('chat-appbar-room-subtitle'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                                color: subtitleColor,
-                              ),
-                            ),
-                          ),
-                          if (liveWorkItems.length > 1) ...[
-                            const SizedBox(width: 4),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 0.5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: (isDark
-                                        ? AppColors.teal
-                                        : AppColors.lightTeal)
-                                    .withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Text(
-                                '+${liveWorkItems.length - 1}',
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: isDark
-                                      ? AppColors.teal
-                                      : AppColors.lightTeal,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    )
                   else if (liveWorkItems.isNotEmpty || hasInterruptibleBot)
-                    InkWell(
-                      key: const ValueKey('chat-appbar-work-status-trigger'),
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: () => unawaited(
+                    _AppBarWorkStopIndicator(
+                      controller: widget.controller,
+                      items: liveWorkItems,
+                      interrupting: _interrupting,
+                      onStop: () => _interruptWorkingBots(s),
+                      onOpenDetail: () => unawaited(
                         showModalBottomSheet<void>(
                           context: context,
                           isScrollControlled: true,
@@ -3337,65 +3188,35 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           ),
                         ),
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 10,
-                            height: 10,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.7,
-                              valueColor: AlwaysStoppedAnimation<Color>(
-                                liveWorkItems.any((i) => i.isWaiting)
-                                    ? AppColors.amber
-                                    : (isDark
-                                          ? AppColors.teal
-                                          : AppColors.lightTeal),
-                              ),
+                    )
+                  else if (isBotPair || isBotRelayGroup)
+                    // Bot pair / bot relay rooms lead their subtitle with the
+                    // HubBot character icon (18dp) instead of the robot emoji.
+                    Row(
+                      key: const ValueKey('chat-appbar-room-subtitle-row'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const BotAvatarWidget(
+                          key: ValueKey('chat-appbar-hubbot-inline-icon'),
+                          peerId: 'hubbot',
+                          size: 18,
+                          animate: false,
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            subtitleText,
+                            key: const ValueKey('chat-appbar-room-subtitle'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: subtitleColor,
                             ),
                           ),
-                          const SizedBox(width: 5),
-                          Flexible(
-                            child: Text(
-                              subtitleText,
-                              key: const ValueKey('chat-appbar-room-subtitle'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                                color: subtitleColor,
-                              ),
-                            ),
-                          ),
-                          if (liveWorkItems.length > 1) ...[
-                            const SizedBox(width: 4),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 0.5,
-                              ),
-                              decoration: BoxDecoration(
-                                color: (isDark
-                                        ? AppColors.teal
-                                        : AppColors.lightTeal)
-                                    .withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Text(
-                                '+${liveWorkItems.length - 1}',
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: isDark
-                                      ? AppColors.teal
-                                      : AppColors.lightTeal,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
+                        ),
+                      ],
                     )
                   else
                     Text(

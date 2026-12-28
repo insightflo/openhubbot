@@ -314,6 +314,183 @@ String _formatWorkMmSs(DateTime? since) {
   return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
 }
 
+class _AppBarWorkStopIndicator extends StatefulWidget {
+  const _AppBarWorkStopIndicator({
+    this.labelKey,
+    required this.controller,
+    required this.items,
+    required this.interrupting,
+    required this.onStop,
+    required this.onOpenDetail,
+  });
+
+  final Key? labelKey;
+  final HubController controller;
+  final List<_LiveWorkItem> items;
+  final bool interrupting;
+  final VoidCallback onStop;
+  final VoidCallback onOpenDetail;
+
+  @override
+  State<_AppBarWorkStopIndicator> createState() =>
+      _AppBarWorkStopIndicatorState();
+}
+
+class _AppBarWorkStopIndicatorState extends State<_AppBarWorkStopIndicator> {
+  Timer? _tick;
+
+  DateTime? get _since =>
+      widget.items.isNotEmpty ? widget.items.first.updatedAt : null;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AppBarWorkStopIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncTimer();
+  }
+
+  void _syncTimer() {
+    if (_since != null) {
+      _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _tick?.cancel();
+      _tick = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final s = AppStrings.of(context, widget.controller);
+    final isWaiting = widget.items.any((i) => i.isWaiting);
+    final accent = isWaiting
+        ? AppColors.amber
+        : (isDark ? AppColors.teal : AppColors.lightTeal);
+    final stopColor = isDark
+        ? const Color(0xFFFDA4AF)
+        : const Color(0xFFBE123C);
+    final elapsedRaw = _formatWorkMmSs(_since);
+    final elapsed = elapsedRaw.isNotEmpty ? elapsedRaw : '00:00';
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Semantics(
+          button: true,
+          label: s.t('작업 중지', 'Stop work'),
+          child: InkWell(
+            key: const ValueKey('chat-interrupt-bot-btn'),
+            borderRadius: BorderRadius.circular(999),
+            onTap: widget.interrupting ? null : widget.onStop,
+            child: Opacity(
+              opacity: widget.interrupting ? 0.45 : 1.0,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.0,
+                          valueColor: AlwaysStoppedAnimation<Color>(accent),
+                          backgroundColor: accent.withValues(alpha: 0.22),
+                        ),
+                      ),
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: stopColor,
+                          borderRadius: BorderRadius.circular(1.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Flexible(
+          child: Semantics(
+            button: true,
+            label: s.t('실시간 작업 현황 보기', 'View live activity'),
+            child: InkWell(
+              key: const ValueKey('chat-appbar-work-status-trigger'),
+              borderRadius: BorderRadius.circular(6),
+              onTap: widget.onOpenDetail,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        elapsed,
+                        key: widget.labelKey,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          height: 1.15,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: cs.onSurface.withValues(alpha: 0.82),
+                        ),
+                      ),
+                    ),
+                    if (widget.items.length > 1) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 0.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '+${widget.items.length - 1}',
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _LiveWorkDetailSheet extends StatefulWidget {
   const _LiveWorkDetailSheet({
     required this.controller,
@@ -462,7 +639,7 @@ class _LiveWorkDetailSheetState extends State<_LiveWorkDetailSheet> {
                       ),
                       borderRadius: BorderRadius.circular(999),
                       child: InkWell(
-                        key: const ValueKey('chat-interrupt-bot-btn'),
+                        key: const ValueKey('chat-detail-interrupt-bot-btn'),
                         borderRadius: BorderRadius.circular(999),
                         onTap: widget.interrupting
                             ? null
