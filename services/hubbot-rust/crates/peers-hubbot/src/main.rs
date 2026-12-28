@@ -596,7 +596,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker = Arc::new(BrokerClient::new(&env.broker_url, &env.hub_token)?);
     let engine = Arc::new(
         HubBotEngine::open(broker, &env.db_path, env.max_concurrent_jobs)?
-            .with_extended_tools(env.extended_tools),
+            .with_extended_tools(env.extended_tools)
+            .with_proposals(),
     );
     // Opening the engine already settled rows left by the previous process.
     let resumed = engine.resume_recovered_jobs()?;

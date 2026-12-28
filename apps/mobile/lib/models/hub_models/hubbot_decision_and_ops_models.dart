@@ -822,6 +822,38 @@ List<HubBotBriefingStalledTask> _parseBriefingStalledTasks(dynamic raw) {
   return List<HubBotBriefingStalledTask>.unmodifiable(out);
 }
 
+/// One thing HubBot no longer asks about (`GET /hubbot/rules`).
+class HubBotAskRule {
+  const HubBotAskRule({
+    required this.id,
+    required this.words,
+    this.botNames = const <String>[],
+    this.enabled = true,
+    this.usedCount = 0,
+  });
+
+  final int id;
+  final String words;
+  final List<String> botNames;
+  final bool enabled;
+  final int usedCount;
+
+  static List<HubBotAskRule> parseAll(dynamic raw) => [
+    for (final item in raw is List ? raw : const <dynamic>[])
+      if (item is Map && _intOr(item['id'], 0) > 0)
+        HubBotAskRule(
+          id: _intOr(item['id'], 0),
+          words: _stringOrNull(item['words']) ?? '',
+          botNames: [
+            for (final bot in item['bots'] is List ? item['bots'] as List : const <dynamic>[])
+              if (bot is Map) _stringOrNull(bot['name']) ?? '',
+          ],
+          enabled: item['enabled'] == true,
+          usedCount: _intOr(item['used_count'], 0),
+        ),
+  ];
+}
+
 /// One shared decision-memory rule (`/hubbot/memories`).
 class HubBotMemory {
   const HubBotMemory({

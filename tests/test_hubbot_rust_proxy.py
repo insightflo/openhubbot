@@ -100,6 +100,8 @@ INTERNAL_CONTEXT_KEYS = {
     "hub_version",
     "hub_capabilities",
     "custom_skills",
+    # What the owner took the confirmation card off (broker/ask_rules.ts).
+    "ask_rules",
 }
 
 

@@ -186,6 +186,7 @@ extension _HubBotSettingsOptionsPart on _HubBotSettingsSheetState {
                 ? null
                 : (value) => _setSheetState(() { _worksAlone = value; _markOpsDirty(); }),
           ),
+        HubBotAskRulesSection(controller: _controller),
         SwitchListTile(
           key: const ValueKey('hubbot-auto-welcome-switch'),
           contentPadding: EdgeInsets.zero,

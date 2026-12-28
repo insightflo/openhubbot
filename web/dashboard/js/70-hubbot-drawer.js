@@ -1274,6 +1274,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
   setHubBotSettingsStatus(error && error.message ? error.message : t('설정을 불러오지 못했습니다.', 'Could not load settings.'), 'error');
  }
  void loadHubBotMemories(true);
+ void loadHubBotAskRules();
  void loadHubBotMissions(true);
  void loadHubBotBriefing(true);
  void loadHubBotSkills(true);

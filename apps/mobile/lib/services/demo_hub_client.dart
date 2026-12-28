@@ -2177,6 +2177,10 @@ class DemoHubApiClient extends HubApiClient {
   }
 
   @override
+  Future<List<HubBotAskRule>?> fetchHubBotAskRules() async =>
+      const <HubBotAskRule>[];
+
+  @override
   Future<List<HubBotMemory>> fetchHubBotMemories() async =>
       List<HubBotMemory>.unmodifiable(_hubBotMemories);
 

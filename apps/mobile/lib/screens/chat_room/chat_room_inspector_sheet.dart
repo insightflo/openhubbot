@@ -192,6 +192,8 @@ const Map<String, List<String>> _traceToolPurposeLabels = {
   'update_room': ['대화방 설정 수정', 'Update room'],
   'delete_room': ['대화방 삭제', 'Delete room'],
   'decide_approval': ['승인 요청 처리', 'Decide approval'],
+  'propose_no_ask_rule': ['묻지 않는 규칙 제안', 'Propose a no-ask rule'],
+  'stop_no_ask_rule': ['묻지 않는 규칙 끄기', 'Stop a no-ask rule'],
 };
 
 bool _isRawTraceSpanId(String value) {

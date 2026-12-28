@@ -1002,6 +1002,19 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
+    /// Asks the person not to be asked again about one kind of act.
+    ProposeNoAskRule {
+        tool: String,
+        words: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bot_ids: Vec<String>,
+        /// The rule this one takes over from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<i64>,
+    },
+    StopNoAskRule {
+        rule_id: i64,
+    },
 }
 
 impl HubBotAction {
@@ -1085,6 +1098,8 @@ impl HubBotAction {
             Self::UpdateOperatorManualNote { .. } => "update_operator_manual_note",
             Self::CreateCustomSkill { .. } => "create_custom_skill",
             Self::UpdateCustomSkill { .. } => "update_custom_skill",
+            Self::ProposeNoAskRule { .. } => "propose_no_ask_rule",
+            Self::StopNoAskRule { .. } => "stop_no_ask_rule",
         }
     }
 
@@ -1166,7 +1181,9 @@ impl HubBotAction {
             | Self::CheckWatcherNow { .. }
             | Self::UpdateOperatorManualNote { .. }
             | Self::CreateCustomSkill { .. }
-            | Self::UpdateCustomSkill { .. } => ACTION_ROOM_OR_ROUTINE,
+            | Self::UpdateCustomSkill { .. }
+            | Self::ProposeNoAskRule { .. }
+            | Self::StopNoAskRule { .. } => ACTION_ROOM_OR_ROUTINE,
             Self::DecideApproval { .. } => ACTION_APPROVAL,
         }
     }
@@ -1234,7 +1251,7 @@ pub(crate) const CUSTOM_SKILL_CONFIRMATION_MAX_CHARS: usize = 2_800;
 /// User-facing refusal when a custom-skill preview would overflow the card cap.
 pub(crate) const CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE: &str = "스킬 지침 미리보기가 확인 카드 길이 상한을 초과했습니다. 1건씩 나누거나 줄바꿈을 줄여 다시 요청하세요.";
 /// Voice-turn rejection for custom-skill authoring (needs full-text review).
-pub(crate) const CUSTOM_SKILL_VOICE_REJECTION_MESSAGE: &str = "커스텀 스킬 등록·수정은 지침 전문 확인이 필요해 음성 통화에서는 실행할 수 없습니다. 텍스트 채팅에서 진행해 주세요.";
+pub(crate) const CUSTOM_SKILL_VOICE_REJECTION_MESSAGE: &str = "커스텀 스킬 등록·수정과 묻지 않기 규칙은 카드의 글을 확인하셔야 해서 음성 통화에서는 실행할 수 없습니다. 텍스트 채팅에서 진행해 주세요.";
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -1279,7 +1296,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (54) are advertised by default on foreground chat and
+/// `Core` tools (56) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1412,7 +1429,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 77-tool HubBot surface, in the same order as
+/// The complete 79-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1680,6 +1697,18 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ),
     mutation(
         "update_custom_skill",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "propose_no_ask_rule",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "stop_no_ask_rule",
         ToolSurface::Core,
         ACTION_ROOM_OR_ROUTINE,
         false,
@@ -2747,6 +2776,24 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
+            "propose_no_ask_rule",
+            "앞으로 같은 종류의 일은 확인 카드 없이 하도록 규칙을 카드로 여쭙니다. 사용자가 이 대화에서 '이런 건 묻지 마', '앞으로 알아서 해'처럼 말했을 때만 부르세요. 수락하셔야 규칙이 됩니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 스킬·공유 규칙, 승인 결정은 규칙으로 정할 수 없습니다. 음성 통화·무인 루틴에서는 사용할 수 없습니다.",
+            schema_object(
+                json!({
+                    "tool": json!({"type": "string", "enum": crate::ask_rules::COVERABLE, "description": "묻지 않을 일에 해당하는 도구 이름 하나"}),
+                    "words": str_schema("묻지 않을 일을 사용자의 말로 적은 한 줄(4~160자). 사용자가 말한 것보다 넓히지 않는다. 예: 블로그 시험에서 찾은 문제의 수정 요청을 헌터에게 보내기"),
+                    "bot_ids": str_array_schema("이 규칙이 닿는 봇(최대 5). 봇에게 말하거나 일을 맡기는 도구면 꼭 적는다"),
+                    "replaces": json!({"type": ["integer", "null"], "description": "바꿀 기존 규칙 번호(선택)"}),
+                }),
+                &["tool", "words"],
+            ),
+        ),
+        tool_def(
+            "stop_no_ask_rule",
+            "'앞으로 묻지 않기' 규칙 하나를 끕니다. 끄면 그 일은 다시 여쭙니다. 사용자가 그만두라고 했을 때 부르세요.",
+            schema_object(json!({"rule_id": int_schema("끌 규칙 번호")}), &["rule_id"]),
+        ),
+        tool_def(
             "update_operator_manual_note",
             "검증된 비밀 없는 현장 운영 발견을 해당 주제의 살아있는 매뉴얼 보강 노트로 저장·갱신·삭제합니다. 먼저 read_operator_manual로 기존 노트와 revision_ms를 확인하고 expected_revision_ms를 넘겨 병합하세요. 기준 내장 매뉴얼이 항상 우선이며(충돌 시 기준 우선), 대표님 확인 후에만 실행되고 무인 루틴에서는 사용할 수 없습니다.",
             schema_object(
@@ -3594,6 +3641,15 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 clear: false,
             })
         }
+        "propose_no_ask_rule" => Ok(HubBotAction::ProposeNoAskRule {
+            tool: req_string(args, "tool", name)?,
+            words: req_string(args, "words", name)?,
+            bot_ids: string_list_value(args.get("bot_ids")),
+            replaces: opt_i64(args, "replaces"),
+        }),
+        "stop_no_ask_rule" => Ok(HubBotAction::StopNoAskRule {
+            rule_id: req_i64(args, "rule_id", name)?,
+        }),
         "create_custom_skill" => Ok(HubBotAction::CreateCustomSkill {
             slug: req_string(args, "slug", name)?.to_ascii_lowercase(),
             name: req_string(args, "name", name)?,
@@ -3854,7 +3910,7 @@ fn valid_routine_shape(
         && notify_policy.is_none_or(|value| valid_notify_policy(value))
 }
 
-fn action_shape_valid(action: &HubBotAction) -> bool {
+pub(crate) fn action_shape_valid(action: &HubBotAction) -> bool {
     match action {
         HubBotAction::SearchMessages { query, .. } => nonblank(query),
         HubBotAction::WebSearch {
@@ -4244,6 +4300,13 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::ToggleWatcher { id, .. } => positive_id(*id),
         HubBotAction::DeleteWatcher { id } => positive_id(*id),
         HubBotAction::CheckWatcherNow { id } => positive_id(*id),
+        HubBotAction::ProposeNoAskRule {
+            tool,
+            words,
+            replaces,
+            ..
+        } => nonblank(tool) && nonblank(words) && replaces.is_none_or(positive_id),
+        HubBotAction::StopNoAskRule { rule_id } => positive_id(*rule_id),
         HubBotAction::CreateCustomSkill {
             slug,
             name,
@@ -4403,6 +4466,7 @@ pub fn evaluate_action(
                 HubBotAction::UpdateOperatorManualNote { .. }
                     | HubBotAction::CreateCustomSkill { .. }
                     | HubBotAction::UpdateCustomSkill { .. }
+                    | HubBotAction::ProposeNoAskRule { .. }
                     | HubBotAction::RegisterHostAgent { .. }
                     | HubBotAction::AddHostCliBot { .. }
                     | HubBotAction::AddExternalBot { .. }
@@ -6276,6 +6340,12 @@ fn action_summary_plain(
                 enabled_label
             )
         }
+        HubBotAction::ProposeNoAskRule { words, .. } => {
+            format!("앞으로 묻지 않기: {}", words.trim())
+        }
+        HubBotAction::StopNoAskRule { rule_id } => {
+            format!("'앞으로 묻지 않기' 규칙 {rule_id}번을 끕니다")
+        }
         HubBotAction::UpdateCustomSkill { id_or_slug, .. } => {
             format!("커스텀 스킬 '{}'을(를) 수정합니다", id_or_slug.trim())
         }
@@ -6527,6 +6597,27 @@ pub fn action_preview_lines_with_context(
         return lines;
     }
     if let Some(lines) = custom_skill_confirmation_preview(action, peers, ctx) {
+        return lines;
+    }
+    if let HubBotAction::ProposeNoAskRule {
+        bot_ids, replaces, ..
+    } = action
+    {
+        let mut lines = vec![
+            action_summary_with_context(action, peers, ctx),
+            "수락하시면 이 일은 카드 없이 하고 결과만 알려 드립니다.".to_owned(),
+        ];
+        if !bot_ids.is_empty() {
+            lines.push(format!(
+                "대상 봇: {}",
+                crate::ask_rules::bot_names(bot_ids, peers)
+            ));
+        }
+        if let Some(old) = replaces {
+            lines.push(format!("지금 규칙 {old}번은 끄고 이것으로 바꿉니다."));
+        }
+        lines.push(format!("계속 여쭙는 일: {}", crate::ask_rules::STILL_ASKED));
+        lines.push("그만두려면 '그 규칙 꺼 줘'라고 하시면 됩니다.".to_owned());
         return lines;
     }
     let mut lines = vec![action_summary_with_context(action, peers, ctx)];
@@ -7131,6 +7222,8 @@ fn action_preview_lines_plain(
         }
         HubBotAction::CreateCustomSkill { .. } => {}
         HubBotAction::UpdateCustomSkill { .. } => {}
+        HubBotAction::ProposeNoAskRule { .. } => {}
+        HubBotAction::StopNoAskRule { .. } => {}
         HubBotAction::DecideApproval { .. } => {}
         HubBotAction::ListBotSchedules {
             bot_id,
@@ -9295,6 +9388,23 @@ pub fn action_preflight_error(
     let peers = parse_peer_infos(&ctx.peers);
     match action {
         HubBotAction::AskBotStatus { bot_id, .. } => ask_bot_status_target_error(bot_id, &peers),
+        HubBotAction::ProposeNoAskRule {
+            tool,
+            words,
+            bot_ids,
+            ..
+        } => crate::ask_rules::refusal(tool, words, bot_ids)
+            .map(|error| format!("⛔ {error}"))
+            .or_else(|| {
+                let stranger = bot_ids.iter().find(|bot| {
+                    !resolve_peer(bot, &peers).is_some_and(|peer| {
+                        classify_peer_info(peer) == TARGET_AGENT_BOT && !peer.is_explicit_external()
+                    })
+                })?;
+                Some(format!(
+                    "⛔ '{stranger}'은(는) 이 허브의 봇이 아니어서 규칙에 넣을 수 없습니다."
+                ))
+            }),
         HubBotAction::CreateRoom { members, id, .. } => {
             // Creating over a known id would silently rewrite that room.
             if let Some(room) = id
@@ -10180,7 +10290,60 @@ pub async fn execute_confirmed_broker_action(
         let peers = parse_peer_infos(&ctx.peers);
         return execute_update_task(action, broker, &peers, confirm_message_id).await;
     }
+    if matches!(action, HubBotAction::ProposeNoAskRule { .. }) {
+        let peers = parse_peer_infos(&ctx.peers);
+        return save_no_ask_rule(action, broker, &peers, confirm_message_id).await;
+    }
     execute_broker_action_with_jobs(action, broker, ctx, actor_id, job_handler, None).await
+}
+
+/// Stores the rule on the word of the message that accepted its card. The
+/// broker looks that message up again.
+async fn save_no_ask_rule(
+    action: &HubBotAction,
+    broker: &BrokerClient,
+    peers: &[PeerInfo],
+    confirm_message_id: Option<i64>,
+) -> ActionExecutionResult {
+    let HubBotAction::ProposeNoAskRule {
+        tool,
+        words,
+        bot_ids,
+        replaces,
+    } = action
+    else {
+        return unavailable(action.tool_name());
+    };
+    let Some(message_id) = confirm_message_id else {
+        return unavailable(action.tool_name());
+    };
+    let bots = bot_ids
+        .iter()
+        .map(|bot| resolve_peer_id(bot, peers))
+        .collect::<Vec<_>>();
+    let saved = broker
+        .save_ask_rule(&json!({
+            "actor": HUBBOT_ID,
+            "ceo_confirm_message_id": message_id,
+            "tool": tool,
+            "words": words,
+            "bot_ids": bots,
+            "replaces": replaces,
+        }))
+        .await;
+    match saved {
+        Ok(value) => ActionExecutionResult::success(
+            format!(
+                "이제 이 일은 묻지 않고 하겠습니다. 규칙은 허브봇 설정의 운영에서도 보고 끄실 수 있습니다.{}",
+                value["rule"]["id"]
+                    .as_i64()
+                    .map(|id| format!(" (규칙 {id}번)"))
+                    .unwrap_or_default()
+            ),
+            value,
+        ),
+        Err(error) => broker_error("규칙 저장", error),
+    }
 }
 
 async fn execute_update_task(
@@ -12036,6 +12199,15 @@ pub async fn execute_broker_action_with_jobs(
             }
             Err(error) => broker_error("스킬 목록 조회", error),
         },
+        // Only the press on its card stores a rule (`save_no_ask_rule`).
+        HubBotAction::ProposeNoAskRule { .. } => unavailable(action.tool_name()),
+        HubBotAction::StopNoAskRule { rule_id } => match broker.stop_ask_rule(*rule_id).await {
+            Ok(value) => ActionExecutionResult::success(
+                format!("규칙 {rule_id}번을 껐습니다. 이 일은 다시 여쭙겠습니다."),
+                value,
+            ),
+            Err(error) => broker_error("규칙 끄기", error),
+        },
         HubBotAction::CreateCustomSkill {
             slug,
             name,
@@ -13057,6 +13229,8 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
             "evidence": "peers help connect 출력에서 확인한 플래그"
         }),
         "create_custom_skill" => json!({"slug": "weekly-wrap", "name": "n", "prompt": "p"}),
+        "propose_no_ask_rule" => json!({"tool": "ask_bot_status", "words": "진행 상황 묻기"}),
+        "stop_no_ask_rule" => json!({"rule_id": 1}),
         "update_custom_skill" => json!({"id_or_slug": "weekly-wrap", "prompt": "p"}),
         _ => json!({}),
     }

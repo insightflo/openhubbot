@@ -131,6 +131,9 @@ class _FakeHub {
   /// its initial load as complete.
   bool failConfigGet = false;
 
+  /// What HubBot no longer asks about; `null` plays an older hub.
+  List<Map<String, dynamic>>? askRules;
+
   /// When set, `GET /hubbot/config` waits for it before answering, so a test
   /// can observe the "not loaded yet" state deterministically.
   Completer<void>? configGate;
@@ -229,6 +232,16 @@ class _FakeHub {
           );
           return _json(configPayload);
         }
+      }
+
+      final rules = askRules;
+      if (rules != null && p.startsWith('/hubbot/rules')) {
+        final id = int.tryParse(p.split('/').last);
+        if (req.method == 'DELETE') rules.removeWhere((r) => r['id'] == id);
+        if (req.method == 'PATCH') {
+          rules.firstWhere((r) => r['id'] == id).addAll(body);
+        }
+        return _json({'ok': true, 'rules': rules});
       }
 
       if (p == '/hubbot/models' && req.method == 'GET') {
@@ -1180,6 +1193,60 @@ void main() {
         },
       );
     }
+
+    testWidgets('accepted rules are listed, switched off and deleted', (
+      tester,
+    ) async {
+      final fake = _FakeHub()
+        ..askRules = [
+          {
+            'id': 3,
+            'tool': 'send_message_to_bot',
+            'words': '수정 요청을 알파에게 보내기',
+            'bots': [
+              {'id': 'b1', 'name': '알파'},
+            ],
+            'enabled': true,
+            'used_count': 2,
+          },
+        ];
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+      await _pumpSheet(tester, controller);
+      await _openTab(tester, 'ops');
+      await tester.pumpAndSettle();
+      expect(find.text('수정 요청을 알파에게 보내기'), findsOneWidget);
+      expect(find.text('알파 · 2번 묻지 않고 함'), findsOneWidget);
+
+      const key = ValueKey('hubbot-ask-rule-3-switch');
+      await _tapVisible(tester, key);
+      await tester.pumpAndSettle();
+      expect(fake.askRules!.single['enabled'], isFalse);
+      expect(tester.widget<SwitchListTile>(find.byKey(key)).value, isFalse);
+      // It applies at once and leaves the form alone.
+      expect(fake.configPuts, isEmpty);
+
+      await _tapVisible(tester, const ValueKey('hubbot-ask-rule-3-delete'));
+      await tester.pumpAndSettle();
+      expect(fake.askRules, isEmpty);
+      expect(find.byKey(key), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('an older hub shows no list of rules', (tester) async {
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+      await _pumpSheet(tester, controller);
+      await _openTab(tester, 'ops');
+      expect(find.byKey(const ValueKey('hubbot-ask-rules')), findsNothing);
+    });
 
     testWidgets('a failed initial load keeps saving disabled', (tester) async {
       final fake = _FakeHub();

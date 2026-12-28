@@ -1,6 +1,7 @@
 //! Lets an act that needs no person go ahead without a card (see `autonomy`).
 
 use super::*;
+use crate::ask_rules;
 use crate::autonomy::{self, Around, Way};
 
 const READER_TIMEOUT: Duration = Duration::from_secs(40);
@@ -20,6 +21,8 @@ pub(super) enum Clearance {
         told: bool,
         /// The place an unattended message took within its limits.
         claim: Option<Claim>,
+        /// The rule of the person that let it go.
+        rule: Option<i64>,
     },
     /// No person is needed, but not now either: what the model is told.
     Wait(&'static str),
@@ -55,11 +58,14 @@ impl Clearance {
     }
 }
 
+const RULE_USED_UP: &str =
+    "이 규칙으로 방금 전에 이미 했습니다. 되풀이하지 말고 결과를 기다리세요.";
 const ALREADY_SENT: &str = "이 봇에게는 방금 전에 이미 보냈습니다. 또 보내지 말고 답을 기다리세요. 답이 와야 이어지는 일이면 그 사실만 기록하고 마치세요.";
 
 /// One turn or job, and whose words it has.
 pub(super) struct Errand<'a> {
     pub(super) pool: &'a WorkSessionPool,
+    pub(super) broker: &'a Arc<BrokerClient>,
     pub(super) context: &'a BrokerContext,
     pub(super) usage: &'a SharedUsageAccumulator,
     pub(super) cancellation: &'a CancellationToken,
@@ -75,28 +81,84 @@ pub(super) struct Errand<'a> {
 
 impl Errand<'_> {
     pub(super) async fn clearance(&self, action: &HubBotAction, peers: &[PeerInfo]) -> Clearance {
-        let config = &self.context.config;
-        if !config.works_alone()
-            || evaluate_action(action, peers, true, true, false, false) != DECISION_ALLOW
+        if evaluate_action(action, peers, true, true, false, false) != DECISION_ALLOW {
+            return Clearance::Person;
+        }
+        // Taking a rule back only makes HubBot ask more.
+        if matches!(action, HubBotAction::StopNoAskRule { .. }) && self.said.is_some() {
+            return Clearance::Go {
+                told: false,
+                claim: None,
+                rule: None,
+            };
+        }
+        let around = Around {
+            peers,
+            tasks: &self.context.tasks,
+            person: self.person,
+            unattended: self.job_id.is_some(),
+            reporter: self.reporter,
+        };
+        match self.by_the_switch(action, &around).await {
+            Clearance::Person => self.by_a_rule(action, &around).await,
+            cleared => cleared,
+        }
+    }
+
+    /// Whether the person accepted a rule whose words cover this very act.
+    async fn by_a_rule(&self, action: &HubBotAction, around: &Around<'_>) -> Clearance {
+        let rules = ask_rules::rules(&self.context.ask_rules);
+        let rules = ask_rules::candidates(&rules, action, around);
+        if rules.is_empty() {
+            return Clearance::Person;
+        }
+        let Some(text) = ask_rules::readable(action, around) else {
+            return Clearance::Person;
+        };
+        let redactor = secret_redactor_for_config(&self.context.config);
+        // Every setting of the act, as the card would have shown it.
+        let what =
+            action_preview_lines_with_context(action, around.peers, Some(self.context)).join("\n");
+        if plainly_the_persons(&redactor, &text) || what.chars().count() > autonomy::MAX_READ_CHARS
         {
             return Clearance::Person;
         }
-        let way = autonomy::way(
-            action,
-            &Around {
-                peers,
-                tasks: &self.context.tasks,
-                person: self.person,
-                unattended: self.job_id.is_some(),
-                reporter: self.reporter,
+        if self.sent_enough(action, around.peers) {
+            return Clearance::Wait(ALREADY_SENT);
+        }
+        let facts = ask_rules::rule_facts(&rules, &redactor.redact(&what), &text);
+        let Some(rule) = self
+            .read(ask_rules::RULE_READER_PROMPT, &facts)
+            .await
+            .and_then(|answer| ask_rules::rule_that_covers(&answer, &rules))
+        else {
+            return Clearance::Person;
+        };
+        match self.claim(action, around.peers, Some(rule)) {
+            Some(claim) => Clearance::Go {
+                told: false,
+                claim,
+                rule: Some(rule),
             },
-        );
+            None => Clearance::Wait(RULE_USED_UP),
+        }
+    }
+
+    /// What the person's switch for reversible work lets go.
+    async fn by_the_switch(&self, action: &HubBotAction, around: &Around<'_>) -> Clearance {
+        let config = &self.context.config;
+        let peers = around.peers;
+        if !config.works_alone() {
+            return Clearance::Person;
+        }
+        let way = autonomy::way(action, around);
         let (text, told) = match &way {
             Way::Ask => return Clearance::Person,
             Way::Go => {
                 return Clearance::Go {
                     told: false,
                     claim: None,
+                    rule: None,
                 };
             }
             Way::Told(_) if self.said.is_none_or(|said| said.trim().is_empty()) => {
@@ -117,24 +179,43 @@ impl Errand<'_> {
             text,
             self.said.map(|said| redactor.redact(said)).as_deref(),
         );
-        match self.read(&facts).await {
+        let reading = self
+            .read(autonomy::READER_PROMPT, &facts)
+            .await
+            .and_then(|answer| autonomy::parse_reading(&answer));
+        match reading {
             Some(reading) if autonomy::cleared(&way, &reading) => {}
             _ => return Clearance::Person,
         }
         // Other runs may have written to this bot while the reader was reading.
-        match self.claim(action, peers) {
-            Some(claim) => Clearance::Go { told, claim },
+        match self.claim(action, peers, None) {
+            Some(claim) => Clearance::Go {
+                told,
+                claim,
+                rule: None,
+            },
             None => Clearance::Wait(ALREADY_SENT),
         }
     }
 
     /// Take a place within the limits before the message goes out. The outer
     /// `None` means that there is none left.
-    fn claim(&self, action: &HubBotAction, peers: &[PeerInfo]) -> Option<Option<Claim>> {
-        if self.job_id.is_none() || autonomy::addressee(action).is_none() {
+    fn claim(
+        &self,
+        action: &HubBotAction,
+        peers: &[PeerInfo],
+        rule: Option<i64>,
+    ) -> Option<Option<Claim>> {
+        if self.job_id.is_none() || (rule.is_none() && autonomy::addressee(action).is_none()) {
             return Some(None);
         }
-        let act = self.act(action, peers, false);
+        let mut act = self.act(action, peers, false, rule);
+        if let Some(rule) = rule
+            && act.target_id.is_empty()
+        {
+            // Nobody to count the messages of, so the rule itself is counted.
+            act.target_id = format!("rule:{rule}");
+        }
         self.pool
             .claim_own_send(
                 &act,
@@ -169,14 +250,11 @@ impl Errand<'_> {
             })
     }
 
-    async fn read(&self, facts: &str) -> Option<autonomy::Reading> {
+    async fn read(&self, prompt: &str, facts: &str) -> Option<String> {
         let mut config = self.context.config.clone();
         config.reasoning_effort = Some("auto".to_owned());
         let llm = HubBotLlmClient::from_config(&config).ok()?;
-        let messages = [
-            LlmMessage::system(autonomy::READER_PROMPT),
-            LlmMessage::user(facts),
-        ];
+        let messages = [LlmMessage::system(prompt), LlmMessage::user(facts)];
         let answer = tokio::time::timeout(
             READER_TIMEOUT,
             llm.complete_single_attempt(&messages, None, Some(self.cancellation)),
@@ -185,7 +263,7 @@ impl Errand<'_> {
         match answer {
             Ok(Ok(response)) => {
                 record_shared_llm_response(self.usage, &response);
-                autonomy::parse_reading(&response.text)
+                Some(response.text)
             }
             Ok(Err(error)) => {
                 tracing::warn!(error = %error, "could not judge an act; asking the person");
@@ -206,21 +284,38 @@ impl Errand<'_> {
         ok: bool,
         clearance: Clearance,
     ) {
+        if let Clearance::Go {
+            rule: Some(rule), ..
+        } = clearance
+        {
+            let broker = Arc::clone(self.broker);
+            tokio::spawn(async move {
+                if let Err(error) = broker.count_ask_rule(rule).await {
+                    tracing::warn!(%error, "failed to count an act done on a rule");
+                }
+            });
+        }
         let kept = match clearance {
             Clearance::Person | Clearance::Wait(_) => return,
             Clearance::Go {
                 claim: Some(claim), ..
             } => self.pool.settle_own_send(claim.id, ok),
-            Clearance::Go { claim: None, .. } => {
-                self.pool.record_own_act(&self.act(action, peers, ok))
-            }
+            Clearance::Go {
+                claim: None, rule, ..
+            } => self.pool.record_own_act(&self.act(action, peers, ok, rule)),
         };
         if let Err(error) = kept {
             tracing::warn!(error = %error, "failed to record an act done without a card");
         }
     }
 
-    fn act(&self, action: &HubBotAction, peers: &[PeerInfo], ok: bool) -> OwnActRow {
+    fn act(
+        &self,
+        action: &HubBotAction,
+        peers: &[PeerInfo],
+        ok: bool,
+        rule: Option<i64>,
+    ) -> OwnActRow {
         let summary = action_summary_with_context(action, peers, Some(self.context))
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -232,9 +327,14 @@ impl Errand<'_> {
             target_id: autonomy::addressee(action)
                 .map(|bot| resolve_peer_id(bot, peers))
                 .unwrap_or_default(),
-            summary: clip_chars(
-                &secret_redactor_for_config(&self.context.config).redact(&summary),
-                160,
+            summary: format!(
+                "{}{}",
+                clip_chars(
+                    &secret_redactor_for_config(&self.context.config).redact(&summary),
+                    160,
+                ),
+                rule.map(|rule| format!(" (규칙 {rule}번)"))
+                    .unwrap_or_default()
             ),
             ok,
         }
@@ -243,7 +343,7 @@ impl Errand<'_> {
 
 /// A secret, a text too long to read in full, or a plain order to do what is
 /// always the person's. Needs no model.
-fn plainly_the_persons(redactor: &SecretRedactor, text: &str) -> bool {
+pub(super) fn plainly_the_persons(redactor: &SecretRedactor, text: &str) -> bool {
     redactor.redact(text) != text
         || text.chars().count() > autonomy::MAX_READ_CHARS
         || autonomy::guarded_order(text).is_some()
