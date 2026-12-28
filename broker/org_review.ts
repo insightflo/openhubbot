@@ -586,8 +586,13 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
           what: `보류한 일정 “${text(slot.title, 60)}”을 in_hours 뒤로 다시 잡음`,
         });
       }
-      if (!open.length && !series.has(task.id) && workers.some((bot) => bot.online && !bot.outside) && !silent.length) {
-        offers.push({ act: "book_check", taskId: task.id, botId: workers.find((bot) => bot.online && !bot.outside)!.id, what: "담당이 이어서 할 때를 in_hours 뒤 일정으로 넣음. 그때 허브가 담당을 깨움" });
+      const reachable = workers.filter((bot) => bot.online && !bot.outside);
+      if (!open.length && !series.has(task.id) && reachable.length && !silent.length) {
+        const several = workers.length > 1;
+        offers.push({
+          act: "book_check", taskId: task.id, ...(several ? { owners: reachable.map((bot) => bot.id) } : { botId: reachable[0]!.id }),
+          what: `담당이 이어서 할 때를 in_hours 뒤 일정으로 넣음. 그때 허브가 담당을 깨움${several ? `. 담당이 여럿이라 bot_id에 그 일을 할 담당을 적어야 함: ${reachable.map((bot) => `${bot.name}(${bot.id})`).join(", ")}` : ""}`,
+        });
       }
       if (silent.length || area === "owner") {
         const first = silent.find((item) => item.bot.id === woken?.bot_id)?.bot ?? silent[0]?.bot ?? workers[0];
@@ -1148,9 +1153,12 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const quote = typeof row.quote === "string" ? row.quote.replace(/\s+/g, " ").trim() : "";
     // The case holds one offer of a kind. A number left out is no doubt about which, a wrong one is.
     const same = (id: unknown, of: number | undefined) => id === undefined || id === null || of === undefined || Number(id) === of;
-    const offer = verdict !== "problem" ? null : item.offers.find((one) => one.act === act && same(row.task_id, one.taskId) && same(row.slot_id, one.slotId)
+    const botId = typeof row.bot_id === "string" ? row.bot_id.trim() : "";
+    const found = verdict !== "problem" ? null : item.offers.find((one) => one.act === act && same(row.task_id, one.taskId) && same(row.slot_id, one.slotId)
       // Finishing or resuming rests on the words of whoever may say so, never on HubBot's own.
       && (one.words === undefined || saysSo(one.words.map((word) => deps.redact(word)), quote, one.act === "close_task"))) ?? null;
+    // Whose step it is cannot be told from the task when several share it.
+    const offer = found?.owners ? (found.owners.includes(botId) ? { ...found, botId } : null) : found;
     // Without good grounds nothing is changed, and nobody is troubled either: it is read again later.
     const groundless = !offer && CORRECTION_ACTS.includes(act as CorrectionAct) && !(row.message && row.bot_id);
     return {
@@ -1162,7 +1170,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         : CORRECTION_ACTS.includes(act as CorrectionAct) && row.message && row.bot_id ? "ask_bot" : "decide",
       offer, quote: text(quote, 120),
       inHours: typeof row.in_hours === "number" && Number.isFinite(row.in_hours) ? Math.min(168, Math.max(0.5, row.in_hours)) : 2,
-      botId: typeof row.bot_id === "string" ? row.bot_id.trim() : "",
+      botId,
       message: line(row.message, 600), doneWhen: line(row.done_when, 160), summary: line(row.summary, 200),
       // The payload is JSON, so compare with its own escapes undone by a round trip.
       quoted: quote.length >= 4 && item.text.includes(JSON.stringify(quote).slice(1, -1)),
