@@ -19451,6 +19451,7 @@ let bdBaselinePeerIds = new Set();
 let bdConfirmStartedAt = 0;
 let bdTestSendState = '';
 let bdTestSendNote = '';
+let bdAskedClarify = new Set();
 
 function botDiscoveryContainsSecret(raw) {
  const s = String(raw || '');
@@ -19557,8 +19558,18 @@ function classifyBotDiscovery(fields) {
   const preset = prod.includes('muse') ? 'muse' : (prod.includes('grok') ? 'grokbot' : 'web');
   return { branch: 'rest', rule: 'Q5=secret|scheduled', baseAlias: preset === 'muse' ? 'Muse' : (preset === 'grokbot' ? 'GrokBot' : 'Cloud-Bot'), registerKind: 'service', servicePreset: preset };
  }
- // Honest uncertainty: never pretend "all unknown" is a cloud REST bot.
- return { branch: 'unknown', rule: 'insufficient_signals', baseAlias: 'Bot', registerKind: 'service', servicePreset: 'web' };
+ // Honest uncertainty: pick ONE targeted clarifying question before falling back to manual.
+ let needsQuestion = null;
+ if (alwaysOn === 'unknown' && (mcp === 'yes' || cmd === 'yes')) {
+  needsQuestion = 'alwaysOn';
+ } else if (mcp === 'unknown') {
+  needsQuestion = 'mcp';
+ } else if (cmd === 'unknown') {
+  needsQuestion = 'cmd';
+ } else if (alwaysOn === 'yes' && multiBot === 'unknown') {
+  needsQuestion = 'multiBot';
+ }
+ return { branch: 'unknown', rule: 'insufficient_signals', needsQuestion, baseAlias: 'Bot', registerKind: 'service', servicePreset: 'web' };
 }
 
 function suggestUniqueBotAlias(baseAlias) {
@@ -19648,9 +19659,12 @@ async function bdCopyHubToken() {
  }
 }
 
-function bdBuildInstallCommand(kind, origin, alias) {
+function bdBuildInstallCommand(kind, origin, alias, tokenOverride) {
  const authOn = bdHubAuthNeeded();
- const opts = { origin, label: alias, includeToken: false, token: authOn ? '<YOUR_HUB_TOKEN>' : '' };
+ const hasRealToken = typeof tokenOverride === 'string' && tokenOverride.trim().length > 0;
+ const opts = hasRealToken
+  ? { origin, label: alias, includeToken: true, token: tokenOverride.trim() }
+  : { origin, label: alias, includeToken: false, token: authOn ? '<YOUR_HUB_TOKEN>' : '' };
  if (kind === 'openbot' && typeof buildPeersOpenBotSnippet === 'function') {
   return buildPeersOpenBotSnippet(opts);
  }
@@ -19663,7 +19677,7 @@ function bdBuildInstallCommand(kind, origin, alias) {
  // Standalone fallback matching exact Go peers CLI flags (never --hub / --host).
  const flag = kind === 'openbot' ? '--openbot' : (kind === 'hermes' ? '--hermes' : '--headless auto --setup-mcp');
  const envLines = [`CLAUDE_PEERS_BROKER_URL=${origin}`];
- if (authOn) envLines.push('CLAUDE_PEERS_BROKER_AUTH=<YOUR_HUB_TOKEN>');
+ if (authOn) envLines.push(`CLAUDE_PEERS_BROKER_AUTH=${hasRealToken ? tokenOverride.trim() : '<YOUR_HUB_TOKEN>'}`);
  const printfLine = 'printf \'%s\\n\' ' + envLines.map(v => `'${String(v).replace(/'/g, "'\\''")}'`).join(' ') + ' > ~/.peers-bridge/hub.env';
  const safeAlias = `'${String(alias).replace(/'/g, "'\\''")}'`;
  return [
@@ -19676,6 +19690,22 @@ function bdBuildInstallCommand(kind, origin, alias) {
   'PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")" &&',
   `"$PEERS_BIN" connect --env-file ~/.peers-bridge/hub.env ${flag} --name ${safeAlias}`,
  ].join('\n');
+}
+
+async function bdCopyInstallCommandWithToken(kind, origin, alias) {
+ try {
+  if (typeof ensureMcpTokenLoaded === 'function') await ensureMcpTokenLoaded();
+  const raw = typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '';
+  const tok = typeof stripBearerPrefix === 'function' ? stripBearerPrefix(raw) : String(raw || '').replace(/^Bearer\s+/i, '').trim();
+  if (!tok) {
+   if (typeof status === 'function') status('bdInlineStatus', t('저장된 허브 토큰이 없습니다. 허브 서버의 ~/.peers-bridge/hub.env에서 확인해 주세요.', 'No saved hub token in this browser. Check ~/.peers-bridge/hub.env on the hub server.'));
+   return;
+  }
+  const fullCmd = bdBuildInstallCommand(kind, origin, alias, tok);
+  bdCopyValue(fullCmd, t('토큰까지 채운 명령을 복사했습니다. 화면에는 가려 두었으며 터미널에만 붙여넣으세요.', 'Command with token copied. It stays masked on screen; paste only into your terminal.'));
+ } catch {
+  if (typeof status === 'function') status('bdInlineStatus', t('토큰을 채운 명령을 만들지 못했습니다.', 'Could not build the command with token.'));
+ }
 }
 
 function bdBranchSummary(res) {
@@ -19699,8 +19729,12 @@ function bdBranchSummary(res) {
    sourceEn: 'Task #259 guide 1-6',
    steps: (lang === 'en' ? CLAUDE_CONNECT_GUIDE_SOURCE.stepsEn : CLAUDE_CONNECT_GUIDE_SOURCE.stepsKo).map((s, i) => ({
     title: `${i + 1}. ${s}`,
-    code: i === 2 ? `${origin}/mcp` : (i === 5 ? (lang === 'en' ? 'List connected bots' : '연결된 봇 목록 보여줘') : ''),
-    note: i === 2 ? t('이 칸에는 주소만 넣습니다. 허브 토큰은 넣지 않습니다.', 'Paste only the URL here. Never paste a hub token here.') : '',
+    code: i === 2 ? `${origin}/mcp` : (i === 4 ? alias : (i === 5 ? (lang === 'en' ? 'List connected bots' : '연결된 봇 목록 보여줘') : '')),
+    note: i === 2
+     ? t('이 칸에는 주소만 넣습니다. 허브 토큰은 넣지 않습니다.', 'Paste only the URL here. Never paste a hub token here.')
+     : (i === 4
+      ? t(`승인 화면 기본값 대신 위 제안 이름(${alias})을 붙여넣어야 기존 봇과 합쳐지지 않습니다.`, `Replace the default name on the approval screen with ${alias} so it stays separate from existing bots.`)
+      : ''),
    })),
    limits: lang === 'en' ? CLAUDE_CONNECT_GUIDE_SOURCE.limitsEn : CLAUDE_CONNECT_GUIDE_SOURCE.limitsKo,
    extraNote: t(CLAUDE_CONNECT_GUIDE_SOURCE.menuNoteKo, CLAUDE_CONNECT_GUIDE_SOURCE.menuNoteEn),
@@ -19721,8 +19755,9 @@ function bdBranchSummary(res) {
      title: t('1. 아래 명령으로 접속정보(hub.env 600) 저장 → 설치 → OpenBot 연결', '1. Save hub.env (600), install peers CLI, and connect OpenBot'),
      code: bdBuildInstallCommand('openbot', origin, alias),
      note: authOn
-      ? t('실행 전 <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꾸세요. 토큰 값은 아래 버튼으로 별도 복사할 수 있습니다.', 'Replace <YOUR_HUB_TOKEN> with your real hub token before running. Use the button below to copy it separately.')
+      ? t('화면에는 토큰이 가려져 있습니다. 아래 [토큰 포함 명령 복사] 버튼으로 바로 실행할 수 있는 명령을 복사하세요.', 'The token stays masked on screen. Use the button below to copy the ready-to-run command with your token filled in.')
       : t('이 허브는 인증이 꺼져 있어 토큰 줄을 생략했습니다.', 'Hub auth is off, so the token line is omitted.'),
+     copyTokenCmd: authOn ? { kind: 'openbot', origin, alias } : null,
      copyToken: authOn,
     },
     { title: t('2. 허브가 새 호스트와 하위 봇을 등록하면 다음 단계에서 온라인 확인', '2. Verify the new host and child bots in the next step'), code: '', note: '' },
@@ -19746,8 +19781,9 @@ function bdBranchSummary(res) {
      title: t('1. 아래 명령으로 접속정보(hub.env 600) 저장 → 설치 → Hermes 연결', '1. Save hub.env (600), install peers CLI, and connect Hermes'),
      code: bdBuildInstallCommand('hermes', origin, alias),
      note: authOn
-      ? t('Hermes API Server(127.0.0.1:8642)를 먼저 켜고, <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꿔 실행하세요.', 'Enable Hermes API Server (127.0.0.1:8642) first, and replace <YOUR_HUB_TOKEN> before running.')
+      ? t('Hermes API Server(127.0.0.1:8642)를 먼저 켜고, 아래 [토큰 포함 명령 복사]로 실행하세요.', 'Enable Hermes API Server (127.0.0.1:8642) first, then copy the command with your token.')
       : t('Hermes API Server(127.0.0.1:8642)를 먼저 켠 뒤 실행하세요.', 'Enable Hermes API Server (127.0.0.1:8642) first.'),
+     copyTokenCmd: authOn ? { kind: 'hermes', origin, alias } : null,
      copyToken: authOn,
     },
    ],
@@ -19770,8 +19806,9 @@ function bdBranchSummary(res) {
      title: t('1. 작업 폴더 터미널에서 hub.env(600) 저장 → 설치 → 연결 실행', '1. In your project terminal, save hub.env (600), install, and connect'),
      code: bdBuildInstallCommand('cli', origin, alias),
      note: authOn
-      ? t('실행 전 <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꾸세요. (토큰은 화면 프롬프트에 자동 포함하지 않습니다.)', 'Replace <YOUR_HUB_TOKEN> with your real hub token before running.')
+      ? t('화면에는 토큰이 가려져 있습니다. 아래 [토큰 포함 명령 복사] 버튼으로 바로 실행할 수 있는 명령을 복사하세요.', 'The token stays masked on screen. Use the button below to copy the ready-to-run command with your token filled in.')
       : t('이 허브는 인증이 꺼져 있어 토큰 줄을 생략했습니다.', 'Hub auth is off, so the token line is omitted.'),
+     copyTokenCmd: authOn ? { kind: 'cli', origin, alias } : null,
      copyToken: authOn,
     },
     { title: t('2. 연결 확인 단계에서 새 온라인 봇과 시험 글 왕복 확인', '2. Verify the new online bot and test message in the final step'), code: '', note: '' },
@@ -19900,6 +19937,7 @@ function resetBotDiscovery() {
  bdConfirmStartedAt = 0;
  bdTestSendState = '';
  bdTestSendNote = '';
+ bdAskedClarify = new Set();
 }
 
 function bdEvaluateQuiz() {
@@ -20025,12 +20063,77 @@ function renderBotDiscovery() {
    );
    wrap.appendChild(errBox);
   } else if (bdLastResult && bdLastResult.undetermined) {
-   const unk = bdEl('div', 'bd-callout is-warn');
-   unk.append(
-    bdEl('strong', '', t('아직 종류를 확정하지 못했어요.', 'Could not determine the bot type yet.')),
-    bdEl('span', '', t('다음 할 일 하나: 아래 버튼으로 기존 목록에서 연결할 종류를 고르거나, 봇 설정에서 제품 이름과 MCP 지원 여부를 먼저 확인해 주세요.', 'Next step: open the manual list below to pick your bot type, or check the product name and MCP setting in your bot first.')),
-   );
-   wrap.appendChild(unk);
+   const clarifyKey = bdLastResult.needsQuestion && !bdAskedClarify.has(bdLastResult.needsQuestion)
+    ? bdLastResult.needsQuestion
+    : null;
+   const clarifyMap = {
+    alwaysOn: {
+     titleKo: '딱 하나만 더 알려 주세요: 그 컴퓨터는 대화가 끝나도 계속 켜져 있나요?',
+     titleEn: 'One quick question: Does that computer stay on after the chat ends?',
+     whyKo: 'MCP와 명령 실행이 모두 가능할 때 이 답 하나로 원격 앱과 PC 설치가 바로 갈립니다.',
+     whyEn: 'This single answer separates a remote app from a local PC bot.',
+    },
+    mcp: {
+     titleKo: '딱 하나만 더 알려 주세요: 설정에서 외부 MCP 서버 주소를 추가할 수 있나요?',
+     titleEn: 'One quick question: Can you add an external MCP server URL in settings?',
+     whyKo: '이 답으로 설치 없는 MCP 연결 여부를 바로 결정합니다.',
+     whyEn: 'This decides whether a zero-install MCP connection is available.',
+    },
+    cmd: {
+     titleKo: '딱 하나만 더 알려 주세요: 이 봇이 명령을 실행할 수 있나요?',
+     titleEn: 'One quick question: Can this bot run shell commands?',
+     whyKo: '명령 실행 가능 여부로 연결 경로를 좁힙니다.',
+     whyEn: 'This narrows down whether a CLI or remote path fits best.',
+    },
+    multiBot: {
+     titleKo: '딱 하나만 더 알려 주세요: 여러 봇을 함께 관리하나요?',
+     titleEn: 'One quick question: Does it manage multiple bots together?',
+     whyKo: '예이면 OpenBot 호스트, 아니오면 단일 CLI 봇으로 안내합니다.',
+     whyEn: 'Yes routes to OpenBot Host; No routes to a single CLI bot.',
+    },
+   };
+   if (clarifyKey && clarifyMap[clarifyKey]) {
+    const qInfo = clarifyMap[clarifyKey];
+    const qBox = bdEl('div', 'bd-confirm');
+    qBox.append(
+     bdEl('span', 'bd-rule-badge', t('판별 질문 1개', '1 clarifying question')),
+     bdEl('p', 'bd-confirm-title', lang === 'en' ? qInfo.titleEn : qInfo.titleKo),
+     bdEl('p', 'bd-muted', lang === 'en' ? qInfo.whyEn : qInfo.whyKo),
+    );
+    const qRow = bdEl('div', 'bd-chip-row');
+    [
+     ['yes', t('예', 'Yes')],
+     ['no', t('아니오', 'No')],
+     ['unknown', t('모름', 'Unknown')],
+    ].forEach(([val, lbl]) => {
+     const cb = bdEl('button', 'bd-chip', lbl);
+     cb.type = 'button';
+     cb.addEventListener('click', () => {
+      bdAskedClarify.add(clarifyKey);
+      const nextFields = { ...(bdLastResult.fields || {}), [clarifyKey]: val };
+      const re = classifyBotDiscovery(nextFields);
+      bdLastResult = {
+       ...re,
+       fields: nextFields,
+       suggestedAlias: suggestUniqueBotAlias(re.baseAlias),
+       secretBlocked: false,
+       fallback: false,
+       undetermined: re.branch === 'unknown',
+      };
+      renderBotDiscovery();
+     });
+     qRow.appendChild(cb);
+    });
+    qBox.appendChild(qRow);
+    wrap.appendChild(qBox);
+   } else {
+    const unk = bdEl('div', 'bd-callout is-warn');
+    unk.append(
+     bdEl('strong', '', t('아직 종류를 확정하지 못했어요.', 'Could not determine the bot type yet.')),
+     bdEl('span', '', t('다음 할 일 하나: 아래 버튼으로 기존 목록에서 연결할 종류를 고르거나, 봇 설정에서 제품 이름과 MCP 지원 여부를 먼저 확인해 주세요.', 'Next step: open the manual list below to pick your bot type, or check the product name and MCP setting in your bot first.')),
+    );
+    wrap.appendChild(unk);
+   }
   } else if (!bdLastResult || bdLastResult.fallback) {
    const warn = bdEl('div', 'bd-callout is-warn');
    warn.append(
@@ -20136,11 +20239,21 @@ function renderBotDiscovery() {
     row.appendChild(btn);
     card.appendChild(row);
    }
-   if (st.copyToken) {
-    const tokBtn = bdEl('button', 'bd-btn is-sm', t('허브 토큰 별도 복사', 'Copy hub token separately'));
-    tokBtn.type = 'button';
-    tokBtn.addEventListener('click', () => void bdCopyHubToken());
-    card.appendChild(tokBtn);
+   if (st.copyTokenCmd || st.copyToken) {
+    const actionRow = bdEl('div', 'bd-foot-btns');
+    if (st.copyTokenCmd) {
+     const cmdTokBtn = bdEl('button', 'bd-btn is-sm is-primary', t('토큰 포함 명령 복사', 'Copy command with token'));
+     cmdTokBtn.type = 'button';
+     cmdTokBtn.addEventListener('click', () => void bdCopyInstallCommandWithToken(st.copyTokenCmd.kind, st.copyTokenCmd.origin, st.copyTokenCmd.alias));
+     actionRow.appendChild(cmdTokBtn);
+    }
+    if (st.copyToken) {
+     const tokBtn = bdEl('button', 'bd-btn is-sm', t('허브 토큰 별도 복사', 'Copy hub token separately'));
+     tokBtn.type = 'button';
+     tokBtn.addEventListener('click', () => void bdCopyHubToken());
+     actionRow.appendChild(tokBtn);
+    }
+    card.appendChild(actionRow);
    }
    if (st.note) card.append(bdEl('p', 'bd-guide-step-note', st.note));
    list.appendChild(card);
@@ -20283,7 +20396,8 @@ function renderBotDiscovery() {
   });
   btns.append(noReplyBtn, readBtn);
  } else if (bdStep === 2 && bdLastResult && bdLastResult.undetermined) {
-  const manualBtn = bdEl('button', 'bd-btn is-primary', t('직접 고르기 열기', 'Choose manually'));
+  const hasClarify = Boolean(bdLastResult.needsQuestion && !bdAskedClarify.has(bdLastResult.needsQuestion));
+  const manualBtn = bdEl('button', hasClarify ? 'bd-btn' : 'bd-btn is-primary', hasClarify ? t('건너뛰고 직접 고르기', 'Skip to manual list') : t('직접 고르기 열기', 'Choose manually'));
   manualBtn.type = 'button';
   manualBtn.addEventListener('click', () => setRegisterDialogMode('manual'));
   btns.appendChild(manualBtn);

@@ -873,6 +873,49 @@ class McpOAuthTests(unittest.TestCase):
             if secret:
                 self.assertNotIn(secret, output)
 
+    def test_duplicate_bot_name_warns_suggests_unique_and_allows_merge(self) -> None:
+        client = self._register(client_name="Claude")
+        verifier = "d" * 50
+        # Seed an existing peer named "Claude" through the real register API.
+        reg_status, _, reg_raw = self._req(
+            "POST", "/register",
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            body=json.dumps({"logical_name": "Claude", "alias": "Claude", "pid": 1, "cwd": "/tmp", "kind": "peer", "role": "assistant"}).encode(),
+        )
+        self.assertEqual(reg_status, 200, reg_raw.decode("utf-8", errors="replace"))
+        status, _, html = self._authorize_get(client["client_id"], verifier, resource=f"{self.base_url}/mcp")
+        self.assertEqual(status, 200, html)
+        self.assertIn("계정마다 다른 이름", html)
+
+        # Submitting duplicate name "Claude" with valid hub token warns 409, suggests Claude-2,
+        # never echoes the hub token, and keeps the nonce usable.
+        status, _, raw = self._approve(html, bot_name="Claude")
+        warn_html = raw.decode("utf-8", errors="replace")
+        self.assertEqual(status, 409, warn_html)
+        self.assertIn("이미 있는 봇 이름", warn_html)
+        self.assertIn('value="Claude-2"', warn_html)
+        self.assertNotIn(self.token, warn_html)
+
+        # Approving the same nonce with suggested unique name succeeds (302).
+        status2, headers2, _ = self._approve(warn_html, bot_name="Claude-2")
+        self.assertEqual(status2, 302)
+        loc = urllib.parse.urlparse(headers2.get("location", headers2.get("Location", "")))
+        self.assertIn("code", urllib.parse.parse_qs(loc.query))
+
+        # Explicit confirm_duplicate=1 allows intentional merge (302).
+        _, _, html2 = self._authorize_get(client["client_id"], "e" * 50, resource=f"{self.base_url}/mcp")
+        match = re.search(r'name="nonce" value="([^"]+)"', html2)
+        self.assertIsNotNone(match)
+        status3, headers3, _ = self._req("POST", "/oauth/authorize", form={
+            "nonce": match.group(1),
+            "hub_token": self.token,
+            "decision": "approve",
+            "bot_name": "Claude",
+            "confirm_duplicate": "1",
+        })
+        self.assertEqual(status3, 302)
+        self.assertIn("code", urllib.parse.parse_qs(urllib.parse.urlparse(headers3.get("location", headers3.get("Location", ""))).query))
+
     def test_expired_access_token_rejected_with_injected_clock(self) -> None:
         script = r'''
 import { Database } from "bun:sqlite";

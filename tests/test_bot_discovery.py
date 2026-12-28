@@ -306,6 +306,55 @@ console.log(JSON.stringify(out));
         for ok in ("safe_unknown", "safe_en"):
             self.assertFalse(res[ok], f"unexpected secret match for {ok}")
 
+    def test_r3_claude_step5_alias_clarify_question_and_token_cmd(self) -> None:
+        res = _run_node("""
+const chatgpt = {
+  product: 'ChatGPT',
+  surface: 'web',
+  mcp: 'yes',
+  cmd: 'yes',
+  alwaysOn: 'unknown',
+  secretStore: 'unknown',
+  scheduled: 'unknown',
+  multiBot: 'unknown',
+};
+const first = classifyBotDiscovery(chatgpt);
+const ifNo = classifyBotDiscovery({ ...chatgpt, alwaysOn: 'no' });
+const ifYes = classifyBotDiscovery({ ...chatgpt, alwaysOn: 'yes' });
+const allUnknown = classifyBotDiscovery({
+  product: '', surface: 'unknown', mcp: 'unknown', cmd: 'unknown',
+  alwaysOn: 'unknown', secretStore: 'unknown', scheduled: 'unknown', multiBot: 'unknown',
+});
+const claudeSteps = bdBranchSummary({ branch: 'claude', suggestedAlias: 'Claude-2' }).steps;
+const maskedCli = bdBuildInstallCommand('cli', 'https://hub.example.com', 'Coding-CLI-Bot');
+const filledCli = bdBuildInstallCommand('cli', 'https://hub.example.com', 'Coding-CLI-Bot', 'SECRET_TOK_123');
+const cliSteps = bdBranchSummary({ branch: 'cli', suggestedAlias: 'Coding-CLI-Bot' }).steps;
+const openbotSteps = bdBranchSummary({ branch: 'openbot', suggestedAlias: 'OpenBot-Host' }).steps;
+console.log(JSON.stringify({
+  first, ifNo, ifYes, allUnknown,
+  step5: claudeSteps[4],
+  maskedCli, filledCli,
+  cliHasCopyTokenCmd: Boolean(cliSteps[0].copyTokenCmd),
+  openbotHasCopyTokenCmd: Boolean(openbotSteps[0].copyTokenCmd),
+}));
+""", auth_on=True)
+        # 1. Second Claude step 5 carries the exact unique alias to paste into approval screen
+        self.assertEqual(res["step5"]["code"], "Claude-2")
+        self.assertIn("Claude-2", res["step5"]["note"])
+        # 2. ChatGPT (mcp=yes, cmd=yes, alwaysOn=unknown) asks ONLY alwaysOn instead of dumping to manual
+        self.assertEqual(res["first"]["branch"], "unknown")
+        self.assertEqual(res["first"]["needsQuestion"], "alwaysOn")
+        self.assertEqual(res["ifNo"]["branch"], "mcp")
+        self.assertEqual(res["ifYes"]["branch"], "cli")
+        self.assertEqual(res["allUnknown"]["needsQuestion"], "mcp")
+        # 3. Masked command keeps placeholder on screen; filled command substitutes token for clipboard copy
+        self.assertIn("<YOUR_HUB_TOKEN>", res["maskedCli"])
+        self.assertNotIn("SECRET_TOK_123", res["maskedCli"])
+        self.assertIn("SECRET_TOK_123", res["filledCli"])
+        self.assertNotIn("<YOUR_HUB_TOKEN>", res["filledCli"])
+        self.assertTrue(res["cliHasCopyTokenCmd"])
+        self.assertTrue(res["openbotHasCopyTokenCmd"])
+
     def test_dashboard_wiring_and_hygiene(self) -> None:
         js = JS_PATH.read_text(encoding="utf-8")
         css = CSS_PATH.read_text(encoding="utf-8")

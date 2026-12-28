@@ -832,6 +832,32 @@ button:active{transform:scale(.98)}
     });
   }
 
+  function existingPeerAliasInfo(alias: string): { existing: string; suggested: string } | null {
+    const trimmed = alias.trim();
+    if (!trimmed) return null;
+    try {
+      const hit = db
+        .query("SELECT alias FROM peers WHERE LOWER(TRIM(COALESCE(alias, ''))) = LOWER(?) LIMIT 1")
+        .get(trimmed) as { alias: string } | null;
+      if (!hit) return null;
+      const all = db
+        .query("SELECT LOWER(TRIM(COALESCE(alias, ''))) AS k FROM peers WHERE alias IS NOT NULL")
+        .all() as Array<{ k: string }>;
+      const taken = new Set(all.map((r) => r.k));
+      let suggested = `${trimmed}-2`;
+      for (let n = 2; n < 100; n += 1) {
+        const cand = /^[A-Za-z0-9_-]+$/.test(trimmed) ? `${trimmed}-${n}` : `${trimmed}${n}`;
+        if (!taken.has(cand.toLowerCase())) {
+          suggested = cand;
+          break;
+        }
+      }
+      return { existing: hit.alias || trimmed, suggested };
+    } catch {
+      return null;
+    }
+  }
+
   // --- authorization endpoint (GET/POST /oauth/authorize) --------------------
   function renderAuthorizePage(input: {
     nonce: string;
@@ -840,7 +866,17 @@ button:active{transform:scale(.98)}
     redirectOrigin: string;
     resource: string;
     scope: string;
+    botNameValue?: string;
+    duplicateWarning?: { existing: string; suggested: string } | null;
+    status?: number;
   }): Response {
+    const botName = input.botNameValue ?? input.clientName;
+    const dupHtml = input.duplicateWarning
+      ? `<p class="err"><strong>이미 있는 봇 이름입니다: ${escapeHtml(input.duplicateWarning.existing)}</strong><br>
+계정 2개를 따로 쓰려면 아래 칸의 새 이름(예: <code>${escapeHtml(input.duplicateWarning.suggested)}</code>)으로 승인하세요. 허브 토큰을 다시 입력해 주세요.<br>
+<span lang="en">This bot name already exists. Use a different name (e.g. <code>${escapeHtml(input.duplicateWarning.suggested)}</code>) to keep accounts separate, and re-enter the hub token.</span></p>
+<label style="display:flex;align-items:center;gap:8px;font-weight:500"><input type="checkbox" name="confirm_duplicate" value="1"> 기존 봇과 같은 이름으로 합쳐 연결 / Merge with existing bot</label>`
+      : "";
     const body = `<h1>허브 연결 승인</h1>
 <p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.</p>
 <p lang="en">An AI app below wants to connect to this hub's MCP endpoint. Enter the hub token you use to sign in to the dashboard (your existing password) to approve.</p>
@@ -852,10 +888,12 @@ button:active{transform:scale(.98)}
 </div>
 <form method="post" action="/oauth/authorize" autocomplete="off">
  <input type="hidden" name="nonce" value="${escapeHtml(input.nonce)}">
+ ${dupHtml}
  <label for="hub_token">허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)</label>
  <input id="hub_token" name="hub_token" type="password" required autocomplete="off" spellcheck="false">
  <label for="bot_name">봇 이름 (Bot name)</label>
- <input id="bot_name" name="bot_name" type="text" maxlength="80" value="${escapeHtml(input.clientName)}" autocomplete="off">
+ <input id="bot_name" name="bot_name" type="text" maxlength="80" value="${escapeHtml(botName)}" autocomplete="off">
+ <p class="hint">계정마다 다른 이름을 적으세요 (예: Claude-2). / Use a unique name per account.</p>
  <div class="actions">
   <button type="submit" name="decision" value="approve" class="approve">승인 / Approve</button>
   <button type="submit" name="decision" value="deny">거절 / Reject</button>
@@ -865,7 +903,7 @@ button:active{transform:scale(.98)}
     // Browsers enforce CSP form-action on the redirect that follows the form
     // POST, so the (already exact-matched) registered redirect origin must be
     // allowed alongside 'self' or the approval 302 would be blocked.
-    return htmlPage("허브 연결 승인 / Approve hub connection", body, 200, input.redirectOrigin);
+    return htmlPage("허브 연결 승인 / Approve hub connection", body, input.status ?? 200, input.redirectOrigin);
   }
 
   async function handleAuthorizeGet(req: Request, url: URL, atMs: number): Promise<Response> {
@@ -1010,6 +1048,27 @@ button:active{transform:scale(.98)}
     const client = getClient(pending.client_id);
     if (!client) return errorPage(400, "invalid_client", "client no longer exists");
     const alias = (botNameRaw || client.client_name || "MCP Client").slice(0, 80);
+
+    // Checked ONLY after the hub token passed so unauthenticated callers cannot
+    // enumerate peer names. Nonce stays unconsumed so the user can approve with
+    // the suggested unique name (or explicitly opt into merging) without restarting.
+    if (decision === "approve" && (params.confirm_duplicate ?? "") !== "1") {
+      const dup = existingPeerAliasInfo(alias);
+      if (dup) {
+        const redirectTarget = new URL(pending.redirect_uri);
+        return renderAuthorizePage({
+          nonce,
+          clientName: client.client_name,
+          redirectHost: redirectTarget.host,
+          redirectOrigin: redirectTarget.origin,
+          resource: pending.resource,
+          scope: pending.scope,
+          botNameValue: dup.suggested,
+          duplicateWarning: dup,
+          status: 409,
+        });
+      }
+    }
 
     type Outcome =
       | { kind: "used" }
