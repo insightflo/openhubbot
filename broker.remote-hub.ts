@@ -25345,13 +25345,44 @@ const MCP_TOOLS = [
   },
 ];
 
-function resolveOrCreateMcpAliasPeer(rawAliasInput: string): string {
+function assertAllowedOAuthPeer(peer: { id: string; role?: string | null; kind?: string | null }): void {
+  const idLower = peer.id.trim().toLowerCase();
+  const roleLower = (peer.role ?? "").trim().toLowerCase();
+  const kindLower = (peer.kind ?? "").trim().toLowerCase();
+  if (idLower === "hubbot" || idLower === "dashboard" || roleLower === "human" || kindLower === "openbot-host") {
+    throw new PeerTokenIdentityError("OAuth access tokens cannot bind to a human, system, or host peer");
+  }
+}
+
+function canPeerReplyToMessage(
+  orig: { from_id: string; to_id: string; room_id: string | null },
+  peerId: string,
+): boolean {
+  if (orig.to_id === peerId || orig.from_id === peerId) return true;
+  const roomId = (orig.room_id ?? "").trim();
+  if (!roomId) return false;
+  if (roomId === `direct:${peerId}`) return true;
+  if (roomId.startsWith("grp:") || roomId.startsWith("task:")) {
+    const room = db.query("SELECT members_json FROM chat_rooms WHERE id = ? AND deleted = 0").get(roomId) as { members_json: string } | null;
+    if (room && parseRoomMembersJson(room.members_json).includes(peerId)) return true;
+  }
+  return false;
+}
+
+function resolveOrCreateMcpAliasPeer(rawAliasInput: string, opts?: { forOAuth?: boolean }): string {
   const rawAlias = rawAliasInput.trim();
   if (!rawAlias) {
     throw new AliasValidationError("Alias must not be empty");
   }
+  if (opts?.forOAuth) {
+    const rawKey = aliasKey(rawAlias);
+    if (rawKey === "hubbot" || rawKey === "dashboard") {
+      throw new PeerTokenIdentityError("OAuth access tokens cannot bind to a human, system, or host peer");
+    }
+  }
   const existing = resolvePeer(rawAlias);
   if (existing) {
+    if (opts?.forOAuth) assertAllowedOAuthPeer(existing);
     return existing.id;
   }
   const validAlias = normalizeAlias(rawAlias);
@@ -25360,6 +25391,10 @@ function resolveOrCreateMcpAliasPeer(rawAliasInput: string): string {
   }
   const conflict = findAliasConflict(validAlias);
   if (conflict) {
+    if (opts?.forOAuth) {
+      const conflictPeer = getPeer(conflict.id);
+      if (conflictPeer) assertAllowedOAuthPeer(conflictPeer);
+    }
     return conflict.id;
   }
   const id = generateId();
@@ -25410,17 +25445,19 @@ function resolveMcpBoundPeerId(req: Request, url: URL, oauthAlias = ""): string 
 }
 
 /**
- * `/mcp?peer=` / `?alias=` / `?name=` on a peer-token or OAuth session must
- * name the bound peer (by id, or by its current alias case-insensitively).
+ * `/mcp?peer=` / `?alias=` / `?name=` / `?id=` on a peer-token or OAuth session
+ * must name the bound peer (by id, or by its current alias case-insensitively)
+ * across every repeated occurrence of the parameter.
  */
 function assertMcpUrlPeerClaims(url: URL, tokenPeerId: string, credentialLabel = "peer token"): void {
   const own = getPeer(tokenPeerId);
   const ownAliasKey = (own?.alias ?? "").trim() ? aliasKey(own!.alias!.trim()) : "";
-  for (const key of ["peer", "alias", "name"]) {
-    if (!url.searchParams.has(key)) continue;
-    const value = (url.searchParams.get(key) ?? "").trim();
-    if (!value || value === tokenPeerId || (ownAliasKey && aliasKey(value) === ownAliasKey)) continue;
-    throw new PeerTokenIdentityError(`?${key}= does not match this ${credentialLabel}`);
+  for (const key of ["peer", "alias", "name", "id"]) {
+    for (const rawValue of url.searchParams.getAll(key)) {
+      const value = rawValue.trim();
+      if (!value || value === tokenPeerId || (ownAliasKey && aliasKey(value) === ownAliasKey)) continue;
+      throw new PeerTokenIdentityError(`?${key}= does not match this ${credentialLabel}`);
+    }
   }
 }
 
@@ -25431,9 +25468,10 @@ async function executeMcpTool(
   vaultBotKey = "",
   strictSender = false,
   publicOrigin = "",
+  credentialLabel = "peer token",
 ): Promise<unknown> {
   const resolveSender = (explicit: unknown): string => {
-    // Peer-token session: the sender is the token's peer, full stop. An
+    // Bound-token session: the sender is the token's peer, full stop. An
     // explicit id that resolves anywhere else is a spoof, not a fallback.
     if (strictSender) {
       if (explicit === undefined || explicit === null || explicit === "") return boundPeerId;
@@ -25446,7 +25484,7 @@ async function executeMcpTool(
           resolvedId = claimed;
         }
       }
-      if (resolvedId !== boundPeerId) throw new PeerTokenIdentityError("from_id does not match this peer token");
+      if (resolvedId !== boundPeerId) throw new PeerTokenIdentityError(`sender identity does not match this ${credentialLabel}`);
       return boundPeerId;
     }
     const raw = typeof explicit === "string" && explicit.trim() ? explicit.trim() : boundPeerId;
@@ -25590,6 +25628,9 @@ async function executeMcpTool(
         id: number; from_id: string; to_id: string; room_id: string | null;
       } | null;
       if (!orig) throw new PeerNotFoundError(`Message ${msgId} not found.`);
+      if (strictSender && !canPeerReplyToMessage(orig, boundPeerId)) {
+        throw new PeerTokenIdentityError("Cannot reply to a message you do not belong to");
+      }
       const fromId = resolveSender(args.from_id) || orig.to_id;
       return handleSendMessage({
         from_id: fromId,
@@ -25608,14 +25649,19 @@ async function executeMcpTool(
     }
     case "create_task": {
       const fromId = resolveSender(args.from_id) || "mcp";
-      return handleCreateTask(
-        {
-          ...args,
-          status: args.status ?? "in_progress",
-          created_by: fromId,
-        },
-        fromId,
-      );
+      const taskBody: Record<string, unknown> = {
+        status: args.status ?? "in_progress",
+        created_by: fromId,
+        from_id: fromId,
+      };
+      if (typeof args.title === "string") taskBody.title = args.title;
+      if (typeof args.description === "string") taskBody.description = args.description;
+      if (Array.isArray(args.assignees)) taskBody.assignees = args.assignees;
+      if (typeof args.priority === "string") taskBody.priority = args.priority;
+      if (typeof args.due_at === "string") taskBody.due_at = args.due_at;
+      if (typeof args.room_id === "string") taskBody.room_id = args.room_id;
+      if (typeof args.latest_update === "string") taskBody.latest_update = args.latest_update;
+      return handleCreateTask(taskBody, fromId);
     }
     case "update_task": {
       const tid = Number(args.task_id);
@@ -25687,6 +25733,7 @@ async function handleMcpRpcMessage(
   vaultBotKey = "",
   strictSender = false,
   publicOrigin = "",
+  credentialLabel = "peer token",
 ): Promise<{ response: Record<string, unknown> | null; sessionId?: string }> {
   const id = "id" in msg ? msg.id : undefined;
   const method = typeof msg.method === "string" ? msg.method : "";
@@ -25729,7 +25776,7 @@ async function handleMcpRpcMessage(
           : {};
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
         try {
-          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender, publicOrigin);
+          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender, publicOrigin, credentialLabel);
           // Looking things up is not work by itself: some bots do it on a timer.
           if (boundPeerId && !/^(check|list|get)_/.test(toolName)) inferredActivity.acted(boundPeerId);
           return {
@@ -25787,6 +25834,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   const tokenPeerId = boundPeerIdFor(req);
   const oauthAccess = tokenPeerId ? null : (requestMcpOAuthAccess.get(req) ?? null);
   const strictSender = Boolean(tokenPeerId || oauthAccess);
+  const credentialLabel = oauthAccess ? "OAuth token" : "peer token";
   try {
     if (tokenPeerId) {
       assertMcpUrlPeerClaims(url, tokenPeerId);
@@ -25796,8 +25844,8 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
       if (!oauthAlias) {
         throw new PeerTokenIdentityError("OAuth access token is missing its bound bot alias");
       }
-      boundPeerId = resolveOrCreateMcpAliasPeer(oauthAlias);
-      assertMcpUrlPeerClaims(url, boundPeerId, "OAuth token");
+      boundPeerId = resolveOrCreateMcpAliasPeer(oauthAlias, { forOAuth: true });
+      assertMcpUrlPeerClaims(url, boundPeerId, credentialLabel);
       assertHeaderPeerClaim(req, boundPeerId);
     } else {
       boundPeerId = resolveMcpBoundPeerId(req, url);
@@ -25836,7 +25884,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
     const responses: Record<string, unknown>[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender, publicOrigin);
+      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender, publicOrigin, credentialLabel);
       if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
       if (r.response) responses.push(r.response);
     }
@@ -25846,7 +25894,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   if (!parsed || typeof parsed !== "object") {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, { status: 400 });
   }
-  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender, publicOrigin);
+  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender, publicOrigin, credentialLabel);
   if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
   if (!r.response) return new Response(null, { status: 202, headers });
   return new Response(JSON.stringify(r.response), { status: 200, headers });

@@ -832,18 +832,30 @@ button:active{transform:scale(.98)}
     });
   }
 
-  function existingPeerAliasInfo(alias: string): { existing: string; suggested: string } | null {
+  function isReservedOAuthAlias(alias: string): boolean {
+    const key = alias.trim().normalize("NFKC").toLowerCase();
+    return key === "hubbot" || key === "dashboard";
+  }
+
+  function isPrivilegedPeerRow(row: { id?: string | null; role?: string | null; kind?: string | null }): boolean {
+    const idLower = (row.id ?? "").trim().toLowerCase();
+    const roleLower = (row.role ?? "").trim().toLowerCase();
+    const kindLower = (row.kind ?? "").trim().toLowerCase();
+    return idLower === "hubbot" || idLower === "dashboard" || roleLower === "human" || kindLower === "openbot-host";
+  }
+
+  function existingPeerAliasInfo(alias: string): { existing: string; suggested: string; privileged: boolean } | null {
     const trimmed = alias.trim();
     if (!trimmed) return null;
     const key = trimmed.normalize("NFKC").toLowerCase();
     try {
       const hit = db
         .query(
-          `SELECT alias, id FROM peers
-           WHERE alias_key = ? OR id = ? OR LOWER(TRIM(COALESCE(alias, ''))) = ?
+          `SELECT alias, id, role, kind FROM peers
+           WHERE alias_key = ? OR LOWER(id) = ? OR LOWER(TRIM(COALESCE(alias, ''))) = ?
            LIMIT 1`,
         )
-        .get(key, key, key) as { alias: string | null; id: string } | null;
+        .get(key, key, key) as { alias: string | null; id: string; role: string | null; kind: string | null } | null;
       if (!hit) return null;
       const all = db
         .query("SELECT id, alias, alias_key FROM peers")
@@ -862,7 +874,7 @@ button:active{transform:scale(.98)}
           break;
         }
       }
-      return { existing: hit.alias || hit.id || trimmed, suggested };
+      return { existing: hit.alias || hit.id || trimmed, suggested, privileged: isPrivilegedPeerRow(hit) };
     } catch {
       return null;
     }
@@ -1086,28 +1098,46 @@ button:active{transform:scale(.98)}
     // the suggested unique name or choose reconnect without restarting.
     const wantsReconnect = (params.connect_mode ?? "") === "reconnect" || (params.confirm_duplicate ?? "") === "1";
     if (decision === "approve") {
+      const redirectTarget = new URL(pending.redirect_uri);
+      const rejectPrivileged = (botNameValue: string): Response => renderAuthorizePage({
+        nonce,
+        clientName: client.client_name,
+        redirectHost: redirectTarget.host,
+        redirectOrigin: redirectTarget.origin,
+        resource: pending.resource,
+        scope: pending.scope,
+        botNameValue,
+        errorMessage: "사람·시스템·호스트 봇 이름은 OAuth 연결에 사용할 수 없습니다. 다른 봇 이름을 입력해 주세요. / Cannot bind an OAuth token to a human, system, or host peer. Choose a different bot name.",
+        status: 403,
+      });
       if (wantsReconnect) {
         const existingName = (params.existing_bot_name ?? "").trim();
         if (existingName) {
+          if (isReservedOAuthAlias(existingName)) return rejectPrivileged(client.client_name);
           const hit = existingPeerAliasInfo(existingName);
+          if (hit?.privileged) return rejectPrivileged(hit.suggested);
           alias = (hit ? hit.existing : existingName).slice(0, 80);
         }
-      } else {
-        const dup = existingPeerAliasInfo(alias);
-        if (dup) {
-          const redirectTarget = new URL(pending.redirect_uri);
-          return renderAuthorizePage({
-            nonce,
-            clientName: client.client_name,
-            redirectHost: redirectTarget.host,
-            redirectOrigin: redirectTarget.origin,
-            resource: pending.resource,
-            scope: pending.scope,
-            botNameValue: dup.suggested,
-            duplicateWarning: dup,
-            status: 409,
-          });
-        }
+      }
+      if (isReservedOAuthAlias(alias)) {
+        return rejectPrivileged(`${alias}-bot`.slice(0, 80));
+      }
+      const dup = existingPeerAliasInfo(alias);
+      if (dup?.privileged) {
+        return rejectPrivileged(dup.suggested);
+      }
+      if (!wantsReconnect && dup) {
+        return renderAuthorizePage({
+          nonce,
+          clientName: client.client_name,
+          redirectHost: redirectTarget.host,
+          redirectOrigin: redirectTarget.origin,
+          resource: pending.resource,
+          scope: pending.scope,
+          botNameValue: dup.suggested,
+          duplicateWarning: dup,
+          status: 409,
+        });
       }
     }
 

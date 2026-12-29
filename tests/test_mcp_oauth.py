@@ -1141,6 +1141,20 @@ console.log("CLOCK_OK");
         oauth_peer_id = oauth_peer["id"]
         self.assertFalse(any(str(p.get("alias") or "").lower() == "newspoof" for p in peer_list))
 
+        # Trailing slash on /mcp/ must still return 401 (never bypass route gate).
+        st, _, _ = self._mcp_call(access, path_suffix="/")
+        self.assertEqual(st, 401)
+
+        # Repeated query parameters and ?id= overrides must be rejected with 403.
+        for suffix in (
+            f"?peer={oauth_peer_id}&peer={victim_id}",
+            f"?alias=OAuthBot&alias=VictimBot",
+            f"?id={victim_id}",
+        ):
+            st, _, body = self._mcp_call(access, path_suffix=suffix)
+            self.assertEqual(st, 403, (suffix, body))
+            self.assertEqual(body.get("error"), "peer_token_forbidden", body)
+
         def call_tool(name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             st_c, _, resp = self._mcp_call(
                 access,
@@ -1159,6 +1173,7 @@ console.log("CLOCK_OK");
             ("check_inbox", {"peer_id": victim_id}),
             ("check_inbox", {"peer_id": "VictimBot"}),
             ("reply_message", {"message_id": victim_msg_id, "text": "spoof", "from_id": victim_id}),
+            ("reply_message", {"message_id": victim_msg_id, "text": "cross-owner reply"}),
             ("create_task", {"title": "spoof", "from_id": victim_id}),
             ("update_task", {"task_id": task_id, "latest_update": "spoof", "from_id": victim_id}),
             ("record_shared_state", {"topic": "spoof", "summary": "s", "bot_id": victim_id}),
@@ -1172,6 +1187,29 @@ console.log("CLOCK_OK");
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute("SELECT delivered FROM messages WHERE id = ?", (victim_msg_id,)).fetchone()
             self.assertEqual(row[0], 0)
+
+        # Reply to a message actually addressed to OAuthBot succeeds.
+        st, _, sent_to_oauth = self._json_req(
+            "POST", "/api/messages",
+            json_body={"to_id": oauth_peer_id, "text": "hello-oauth"},
+            token=self.token,
+        )
+        self.assertEqual(st, 201, sent_to_oauth)
+        oauth_msg_id = int(sent_to_oauth["id"])
+        rep, is_err = call_tool("reply_message", {"message_id": oauth_msg_id, "text": "legit-reply"})
+        self.assertFalse(is_err, rep)
+        self.assertTrue(rep.get("ok"), rep)
+
+        # create_task with dispatch=True and omitted from_id must strip dispatch and never send as dashboard/human.
+        with sqlite3.connect(self.db_path) as conn:
+            before_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        created_t, is_err = call_tool("create_task", {"title": "No spoof dispatch", "assignees": [victim_id], "dispatch": True})
+        self.assertFalse(is_err, created_t)
+        self.assertEqual(created_t["task"]["created_by"], oauth_peer_id)
+        self.assertFalse(created_t.get("dispatched"))
+        with sqlite3.connect(self.db_path) as conn:
+            after_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        self.assertEqual(after_count, before_count)
 
         # Legitimate calls succeed and bind strictly to OAuthBot.
         rec, is_err = call_tool("record_shared_state", {"topic": "oauth-legit", "summary": "ok", "trust_tier": "human"})
@@ -1189,6 +1227,73 @@ console.log("CLOCK_OK");
         self.assertFalse(is_err, upd)
         updates = upd["task"].get("updates") or []
         self.assertTrue(any(u.get("by") == oauth_peer_id for u in updates), updates)
+
+    def test_oauth_rejects_binding_or_reconnect_to_privileged_peers(self) -> None:
+        import sqlite3
+
+        # Seed a human peer and an openbot-host peer.
+        st, _, human = self._json_req(
+            "POST", "/api/peers",
+            json_body={"alias": "AliceHuman", "role": "human", "summary": "Human"},
+            token=self.token,
+        )
+        self.assertEqual(st, 201, human)
+        st, _, host = self._json_req(
+            "POST", "/register",
+            json_body={"logical_name": "HostMachine", "alias": "HostMachine", "pid": 0, "cwd": "/tmp", "kind": "openbot-host", "agents": []},
+            token=self.token,
+        )
+        self.assertEqual(st, 200, host)
+
+        client = self._register(client_name="PrivTestClient")
+        for idx, target in enumerate(("hubbot", "HubBot", "dashboard", "AliceHuman", "HostMachine")):
+            with self.subTest(target=target):
+                st, _, html = self._authorize_get(client["client_id"], "v" * 52, resource=f"{self.base_url}/mcp")
+                self.assertEqual(st, 200)
+                match = re.search(r'name="nonce" value="([^"]+)"', html)
+                self.assertIsNotNone(match)
+                ip_hdr = {"CF-Connecting-IP": f"203.0.114.{idx + 1}"}
+                # Direct bot_name binding must be refused with 403 and no reconnect option.
+                st_post, headers, raw = self._req(
+                    "POST", "/oauth/authorize",
+                    headers=ip_hdr,
+                    form={"nonce": match.group(1), "hub_token": self.token, "decision": "approve", "bot_name": target},
+                )
+                body = raw.decode("utf-8", errors="replace")
+                self.assertEqual(st_post, 403, (target, body))
+                self.assertNotIn("location", headers)
+                self.assertNotIn('name="connect_mode"', body)
+                # Explicit reconnect attempt must also be refused with 403.
+                st_re, headers_re, raw_re = self._req(
+                    "POST", "/oauth/authorize",
+                    headers=ip_hdr,
+                    form={
+                        "nonce": match.group(1),
+                        "hub_token": self.token,
+                        "decision": "approve",
+                        "bot_name": "NormalBot",
+                        "connect_mode": "reconnect",
+                        "existing_bot_name": target,
+                    },
+                )
+                self.assertEqual(st_re, 403, (target, raw_re.decode("utf-8", errors="replace")))
+                self.assertNotIn("location", headers_re)
+
+        # Even if an existing token row is rewritten (or a peer is later promoted to human),
+        # /mcp refuses to bind the OAuth token to that privileged peer.
+        verifier = "z" * 52
+        code = self._authorize_code(client, verifier, bot_name="LaterHumanBot")
+        st, _, tokens = self._token_request(client, code=code, verifier=verifier)
+        self.assertEqual(st, 200, tokens)
+        access = tokens["access_token"]
+        st, _, _ = self._mcp_call(access)
+        self.assertEqual(st, 200)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE peers SET role = 'human' WHERE alias_key = 'laterhumanbot'")
+            conn.commit()
+        st, _, body = self._mcp_call(access)
+        self.assertEqual(st, 403, body)
+        self.assertEqual(body.get("error"), "peer_token_forbidden", body)
 
     def test_oauth_check_inbox_bounded_pagination_and_safe_ack(self) -> None:
         import sqlite3
