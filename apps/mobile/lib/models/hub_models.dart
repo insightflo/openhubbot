@@ -13,7 +13,7 @@ part 'hub_models/voice_config_models.dart';
 /// `app_update_available`.
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '0.8.85',
+  defaultValue: '0.8.86',
 );
 
 /// Distribution channel injected at build time via `--dart-define=DISTRIBUTION=play`.
