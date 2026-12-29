@@ -12632,10 +12632,11 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
   if (!trimmedId) return 0;
   const now = new Date().toISOString();
   const note = reason.trim() || "cancelled";
+  let pending: Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }> = [];
   const changed = db.transaction(() => {
-    const pending = db.query(
+    pending = db.query(
       "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
-    ).all(trimmedId) as Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }>;
+    ).all(trimmedId) as typeof pending;
     if (!pending.length) return 0;
     const updated = db.run(
       `UPDATE human_approvals
@@ -12662,6 +12663,10 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
     return count;
   })();
   if (changed > 0) {
+    for (const card of pending) {
+      approvalMerge.settled(card.id);
+      broadcastCardMessage(card.relay_message_id);
+    }
     broadcastSnapshot();
   }
   return changed;

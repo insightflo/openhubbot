@@ -304,67 +304,60 @@ export function comparable(a: Row, b: Row): boolean {
   if (Boolean(a.multi_select) !== Boolean(b.multi_select)) return false;
   const [left, right] = [a.source_room_id ?? "", b.source_room_id ?? ""];
   if (left.startsWith("task:") && right.startsWith("task:") && left !== right) return false;
-  return sameAmounts(`${a.title}\n${a.summary}\n${a.options_json ?? ""}`, `${b.title}\n${b.summary}\n${b.options_json ?? ""}`);
+  const [one, other] = [a, b].map((row) => [row.title, row.summary, ...parseOptions(row.options_json)].join("\n"));
+  return sameAmounts(one, other) && sameNames(one, other);
 }
 
 function hasFields(row: Row): boolean {
   return Boolean(row.fields_json) && row.fields_json !== "[]";
 }
 
-const CODES = "USD|KRW|EUR|JPY|GBP|CNY|RMB|SGD|HKD|TWD|AUD|CAD|NZD|CHF|INR|THB|VND|IDR|MYR|PHP|AED|SEK|NOK|DKK|MXN|BRL|TRY|USDT|USDC|BTC|ETH";
-const BEFORE = `(?:US|SG|HK|NT|AU|CA|NZ|S|A|C|R)?\\$|[€£¥₩₹₫฿₿]|(?:${CODES})(?![A-Z])`;
-const AFTER = `원|달러|불|유로|엔|위안|파운드|동(?![가-힣])|바트|루피|프랑|페소|[$€£¥₩₹₫฿₿]|(?:${CODES})(?![A-Z])`;
-/** "5만", "1억 5천만", "2,000", "1.5M": digits with the words that scale them. */
-const NUMBER = "\\d[\\d,]*(?:\\.\\d+)?\\s*[십백천]?[만억조]?(?:\\s?\\d[\\d,]*(?:\\.\\d+)?\\s*[십백천]?[만억조](?![가-힣]*[십백천만억조])|\\s?\\d[\\d,]*\\s*[십백천](?=\\s*(?:원|달러)))*(?:\\s?(?:[KMB]|BN|MN|MIL|MILLION|BILLION|THOUSAND)(?![A-Z]))?";
-const MONEY = new RegExp(`(?<sign>(?<![\\p{L}\\p{N}])[-+])?(?<before>${BEFORE})?\\s*(?<inner>[-+])?(?<number>${NUMBER})\\s*(?<after>${AFTER})?`, "giu");
-const NAMES: Record<string, string> = {
-  $: "USD", US$: "USD", 달러: "USD", 불: "USD", S$: "SGD", SG$: "SGD", HK$: "HKD", NT$: "TWD", A$: "AUD", AU$: "AUD", C$: "CAD", CA$: "CAD", NZ$: "NZD", R$: "BRL",
-  "€": "EUR", 유로: "EUR", "£": "GBP", 파운드: "GBP", "¥": "¥", "₩": "KRW", 원: "KRW", 엔: "JPY", 위안: "CNY", RMB: "CNY",
-  "₹": "INR", 루피: "INR", "₫": "VND", 동: "VND", "฿": "THB", 바트: "THB", "₿": "BTC", 프랑: "CHF", 페소: "PHP",
-};
-const SCALES: Record<string, number> = {
-  십: 10, 백: 100, 천: 1e3, 만: 1e4, 억: 1e8, 조: 1e12,
-  K: 1e3, THOUSAND: 1e3, M: 1e6, MN: 1e6, MIL: 1e6, MILLION: 1e6, B: 1e9, BN: 1e9, BILLION: 1e9,
-};
+const CURRENCY = "(?:US|SG|HK|NT|AU|CA|NZ|S|A|C|R)?\\$|[€£¥₩₹₫฿₿]"
+  + "|(?<![A-Z])(?:USD|KRW|EUR|JPY|GBP|CNY|RMB|SGD|HKD|TWD|AUD|CAD|NZD|CHF|INR|THB|VND|IDR|MYR|PHP|AED|SEK|NOK|DKK|MXN|BRL|TRY|USDT|USDC|BTC|ETH)(?![A-Z])"
+  // A word like "직원" is no money: these follow a number.
+  + "|(?<=[\\d십백천만억조]\\s*)(?:원|달러|불|유로|엔|위안|파운드|바트|루피|프랑|페소|동(?![가-힣]))";
+const SCALE = "(?<=[\\d십백천만억조]\\s*)[십백천만억조]|(?<=\\d\\s*)(?:[KMB]|BN|MN|MIL|MILLION|BILLION|THOUSAND)(?![A-Z])";
+/** Digits, money words and the signs between them, as long as nothing else comes in between. */
+const RUN = new RegExp(`(?:${CURRENCY}|${SCALE}|\\d[\\d.,]*|(?<![A-Z])X(?![A-Z])|[-+×*/~→>%,]|\\s)+`, "giu");
+const HAS_CURRENCY = new RegExp(CURRENCY, "iu");
+const SPELLED = /[일이삼사오육륙칠팔구십백천만억조]+\s?(?:원|달러|불|유로|엔|위안)/gu;
 
-/** "1억 5천만" is 150000000. */
-function valueOf(number: string): number {
-  let [total, part] = [0, 0];
-  for (const [, digits, small, large, latin] of number.toUpperCase().matchAll(/(\d[\d,]*(?:\.\d+)?)\s*([십백천])?([만억조])?\s*([A-Z]+)?/g)) {
-    part += Number(digits.replaceAll(",", "")) * (SCALES[small] ?? 1) * (SCALES[latin] ?? 1);
-    if (large) [total, part] = [total + part * SCALES[large], 0];
-  }
-  // Floating point must not tell 0.1 + 0.2 from 0.3.
-  return Number((total + part).toPrecision(12));
+/**
+ * Every place a text speaks of money, in order and each wording once, as it is
+ * written: with its sign, unit, range, sum or list. Nothing is worked out, so
+ * the same amount in another notation counts as another one.
+ */
+function moneyIn(raw: string): string {
+  // Full-width signs and digits, the minus signs of other keyboards, "1,000".
+  const text = raw.normalize("NFKC").replace(/[−–—﹣]/g, "-").replace(/(?<=\d),(?=\d{3}(?!\d))/g, "");
+  const runs = [...text.matchAll(RUN)].map(([run]) => run).filter((run) => /\d/.test(run) && HAS_CURRENCY.test(run));
+  const spelled = [...text.matchAll(SPELLED)].map(([words]) => words);
+  const plain = [...runs, ...spelled].map((run) => run.trim().replace(/(?<=\d)\s+(?=\d)/g, "_").replace(/\s/g, "").replace(/[.,]+$|^[,]+/g, "").toUpperCase());
+  return JSON.stringify([...new Set(plain)]);
 }
 
-/** The amounts a text names, each once. A sum or a multiple counts as one amount of its own. */
-function amountsIn(raw: string): Set<string> {
-  // Full-width signs and digits, and the minus signs of other keyboards.
-  const text = raw.normalize("NFKC").replace(/[−–—﹣]/g, "-");
-  const found: string[] = [];
-  let end = -1;
-  for (const match of text.matchAll(MONEY)) {
-    const { sign, before, inner, number, after } = match.groups as Record<string, string | undefined>;
-    if (!before && !after) continue;
-    // "$20 SGD": the name says more than the sign.
-    const names = [before, after].filter((name) => name !== undefined).map((name) => NAMES[name.toUpperCase()] ?? name.toUpperCase());
-    const unit = names.length === 2 && names[0] === "USD" ? names[1] : names.join("");
-    const amount = `${sign === "-" || inner === "-" ? "-" : ""}${unit}${valueOf(number ?? "")}`;
-    const times = /^\s*[x×*]\s*(\d+)/i.exec(text.slice(match.index + match[0].length));
-    const said = times ? `${amount}x${times[1]}` : amount;
-    const added = end >= 0 && (sign === "+" ? text.slice(end, match.index).trim() === "" : /^\s*\+\s*$/.test(text.slice(end, match.index)));
-    if (added) found[found.length - 1] += `+${said}`;
-    else found.push(said);
-    end = match.index + match[0].length + (times?.[0].length ?? 0);
-  }
-  return new Set(found);
-}
-
-/** Money is never a matter of wording. */
+/** Money is never a matter of wording: both texts must write the same amounts. */
 export function sameAmounts(a: string, b: string): boolean {
-  const [left, right] = [amountsIn(a), amountsIn(b)];
-  return left.size === right.size && [...left].every((amount) => right.has(amount));
+  return moneyIn(a) === moneyIn(b);
+}
+
+/** Commits, versions and "#12" numbers a text names. */
+function namesIn(text: string): Record<"commits" | "versions" | "numbers", string[]> {
+  const all = (pattern: RegExp) => [...new Set([...text.toLowerCase().matchAll(pattern)].map(([name]) => name))];
+  return {
+    commits: all(/(?<![\p{L}\p{N}])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\p{L}\p{N}])/gu),
+    versions: all(/(?<![\p{L}\p{N}.])v?\d+\.\d+\.\d+(?![\p{N}.])/gu).map((version) => version.replace(/^v/, "")),
+    numbers: all(/#\d+/g),
+  };
+}
+
+/** Two requests that each name their commit, version or item, and share none, are about different things. */
+export function sameNames(a: string, b: string): boolean {
+  const [left, right] = [namesIn(a), namesIn(b)];
+  const share = (one: string[], other: string[]) => !one.length || !other.length
+    || one.some((name) => other.some((known) => name.startsWith(known) || known.startsWith(name)));
+  const all = (names: typeof left) => [...names.commits, ...names.versions, ...names.numbers.map((name) => `${name};`)];
+  return share(left.commits, right.commits) && share(left.versions, right.versions) && share(all(left), all(right));
 }
 
 function parseOptions(raw: string | null): string[] {

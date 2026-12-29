@@ -83,7 +83,7 @@ export function ensureSettledCardsSchema(db: Database): void {
     )
   `);
   db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_card_states_message ON hubbot_card_states(message_id) WHERE message_id IS NOT NULL");
-  db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_card_states_unplaced ON hubbot_card_states(answered_at_ms) WHERE message_id IS NULL");
+  db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_card_states_unplaced ON hubbot_card_states(card_id) WHERE unplaced_json IS NOT NULL");
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_id) WHERE reply_to_id IS NOT NULL");
 }
 
@@ -96,6 +96,9 @@ export function createSettledCards(deps: SettledCardsDeps) {
   /** Keep what HubBot says about its cards. Returns the messages that look different now. */
   function tell(cards: unknown): number[] {
     const changed: number[] = [];
+    // A card that never reached a room has no message to wait for.
+    db.run("UPDATE hubbot_card_states SET unplaced_json = NULL WHERE unplaced_json IS NOT NULL AND json_extract(unplaced_json, '$.created_at_ms') < ?",
+      [now() - 2 * CARD_LIFETIME_MS]);
     for (const raw of Array.isArray(cards) ? cards.slice(0, 200) : []) {
       const card = raw as Record<string, unknown> | null;
       const id = typeof card?.id === "string" ? card.id : "";
@@ -111,7 +114,8 @@ export function createSettledCards(deps: SettledCardsDeps) {
       db.run(
         `INSERT INTO hubbot_card_states (card_id, message_id, state, outcome, answered_at_ms, unplaced_json) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(card_id) DO UPDATE SET message_id = excluded.message_id, state = excluded.state,
-           outcome = excluded.outcome, answered_at_ms = excluded.answered_at_ms, unplaced_json = excluded.unplaced_json`,
+           outcome = excluded.outcome, answered_at_ms = excluded.answered_at_ms,
+           unplaced_json = CASE WHEN excluded.message_id IS NULL THEN COALESCE(excluded.unplaced_json, unplaced_json) END`,
         [id, messageId, state, outcome, answeredAt, unplaced],
       );
       if (messageId !== null) changed.push(messageId);
@@ -139,7 +143,7 @@ export function createSettledCards(deps: SettledCardsDeps) {
   function stateOf(message: CardMessage): StateRow | null {
     const placed = db.query("SELECT * FROM hubbot_card_states WHERE message_id = ?").get(message.id) as StateRow | null;
     if (placed) return placed;
-    const rows = db.query("SELECT * FROM hubbot_card_states WHERE message_id IS NULL AND unplaced_json IS NOT NULL ORDER BY rowid DESC LIMIT 200").all() as
+    const rows = db.query("SELECT * FROM hubbot_card_states WHERE unplaced_json IS NOT NULL ORDER BY json_extract(unplaced_json, '$.created_at_ms'), rowid").all() as
       Array<StateRow & { unplaced_json: string }>;
     const [shown, sentAt] = [body(message.text), Date.parse(message.sent_at)];
     const row = rows.find((candidate) => {

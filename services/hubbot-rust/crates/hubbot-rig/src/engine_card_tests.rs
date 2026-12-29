@@ -394,3 +394,36 @@ async fn an_answer_to_an_alert_below_the_card_does_not_press_it() {
     engine.handle_turn(answer("응", &card.text)).await;
     assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
 }
+
+/// A repeat counts only when it is one read from either side.
+#[tokio::test]
+async fn a_repeat_is_read_twice_before_a_card_closes_for_it() {
+    let verdict = |id: i64, same: bool| {
+        json!({"id": id, "difference": if same { "" } else { "배포와 보고" },
+               "act": same, "target": true, "terms": true, "choices": true})
+    };
+    let results = |rows: Vec<Value>| openai_response_text(&json!({"results": rows}).to_string());
+    let llm = MockHttpServer::start(move |request| {
+        let asked: Value = serde_json::from_str(&request.body).unwrap();
+        let messages = asked["messages"].as_array().unwrap();
+        let input: Value =
+            serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+        let reply = match input["new"]["id"].as_i64().unwrap() {
+            9 => results(vec![verdict(1, true), verdict(2, true), verdict(3, false)]),
+            // The other way round only #1 still holds.
+            other => results(vec![verdict(9, other == 1)]),
+        };
+        (200, reply)
+    })
+    .await;
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let answer = engine
+        .find_same_requests(SameRequestsRequest {
+            new: json!({"id": 9}),
+            others: vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})],
+            config: Some(test_config(&llm.url("/v1"))),
+        })
+        .await;
+    assert_eq!((answer.ok, answer.same), (true, vec![1]), "{:?}", answer.error);
+    assert_eq!(llm.requests().len(), 3, "only the two matches are read again");
+}

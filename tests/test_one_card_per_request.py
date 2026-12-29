@@ -136,28 +136,40 @@ class OneCardTestCase(HubBotOpsTestCase):
         return next(m["text"] for m in self.said(room) if m["id"] == message_id)
 
 
-class AmountsTest(unittest.TestCase):
-    DIFFERENT = [
-        ("S$20", "$20"), ("$20 SGD", "$20"), ("-$50", "$50"), ("환불 -50달러", "50달러"), ("1억 5천만원", "2억 5천만원"),
-        ("1억5천만원", "1억원"), ("2만 5천원", "2만원"), ("$5k", "$5"), ("$1.5M", "$1.5k"), ("$100+$100", "$100"),
-        ("$20 x 3", "$20"), ("월 20달러*12개월", "월 20달러"), ("USD  100 결제", "결제"), ("EUR 20", "20"), ("20 GBP", "20 USD"),
-        ("20엔", "20원"), ("CNY 5", "JPY 5"), ("＄20", "＄30"), ("$1,000", "$100"), ("3천원", "3만원"),
-    ]
-    SAME = [
-        ("$20", "20달러"), ("$20", "US$20"), ("USD 20", "20 USD"), ("＄20", "$20"), ("$5k", "$5,000"), ("₩30,000", "3만원"),
-        ("1억 5천만원", "150,000,000원"), ("1억 5,000만 원", "1억5천만원"), ("2만 5천원", "25,000원"), ("월 $20, 총 $20", "월 $20"),
-        ("PR 446 배포", "PR #446 배포, 2시간 뒤"),
-    ]
+class ComparableTest(unittest.TestCase):
+    """What is told apart before any model reads it."""
 
-    def test_money_is_read_whole(self) -> None:
+    OTHER_MONEY = [
+        ("S$20", "$20"), ("$20 SGD", "$20"), ("$20 S$", "$20"), ("-$50", "$50"), ("- $50", "$50"), ("환불 -50달러", "50달러"),
+        ("1억 5천만원", "2억 5천만원"), ("1억 5000원", "5000원"), ("1억 2천 3백만원", "2천 3백만원"), ("2만 5천불", "5천불"),
+        ("5만+5만원", "5만원"), ("$5k", "$5"), ("$1.5M", "$1.5k"), ("$100+$100", "$100"), ("100만원+50만원", "100만원"),
+        ("USD 100+50 USD", "USD 100"), ("$20 x 3", "$20"), ("$20 x 3.5", "$20 x 3"), ("3 x $20", "$20"), ("월 20달러*12개월", "월 20달러"),
+        ("$100, $200", "$100, $999"), ("$100,50", "$10050"), ("$100~200", "$100"), ("$100 - $50", "$100 and $50"),
+        ("USD  100 결제", "결제"), ("EUR 20", "20"), ("20 GBP", "20 USD"), ("20엔", "20원"), ("＄20", "＄30"), ("$1,000", "$100"),
+        ("오만원", "육만원"), ("$50→$100", "$100→$50"),
+    ]
+    SAME_MONEY = [
+        ("월 $20, 총 $20", "월 $20"), ("$1,000 결제", "$1000 결제할까요?"), ("＄20입니다.", "$20 결제"), ("1억 5,000만 원을", "1억 5000만원"),
+        ("PR 446 배포, 2시간", "배포 3건"), ("직원 3명", "직원 5명"),
+    ]
+    OTHER_NAMES = [("#1692 보고", "466f4afda 배포"), ("8177ab5 배포", "5ef4b97b 배포"), ("v0.8.87 배포", "0.8.88 배포"), ("#12", "#123")]
+    SAME_NAMES = [("0560dd6 배포", "0560dd6f1a 배포"), ("#1701·S1-25", "#1701 검토"), ("배포", "#12 배포"), ("#1701, 8177ab5fa", "#1704 #1701")]
+
+    def check(self, name: str, different: list[tuple[str, str]], same: list[tuple[str, str]]) -> None:
         script = (
-            "import { sameAmounts } from './broker/approval_merge.ts';"
-            f"console.log(JSON.stringify({json.dumps(self.DIFFERENT + self.SAME)}.map(([a, b]) => sameAmounts(a, b) && sameAmounts(b, a))));"
+            f"import {{ {name} }} from './broker/approval_merge.ts';"
+            f"console.log(JSON.stringify({json.dumps(different + same)}.map(([a, b]) => [{name}(a, b), {name}(b, a)])));"
         )
         done = subprocess.run(["bun", "-e", script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 0, done.stderr)
-        for pair, same in zip(self.DIFFERENT + self.SAME, json.loads(done.stdout), strict=True):
-            self.assertEqual(same, pair in self.SAME, pair)
+        for pair, answer in zip(different + same, json.loads(done.stdout), strict=True):
+            self.assertEqual(answer, [pair in same] * 2, pair)
+
+    def test_other_money_is_another_request(self) -> None:
+        self.check("sameAmounts", self.OTHER_MONEY, self.SAME_MONEY)
+
+    def test_other_items_are_another_request(self) -> None:
+        self.check("sameNames", self.OTHER_NAMES, self.SAME_NAMES)
 
 
 class ApprovalMergeTest(OneCardTestCase):
@@ -315,6 +327,17 @@ class ApprovalMergeTest(OneCardTestCase):
         redrawn = _wait_for(lambda: [m for m in seen if m["id"] == first["relay_message_id"]], description="the closed card to be sent again")
         self.assertTrue(redrawn[0]["updated"])
         self.assertIn("거기서 답하셨어요: 승인 · 진행", redrawn[0]["text"])
+
+    def test_the_other_bot_hears_that_the_open_request_was_dropped(self) -> None:
+        self.engine.same = every
+        self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        second = self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.pending() == [second["id"]], description="the older card to close")
+        self.assertEqual(self.request("POST", "/unregister", {"id": self.chief})[0], 200)
+        self.assertEqual(self.pending(), [])
+        told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the lead to hear it")
+        self.assertIn("답 없이 취소됐습니다", told[0])
+        self.assertNotIn("[선택지]", self.shown(second["relay_message_id"]))
 
     def test_hubbot_does_not_ask_what_was_just_answered(self) -> None:
         self.engine.same = every
