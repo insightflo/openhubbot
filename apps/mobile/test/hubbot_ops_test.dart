@@ -694,9 +694,18 @@ void main() {
 
       expect(
         find.byKey(const ValueKey('chat-hubbot-needs-you-banner')),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(find.byKey(const ValueKey('chat-hubbot-scan-btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-hubbot-scan-btn')), findsNothing);
+      final needsBadge = find.byKey(
+        const ValueKey('chat-appbar-needs-you-badge'),
+      );
+      expect(needsBadge, findsOneWidget);
+      await tester.tap(needsBadge);
+      await tester.pumpAndSettle();
+      expect(find.byType(HubBotOpsSheet), findsOneWidget);
+      Navigator.of(tester.element(find.byType(HubBotOpsSheet))).pop();
+      await tester.pumpAndSettle();
       // Header diet: the ops board now lives inside the single ⋮ overflow menu
       // instead of a dedicated 2nd AppBar button.
       await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
