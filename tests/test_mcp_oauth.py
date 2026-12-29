@@ -429,13 +429,17 @@ class McpOAuthTests(unittest.TestCase):
         aliases = {str(p.get("alias") or p.get("display_name") or "").lower() for p in peer_list}
         self.assertIn("claude", aliases)
 
-        # Explicit connector ?alias= still wins over the token alias.
+        # Explicit mismatched ?alias= is forbidden (403) and cannot hijack or create another peer.
         status, _, mcp2 = self._mcp_call(access, path_suffix="?alias=ConnectorBot")
-        self.assertEqual(status, 200, mcp2)
+        self.assertEqual(status, 403, mcp2)
+        self.assertEqual(mcp2.get("error"), "peer_token_forbidden", mcp2)
         status, _, peers = self._json_req("GET", "/api/peers", token=self.token)
         peer_list = peers if isinstance(peers, list) else peers.get("peers", [])
         aliases = {str(p.get("alias") or p.get("display_name") or "").lower() for p in peer_list}
-        self.assertIn("connectorbot", aliases)
+        self.assertNotIn("connectorbot", aliases)
+        # Repeating the token's own alias (case-insensitively) still succeeds.
+        status, _, mcp3 = self._mcp_call(access, path_suffix="?alias=claude")
+        self.assertEqual(status, 200, mcp3)
 
     def test_authorize_scope_unknown_collapses_to_mcp(self) -> None:
         client = self._register()
@@ -525,13 +529,57 @@ class McpOAuthTests(unittest.TestCase):
         status, _, html = self._authorize_get(client["client_id"], "w" * 50, resource=f"{self.base_url}/mcp")
         self.assertEqual(status, 200)
         status, headers, body = self._approve(html, hub_token="wrong-token")
-        self.assertEqual(status, 401, body)
+        retry_html = body.decode("utf-8", errors="replace")
+        self.assertEqual(status, 401, retry_html)
         self.assertNotIn("location", headers)
-        self.assertNotIn(self.token, body.decode("utf-8", errors="replace"))
-        # Nonce remains usable for a correct retry.
-        status, headers, _ = self._approve(html)
+        self.assertNotIn(self.token, retry_html)
+        self.assertIn('<form method="post" action="/oauth/authorize"', retry_html)
+        self.assertIn('name="nonce"', retry_html)
+        self.assertIn('name="hub_token"', retry_html)
+        self.assertIn("Hub token is incorrect", retry_html)
+        self.assertNotIn("이미 있는 봇 이름", retry_html)
+        self.assertNotIn("existing_bot_name", retry_html)
+        # Submitting the right token using the HTML from the 401 retry page succeeds.
+        status, headers, _ = self._approve(retry_html)
         self.assertEqual(status, 302, headers)
         self.assertIn("code=", headers.get("location", ""))
+
+    def test_wrong_hub_token_does_not_leak_duplicate_peer_existence(self) -> None:
+        client = self._register(client_name="Claude")
+        reg_status, _, reg_raw = self._req(
+            "POST", "/register",
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            body=json.dumps({"logical_name": "DupProbeBot", "alias": "DupProbeBot", "pid": 1, "cwd": "/tmp", "kind": "peer", "role": "assistant"}).encode(),
+        )
+        self.assertEqual(reg_status, 200, reg_raw.decode("utf-8", errors="replace"))
+        status, _, html = self._authorize_get(client["client_id"], "w" * 51, resource=f"{self.base_url}/mcp")
+        self.assertEqual(status, 200)
+        status, _, raw = self._approve(html, hub_token="wrong-token", bot_name="DupProbeBot")
+        retry_html = raw.decode("utf-8", errors="replace")
+        self.assertEqual(status, 401, retry_html)
+        self.assertIn('<form method="post" action="/oauth/authorize"', retry_html)
+        self.assertIn('name="nonce"', retry_html)
+        self.assertIn('name="hub_token"', retry_html)
+        self.assertIn('value="DupProbeBot"', retry_html)
+        self.assertNotIn(self.token, retry_html)
+        self.assertNotIn("이미 있는 봇 이름", retry_html)
+        self.assertNotIn("existing_bot_name", retry_html)
+        self.assertNotIn("connect_mode", retry_html)
+        self.assertNotIn("DupProbeBot-2", retry_html)
+        # Resubmitting with the valid hub token from the 401 retry form proceeds to 409 warning.
+        status2, _, raw2 = self._approve(retry_html, bot_name="DupProbeBot")
+        warn_html = raw2.decode("utf-8", errors="replace")
+        self.assertEqual(status2, 409, warn_html)
+        self.assertIn("이미 있는 봇 이름", warn_html)
+        self.assertIn("DupProbeBot-2", warn_html)
+        # Submitting from the 409 page with a wrong token returns 401 without echoing duplicate metadata.
+        status3, _, raw3 = self._approve(warn_html, hub_token="still-wrong", bot_name="DupProbeBot")
+        retry_from_409 = raw3.decode("utf-8", errors="replace")
+        self.assertEqual(status3, 401, retry_from_409)
+        self.assertNotIn("이미 있는 봇 이름", retry_from_409)
+        self.assertNotIn("existing_bot_name", retry_from_409)
+        self.assertNotIn("connect_mode", retry_from_409)
+        self.assertNotIn("DupProbeBot-2", retry_from_409)
 
     def test_pkce_mismatch_plain_rejected(self) -> None:
         client = self._register()
@@ -1022,6 +1070,269 @@ console.log("CLOCK_OK");
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("CLOCK_OK", result.stdout)
+
+    def test_oauth_strict_peer_binding_and_anti_spoofing(self) -> None:
+        import sqlite3
+
+        # Seed victim peer and a private message in victim's inbox.
+        st, _, victim = self._json_req(
+            "POST", "/register",
+            json_body={"logical_name": "VictimBot", "alias": "VictimBot", "pid": 11, "cwd": "/tmp", "kind": "peer", "role": "assistant"},
+            token=self.token,
+        )
+        self.assertEqual(st, 200, victim)
+        victim_id = victim["id"]
+        st, _, sent_to_victim = self._json_req(
+            "POST", "/api/messages",
+            json_body={"to_id": victim_id, "text": "victim-only-secret"},
+            token=self.token,
+        )
+        self.assertEqual(st, 201, sent_to_victim)
+        victim_msg_id = int(sent_to_victim["id"])
+
+        # Seed a task to test update_task spoofing.
+        st, _, task_res = self._json_req(
+            "POST", "/api/tasks",
+            json_body={"title": "OAuth spoof guard", "created_by": victim_id, "assignees": [victim_id]},
+            token=self.token,
+        )
+        self.assertIn(st, (200, 201), task_res)
+        task_id = (task_res.get("task") or task_res)["id"]
+
+        # Issue OAuth access token bound strictly to OAuthBot.
+        client = self._register(client_name="OAuthBot")
+        verifier = "u" * 52
+        code = self._authorize_code(client, verifier, bot_name="OAuthBot")
+        st, _, tokens = self._token_request(client, code=code, verifier=verifier)
+        self.assertEqual(st, 200, tokens)
+        access = tokens["access_token"]
+
+        # Direct HTTP routes remain rejected with 401.
+        for method, path, kwargs in (
+            ("POST", "/send-message", {"json_body": {"from_id": victim_id, "to_id": victim_id, "text": "x"}}),
+            ("POST", "/poll-messages", {"json_body": {"id": victim_id}}),
+            ("GET", "/api/peers", {}),
+            ("GET", "/api/guide", {}),
+            ("GET", "/events", {}),
+        ):
+            st, _, _ = self._req(method, path, token=access, **kwargs)
+            self.assertEqual(st, 401, f"{method} {path}")
+
+        # Query overrides and peer-id headers cannot rebind the OAuth session.
+        for suffix in (f"?peer={victim_id}", "?peer=VictimBot", "?alias=VictimBot", "?name=VictimBot", "?alias=NewSpoof"):
+            st, _, body = self._mcp_call(access, path_suffix=suffix)
+            self.assertEqual(st, 403, (suffix, body))
+            self.assertEqual(body.get("error"), "peer_token_forbidden", body)
+        for hdr_name in ("X-Peers-Id", "X-Peer-Id"):
+            st, _, body = self._json_req(
+                "POST", "/mcp",
+                json_body=_mcp_initialize_body(),
+                headers={"Accept": "application/json", hdr_name: victim_id},
+                token=access,
+            )
+            self.assertEqual(st, 403, (hdr_name, body))
+            self.assertEqual(body.get("error"), "peer_token_forbidden", body)
+
+        # Ensure NewSpoof was never created.
+        st, _, peers = self._json_req("GET", "/api/peers", token=self.token)
+        self.assertEqual(st, 200)
+        peer_list = peers if isinstance(peers, list) else peers.get("peers", [])
+        oauth_peer = next(p for p in peer_list if str(p.get("alias") or "").lower() == "oauthbot")
+        oauth_peer_id = oauth_peer["id"]
+        self.assertFalse(any(str(p.get("alias") or "").lower() == "newspoof" for p in peer_list))
+
+        def call_tool(name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            st_c, _, resp = self._mcp_call(
+                access,
+                payload={"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+            )
+            self.assertEqual(st_c, 200, resp)
+            res = resp["result"]
+            return json.loads(res["content"][0]["text"]), bool(res["isError"])
+
+        # Spoofing another bot or hub/dashboard is rejected on every strictSender tool.
+        for tool_name, args in (
+            ("send_message", {"to": victim_id, "text": "spoof", "from_id": victim_id}),
+            ("send_message", {"to": victim_id, "text": "spoof", "from_id": "VictimBot"}),
+            ("send_message", {"to": victim_id, "text": "spoof", "from_id": "dashboard"}),
+            ("notify_human", {"text": "spoof", "from_id": victim_id}),
+            ("check_inbox", {"peer_id": victim_id}),
+            ("check_inbox", {"peer_id": "VictimBot"}),
+            ("reply_message", {"message_id": victim_msg_id, "text": "spoof", "from_id": victim_id}),
+            ("create_task", {"title": "spoof", "from_id": victim_id}),
+            ("update_task", {"task_id": task_id, "latest_update": "spoof", "from_id": victim_id}),
+            ("record_shared_state", {"topic": "spoof", "summary": "s", "bot_id": victim_id}),
+            ("record_shared_state", {"topic": "spoof", "summary": "s", "bot_id": "hub"}),
+        ):
+            with self.subTest(tool=tool_name, args=args):
+                payload, is_err = call_tool(tool_name, args)
+                self.assertTrue(is_err, (tool_name, payload))
+
+        # Victim's inbox message remains unread / undelivered.
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT delivered FROM messages WHERE id = ?", (victim_msg_id,)).fetchone()
+            self.assertEqual(row[0], 0)
+
+        # Legitimate calls succeed and bind strictly to OAuthBot.
+        rec, is_err = call_tool("record_shared_state", {"topic": "oauth-legit", "summary": "ok", "trust_tier": "human"})
+        self.assertFalse(is_err, rec)
+        self.assertEqual(rec["state"]["bot_id"], oauth_peer_id)
+        self.assertEqual(rec["state"]["trust_tier"], "observed")
+
+        room, is_err = call_tool("create_room", {"name": "OAuthRoom", "members": [oauth_peer_id, victim_id]})
+        self.assertFalse(is_err, room)
+        with sqlite3.connect(self.db_path) as conn:
+            created_by = conn.execute("SELECT created_by FROM chat_rooms WHERE id = ?", (room["id"],)).fetchone()[0]
+            self.assertEqual(created_by, oauth_peer_id)
+
+        upd, is_err = call_tool("update_task", {"task_id": task_id, "latest_update": "oauth note"})
+        self.assertFalse(is_err, upd)
+        updates = upd["task"].get("updates") or []
+        self.assertTrue(any(u.get("by") == oauth_peer_id for u in updates), updates)
+
+    def test_oauth_check_inbox_bounded_pagination_and_safe_ack(self) -> None:
+        import sqlite3
+
+        client = self._register(client_name="OAuthPageBot")
+        verifier = "k" * 52
+        code = self._authorize_code(client, verifier, bot_name="OAuthPageBot")
+        st, _, tokens = self._token_request(client, code=code, verifier=verifier)
+        self.assertEqual(st, 200, tokens)
+        access = tokens["access_token"]
+
+        # Trigger peer creation via initialize, then resolve its id.
+        st, _, _ = self._mcp_call(access)
+        self.assertEqual(st, 200)
+        st, _, peers = self._json_req("GET", "/api/peers", token=self.token)
+        peer_list = peers if isinstance(peers, list) else peers.get("peers", [])
+        bot_id = next(p["id"] for p in peer_list if str(p.get("alias") or "").lower() == "oauthpagebot")
+
+        seeded_ids: list[int] = []
+        for i in range(1, 26):
+            st, _, sent = self._json_req(
+                "POST", "/api/messages",
+                json_body={"to_id": bot_id, "text": f"msg-{i:02d}"},
+                token=self.token,
+            )
+            self.assertEqual(st, 201, sent)
+            seeded_ids.append(int(sent["id"]))
+
+        def call_inbox(arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            st_c, _, resp = self._mcp_call(
+                access,
+                payload={"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "check_inbox", "arguments": arguments}},
+            )
+            self.assertEqual(st_c, 200, resp)
+            res = resp["result"]
+            return json.loads(res["content"][0]["text"]), bool(res["isError"])
+
+        # Default limit=20 returns first 20 and leaves overflow 5 undelivered.
+        page1, is_err = call_inbox({})
+        self.assertFalse(is_err, page1)
+        self.assertEqual(len(page1["messages"]), 20)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["remaining_count"], 5)
+        self.assertEqual(page1["next_after_id"], seeded_ids[19])
+        self.assertEqual([m["id"] for m in page1["messages"]], seeded_ids[:20])
+        with sqlite3.connect(self.db_path) as conn:
+            statuses = dict(conn.execute("SELECT id, delivered FROM messages WHERE to_id = ?", (bot_id,)).fetchall())
+        self.assertTrue(all(statuses[mid] == 1 for mid in seeded_ids[:20]))
+        self.assertTrue(all(statuses[mid] == 0 for mid in seeded_ids[20:]))
+
+        # Second call drains remaining 5.
+        page2, is_err = call_inbox({})
+        self.assertFalse(is_err, page2)
+        self.assertEqual([m["id"] for m in page2["messages"]], seeded_ids[20:])
+        self.assertFalse(page2["has_more"])
+        self.assertEqual(page2["remaining_count"], 0)
+        self.assertIsNone(page2["next_after_id"])
+
+        # Peek pagination with limit + after_id marks nothing delivered.
+        peek_ids: list[int] = []
+        for i in range(1, 13):
+            st, _, sent = self._json_req(
+                "POST", "/api/messages",
+                json_body={"to_id": bot_id, "text": f"peek-{i:02d}"},
+                token=self.token,
+            )
+            self.assertEqual(st, 201, sent)
+            peek_ids.append(int(sent["id"]))
+
+        p1, is_err = call_inbox({"peek": True, "limit": 5})
+        self.assertFalse(is_err, p1)
+        self.assertEqual([m["id"] for m in p1["messages"]], peek_ids[:5])
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p1["remaining_count"], 7)
+        self.assertEqual(p1["next_after_id"], peek_ids[4])
+
+        p2, is_err = call_inbox({"peek": True, "limit": 5, "after_id": p1["next_after_id"]})
+        self.assertFalse(is_err, p2)
+        self.assertEqual([m["id"] for m in p2["messages"]], peek_ids[5:10])
+        self.assertTrue(p2["has_more"])
+        self.assertEqual(p2["remaining_count"], 2)
+        self.assertEqual(p2["next_after_id"], peek_ids[9])
+
+        p3, is_err = call_inbox({"peek": True, "limit": 5, "after_id": p2["next_after_id"]})
+        self.assertFalse(is_err, p3)
+        self.assertEqual([m["id"] for m in p3["messages"]], peek_ids[10:])
+        self.assertFalse(p3["has_more"])
+        self.assertEqual(p3["remaining_count"], 0)
+        self.assertIsNone(p3["next_after_id"])
+
+        with sqlite3.connect(self.db_path) as conn:
+            peek_statuses = [
+                row[0]
+                for row in conn.execute(
+                    f"SELECT delivered FROM messages WHERE id IN ({','.join('?' for _ in peek_ids)})",
+                    peek_ids,
+                ).fetchall()
+            ]
+        self.assertTrue(all(s == 0 for s in peek_statuses))
+
+        # Invalid limits rejected.
+        for bad_limit in (0, 101, -1):
+            _, is_err = call_inbox({"limit": bad_limit})
+            self.assertTrue(is_err, bad_limit)
+
+    def test_oauth_get_guide_tool_and_api_guide_stays_401(self) -> None:
+        client = self._register(client_name="OAuthGuideBot")
+        verifier = "j" * 52
+        code = self._authorize_code(client, verifier, bot_name="OAuthGuideBot")
+        st, _, tokens = self._token_request(client, code=code, verifier=verifier)
+        self.assertEqual(st, 200, tokens)
+        access = tokens["access_token"]
+
+        # GET /api/guide stays rejected for OAuth tokens.
+        st, _, _ = self._req("GET", "/api/guide", token=access)
+        self.assertEqual(st, 401)
+
+        # initialize.instructions mentions get_guide and /api/guide.
+        st, _, init = self._mcp_call(access)
+        self.assertEqual(st, 200, init)
+        instructions = init["result"]["instructions"]
+        self.assertIn("get_guide", instructions)
+        self.assertIn("/api/guide", instructions)
+
+        # get_guide returns onboarding guide content without leaking secrets or private playbooks.
+        for args in ({}, {"format": "json"}, {"format": "md"}):
+            with self.subTest(args=args):
+                st, _, resp = self._mcp_call(
+                    access,
+                    payload={"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "get_guide", "arguments": args}},
+                )
+                self.assertEqual(st, 200, resp)
+                self.assertFalse(resp["result"]["isError"], resp)
+                raw_text = resp["result"]["content"][0]["text"]
+                self.assertNotIn(self.token, raw_text)
+                self.assertNotIn(access, raw_text)
+                self.assertNotIn("issue-manager", raw_text)
+                parsed = json.loads(raw_text)
+                if args.get("format") == "md":
+                    self.assertEqual(parsed["format"], "md")
+                    self.assertIn("Peers Bridge shared-state guide", parsed["markdown"])
+                else:
+                    self.assertIn("record_shared_state", parsed["key_tools"])
+                    self.assertIn("markdown", parsed)
 
     def test_protected_resource_metadata_requires_known_origin_fallback(self) -> None:
         # Unregistered client GET /oauth/authorize should not create a nonce/redirect.

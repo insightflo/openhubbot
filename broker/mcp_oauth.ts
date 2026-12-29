@@ -835,24 +835,34 @@ button:active{transform:scale(.98)}
   function existingPeerAliasInfo(alias: string): { existing: string; suggested: string } | null {
     const trimmed = alias.trim();
     if (!trimmed) return null;
+    const key = trimmed.normalize("NFKC").toLowerCase();
     try {
       const hit = db
-        .query("SELECT alias FROM peers WHERE LOWER(TRIM(COALESCE(alias, ''))) = LOWER(?) LIMIT 1")
-        .get(trimmed) as { alias: string } | null;
+        .query(
+          `SELECT alias, id FROM peers
+           WHERE alias_key = ? OR id = ? OR LOWER(TRIM(COALESCE(alias, ''))) = ?
+           LIMIT 1`,
+        )
+        .get(key, key, key) as { alias: string | null; id: string } | null;
       if (!hit) return null;
       const all = db
-        .query("SELECT LOWER(TRIM(COALESCE(alias, ''))) AS k FROM peers WHERE alias IS NOT NULL")
-        .all() as Array<{ k: string }>;
-      const taken = new Set(all.map((r) => r.k));
+        .query("SELECT id, alias, alias_key FROM peers")
+        .all() as Array<{ id: string; alias: string | null; alias_key: string | null }>;
+      const taken = new Set<string>();
+      for (const r of all) {
+        if (r.id) taken.add(r.id.normalize("NFKC").toLowerCase());
+        if (r.alias_key) taken.add(r.alias_key.normalize("NFKC").toLowerCase());
+        if (r.alias) taken.add(r.alias.trim().normalize("NFKC").toLowerCase());
+      }
       let suggested = `${trimmed}-2`;
       for (let n = 2; n < 100; n += 1) {
         const cand = /^[A-Za-z0-9_-]+$/.test(trimmed) ? `${trimmed}-${n}` : `${trimmed}${n}`;
-        if (!taken.has(cand.toLowerCase())) {
+        if (!taken.has(cand.normalize("NFKC").toLowerCase())) {
           suggested = cand;
           break;
         }
       }
-      return { existing: hit.alias || trimmed, suggested };
+      return { existing: hit.alias || hit.id || trimmed, suggested };
     } catch {
       return null;
     }
@@ -867,10 +877,14 @@ button:active{transform:scale(.98)}
     resource: string;
     scope: string;
     botNameValue?: string;
+    errorMessage?: string | null;
     duplicateWarning?: { existing: string; suggested: string } | null;
     status?: number;
   }): Response {
     const botName = input.botNameValue ?? input.clientName;
+    const errHtml = input.errorMessage
+      ? `<p class="err" role="alert">${escapeHtml(input.errorMessage)}</p>`
+      : "";
     const dupHtml = input.duplicateWarning
       ? `<div class="err"><strong>이미 있는 봇 이름입니다: ${escapeHtml(input.duplicateWarning.existing)}</strong><br>
 새 계정이면 <b>새 계정 연결</b>을, 30일 뒤 재로그인 등 같은 계정이면 <b>다시 로그인</b>을 고르고 허브 토큰을 다시 입력해 주세요.<br>
@@ -892,6 +906,7 @@ button:active{transform:scale(.98)}
 </div>
 <form method="post" action="/oauth/authorize" autocomplete="off">
  <input type="hidden" name="nonce" value="${escapeHtml(input.nonce)}">
+ ${errHtml}
  ${dupHtml}
  <label for="hub_token">허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)</label>
  <input id="hub_token" name="hub_token" type="password" required autocomplete="off" spellcheck="false">
@@ -1045,7 +1060,20 @@ button:active{transform:scale(.98)}
         resp.headers.set("Retry-After", String(retry));
         return resp;
       }
-      return errorPage(401, "access_denied", "hub token is incorrect");
+      const clientForRetry = getClient(pending.client_id);
+      if (!clientForRetry) return errorPage(401, "access_denied", "hub token is incorrect");
+      const redirectTarget = new URL(pending.redirect_uri);
+      return renderAuthorizePage({
+        nonce,
+        clientName: clientForRetry.client_name,
+        redirectHost: redirectTarget.host,
+        redirectOrigin: redirectTarget.origin,
+        resource: pending.resource,
+        scope: pending.scope,
+        botNameValue: (botNameRaw || clientForRetry.client_name).slice(0, 80),
+        errorMessage: "허브 토큰이 올바르지 않습니다. 다시 입력해 주세요. / Hub token is incorrect. Please try again.",
+        status: 401,
+      });
     }
     resetLoginFailures();
 
