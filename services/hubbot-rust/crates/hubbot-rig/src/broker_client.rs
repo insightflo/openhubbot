@@ -179,6 +179,8 @@ pub struct BrokerContext {
     pub custom_skills: Vec<Value>,
     /// What the person no longer wants to be asked about (see `ask_rules`).
     pub ask_rules: Vec<Value>,
+    /// The goals of each department with their numbers, one line each (see `company`).
+    pub company: Vec<String>,
     #[serde(default)]
     pub routines: Vec<Value>,
     #[serde(default)]
@@ -419,6 +421,8 @@ struct RawBrokerContext {
     custom_skills: Vec<Value>,
     #[serde(default)]
     ask_rules: Vec<Value>,
+    #[serde(default)]
+    company: Vec<String>,
     routines: Vec<Value>,
     briefing: Value,
     recent_messages: Vec<Value>,
@@ -477,6 +481,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             skills: raw.skills,
             custom_skills: raw.custom_skills,
             ask_rules: raw.ask_rules,
+            company: raw.company,
             routines: raw.routines,
             briefing: raw.briefing,
             recent_messages: raw.recent_messages,
@@ -516,6 +521,7 @@ impl Default for BrokerContext {
             skills: Vec::new(),
             custom_skills: Vec::new(),
             ask_rules: Vec::new(),
+            company: Vec::new(),
             routines: Vec::new(),
             briefing: Value::Null,
             recent_messages: Vec::new(),
