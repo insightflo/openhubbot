@@ -545,7 +545,9 @@ class BriefingQueueBrokerTests(unittest.TestCase):
         self.assertEqual(producer["routine"]["notify_policy"], "briefing")
         self.assertFalse(producer["routine"]["is_daily_briefing"])
 
-        # Consumer daily briefing routine.
+        # Consumer daily briefing routine, due hours from now: a slot within the
+        # retry window would be the next run itself (this failed at 08:51 KST).
+        due = time.strftime("%H:00", time.gmtime(time.time() + (9 + 6) * 3600))
         daily = self.req(
             "POST",
             "/api/hubbot/routines",
@@ -553,7 +555,7 @@ class BriefingQueueBrokerTests(unittest.TestCase):
                 "title": "아침 브리핑",
                 "prompt": "대기 항목 종합",
                 "schedule_kind": "daily",
-                "time_of_day": "09:00",
+                "time_of_day": due,
                 "notify_policy": "briefing",
                 "is_daily_briefing": True,
             },
