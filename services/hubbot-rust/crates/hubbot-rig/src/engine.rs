@@ -822,6 +822,9 @@ pub struct HubBotTurnRequest {
     /// The newest line of the room above this message when HubBot wrote it,
     /// blank when someone else did. Missing from an older broker.
     pub line_above: Option<String>,
+    /// What HubBot itself said that this message answers. Missing when that was
+    /// a bot's report or card, which also stand under HubBot's name.
+    pub answered_text: Option<String>,
     /// Set when this message is the decision on one of HubBot's own cards.
     pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
@@ -10452,10 +10455,7 @@ impl HubBotEngine {
                     cancellation: &cancellation,
                     person: &request.sender_id,
                     said: person_said(request),
-                    answered: request
-                        .quoted_text
-                        .as_deref()
-                        .or(request.line_above.as_deref()),
+                    answered: request.answered_text.as_deref(),
                     job_id: None,
                     reporter: None,
                 };
@@ -16106,6 +16106,7 @@ mod activation_gate_turn_exit_tests {
             scope_room_id: None,
             quoted_text: None,
             line_above: None,
+            answered_text: None,
             approval_decision: None,
             carried_on: None,
         }

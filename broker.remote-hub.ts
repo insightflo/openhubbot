@@ -1726,6 +1726,7 @@ interface HubBotCoalesceBuffer {
   parts: string[];
   latestMessageId: number;
   quotedText: string | null;
+  answeredText: string | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -1760,6 +1761,27 @@ function hubBotLineAbove(messageId: number, roomId: string): string {
   return row?.from_id === HUBBOT_ID ? row.text ?? "" : "";
 }
 
+/**
+ * What HubBot itself said that a person's message answers, for reading a short
+ * "응" by. A bot's words also reach the room under HubBot's name (its reports,
+ * alerts and approval cards), so only HubBot's answer to a person's message and
+ * a card HubBot asked for itself count.
+ */
+function hubBotWordsAnswered(messageId: number, replyToId: number | null, roomId: string, voiceCall: boolean): string | null {
+  // A spoken line is worded differently in the room than it was heard.
+  if (!replyToId && voiceCall) return null;
+  const line = (replyToId
+    ? db.query("SELECT id, from_id, text, reply_to_id FROM messages WHERE id = ? AND room_id = ?").get(replyToId, roomId)
+    : db.query("SELECT id, from_id, text, reply_to_id FROM messages WHERE id < ? AND room_id = ? ORDER BY id DESC LIMIT 1").get(messageId, roomId)
+  ) as { id: number; from_id: string; text: string | null; reply_to_id: number | null } | null;
+  if (line?.from_id !== HUBBOT_ID) return null;
+  const asked = line.reply_to_id === null ? null
+    : db.query("SELECT from_id FROM messages WHERE id = ? AND room_id = ?").get(line.reply_to_id, roomId) as { from_id: string } | null;
+  const own = (asked !== null && isHumanPeerId(asked.from_id))
+    || db.query("SELECT 1 FROM human_approvals WHERE relay_message_id = ? AND requester_id = ?").get(line.id, HUBBOT_ID) !== null;
+  return own ? line.text?.trim() || null : null;
+}
+
 function isHubBotInstantReplyText(text: string): boolean {
   if (text.startsWith("/")) return true;
   return HUBBOT_INSTANT_REPLY_TEXTS.has(text) || HUBBOT_INSTANT_REPLY_TEXTS.has(text.toLowerCase());
@@ -1777,6 +1799,7 @@ function dispatchHubBotCoalescedTurn(senderId: string): void {
     voiceCall: false,
     scopeRoomId: buffer.scopeRoomId,
     quotedText: buffer.quotedText,
+    answeredText: buffer.answeredText,
   });
 }
 
@@ -1874,6 +1897,7 @@ function handleHubBotSendMessage(input: {
     void processHubBotTurn({
       senderId, text: turnText, userMessageId: id, voiceCall, scopeRoomId,
       quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
+      answeredText: hubBotWordsAnswered(id, input.reply_to_id, scopeRoomId, voiceCall),
       approvalDecision: input.approval_decision,
     });
     return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
@@ -1890,6 +1914,7 @@ function handleHubBotSendMessage(input: {
     existing.latestMessageId = id;
     // Several bubbles are a request of their own, not an answer to one card.
     existing.quotedText = null;
+    existing.answeredText = null;
     if (existing.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
       dispatchHubBotCoalescedTurn(senderId);
     } else {
@@ -1902,6 +1927,7 @@ function handleHubBotSendMessage(input: {
       parts: [turnText],
       latestMessageId: id,
       quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
+      answeredText: hubBotWordsAnswered(id, input.reply_to_id, scopeRoomId, false),
       timer: null,
     });
     scheduleHubBotCoalesceFlush(senderId);
@@ -4406,7 +4432,7 @@ async function processHubBotBotReport(input: {
   } catch { /* a relay failure must never break the bot's message path */ }
 }
 
-async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quotedText?: string | null; approvalDecision?: HubBotApprovalDecision }): Promise<void> {
+async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quotedText?: string | null; answeredText?: string | null; approvalDecision?: HubBotApprovalDecision }): Promise<void> {
   // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
   // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
   // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
@@ -4438,6 +4464,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         ).slice(-24),
         scope_room_id: roomId,
         quoted_text: input.quotedText ?? null,
+        answered_text: input.answeredText ?? null,
         line_above: input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null,
         approval_decision: input.approvalDecision ?? null,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
