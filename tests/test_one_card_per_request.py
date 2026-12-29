@@ -92,8 +92,8 @@ class OneCardTestCase(HubBotOpsTestCase):
         payload = self.request("GET", "/api/approvals?limit=100")[1]
         open_ids = sorted(row["id"] for row in payload["approvals"] if row["status"] == "pending")
         self.assertEqual(payload["pending_count"], len(open_ids))
-        inbox = self.request("GET", "/api/ceo-inbox")[1]
-        self.assertEqual(sorted(row["approval_id"] for row in inbox["lanes"]["decide"]) if "lanes" in inbox else open_ids, open_ids)
+        inbox = self.request("GET", "/api/inbox")[1]
+        self.assertEqual(sorted(row["id"] for row in inbox["decide"]), open_ids)
         return open_ids
 
     def decide(self, card: dict[str, Any], choice: str = "진행", **extra: Any) -> tuple[int, Any]:
