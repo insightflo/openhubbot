@@ -80,6 +80,81 @@ async fn an_everyday_yes_right_under_the_card_runs_it() {
     assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
 }
 
+#[tokio::test]
+async fn a_failed_run_offers_only_what_failed_again() {
+    let llm = new_work_model(vec![openai_response_tool(&[
+        ("send_message_to_bot", json!({"bot_id": "알파", "text": "디스크 여유를 확인해 주세요"})),
+        ("send_message_to_bot", json!({"bot_id": "알파", "text": "블로그 초안 목록을 정리해 주세요"})),
+    ])])
+    .await;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let broker = {
+        let tries = Arc::clone(&tries);
+        MockHttpServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (
+                200,
+                json!({"config": {}, "rooms": [], "peers": [
+                    {"id": "human", "alias": "대표", "role": "human", "status": "online"},
+                    {"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"},
+                ]}),
+            ),
+            ("POST", "/api/messages") if request.body.contains("블로그 초안") && tries.fetch_add(1, Ordering::SeqCst) == 0 => {
+                (500, json!({"error": "잠시 막힘"}))
+            }
+            _ => (200, json!({"ok": true})),
+        })
+        .await
+    };
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let card = engine
+        .handle_turn(turn_request("디스크도 보고 초안도 정리하라고 해", config.clone()))
+        .await;
+    assert!(card.staged, "{card:?}");
+
+    let report = engine.handle_turn(press_on(&card.text, config.clone())).await;
+    assert!(report.staged && report.text.starts_with("⚠️"), "{report:?}");
+    assert!(report.text.ends_with("[선택지]\n🔁 다시 시도\n❌ 취소"), "{}", report.text);
+    let again = engine.handle_turn(press_on(&card.text, config.clone())).await;
+    assert_eq!(again.text, crate::pending_cards::RAN_AND_FAILED);
+
+    let retry = HubBotTurnRequest {
+        quoted_text: Some(report.text.clone()),
+        ..turn_request("🔁 다시 시도", config.clone())
+    };
+    let done = engine.handle_turn(retry.clone()).await;
+    assert!(done.text.starts_with("✅ 확인된 1건을 모두 실행했습니다"), "{}", done.text);
+    assert_eq!(engine.handle_turn(retry).await.text, crate::pending_cards::ALREADY_RUN);
+    assert_eq!(
+        sent(&broker),
+        [
+            "디스크 여유를 확인해 주세요",
+            "블로그 초안 목록을 정리해 주세요",
+            "블로그 초안 목록을 정리해 주세요"
+        ],
+        "what went through is not sent twice"
+    );
+
+    assert_eq!(engine.tell_confirm_cards().await.unwrap(), 2);
+    let told = &posted(&broker, "/api/hubbot/internal/confirm-cards")[0]["cards"];
+    assert_eq!(told[0]["outcome"], json!("partial"));
+    assert_eq!(told[1]["outcome"], json!("ok"));
+    assert_eq!(told[1]["text"], json!(report.text));
+}
+
+#[tokio::test]
+async fn a_press_on_a_card_long_gone_does_nothing() {
+    let llm = new_work_model(vec![openai_response_text("무언가를 했습니다")]).await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let old = "🔎 실행 전 확인이 필요합니다.\n알파에게 전달\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
+    let answer = engine
+        .handle_turn(press_on(old, test_config(&llm.url("/v1"))))
+        .await;
+    assert_eq!(answer.text, crate::pending_cards::EXPIRED);
+    assert!(llm.requests().is_empty(), "no turn starts from it either");
+}
+
 /// Hub that also takes decision cards.
 async fn approval_hub() -> MockHttpServer {
     MockHttpServer::start(move |request| {
@@ -157,6 +232,37 @@ async fn one_approval_carries_the_act_through() {
     );
     engine.handle_turn(decided("3개만 정리", false, config)).await;
     assert_eq!(sent(&broker).len(), 1, "an approval runs its work once");
+}
+
+#[tokio::test]
+async fn what_was_just_answered_is_not_asked_again() {
+    let llm = new_work_model(vec![
+        tidy_card(json!([])),
+        openai_response_text("이미 정하신 대로 3개만 정리하겠습니다."),
+    ])
+    .await;
+    let broker = MockHttpServer::start(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (200, json!({"config": {}, "rooms": [], "peers": []})),
+            ("POST", "/api/approvals") => (
+                200,
+                json!({"ok": false, "already_answered": {
+                    "id": 73, "title": "안 쓰는 봇 정리", "answer": "승인 · 3개만 정리",
+                    "answered_at": "12월 25일 18:42"
+                }}),
+            ),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    engine
+        .handle_turn(turn_request("안 쓰는 봇 정리하자", config))
+        .await;
+    let next = &llm.requests()[1].body;
+    assert!(next.contains("같은 결정에 대표님이 이미 답하셨습니다"), "{next}");
+    assert!(next.contains("승인 · 3개만 정리"), "{next}");
 }
 
 #[tokio::test]

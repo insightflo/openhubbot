@@ -59,12 +59,13 @@ use crate::owed_answers::{
     OWED_ANSWERS_SYSTEM_PROMPT, OwedAnswersResponse, owed_answers_user_prompt, parse_owed_answers,
     turn_room,
 };
-use crate::pending_cards::{Above, Answer, Cards, Press};
+use crate::pending_cards::{self, Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
     ANSWER_BEFORE_CARD_GUIDANCE, BARE_FOLLOW_UP_GUIDANCE, RequestAnchor, RequestThread,
     RequestThreadReader, TELL_FIRST_SYSTEM_PROMPT, UnconfirmedCard,
 };
+use crate::same_request::{self, SameRequestsResponse};
 use crate::schedule_followups::{
     SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT, ScheduleFollowupsResponse, parse_schedule_followups,
     schedule_followups_user_prompt,
@@ -760,6 +761,15 @@ pub struct ApprovalDecision {
     pub note: bool,
 }
 
+/// What became of one approved card.
+struct CardRun {
+    output: TurnExecutionOutput,
+    /// The request behind a card that stopped at adding a bot, to carry on with.
+    carry_on: Option<new_work::CarryOn>,
+    /// The actions that did not go through, for another try.
+    failed: Vec<HubBotAction>,
+}
+
 /// Result of a confirmed card whose turn carries on (see `new_work`).
 struct ConfirmedCard {
     output: TurnExecutionOutput,
@@ -1066,6 +1076,17 @@ pub struct TaskStatusCheckRequest {
     pub config: Option<HubBotConfig>,
 }
 
+/// A new approval request next to the open ones.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SameRequestsRequest {
+    /// The approval request that just came in.
+    pub new: Value,
+    /// The ones it may repeat, each with its `id`.
+    pub others: Vec<Value>,
+    pub config: Option<HubBotConfig>,
+}
+
 /// One bot's new reports next to the schedule that already stands.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleFollowupsRequest {
@@ -1258,6 +1279,7 @@ pub fn is_confirm_text(text: &str) -> bool {
     matches!(
         compact.as_str(),
         "확인바로실행"
+            | "다시시도"
             | "확인"
             | "실행"
             | "진행"
@@ -1345,8 +1367,6 @@ type Followed = (TurnExecutionOutput, new_work::CarryOn, String);
 enum CardAnswer {
     Run(Box<PendingBatch>),
     Say(String),
-    /// Nothing ran; the turn goes on with this text instead.
-    Ask(String),
     None,
 }
 
@@ -7605,6 +7625,62 @@ impl HubBotEngine {
         }
     }
 
+    /// Ask which of the open requests a new approval request repeats. Any
+    /// failure is "no answer": the broker then keeps every card.
+    pub async fn find_same_requests(&self, request: SameRequestsRequest) -> SameRequestsResponse {
+        if !request.new.is_object() || request.others.is_empty() {
+            return SameRequestsResponse::failed("nothing to compare");
+        }
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return SameRequestsResponse::failed(error),
+        };
+        let messages = vec![
+            LlmMessage::system(same_request::SYSTEM_PROMPT),
+            LlmMessage::user(same_request::user_prompt(&request.new, &request.others)),
+        ];
+        match llm
+            .complete(&messages, &[], None, CancellationToken::new())
+            .await
+        {
+            Ok(response) => match same_request::parse(&response.text, &request.others) {
+                Some(same) => SameRequestsResponse {
+                    ok: true,
+                    same,
+                    error: None,
+                },
+                None => SameRequestsResponse::failed("unusable same-request reply"),
+            },
+            Err(error) => SameRequestsResponse::failed(error.to_string()),
+        }
+    }
+
+    /// Returns when a confirmation card may have changed.
+    pub async fn confirm_card_changed(&self) {
+        self.pool.confirm_card_changed().await;
+    }
+
+    /// Tell the hub which cards were answered and what came of them, so every
+    /// client can take their buttons away. What the hub did not take is told
+    /// again next time. Returns how many cards it took.
+    pub async fn tell_confirm_cards(&self) -> Result<usize, EngineError> {
+        const PER_CALL: usize = 100;
+        let mut told = 0;
+        loop {
+            let rows = self.pool.untold_confirm_cards(PER_CALL)?;
+            if rows.is_empty() {
+                return Ok(told);
+            }
+            let cards: Vec<Value> = rows.iter().map(pending_cards::for_hub).collect();
+            self.broker.tell_confirm_cards(&cards).await?;
+            self.pool.mark_confirm_cards_told(&rows)?;
+            told += rows.len();
+            if rows.len() < PER_CALL {
+                return Ok(told);
+            }
+        }
+    }
+
     /// Ask which reported checks and deadlines the schedule lacks. Any failure
     /// is "no answer": the broker asks again later.
     pub async fn find_schedule_followups(
@@ -9300,19 +9376,37 @@ impl HubBotEngine {
                         ..TurnExecutionOutput::default()
                     });
                 }
-                CardAnswer::Ask(text) => request.text = text,
                 CardAnswer::Run(batch) => {
                     entered_work_phase.store(true, Ordering::SeqCst);
-                    let card_id = batch.id.clone();
+                    let card = (*batch).clone();
+                    let cards = Cards(&self.pool);
                     let ran = self
                         .run_card(*batch, &request, cancellation.clone(), &trace)
                         .await;
                     // Stopped before its first action: nothing ran, so the
                     // card can still be pressed.
-                    if matches!(ran, Err(TurnExecutionError::Cancelled)) {
-                        Cards(&self.pool).reopen(&card_id);
+                    match &ran {
+                        Err(TurnExecutionError::Cancelled) => cards.reopen(&card.id),
+                        Err(_) => cards.finish(&card.id, "unknown"),
+                        Ok(_) => {}
                     }
-                    let (output, carry_on) = ran?;
+                    let CardRun {
+                        mut output,
+                        carry_on,
+                        failed,
+                    } = ran?;
+                    cards.finish(
+                        &card.id,
+                        match (failed.len(), output.job_id) {
+                            (0, None) => "ok",
+                            (0, Some(_)) => "started",
+                            (count, _) if count < card.actions.len() => "partial",
+                            _ => "failed",
+                        },
+                    );
+                    if !failed.is_empty() && carry_on.is_none() && !request.voice_call {
+                        self.offer_retry(card, failed, &mut output);
+                    }
                     // A card that only added a bot leaves the request behind it
                     // unfinished: carry on in the same turn.
                     let Some(carry_on) = carry_on else {
@@ -11871,10 +11965,6 @@ impl HubBotEngine {
                     "❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.".to_owned(),
                 ),
                 Press::Settled(text) => CardAnswer::Say(text.to_owned()),
-                Press::Forgotten(_) => CardAnswer::Say(
-                    "이 카드는 오래되어 이미 실행할 수 없습니다. 이번에 실행한 작업은 없습니다."
-                        .to_owned(),
-                ),
                 Press::None => CardAnswer::None,
             };
         }
@@ -11884,11 +11974,6 @@ impl HubBotEngine {
         match cards.confirm(answer) {
             Press::Run(batch) => CardAnswer::Run(batch),
             Press::Settled(text) => CardAnswer::Say(text.to_owned()),
-            Press::Forgotten(card) => CardAnswer::Ask(format!(
-                "{}\n\n[누른 확인 카드]\n{}\n이 카드는 오래되어 실행하지 못했습니다. 같은 일이 아직 필요한지 지금 상태를 확인하고, 필요하면 같은 도구를 다시 불러 새 카드로 올리세요.",
-                request.text.trim(),
-                clip_chars(&card, 1_200)
-            )),
             Press::None => CardAnswer::None,
         }
     }
@@ -11921,7 +12006,9 @@ impl HubBotEngine {
             ..first
         };
         let request_text = batch.request_text.clone();
-        let (output, carry_on) = self
+        let CardRun {
+            output, carry_on, ..
+        } = self
             .run_card(batch, request, cancellation.clone(), trace)
             .await?;
         let next = approved_request(&request.text, &request_text, &output.text);
@@ -11932,16 +12019,40 @@ impl HubBotEngine {
         Ok(Some((output, carry_on, next)))
     }
 
-    /// Runs one card the person approved. The second value is the request
-    /// behind a card that stopped at adding a bot, for the caller to carry on
-    /// with.
+    /// Puts a button under the report of a failed run that tries the failed
+    /// actions again, and only those.
+    fn offer_retry(
+        &self,
+        card: PendingBatch,
+        failed: Vec<HubBotAction>,
+        output: &mut TurnExecutionOutput,
+    ) {
+        let id = self.next_batch_id("retry");
+        let preview = pending_cards::retry_card(&output.text);
+        let batch = PendingBatch {
+            id: id.clone(),
+            actions: failed,
+            preview: preview.clone(),
+            created_at_ms: now_ms(),
+            ..card
+        };
+        if let Err(error) = Cards(&self.pool).stage(&batch) {
+            tracing::error!(%error, "a failed card could not be offered again");
+            return;
+        }
+        output.text = preview;
+        output.staged = true;
+        output.action_id = Some(id);
+    }
+
+    /// Runs one card the person approved.
     async fn run_card(
         &self,
         batch: PendingBatch,
         request: &HubBotTurnRequest,
         cancellation: CancellationToken,
         trace: &SharedTraceRecorder,
-    ) -> Result<(TurnExecutionOutput, Option<new_work::CarryOn>), TurnExecutionError> {
+    ) -> Result<CardRun, TurnExecutionError> {
         let mut context = self.load_context(request).await;
         let mut peers = parse_peer_infos(&context.peers);
         let handler = EngineJobActionHandler {
@@ -11972,7 +12083,7 @@ impl HubBotEngine {
         // ledger; slots are never inherited or reset from the staging turn.
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
         let mut succeeded = 0_usize;
-        let mut failed = 0_usize;
+        let mut failed_actions: Vec<HubBotAction> = Vec::new();
         let mut sections = Vec::new();
         let mut last_job_id = None;
         let confirmation_scope_key = scope_key_for_turn_scope(&TurnScope::foreground(
@@ -12018,7 +12129,7 @@ impl HubBotEngine {
                     return Err(TurnExecutionError::Cancelled);
                 }
                 let left = total - index;
-                failed = failed.saturating_add(left);
+                failed_actions.extend_from_slice(&batch.actions[index..]);
                 sections.push(format!("중단되어 남은 {left}건은 실행하지 않았습니다."));
                 break;
             }
@@ -12124,7 +12235,7 @@ impl HubBotEngine {
             if ok {
                 succeeded = succeeded.saturating_add(1);
             } else {
-                failed = failed.saturating_add(1);
+                failed_actions.push(batch.actions[index].clone());
             }
             let mut message = message;
             if ok && new_work::hired_alias(action).is_some() {
@@ -12168,6 +12279,7 @@ impl HubBotEngine {
         // Execution summary icon and copy reflect the real outcome: full
         // success, partial failure, or total failure. Voice turns get this
         // whole text sanitized in execute_turn_request before it is spoken.
+        let failed = failed_actions.len();
         let mut text = if failed == 0 {
             format!("✅ 확인된 {total}건을 모두 실행했습니다. (성공 {succeeded}건)")
         } else if succeeded > 0 {
@@ -12188,8 +12300,8 @@ impl HubBotEngine {
             request: batch.request_text,
             hired,
         });
-        Ok((
-            TurnExecutionOutput {
+        Ok(CardRun {
+            output: TurnExecutionOutput {
                 text,
                 staged: false,
                 action_id: Some(batch.id),
@@ -12197,7 +12309,8 @@ impl HubBotEngine {
                 trace: None,
             },
             carry_on,
-        ))
+            failed: failed_actions,
+        })
     }
 }
 

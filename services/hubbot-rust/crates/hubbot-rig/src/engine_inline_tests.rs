@@ -2343,7 +2343,7 @@ async fn batch_confirmation_icons_reflect_partial_and_total_failure() {
         "partial failure must warn: {confirm:?}"
     );
     assert!(confirm.text.contains("1건 성공 · 1건 실패"));
-    assert!(!confirm.text.contains("❌"));
+    assert!(confirm.text.starts_with("⚠️"));
 
     // A batch where every action fails shows ❌, never ✅.
     let llm2 = MockHttpServer::start(move |_| {

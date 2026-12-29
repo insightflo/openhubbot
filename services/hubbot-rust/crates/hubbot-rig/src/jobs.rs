@@ -427,8 +427,9 @@ pub(crate) struct OwnActRow {
 fn insert_confirm_card_row(conn: &Connection, row: &ConfirmCardRow) -> Result<(), JobsError> {
     conn.execute(
         "INSERT INTO hubbot_confirm_cards
-            (id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms,
+             answered_at_ms, outcome)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             row.id,
             row.sender_id,
@@ -437,9 +438,25 @@ fn insert_confirm_card_row(conn: &Connection, row: &ConfirmCardRow) -> Result<()
             row.replaced_by,
             row.payload_json,
             row.created_at_ms,
+            row.answered_at_ms,
+            row.outcome,
         ],
     )?;
     Ok(())
+}
+
+fn confirm_card_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConfirmCardRow> {
+    Ok(ConfirmCardRow {
+        id: row.get("id")?,
+        sender_id: row.get("sender_id")?,
+        approval_id: row.get("approval_id")?,
+        state: row.get("state")?,
+        replaced_by: row.get("replaced_by")?,
+        payload_json: row.get("payload_json")?,
+        created_at_ms: row.get("created_at_ms")?,
+        answered_at_ms: row.get("answered_at_ms")?,
+        outcome: row.get("outcome")?,
+    })
 }
 
 /// Durable row of `hubbot_confirm_cards`.
@@ -452,6 +469,11 @@ pub(crate) struct ConfirmCardRow {
     pub replaced_by: Option<String>,
     pub payload_json: String,
     pub created_at_ms: i64,
+    /// When the person answered it or a newer card took its place.
+    pub answered_at_ms: Option<i64>,
+    /// What became of a card that was run: `running`, `ok`, `started` (a job is
+    /// still at it), `partial`, `failed`, or `unknown` when a restart cut in.
+    pub outcome: Option<String>,
 }
 
 /// Durable row of `hubbot_pending_outreach`: one unanswered outreach
@@ -977,6 +999,8 @@ struct PoolInner {
     /// Rows this process already re-queued, so a repeated recovery call
     /// never consumes a second attempt.
     recovered: Mutex<HashSet<i64>>,
+    /// Woken when a confirmation card was staged, answered or finished.
+    cards_changed: tokio::sync::Notify,
 }
 
 impl PoolInner {
@@ -1379,6 +1403,7 @@ impl WorkSessionPool {
                 lease_owner: format!("hubbot-rig-pool-{}", std::process::id()),
                 live_turns: LiveTurnRegistry::default(),
                 recovered: Mutex::new(HashSet::new()),
+                cards_changed: tokio::sync::Notify::new(),
             }),
         };
         pool.recover_interrupted_jobs()?;
@@ -2824,62 +2849,102 @@ impl WorkSessionPool {
         )?;
         for id in replaced {
             tx.execute(
-                "UPDATE hubbot_confirm_cards SET state = 'replaced', replaced_by = ?
+                "UPDATE hubbot_confirm_cards
+                 SET state = 'replaced', replaced_by = ?, answered_at_ms = ?
                  WHERE id = ? AND state = 'open'",
-                params![row.id, id],
+                params![row.id, row.created_at_ms, id],
             )?;
         }
         insert_confirm_card_row(&tx, row)?;
         tx.commit()?;
+        drop(conn);
+        self.inner.cards_changed.notify_one();
         Ok(())
     }
 
     /// Open a card again that was claimed but ran nothing.
     pub(crate) fn reopen_confirm_card(&self, id: &str) -> Result<(), JobsError> {
         self.inner.lock_db().execute(
-            "UPDATE hubbot_confirm_cards SET state = 'open' WHERE id = ? AND state = 'done'",
+            "UPDATE hubbot_confirm_cards SET state = 'open', answered_at_ms = NULL, outcome = NULL
+             WHERE id = ? AND state = 'done'",
             params![id],
         )?;
+        self.inner.cards_changed.notify_one();
         Ok(())
     }
 
     /// Every stored confirmation card, oldest first.
     pub(crate) fn list_confirm_cards(&self) -> Result<Vec<ConfirmCardRow>, JobsError> {
         let conn = self.inner.lock_db();
-        let mut statement = conn.prepare(
-            "SELECT id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms
-             FROM hubbot_confirm_cards ORDER BY created_at_ms ASC, rowid ASC",
-        )?;
+        let mut statement = conn
+            .prepare("SELECT * FROM hubbot_confirm_cards ORDER BY created_at_ms ASC, rowid ASC")?;
         let rows = statement
-            .query_map([], |row| {
-                Ok(ConfirmCardRow {
-                    id: row.get("id")?,
-                    sender_id: row.get("sender_id")?,
-                    approval_id: row.get("approval_id")?,
-                    state: row.get("state")?,
-                    replaced_by: row.get("replaced_by")?,
-                    payload_json: row.get("payload_json")?,
-                    created_at_ms: row.get("created_at_ms")?,
-                })
-            })?
+            .query_map([], confirm_card_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
     /// Move an open card to `state`. `false`: it was no longer open, so exactly
     /// one press ever gets to run a card.
-    pub(crate) fn close_confirm_card(
-        &self,
-        id: &str,
-        state: &str,
-        replaced_by: Option<&str>,
-    ) -> Result<bool, JobsError> {
+    pub(crate) fn close_confirm_card(&self, id: &str, state: &str) -> Result<bool, JobsError> {
         let changed = self.inner.lock_db().execute(
-            "UPDATE hubbot_confirm_cards SET state = ?, replaced_by = ?
-             WHERE id = ? AND state = 'open'",
-            params![state, replaced_by, id],
+            "UPDATE hubbot_confirm_cards
+             SET state = ?1, answered_at_ms = ?2,
+                 outcome = CASE WHEN ?1 = 'done' THEN 'running' END
+             WHERE id = ?3 AND state = 'open'",
+            params![state, Utc::now().timestamp_millis(), id],
         )?;
+        self.inner.cards_changed.notify_one();
         Ok(changed == 1)
+    }
+
+    /// Record what became of a card that was run.
+    pub(crate) fn finish_confirm_card(&self, id: &str, outcome: &str) -> Result<(), JobsError> {
+        self.inner.lock_db().execute(
+            "UPDATE hubbot_confirm_cards SET outcome = ? WHERE id = ? AND state = 'done'",
+            params![outcome, id],
+        )?;
+        self.inner.cards_changed.notify_one();
+        Ok(())
+    }
+
+    /// Returns when a confirmation card may have changed.
+    pub(crate) async fn confirm_card_changed(&self) {
+        self.inner.cards_changed.notified().await;
+    }
+
+    /// Cards whose state the hub has not been told yet, oldest first. A card
+    /// nobody touched is not news; one that was given back is.
+    pub(crate) fn untold_confirm_cards(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ConfirmCardRow>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT * FROM hubbot_confirm_cards
+             WHERE approval_id IS NULL
+               AND COALESCE(told, 'open|') <> state || '|' || COALESCE(outcome, '')
+             ORDER BY created_at_ms ASC, rowid ASC LIMIT ?",
+        )?;
+        let rows = statement
+            .query_map([limit as i64], confirm_card_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The hub knows these cards as they are in `rows`; a later change is news.
+    pub(crate) fn mark_confirm_cards_told(&self, rows: &[ConfirmCardRow]) -> Result<(), JobsError> {
+        let conn = self.inner.lock_db();
+        for row in rows {
+            conn.execute(
+                "UPDATE hubbot_confirm_cards SET told = ? WHERE id = ?",
+                params![
+                    format!("{}|{}", row.state, row.outcome.as_deref().unwrap_or("")),
+                    row.id
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Keep one act HubBot did without a card; older ones are forgotten.
@@ -3322,6 +3387,31 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+/// What a card's press led to. A run that a restart cut short is not running
+/// any more, and whether it finished is not known.
+fn ensure_confirm_card_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_confirm_cards)")?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    for (name, definition) in [
+        ("answered_at_ms", "answered_at_ms INTEGER"),
+        ("outcome", "outcome TEXT"),
+        ("told", "told TEXT"),
+    ] {
+        if !existing.contains(name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE hubbot_confirm_cards ADD COLUMN {definition}"
+            ))?;
+        }
+    }
+    conn.execute(
+        "UPDATE hubbot_confirm_cards SET outcome = 'unknown' WHERE outcome = 'running'",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Outcome of one expired-lease recovery sweep over running jobs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeaseRecoveryOutcome {
@@ -3571,7 +3661,10 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             state TEXT NOT NULL,
             replaced_by TEXT,
             payload_json TEXT NOT NULL,
-            created_at_ms INTEGER NOT NULL
+            created_at_ms INTEGER NOT NULL,
+            answered_at_ms INTEGER,
+            outcome TEXT,
+            told TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_hubbot_confirm_cards_approval
             ON hubbot_confirm_cards(approval_id);
@@ -3632,6 +3725,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     ensure_usage_receipt_columns(conn)?;
     ensure_lease_columns(conn)?;
     ensure_compaction_columns(conn)?;
+    ensure_confirm_card_columns(conn)?;
     initialize_progress_schema(conn)
 }
 

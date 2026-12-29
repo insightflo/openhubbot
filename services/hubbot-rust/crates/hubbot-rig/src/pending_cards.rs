@@ -22,12 +22,17 @@ const KEEP_MS: u64 = 7 * CARD_LIFETIME_MS;
 const SAME_TEXT: f64 = 0.45;
 /// What a card says before its buttons.
 const CARD_MARK: &str = "실행 전 확인이 필요합니다";
+/// What the report of a failed run says before the button that tries it again.
+const RETRY_MARK: &str = "실패한 일은 아래에서 다시 시도할 수 있습니다.";
 
 const OPEN: &str = "open";
 const DONE: &str = "done";
 const CANCELLED: &str = "cancelled";
 
 pub(crate) const ALREADY_RUN: &str = "이 카드는 이미 실행했습니다. 다시 실행하지 않았습니다.";
+pub(crate) const RUNNING_NOW: &str = "이 카드는 지금 실행하고 있습니다. 다시 실행하지 않았습니다.";
+pub(crate) const RAN_AND_FAILED: &str = "이 카드는 이미 실행했고 실패한 일이 있습니다. 다시 실행하지 않았습니다. 다시 하시려면 결과 글의 '다시 시도'를 눌러 주세요.";
+pub(crate) const EXPIRED: &str = "이 카드는 하루가 지나 실행하지 않았습니다. 아직 필요한 일이면 말씀해 주세요. 새로 확인해 올리겠습니다.";
 pub(crate) const ALREADY_CANCELLED: &str = "이 카드는 이미 취소했습니다. 실행하지 않았습니다.";
 pub(crate) const REPLACED_OPEN: &str =
     "같은 일을 고쳐 올린 더 새 카드가 있어 이 카드는 실행하지 않았습니다. 새 카드에서 눌러 주세요.";
@@ -43,8 +48,6 @@ pub(crate) enum Press {
     Run(Box<PendingBatch>),
     /// The pressed card has nothing left to run.
     Settled(&'static str),
-    /// A card we no longer hold: what it was going to do.
-    Forgotten(String),
     /// Not about a card.
     None,
 }
@@ -127,7 +130,7 @@ impl Cards<'_> {
 
     fn claim(&self, id: &str, state: &str) -> bool {
         self.0
-            .close_confirm_card(id, state, None)
+            .close_confirm_card(id, state)
             .unwrap_or_else(|error| {
                 tracing::error!(%error, "confirmation card could not be claimed");
                 false
@@ -140,6 +143,13 @@ impl Cards<'_> {
 
     pub(crate) fn cancel(&self, answer: Answer<'_>) -> Press {
         self.press(answer, CANCELLED)
+    }
+
+    /// Record what became of a card that was run.
+    pub(crate) fn finish(&self, id: &str, outcome: &str) {
+        if let Err(error) = self.0.finish_confirm_card(id, outcome) {
+            tracing::error!(%error, "the outcome of a card could not be stored");
+        }
     }
 
     /// Give a card back whose run stopped before its first action.
@@ -191,20 +201,27 @@ impl Cards<'_> {
             .map(|index| shown.remove(index))
             .or_else(|| shown.pop())
         else {
-            return if others.iter().any(|card| shows(quoted, &card.batch.preview)) {
-                Press::Settled(NOT_YOURS)
-            } else {
-                Press::Forgotten(card_body(quoted))
-            };
+            return Press::Settled(
+                if others.iter().any(|card| shows(quoted, &card.batch.preview)) {
+                    NOT_YOURS
+                } else {
+                    // Closed cards are kept for a week, so this one is older.
+                    EXPIRED
+                },
+            );
         };
         if now.saturating_sub(card.batch.created_at_ms) >= CARD_LIFETIME_MS
             && card.row.state == OPEN
         {
-            return Press::Forgotten(card_body(quoted));
+            return Press::Settled(EXPIRED);
         }
         match card.row.state.as_str() {
             OPEN if self.claim(&card.row.id, to) => Press::Run(Box::new(card.batch)),
-            OPEN | DONE => Press::Settled(ALREADY_RUN),
+            OPEN | DONE => Press::Settled(match card.row.outcome.as_deref() {
+                Some("running") => RUNNING_NOW,
+                Some("failed" | "partial") => RAN_AND_FAILED,
+                _ => ALREADY_RUN,
+            }),
             CANCELLED => Press::Settled(ALREADY_CANCELLED),
             _ => {
                 let newer_open = card.row.replaced_by.as_deref().is_some_and(|id| {
@@ -297,12 +314,34 @@ fn row(batch: &PendingBatch, approval_id: Option<i64>) -> Result<ConfirmCardRow,
         payload_json: serde_json::to_string(batch)
             .map_err(|error| JobsError::Validation(error.to_string()))?,
         created_at_ms: batch.created_at_ms as i64,
+        answered_at_ms: None,
+        outcome: None,
+    })
+}
+
+/// What the hub needs to show a card as answered. The text finds its message.
+pub(crate) fn for_hub(row: &ConfirmCardRow) -> serde_json::Value {
+    let batch: Option<PendingBatch> = serde_json::from_str(&row.payload_json).ok();
+    serde_json::json!({
+        "id": row.id,
+        "room_id": batch.as_ref().map(|batch| batch.room_id.as_str()),
+        "text": batch.as_ref().map(|batch| batch.preview.as_str()),
+        "state": row.state,
+        "outcome": row.outcome,
+        "replaced_by": row.replaced_by,
+        "created_at_ms": row.created_at_ms,
+        "answered_at_ms": row.answered_at_ms,
     })
 }
 
 /// Whether `text` is one of our confirmation cards.
 pub(crate) fn is_card(text: &str) -> bool {
-    text.trim_start().starts_with("🔎") && text.contains(CARD_MARK)
+    text.trim_start().starts_with("🔎") && text.contains(CARD_MARK) || text.contains(RETRY_MARK)
+}
+
+/// The report of a run that failed, as a card that tries the failed part again.
+pub(crate) fn retry_card(report: &str) -> String {
+    format!("{report}\n\n{RETRY_MARK}\n\n[선택지]\n🔁 다시 시도\n❌ 취소")
 }
 
 /// A card's text without its buttons, on one line.
@@ -487,6 +526,17 @@ mod tests {
             ))),
             "a"
         );
+        let again = said(
+            "ceo",
+            true,
+            Some(&first.preview),
+            Above::Guess(None),
+            5 * HOUR,
+        );
+        assert_eq!(cards.confirm(again), Press::Settled(RUNNING_NOW));
+        cards.finish("a", "failed");
+        assert_eq!(cards.confirm(again), Press::Settled(RAN_AND_FAILED));
+        cards.finish("a", "ok");
         assert_eq!(
             cards.confirm(said(
                 "ceo",
@@ -631,7 +681,7 @@ mod tests {
                 Above::Guess(None),
                 25 * HOUR
             )),
-            Press::Forgotten(_)
+            Press::Settled(EXPIRED)
         ));
         assert_eq!(
             ran(cards.confirm(said(
@@ -643,6 +693,72 @@ mod tests {
             ))),
             "a"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_hub_is_told_once_about_every_change() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        let news = || {
+            let rows = pool.untold_confirm_cards(100).unwrap();
+            pool.mark_confirm_cards_told(&rows).unwrap();
+            let word = |value: &serde_json::Value| value.as_str().unwrap_or("-").to_owned();
+            rows.iter()
+                .map(for_hub)
+                .map(|card| {
+                    assert!(is_card(card["text"].as_str().unwrap()));
+                    assert_eq!(card["room_id"], "direct:hubbot");
+                    format!(
+                        "{} {} {}",
+                        word(&card["id"]),
+                        word(&card["state"]),
+                        word(&card["outcome"])
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let item = card("a", 1, done(7));
+        cards.stage(&item).unwrap();
+        // What an approval runs is no card of its own.
+        cards.bind(5, &[card("bound", 1, done(9))]).unwrap();
+        cards.approve(5, &[], true);
+        assert!(news().is_empty(), "a card nobody touched is no news");
+        let press = said("ceo", true, Some(&item.preview), Above::Guess(None), 2);
+        ran(cards.confirm(press));
+        assert_eq!(news(), ["a done running"]);
+        cards.reopen("a");
+        assert_eq!(news(), ["a open -"], "it can be pressed again");
+        ran(cards.confirm(press));
+        cards.finish("a", "ok");
+        assert_eq!(news(), ["a done ok"]);
+        assert!(news().is_empty());
+        cards.stage(&card("b", 3, done(8))).unwrap();
+        cards.stage(&card("c", 4, done(8))).unwrap();
+        assert_eq!(news(), ["b replaced -"]);
+    }
+
+    #[test]
+    fn a_run_cut_short_by_a_restart_is_not_running() {
+        let dir = std::env::temp_dir().join(format!("hubbot-cards-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jobs.db");
+        let item = card("a", 1, done(7));
+        {
+            let pool = WorkSessionPool::new(&path, 1, |_| {}).unwrap();
+            Cards(&pool).stage(&item).unwrap();
+            ran(Cards(&pool).confirm(said(
+                "ceo",
+                true,
+                Some(&item.preview),
+                Above::Guess(None),
+                2,
+            )));
+        }
+        let pool = WorkSessionPool::new(&path, 1, |_| {}).unwrap();
+        let rows = pool.untold_confirm_cards(100).unwrap();
+        assert_eq!(rows[0].outcome.as_deref(), Some("unknown"));
+        assert!(rows[0].answered_at_ms.is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

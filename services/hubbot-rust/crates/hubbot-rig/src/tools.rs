@@ -586,6 +586,9 @@ pub enum HubBotAction {
         allow_other: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fields_json: Option<String>,
+        /// Why it is asked again although it was answered a short while ago.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_reason: Option<String>,
         /// What an approval of this card runs by itself (see `on_approve`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_approve: Vec<OnApprove>,
@@ -2206,6 +2209,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "multi_select": bool_schema("true면 여러 선택지 동시 선택 허용"),
                     "allow_other": bool_schema("true면 선택지 외 기타 입력 허용"),
                     "on_approve_json": opt_str_schema(crate::on_approve::SCHEMA_HINT),
+                    "repeat_reason": opt_str_schema("이미 답이 난 같은 결정이라고 돌아왔을 때만 씁니다. 그 답으로는 왜 부족한지, 그 뒤로 무엇이 바뀌었는지 한 문장"),
                     "fields_json": opt_str_schema("추가 입력 필드를 담은 JSON 배열 문자열. 예: [{\"id\":\"email\",\"label\":\"이메일\",\"type\":\"text\",\"required\":true}]. 비밀번호·API 키·토큰은 평문 입력 필드로 요청하지 마세요. 대신 type:\"secret\" 필드(vault_name 필수, vault_kind·service_hint 선택)를 정의하면 평문 대신 암호화 Vault로 바로 저장됩니다."),
                 }),
                 &["title"],
@@ -3260,6 +3264,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 multi_select: opt_bool(args, "multi_select").unwrap_or(false),
                 allow_other: opt_bool(args, "allow_other").unwrap_or(false),
                 fields_json,
+                repeat_reason: opt_string(args, "repeat_reason"),
                 on_approve,
             })
         }
@@ -7652,6 +7657,27 @@ pub trait JobActionHandler: Send + Sync {
     }
 }
 
+/// What HubBot is told when it asks again what the person just decided.
+fn already_answered_note(answered: &Value) -> String {
+    let part = |key: &str| {
+        answered
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+    };
+    format!(
+        "카드를 올리지 않았습니다. 같은 결정에 대표님이 이미 답하셨습니다. #{} '{}': {} ({}). 이 답대로 이어 가고 다시 여쭙지 마세요. 그 답만으로는 정할 수 없거나 그 뒤로 사정이 달라졌을 때만 repeat_reason에 이유를 적어 다시 부르세요.",
+        answered
+            .get("id")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+        clip_chars(part("title"), 80),
+        clip_chars(part("answer"), 200),
+        part("answered_at"),
+    )
+}
+
 fn approval_id_from_response(value: &Value) -> Option<i64> {
     value
         .pointer("/approval/id")
@@ -11214,6 +11240,7 @@ pub async fn execute_broker_action_with_jobs(
             multi_select,
             allow_other,
             fields_json,
+            repeat_reason,
             on_approve,
         } => {
             let requester = peer_id
@@ -11279,8 +11306,15 @@ pub async fn execute_broker_action_with_jobs(
                 multi_select: *multi_select,
                 allow_other: *allow_other,
                 fields,
+                repeat_reason: repeat_reason.clone(),
             };
             match broker.create_decision_card(&request).await {
+                // Nothing was posted: the person has settled this already.
+                Ok(value) if value.get("already_answered").is_some_and(Value::is_object) => {
+                    ActionExecutionResult::failure(already_answered_note(
+                        &value["already_answered"],
+                    ))
+                }
                 Ok(value) => {
                     let mut message =
                         format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60));
