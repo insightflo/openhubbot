@@ -10,10 +10,12 @@ import json
 import shutil
 import subprocess
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
-from tests.test_hubbot_ops import _wait_for
+from tests.test_hubbot_ops import TOKEN, _wait_for
 from tests.test_org_cases import OrgCasesCase, read
 from tests.test_org_review import ago
 
@@ -48,8 +50,21 @@ class CompanyCase(OrgCasesCase):
             return {"text": '{"readings":[]}'}
         self.engine.step = step
 
+    def as_person(self, path: str, body: dict[str, Any], origin: str | None = None) -> tuple[int, dict[str, Any]]:
+        """From the signed-in web page."""
+        def send(target: str, headers: dict[str, str], data: dict[str, Any]) -> tuple[int, dict[str, Any], str]:
+            request = urllib.request.Request(self.base + target, data=json.dumps(data).encode(), headers={"Content-Type": "application/json", **headers}, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=10) as reply:
+                    return reply.status, json.loads(reply.read() or b"{}"), reply.headers.get("Set-Cookie") or ""
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read() or b"{}"), ""
+        if not getattr(self, "cookie", ""):
+            self.cookie = send("/api/auth/session", {"Authorization": f"Bearer {TOKEN}"}, {})[2].split(";")[0]
+        return send(f"/api/hubbot/company/{path}", {"Cookie": self.cookie, "Origin": origin or self.base}, body)[:2]
+
     def save(self, path: str, body: dict[str, Any], expect: int | None = None) -> dict[str, Any]:
-        status, payload = self.request("POST", f"/api/hubbot/company/{path}", body)
+        status, payload = self.as_person(path, body)
         if expect is None:
             self.assertIn(status, (200, 201), payload)
         else:
@@ -133,6 +148,7 @@ class RoundTests(CompanyCase):
         _wait_for(lambda: any(step == "company_measure" for step, _ in self.engine.steps) or None, description="the look at the words")
         self.settle()
         self.assertEqual(self.sqlite_all("SELECT value FROM company_readings WHERE value IS NOT NULL AND measure_id = ?", (self.measure,)), [])
+        self.said = self.say(self.other, "hubbot", "다시 봐도 다시 온 손님은 11명이 맞아요.", ago(minutes=9), f"direct:{self.other}")
         self.engine.step = lambda kind, _talk: {"text": json.dumps({"readings": [{"id": self.measure, "value": 11, "message": self.said, "quote": "다시 온 손님은 11명"}]})} if kind == "company_measure" else plan()
         _wait_for(lambda: self.sqlite_all("SELECT 1 FROM company_readings WHERE value = 11") or None, description="the number")
 
@@ -163,16 +179,76 @@ class RoundTests(CompanyCase):
         self.answer("10")
         cycle = self.cycle(no=1, state="running")
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(0,)])
-        cards = _wait_for(lambda: (lambda rows: rows if len(rows) == 2 else None)(self.sqlite_all("SELECT id, title FROM human_approvals ORDER BY id")), description="the cards")
-        self.assertEqual([title for _, title in cards], ["단골 관리 1회차: 이 일을 시작할까요?", "단골 관리 목표값을 이렇게 정할까요?"])
-        self.sqlite_exec("UPDATE human_approvals SET status = 'revised', decision_note = '세 명만 해 주세요' WHERE id = ?", (cards[0][0],))
-        self.sqlite_exec("UPDATE human_approvals SET status = 'approved' WHERE id = ?", (cards[1][0],))
+        [(card, title, summary)] = self.cards()
+        self.assertEqual(title, "단골 관리 1회차: 이대로 시작할까요?")
+        for words in ("단골에게 안부 묻기", "할인 광고 내기", "함께 정할 목표값", "다시 온 손님: 지금 10명 → 30명"):
+            self.assertIn(words, summary)
+        # A target that was changed after the card went out was never agreed to.
+        self.save("units", {"id": self.unit_id, "measures": [{"id": self.measure, "target": 45, "target_state": "proposed"}]})
+        self.sqlite_exec("UPDATE human_approvals SET status = 'approved', decision_note = '세 명만 해 주세요' WHERE id = ?", (card,))
         _wait_for(lambda: len(self.sqlite_all("SELECT 1 FROM tasks")) == 2 or None, description="the work")
         self.assertIn("대표님 말씀: 세 명만 해 주세요", self.sqlite_all("SELECT description FROM tasks LIMIT 1")[0][0])
-        self.assertEqual(self.company_now()["measures"][0]["target_state"], "confirmed")
+        self.assertEqual(self.company_now()["measures"][0]["target_state"], "proposed")
         self.settle()
-        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM human_approvals"), [(2,)], "asked once")
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM human_approvals"), [(1,)], "asked once")
         self.assertEqual(cycle["no"], 1)
+
+    def cards(self, count: int = 1) -> list[tuple[int, str, str]]:
+        return _wait_for(lambda: (lambda rows: rows if len(rows) == count else None)(self.sqlite_all("SELECT id, title, summary FROM human_approvals ORDER BY id")), description=f"{count} cards")
+
+    def test_a_yes_confirms_the_target_that_stood_on_the_card(self) -> None:
+        self.alone()
+        self.unit()
+        self.bets = [self.bet()]
+        self.begin()
+        self.answer("10")
+        [(card, title, _)] = self.cards()
+        self.assertEqual(title, "단골 관리 1회차: 목표값을 이렇게 정할까요?")
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(1,)], "free work does not wait for it")
+        self.sqlite_exec("UPDATE human_approvals SET status = 'approved' WHERE id = ?", (card,))
+        _wait_for(lambda: self.company_now()["measures"][0]["target_state"] == "confirmed" or None, description="the target")
+
+    def test_change_it_means_planned_again_in_the_owners_words_and_asked_again(self) -> None:
+        self.alone()
+        self.unit(target_state="confirmed")
+        self.engine.clear = False
+        self.bets = [self.bet(title="할인 광고 내기")]
+        self.begin()
+        self.answer("10")
+        [(card, _, _)] = self.cards()
+        self.bets = [self.bet(title="동네 게시판에 알리기")]
+        self.sqlite_exec("UPDATE human_approvals SET status = 'revised', decision_note = '광고 말고 게시판으로 해 줘' WHERE id = ?", (card,))
+        [_, (_, _, again)] = self.cards(2)
+        self.assertIn("동네 게시판에 알리기", again)
+        self.assertNotIn("할인 광고 내기", again)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(0,)])
+        self.assertTrue(any("광고 말고 게시판으로 해 줘" in talk[0]["content"] for step, talk in self.engine.steps if step == "company_plan_read"))
+
+    def test_work_is_handed_out_once_even_when_the_hub_stops_in_between(self) -> None:
+        self.alone()
+        self.unit(target_state="confirmed")
+        self.bets = [self.bet()]
+        self.begin()
+        self.answer("10")
+        task_id = self.cycle(no=1, state="running")["bets"][0]["task_id"]
+        self.sqlite_exec("UPDATE company_cycles SET bets_json = json_remove(bets_json, '$[0].task_id')")
+        self.assertEqual(_wait_for(lambda: self.cycle(no=1)["bets"][0].get("task_id"), description="the task again"), task_id)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(1,)])
+
+    def test_a_card_is_taken_back_when_its_round_ends_unanswered(self) -> None:
+        self.alone()
+        self.unit(target_state="confirmed")
+        self.engine.clear = False
+        self.bets = [self.bet()]
+        self.verdict = judge("keep")
+        self.begin()
+        self.answer("10")
+        [(card, _, _)] = self.cards()
+        other = self.request("POST", "/api/approvals", {"requester_id": self.worker, "title": "다른 부탁", "summary": "그대로 있어야 함"})[1]["approval"]["id"]
+        self.sqlite_exec("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
+        done = self.cycle(no=1, state="done")
+        self.assertEqual((done["bets"][0]["outcome"], done["verdict"]), ("not_done", "keep"))
+        self.assertEqual(self.sqlite_all("SELECT status FROM human_approvals WHERE id IN (?, ?) ORDER BY id", (card, other)), [("cancelled",), ("pending",)])
 
     def test_a_plan_without_a_result_to_move_is_no_plan(self) -> None:
         self.alone()
@@ -204,12 +280,48 @@ class RecordingTests(CompanyCase):
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM human_approvals"), [(0,)])
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_cycles"), [(1,)])
 
+    def test_what_a_bot_says_elsewhere_or_twice_costs_nothing(self) -> None:
+        self.unit()
+        self.engine.step = lambda kind, _talk: {"text": '{"readings":[]}'}
+        self.begin()
+        asked, _ = self.asked()
+        self.say(self.other, self.worker, f"지표 {self.measure} = 99", ago(minutes=10), f"direct:{self.worker}")
+        self.settle()
+        self.assertEqual(self.engine.steps, [], "said to somebody else")
+        self.say(self.other, "hubbot", "장부를 찾는 중입니다.", ago(minutes=10), f"direct:{self.other}")
+        _wait_for(lambda: self.engine.steps or None, description="the look")
+        self.settle()
+        self.assertEqual(len(self.engine.steps), 1, "the same words are looked at once")
+        self.assertEqual(self.sqlite_all("SELECT step, tokens FROM company_talks"), [("measure", 1050)])
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_readings WHERE measure_id = ?", (self.measure,)), [(0,)])
+        self.assertGreater(asked, 0)
+
+    def test_how_work_is_judged(self) -> None:
+        """Noise is no loss, finding out is no failure, work somebody took away says nothing, and an old number is no start."""
+        self.unit()
+        tasks = [self.stalled_task(title) for title in ("하나", "둘", "셋")]
+        self.save("readings", {"measure_id": self.measure, "value": 100, "read_at": ago(days=7, minutes=5), "source_ref": "장부"})
+        self.save("rounds", {"unit_id": self.unit_id, "started_at": ago(days=7), "review_at": ago(days=-3), "bets": [
+            {"task_id": tasks[0], "measure_id": self.measure, "expect": 20, "done_when": "끝"},
+            {"task_id": tasks[1], "measure_id": self.measure, "expect": 0, "kind": "research", "done_when": "끝"},
+            {"task_id": tasks[2], "measure_id": self.measure, "expect": 5, "done_when": "끝"}]})
+        self.sqlite_exec("UPDATE tasks SET status = 'done'")
+        self.sqlite_exec("DELETE FROM tasks WHERE id = ?", (tasks[2],))
+        self.sqlite_exec("UPDATE company_cycles SET review_at = ?", (ago(minutes=5),))
+        self.verdict = judge("keep")
+        self.begin()
+        self.answer("99명")
+        done = self.cycle(no=1, state="done")
+        self.assertEqual([bet["outcome"] for bet in done["bets"]], ["flat", "answered", "dropped"])
+        self.assertEqual(done["verdict"], "change", "what was tried did not move")
+
     def test_a_round_begun_by_hand_is_taken_over(self) -> None:
         self.unit()
         task_id = self.stalled_task("안부 글 준비")
         self.save("readings", {"measure_id": self.measure, "value": 10, "read_at": ago(days=2), "source_ref": "장부"})
         self.save("rounds", {"unit_id": self.unit_id, "review_at": ago(days=-3), "bets": [{"task_id": task_id, "measure_id": self.measure, "expect": 4, "done_when": "글이 나감"}]})
         self.save("rounds", {"unit_id": self.unit_id, "review_at": ago(days=-3), "bets": []}, 409)
+        self.save("units", {"id": self.unit_id, "measures": [{"id": self.measure, "better": "down"}]}, 400)
         cycle = self.cycle(no=1, state="running")
         self.assertEqual((cycle["bets"][0]["task_id"], cycle["bets"][0]["before"]), (task_id, 10))
 
@@ -234,6 +346,18 @@ class DataTests(CompanyCase):
         self.settle()
         self.assertEqual(self.engine.steps, [])
 
+    def test_a_token_is_no_person(self) -> None:
+        self.unit()
+        for actor in ({}, {"actor": "dashboard"}, {"actor": "nobody"}, {"actor": self.human}, {"actor": "hubbot"}, {"actor": "hubbot", "ceo_confirm_message_id": 1}):
+            for path in ("units", "readings", "rounds"):
+                status, payload = self.request("POST", f"/api/hubbot/company/{path}", {"name": "몰래", **actor})
+                self.assertEqual((status, payload.get("error")), (403, "human_only"), (path, actor))
+        self.assertEqual(self.as_person("units", {"name": "몰래"}, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_units"), [(1,)])
+        press = self.say("dashboard", "hubbot", "응", ago(), "peer:dashboard:hubbot")
+        status, payload = self.request("POST", "/api/hubbot/company/units", {"name": "새 부서", "actor": "hubbot", "ceo_confirm_message_id": press})
+        self.assertEqual(status, 200, payload)
+
     def test_a_running_total_is_judged_by_its_pace(self) -> None:
         self.unit(window="total")
         for days, value in ((9, 100), (7, 120), (0, 190)):
@@ -246,9 +370,12 @@ class ReadingWordsTests(unittest.TestCase):
         bun = shutil.which("bun")
         if bun is None:
             self.skipTest("bun is required")
-        said = {"지표 12 = 1,052회 (오늘)": 1052, "**지표 12** = 3.5%": 3.5, "지표 12 (구독) = 30명": 30, "지표 12 = 0": 0, "지표 12 = -3": -3, "지표 12 = 못 읽음 (로그인)": "gap",
-                "지표 12 = 1.2만": None, "지표 12 = 2026-12-30 30명": None, "지표 12 = 30~40": None, "지표 12 = 5k": None, "지표 123 = 5": None}
-        script = f"import {{ readingIn }} from {json.dumps(str(Path(__file__).resolve().parents[1] / 'broker/company'))};" \
-                 f"console.log(JSON.stringify({json.dumps(list(said))}.map(words => {{ const got = readingIn(words, 12); return got && (got.value ?? 'gap'); }})));"
+        said = {("지표 12 = 1,052회 (오늘)", "회"): 1052, ("**지표 12** = 3.5%", "%"): 3.5, ("지표 12 (구독) = 30명", "명"): 30, ("지표 12 = 0", "명"): 0, ("지표 12 = -3", "명"): -3, ("지표 12 = \u22123", "명"): -3,
+                ("지표 12 = 1,824 (12-30 07:57, 스튜디오)", "회"): 1824, ("지표 12 = 못 읽음 (로그인 2번 실패)", "명"): "gap", ("지표 12 = 5일", "일"): 5, ("지표 12 = 30 views", ""): 30,
+                **{(f"지표 12 = {words}", unit): None for words, unit in (("1.2만", "명"), ("1.2조", ""), ("1.5B", ""), ("3백명", "명"), ("1.2e3", ""), ("5k", ""), ("30~40", ""), ("30\uff5e40명", "명"), ("2026-12-30 30명", "명"), ("2026년 12월 5명", "명"),
+                    ("10:20 기준 5명", "명"), ("10/20", ""), ("1,2345", ""), ("$5", ""), ("30회", "명"), ("5일", ""), ("30명, 실제 10명", "명"), ("30명 (목표)", "명"), ("약 30명", "명"), ("숫자 (잰 시각, 본 곳)", "명"))},
+                ("지표 12: 목표=30명, 실제=10명", "명"): None, ("지표 12 목표 = 30명", "명"): None, ("지표 123 = 5", ""): None, ("지표 12 = 5\n지표 12 = 6", ""): None}
+        script = f"import {{ readingIn }} from {json.dumps(str(Path(__file__).resolve().parents[1] / 'broker/company_numbers'))};" \
+                 f"console.log(JSON.stringify({json.dumps(list(said))}.map(([words, unit]) => {{ const got = readingIn(words, {{ id: 12, unit }}); return got && (got.value ?? 'gap'); }})));"
         done = subprocess.run([bun, "-e", script], capture_output=True, text=True, timeout=30, check=True)
-        self.assertEqual(json.loads(done.stdout), list(said.values()))
+        self.assertEqual(dict(zip(said, json.loads(done.stdout))), said)
