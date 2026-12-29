@@ -314,278 +314,218 @@ String _formatWorkMmSs(DateTime? since) {
   return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
 }
 
-class _LiveWorkStatusBar extends StatefulWidget {
-  const _LiveWorkStatusBar({
+Widget _buildRoomAppBarWorkIndicator(
+  BuildContext context, {
+  Key? labelKey,
+  required HubController controller,
+  required String roomId,
+  required List<_LiveWorkItem> items,
+  required bool interrupting,
+  required bool hasInterruptible,
+  required VoidCallback onStop,
+}) => _AppBarWorkStopIndicator(
+  labelKey: labelKey, controller: controller, items: items,
+  interrupting: interrupting, onStop: onStop,
+  onOpenDetail: () => unawaited(showModalBottomSheet<void>(
+    context: context, isScrollControlled: true, backgroundColor: Colors.transparent,
+    builder: (_) => _LiveWorkDetailSheet(
+      controller: controller, roomId: roomId, interrupting: interrupting,
+      hasInterruptible: hasInterruptible, onInterrupt: onStop,
+    ),
+  )),
+);
+
+class _AppBarWorkStopIndicator extends StatefulWidget {
+  const _AppBarWorkStopIndicator({
+    this.labelKey,
     required this.controller,
-    required this.roomId,
-    required this.members,
-    this.interrupting = false,
-    this.onInterrupt,
+    required this.items,
+    required this.interrupting,
+    required this.onStop,
+    required this.onOpenDetail,
   });
 
+  final Key? labelKey;
   final HubController controller;
-  final String roomId;
-  final List<PeerInfo> members;
+  final List<_LiveWorkItem> items;
   final bool interrupting;
-  final VoidCallback? onInterrupt;
+  final VoidCallback onStop;
+  final VoidCallback onOpenDetail;
 
   @override
-  State<_LiveWorkStatusBar> createState() => _LiveWorkStatusBarState();
+  State<_AppBarWorkStopIndicator> createState() =>
+      _AppBarWorkStopIndicatorState();
 }
 
-class _LiveWorkStatusBarState extends State<_LiveWorkStatusBar>
-    with SingleTickerProviderStateMixin {
+class _AppBarWorkStopIndicatorState extends State<_AppBarWorkStopIndicator> {
   Timer? _tick;
-  late final AnimationController _pulseCtrl;
+
+  DateTime? get _since =>
+      widget.items.isNotEmpty ? widget.items.first.updatedAt : null;
 
   @override
   void initState() {
     super.initState();
-    _pulseCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1200),
-    );
-    _syncTimers(
-      _collectLiveWorkItems(widget.controller, widget.members).isNotEmpty,
-    );
+    _syncTimer();
   }
 
   @override
-  void didUpdateWidget(covariant _LiveWorkStatusBar oldWidget) {
+  void didUpdateWidget(covariant _AppBarWorkStopIndicator oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _syncTimers(
-      _collectLiveWorkItems(widget.controller, widget.members).isNotEmpty,
-    );
+    _syncTimer();
   }
 
-  void _syncTimers(bool active) {
-    if (active) {
+  void _syncTimer() {
+    if (_since != null) {
       _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
         if (mounted) setState(() {});
       });
-      if (!_pulseCtrl.isAnimating) {
-        _pulseCtrl.repeat(reverse: true);
-      }
     } else {
       _tick?.cancel();
       _tick = null;
-      if (_pulseCtrl.isAnimating) {
-        _pulseCtrl.stop();
-      }
     }
   }
 
   @override
   void dispose() {
     _tick?.cancel();
-    _pulseCtrl.dispose();
     super.dispose();
-  }
-
-  Future<void> _openDetailSheet(BuildContext context) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => _LiveWorkDetailSheet(
-        controller: widget.controller,
-        roomId: widget.roomId,
-      ),
-    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final items = _collectLiveWorkItems(widget.controller, widget.members);
-    if (items.isEmpty) {
-      return const SizedBox.shrink();
-    }
-
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
     final s = AppStrings.of(context, widget.controller);
-    final primary = items.first;
-    final isWaiting = primary.isWaiting;
+    final isWaiting = widget.items.any((i) => i.isWaiting);
     final accent = isWaiting
         ? AppColors.amber
         : (isDark ? AppColors.teal : AppColors.lightTeal);
-    final surface = isDark ? AppColors.docSurfaceDark : Colors.white;
-    final hairline = isDark
-        ? AppColors.docHairlineDark
-        : AppColors.docHairlineLight;
-    final elapsed = _formatWorkMmSs(primary.updatedAt);
-    final detailBody = primary.detail.isNotEmpty
-        ? primary.detail
-        : (isWaiting
-              ? s.t('승인/입력 대기 중…', 'Awaiting approval/input…')
-              : s.t('처리 중…', 'Processing…'));
+    final stopColor = isDark
+        ? const Color(0xFFFDA4AF)
+        : const Color(0xFFBE123C);
+    final elapsedRaw = _formatWorkMmSs(_since);
+    final elapsed = elapsedRaw.isNotEmpty ? elapsedRaw : '00:00';
 
-    return Material(
-      key: const ValueKey('chat-work-status-bar'),
-      color: surface,
-      child: InkWell(
-        onTap: () => _openDetailSheet(context),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
-          decoration: BoxDecoration(
-            border: Border(top: BorderSide(color: hairline, width: 0.9)),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.05),
-                blurRadius: 10,
-                offset: const Offset(0, -2),
-              ),
-            ],
-          ),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 17,
-                height: 17,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2.2,
-                  valueColor: AlwaysStoppedAnimation<Color>(accent),
-                  backgroundColor: accent.withValues(alpha: 0.18),
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Semantics(
+          button: true,
+          label: s.t('작업 중지', 'Stop work'),
+          child: InkWell(
+            key: const ValueKey('chat-interrupt-bot-btn'),
+            borderRadius: BorderRadius.circular(999),
+            onTap: widget.interrupting ? null : widget.onStop,
+            child: Opacity(
+              opacity: widget.interrupting ? 0.45 : 1.0,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.0,
+                          valueColor: AlwaysStoppedAnimation<Color>(accent),
+                          backgroundColor: accent.withValues(alpha: 0.22),
+                        ),
+                      ),
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: stopColor,
+                          borderRadius: BorderRadius.circular(1.5),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Column(
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Flexible(
+          child: Semantics(
+            button: true,
+            label: s.t('실시간 작업 현황 보기', 'View live activity'),
+            child: InkWell(
+              key: const ValueKey('chat-appbar-work-status-trigger'),
+              borderRadius: BorderRadius.circular(6),
+              onTap: widget.onOpenDetail,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            '${primary.name} ${isWaiting ? s.t('승인 대기', 'Waiting') : s.t('작업 중', 'Working')}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                              height: 1.25,
-                              letterSpacing: -0.15,
-                              color: isWaiting
-                                  ? (isDark
-                                        ? const Color(0xFFFDE68A)
-                                        : const Color(0xFF92400E))
-                                  : (isDark
-                                        ? AppColors.docBlue
-                                        : const Color(0xFF1D4ED8)),
-                            ),
-                          ),
+                    Flexible(
+                      child: Text(
+                        elapsed,
+                        key: widget.labelKey,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          height: 1.15,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: cs.onSurface.withValues(alpha: 0.82),
                         ),
-                        if (items.length > 1) ...[
-                          const SizedBox(width: 5),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: accent.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              '+${items.length - 1}',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                                height: 1.15,
-                                color: accent,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      detailBody,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        height: 1.25,
-                        fontWeight: FontWeight.w500,
-                        color: cs.onSurface.withValues(alpha: 0.66),
                       ),
                     ),
+                    if (widget.items.length > 1) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 0.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '+${widget.items.length - 1}',
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
-              if (elapsed.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                Text(
-                  elapsed,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                    height: 1.2,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: cs.onSurface.withValues(alpha: 0.58),
-                  ),
-                ),
-              ],
-              if (widget.onInterrupt != null) ...[
-                const SizedBox(width: 8),
-                Material(
-                  color: AppColors.rose.withValues(alpha: isDark ? 0.16 : 0.08),
-                  borderRadius: BorderRadius.circular(999),
-                  child: InkWell(
-                    key: const ValueKey('chat-interrupt-bot-btn'),
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: widget.interrupting ? null : widget.onInterrupt,
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 30),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: AppColors.rose.withValues(
-                            alpha: isDark ? 0.55 : 0.42,
-                          ),
-                        ),
-                      ),
-                      child: Text(
-                        s.t('■ 중지', '■ Stop'),
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          height: 1.15,
-                          color: isDark
-                              ? const Color(0xFFFDA4AF)
-                              : const Color(0xFFBE123C),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-              const SizedBox(width: 2),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 15,
-                color: cs.onSurface.withValues(alpha: 0.4),
-              ),
-            ],
+            ),
           ),
         ),
-      ),
+      ],
     );
   }
 }
 
 class _LiveWorkDetailSheet extends StatefulWidget {
-  const _LiveWorkDetailSheet({required this.controller, required this.roomId});
+  const _LiveWorkDetailSheet({
+    required this.controller,
+    required this.roomId,
+    this.interrupting = false,
+    this.hasInterruptible = false,
+    this.onInterrupt,
+  });
 
   final HubController controller;
   final String roomId;
+  final bool interrupting;
+  final bool hasInterruptible;
+  final VoidCallback? onInterrupt;
 
   @override
   State<_LiveWorkDetailSheet> createState() => _LiveWorkDetailSheetState();
@@ -671,38 +611,94 @@ class _LiveWorkDetailSheetState extends State<_LiveWorkDetailSheet> {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 12, 10),
+              padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
               child: Row(
                 children: [
-                  Text(
-                    s.t('실시간 작업 현황', 'Live Activity'),
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            s.t('실시간 작업 현황', 'Live Activity'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: (isDark ? AppColors.teal : AppColors.lightTeal)
+                                .withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            s.t('${items.length}건', '${items.length}'),
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: isDark ? AppColors.teal : AppColors.lightTeal,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                   const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: (isDark ? AppColors.teal : AppColors.lightTeal)
-                          .withValues(alpha: 0.16),
+                  if (widget.onInterrupt != null &&
+                      (items.isNotEmpty || widget.hasInterruptible)) ...[
+                    Material(
+                      color: AppColors.rose.withValues(
+                        alpha: isDark ? 0.16 : 0.08,
+                      ),
                       borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      s.t('${items.length}건', '${items.length}'),
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: isDark ? AppColors.teal : AppColors.lightTeal,
+                      child: InkWell(
+                        key: const ValueKey('chat-detail-interrupt-bot-btn'),
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: widget.interrupting
+                            ? null
+                            : () {
+                                Navigator.of(context).pop();
+                                widget.onInterrupt!();
+                              },
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 28),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: AppColors.rose.withValues(
+                                alpha: isDark ? 0.55 : 0.42,
+                              ),
+                            ),
+                          ),
+                          child: Text(
+                            s.t('■ 중지', '■ Stop'),
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              height: 1.15,
+                              color: isDark
+                                  ? const Color(0xFFFDA4AF)
+                                  : const Color(0xFFBE123C),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                  const Spacer(),
+                  ],
                   IconButton(
+                    visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.close, size: 20),
                     onPressed: () => Navigator.of(context).pop(),
                   ),

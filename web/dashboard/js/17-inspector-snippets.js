@@ -551,16 +551,28 @@ function openRegisterModal(defaultKind) {
   $('servicePreset').value = servicePresetKey;
   applyServicePreset(servicePresetKey, Boolean(forceFill));
  }
+ const useDiscover = !servicePresetKey && !forceFill && defaultKind !== 'openbot' && defaultKind !== 'hermes';
+ if (typeof resetBotDiscovery === 'function' && typeof setRegisterDialogMode === 'function') {
+  if (useDiscover) resetBotDiscovery();
+  setRegisterDialogMode(useDiscover ? 'discover' : 'manual');
+ }
  if (!rd.open) rd.showModal();
- const focusTarget = registerKind === 'openbot'
-  ? $('hostSelect')
-  : (registerKind === 'service'
-   ? $('servicePreset')
-   : (registerKind === 'hermes'
-    ? $('registerOpenHermesWizardBtn')
-    : $('registerForm').elements.namedItem('alias')));
+ const focusTarget = useDiscover
+  ? ($('bdReplyInput') || $('registerModeToggleBtn'))
+  : (registerKind === 'openbot'
+   ? $('hostSelect')
+   : (registerKind === 'service'
+    ? $('servicePreset')
+    : (registerKind === 'hermes'
+     ? $('registerOpenHermesWizardBtn')
+     : $('registerForm').elements.namedItem('alias'))));
  if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
 }
+if ($('registerModeToggleBtn')) $('registerModeToggleBtn').addEventListener('click', () => {
+ if (typeof setRegisterDialogMode === 'function') {
+  setRegisterDialogMode(typeof bdMode !== 'undefined' && bdMode === 'discover' ? 'manual' : 'discover');
+ }
+});
 $('registerDialogCloseX').addEventListener('click',() => $('registerDialog').close());
 $('registerDialogCancel').addEventListener('click',() => $('registerDialog').close());
 $('registerDialog').addEventListener('click',event => { if (event.target === $('registerDialog')) $('registerDialog').close(); });

@@ -1114,8 +1114,12 @@
 <dialog id="registerDialog" class="svc-guide-dialog" aria-labelledby="registerDialogTitle">
  <div class="svc-guide-head">
   <div><h2 id="registerDialogTitle">새 봇 추가</h2><p class="form-note" id="registerDialogDesc">앱봇 (피클 · 부이) · 클라우드 봇 · 내 PC/서버 봇 · AI 앱 연결을 허브에 추가합니다.</p></div>
-  <button type="button" id="registerDialogCloseX" aria-label="Close">×</button>
+  <div class="bd-head-actions">
+   <button type="button" id="registerModeToggleBtn" class="bd-mode-btn" hidden>직접 고르기 (기존 메뉴)</button>
+   <button type="button" id="registerDialogCloseX" aria-label="Close">×</button>
+  </div>
  </div>
+ <div id="botDiscoveryWrap" class="bd-wrap" hidden></div>
  <form class="form" id="registerForm">
   <label><span id="registerKindLabel">종류</span><select name="kind" id="registerKind"><option value="service">앱봇 (피클 · 부이) · 클라우드 · API 봇</option><option value="openbot">OpenBot 에이전트</option><option value="hermes">🪽 Hermes 에이전트 (로컬 API 브리지)</option><option value="peer">외부 AI 앱 연결 (Claude · Cursor 등)</option></select></label>
   <div id="registerHostBanner" class="host-explainer-banner" role="note">

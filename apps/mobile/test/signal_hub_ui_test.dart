@@ -499,8 +499,19 @@ void main() {
         tester.widget<Text>(find.byKey(const ValueKey('unread-count-51'))).data,
         '2',
       );
-      // Live work status bar renders host-resolved live activity detail once (no duplicate typing bubble).
+      // Top AppBar shows live work trigger (bottom bar removed); tapping reveals host-resolved detail once.
+      expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
+      final workTrigger = find.byKey(
+        const ValueKey('chat-appbar-work-status-trigger'),
+      );
+      expect(workTrigger, findsOneWidget);
+      await tester.tap(workTrigger);
+      await tester.pump(const Duration(milliseconds: 300));
       expect(find.textContaining('APK 빌드 로그 분석 중…'), findsOneWidget);
+      Navigator.of(
+        tester.element(find.byKey(const ValueKey('chat-work-detail-sheet'))),
+      ).pop();
+      await tester.pump(const Duration(milliseconds: 300));
       // Server-supplied quoted reply fallback renders (2.5px blue accent bar +
       // author + single-line quote body) even without msg #12 loaded.
       expect(find.byKey(const ValueKey('msg-quote-jump-50')), findsOneWidget);
@@ -821,30 +832,32 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
 
-      final barFinder = find.byKey(const ValueKey('chat-work-status-bar'));
-      expect(barFinder, findsOneWidget);
-      // Must stay a compact strip so it doesn't crowd the chat viewport
-      // (redesign: elevated 2-line status + timer + stop pill).
-      expect(tester.getSize(barFinder).height, lessThanOrEqualTo(56));
-      expect(
-        find.descendant(of: barFinder, matching: find.text('운영봇 작업 중')),
-        findsOneWidget,
+      // Bottom working strip is removed; top AppBar shows circular stop ring + elapsed time only + +N count.
+      expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
+      final stopBtnFinder = find.byKey(
+        const ValueKey('chat-interrupt-bot-btn'),
       );
+      expect(stopBtnFinder, findsOneWidget);
+      final triggerFinder = find.byKey(
+        const ValueKey('chat-appbar-work-status-trigger'),
+      );
+      expect(triggerFinder, findsOneWidget);
+      expect(tester.getTopLeft(triggerFinder).dy, lessThan(120));
       expect(
         find.descendant(
-          of: barFinder,
-          matching: find.textContaining('배포 스크립트 검증 중…'),
+          of: triggerFinder,
+          matching: find.textContaining(RegExp(r'^\d{1,2}:\d{2}(:\d{2})?$')),
         ),
         findsOneWidget,
       );
       // Host sub-agent QA서브 is counted in the +1 pill.
       expect(
-        find.descendant(of: barFinder, matching: find.text('+1')),
+        find.descendant(of: triggerFinder, matching: find.text('+1')),
         findsOneWidget,
       );
 
-      // Tapping the bar opens the detail sheet listing both primary bot & sub-agent.
-      await tester.tap(barFinder);
+      // Tapping the AppBar working indicator opens the detail sheet listing both primary bot & sub-agent.
+      await tester.tap(triggerFinder);
       await tester.pump(const Duration(milliseconds: 300));
 
       final sheetFinder = find.byKey(const ValueKey('chat-work-detail-sheet'));
@@ -877,6 +890,10 @@ void main() {
       isBusy = false;
       await controller.refresh();
       await tester.pump(const Duration(milliseconds: 200));
+      expect(
+        find.byKey(const ValueKey('chat-appbar-work-status-trigger')),
+        findsNothing,
+      );
       expect(find.byKey(const ValueKey('chat-work-status-bar')), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
