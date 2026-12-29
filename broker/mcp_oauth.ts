@@ -800,8 +800,16 @@ button:active{transform:scale(.98)}
       const stale = db.query(
         `SELECT client_id FROM mcp_oauth_clients
          WHERE last_token_at IS NULL AND created_at < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM mcp_oauth_authorize_requests r
+             WHERE r.client_id = mcp_oauth_clients.client_id AND r.used = 0 AND r.expires_at > ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM mcp_oauth_codes c
+             WHERE c.client_id = mcp_oauth_clients.client_id AND c.used_at IS NULL AND c.expires_at > ?
+           )
          ORDER BY created_at ASC LIMIT ?`,
-      ).all(atMs - EVICT_UNREDEEMED_CLIENT_AFTER_MS, needed) as Array<{ client_id: string }>;
+      ).all(atMs - EVICT_UNREDEEMED_CLIENT_AFTER_MS, atMs, atMs, needed) as Array<{ client_id: string }>;
       if (stale.length > 0) {
         const ph = stale.map(() => "?").join(", ");
         db.run(`DELETE FROM mcp_oauth_clients WHERE client_id IN (${ph})`, stale.map((r) => r.client_id));

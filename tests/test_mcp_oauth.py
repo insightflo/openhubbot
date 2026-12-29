@@ -1488,7 +1488,9 @@ if (db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = ?").get(
   throw new Error("unredeemed client not pruned at >=30d");
 }
 
-// 2) Under cap saturation (200 unredeemed >24h old), new registration evicts oldest unredeemed and succeeds.
+// 2) Under cap saturation (200 unredeemed >24h old), clients with an active
+// authorize request or code are preserved, while the oldest unguarded stale
+// unredeemed client is evicted and registration succeeds.
 const baseTime = clock;
 for (let i = 0; i < 200; i += 1) {
   db.run(
@@ -1499,16 +1501,47 @@ for (let i = 0; i < 200; i += 1) {
     [`stale_${i}`, `Stale${i}`, baseTime - 2 * DAY + i],
   );
 }
+// Guard stale_0 with an unexpired unused authorize request and stale_1 with an unexpired unused code.
+db.run(
+  `INSERT INTO mcp_oauth_authorize_requests
+    (nonce_hash, client_id, redirect_uri, code_challenge, code_challenge_method,
+     resource, state, scope, hub_id, created_at, expires_at, used)
+   VALUES ('n_guard', 'stale_0', 'http://127.0.0.1:9999/cb', 'chall', 'S256', ?, 's', 'mcp', 'default', ?, ?, 0)`,
+  [base + "/mcp", baseTime, baseTime + 60_000],
+);
+db.run(
+  `INSERT INTO mcp_oauth_codes
+    (code_hash, client_id, redirect_uri, code_challenge, resource, scope, alias,
+     token_fingerprint, hub_id, created_at, expires_at, used_at)
+   VALUES ('c_guard', 'stale_1', 'http://127.0.0.1:9999/cb', 'chall', ?, 'mcp', 'Bot1', 'fp', 'default', ?, ?, NULL)`,
+  [base + "/mcp", baseTime, baseTime + 60_000],
+);
 const rOverflow = await reg("LegitAfterStale", "203.0.113.2");
 if (rOverflow.status !== 201) throw new Error("overflow eviction failed: " + rOverflow.status);
-if (db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = 'stale_0'").get()) {
-  throw new Error("oldest stale unredeemed client was not evicted");
+if (!db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = 'stale_0'").get()) {
+  throw new Error("stale_0 with active authorize request was wrongly evicted");
+}
+if (!db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = 'stale_1'").get()) {
+  throw new Error("stale_1 with active authorization code was wrongly evicted");
+}
+if (db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = 'stale_2'").get()) {
+  throw new Error("oldest unguarded stale unredeemed client (stale_2) was not evicted");
 }
 const totalAfter = db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get().n;
 if (totalAfter !== 200) throw new Error("expected 200 clients after eviction, got " + totalAfter);
 
-// 3) If all 200 clients are redeemed (last_token_at IS NOT NULL), cap still returns 429.
-db.run("UPDATE mcp_oauth_clients SET last_token_at = ?", [baseTime]);
+// 3) If all 200 clients are fresh (<24h) unredeemed, cap returns 429 without eviction.
+db.run("DELETE FROM mcp_oauth_authorize_requests");
+db.run("DELETE FROM mcp_oauth_codes");
+db.run("UPDATE mcp_oauth_clients SET created_at = ?", [baseTime - 60_000]);
+const rFreshFull = await reg("BlockedByFresh", "203.0.113.4");
+if (rFreshFull.status !== 429) throw new Error("expected 429 when 200 fresh unredeemed clients exist, got " + rFreshFull.status);
+if (db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get().n !== 200) {
+  throw new Error("fresh unredeemed clients should not be evicted");
+}
+
+// 4) If all 200 clients are redeemed (last_token_at IS NOT NULL), cap still returns 429.
+db.run("UPDATE mcp_oauth_clients SET last_token_at = ?, created_at = ?", [baseTime, baseTime - 2 * DAY]);
 const rFull = await reg("BlockedByActive", "203.0.113.3");
 if (rFull.status !== 429) throw new Error("expected 429 when 200 active clients exist, got " + rFull.status);
 console.log("RETENTION_OK");
