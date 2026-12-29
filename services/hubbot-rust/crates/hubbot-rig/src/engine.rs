@@ -11949,6 +11949,7 @@ impl HubBotEngine {
             sender: &request.sender_id,
             room: request.reply_room_id(),
             plain: plain || is_cancel_text(&request.text),
+            retry: compact_control_text(&request.text) == "다시시도",
             quoted: request.quoted_text.as_deref(),
             // A spoken card is worded differently in the room than on the card.
             above: match request.line_above.as_deref() {

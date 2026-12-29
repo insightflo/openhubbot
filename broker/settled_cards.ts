@@ -40,6 +40,13 @@ interface StateRow {
   answered_at_ms: number | null;
 }
 
+/** What finds the message of a card. */
+interface Unplaced {
+  room_id: string;
+  text: string;
+  created_at_ms: number;
+}
+
 interface ApprovalRow {
   id: number;
   status: string;
@@ -71,10 +78,12 @@ export function ensureSettledCardsSchema(db: Database): void {
       message_id INTEGER,
       state TEXT NOT NULL,
       outcome TEXT,
-      answered_at_ms INTEGER
+      answered_at_ms INTEGER,
+      unplaced_json TEXT
     )
   `);
   db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_card_states_message ON hubbot_card_states(message_id) WHERE message_id IS NOT NULL");
+  db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_card_states_unplaced ON hubbot_card_states(answered_at_ms) WHERE message_id IS NULL");
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_id) WHERE reply_to_id IS NOT NULL");
 }
 
@@ -95,12 +104,15 @@ export function createSettledCards(deps: SettledCardsDeps) {
       const outcome = typeof card.outcome === "string" ? card.outcome : null;
       const answeredAt = Number.isFinite(card.answered_at_ms) && card.answered_at_ms !== null ? Number(card.answered_at_ms) : null;
       const known = db.query("SELECT * FROM hubbot_card_states WHERE card_id = ?").get(id) as StateRow | null;
-      const messageId = known?.message_id ?? findMessage(card);
+      const place = placeOf(card);
+      const messageId = known?.message_id ?? (place ? findMessage(place) : null);
+      // A message that is not there yet is found when it is shown (`cardLine`).
+      const unplaced = messageId === null && place ? JSON.stringify(place) : null;
       db.run(
-        `INSERT INTO hubbot_card_states (card_id, message_id, state, outcome, answered_at_ms) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO hubbot_card_states (card_id, message_id, state, outcome, answered_at_ms, unplaced_json) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(card_id) DO UPDATE SET message_id = excluded.message_id, state = excluded.state,
-           outcome = excluded.outcome, answered_at_ms = excluded.answered_at_ms`,
-        [id, messageId, state, outcome, answeredAt],
+           outcome = excluded.outcome, answered_at_ms = excluded.answered_at_ms, unplaced_json = excluded.unplaced_json`,
+        [id, messageId, state, outcome, answeredAt, unplaced],
       );
       if (messageId !== null) changed.push(messageId);
     }
@@ -108,10 +120,8 @@ export function createSettledCards(deps: SettledCardsDeps) {
   }
 
   /** The first message after the card was made that shows its text and belongs to no other card. */
-  function findMessage(card: Record<string, unknown>): number | null {
-    const preview = typeof card.text === "string" ? body(card.text) : "";
-    const madeAt = Number(card.created_at_ms);
-    if (!preview || typeof card.room_id !== "string" || !Number.isFinite(madeAt)) return null;
+  function findMessage(card: Unplaced): number | null {
+    const madeAt = card.created_at_ms;
     const rows = db.query(
       `SELECT m.id, m.text FROM messages m
         WHERE m.from_id = ? AND m.room_id = ? AND m.sent_at BETWEEN ? AND ?
@@ -122,7 +132,24 @@ export function createSettledCards(deps: SettledCardsDeps) {
       deps.hubBotId, card.room_id, new Date(madeAt - 1_000).toISOString(), new Date(madeAt + CARD_LIFETIME_MS).toISOString(),
       CARD_MARK, RETRY_MARK,
     ) as Array<{ id: number; text: string }>;
-    return rows.find((row) => shows(body(row.text), preview))?.id ?? null;
+    return rows.find((row) => shows(body(row.text), card.text))?.id ?? null;
+  }
+
+  /** The state of the card this message shows, also when the card was answered before its message was stored. */
+  function stateOf(message: CardMessage): StateRow | null {
+    const placed = db.query("SELECT * FROM hubbot_card_states WHERE message_id = ?").get(message.id) as StateRow | null;
+    if (placed) return placed;
+    const rows = db.query("SELECT * FROM hubbot_card_states WHERE message_id IS NULL AND unplaced_json IS NOT NULL ORDER BY rowid DESC LIMIT 200").all() as
+      Array<StateRow & { unplaced_json: string }>;
+    const [shown, sentAt] = [body(message.text), Date.parse(message.sent_at)];
+    const row = rows.find((candidate) => {
+      const place = JSON.parse(candidate.unplaced_json) as Unplaced;
+      const wait = sentAt - place.created_at_ms;
+      return wait >= -1_000 && wait <= CARD_LIFETIME_MS && shows(shown, place.text) && findMessage(place) === message.id;
+    });
+    if (!row) return null;
+    db.run("UPDATE hubbot_card_states SET message_id = ?, unplaced_json = NULL WHERE card_id = ?", [message.id, row.card_id]);
+    return row;
   }
 
   /** The text clients get, or null when the message stays as it is. */
@@ -159,12 +186,12 @@ export function createSettledCards(deps: SettledCardsDeps) {
 
   function cardLine(message: CardMessage): string | null {
     if (message.from_id !== deps.hubBotId || !isCard(message.text)) return null;
-    const row = db.query("SELECT * FROM hubbot_card_states WHERE message_id = ?").get(message.id) as StateRow | null;
+    const row = stateOf(message);
     if (row && row.state !== "open") return stateLine(row);
     const sentAt = Date.parse(message.sent_at);
     if (!Number.isFinite(sentAt) || now() - sentAt < CARD_LIFETIME_MS) return null;
     // From before HubBot kept its cards: the person's press tells what they chose.
-    const press = (db.query("SELECT from_id, text, sent_at FROM messages WHERE reply_to_id = ? ORDER BY id ASC LIMIT 5").all(message.id) as
+    const press = (db.query("SELECT from_id, text, sent_at FROM messages WHERE reply_to_id = ? ORDER BY id ASC LIMIT 50").all(message.id) as
       Array<{ from_id: string; text: string; sent_at: string }>)
       .find((reply) => (reply.from_id === "dashboard" || deps.isHuman(reply.from_id)) && /^(?:✅\s*확인|❌\s*취소|🔁\s*다시 시도)/u.test(reply.text.trim()));
     if (!press || Date.parse(press.sent_at) - sentAt >= CARD_LIFETIME_MS) return "⌛ 하루가 지나 닫혔어요. 실행하지 않았어요.";
@@ -200,6 +227,12 @@ export function createSettledCards(deps: SettledCardsDeps) {
   return { tell, view };
 }
 
+function placeOf(card: Record<string, unknown>): Unplaced | null {
+  const text = typeof card.text === "string" ? body(card.text) : "";
+  const madeAt = Number(card.created_at_ms);
+  return text && typeof card.room_id === "string" && Number.isFinite(madeAt) ? { room_id: card.room_id, text, created_at_ms: madeAt } : null;
+}
+
 function isCard(text: string): boolean {
   return (text.trimStart().startsWith("🔎") && text.includes(CARD_MARK)) || text.includes(RETRY_MARK);
 }
@@ -214,7 +247,8 @@ function withoutChoices(text: string): string {
   let end = choicesAt(text);
   if (end < 0) return text.trimEnd();
   while (end > 0 && CHOICES_HINT.test(lines[end - 1])) end -= 1;
-  return lines.slice(0, end).join("\n").replace(`\n\n${RETRY_MARK}`, "").trimEnd();
+  const kept = lines.slice(0, end).join("\n").trimEnd();
+  return kept.endsWith(RETRY_MARK) ? kept.slice(0, -RETRY_MARK.length).trimEnd() : kept;
 }
 
 /** As `card_body` in `pending_cards.rs`. */

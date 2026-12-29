@@ -6,6 +6,8 @@ requests a new one repeats, `/internal/turn` answers what HubBot is sent.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import threading
 import time
 import unittest
@@ -13,7 +15,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import tests.test_task_status_check as harness
-from tests.test_hubbot_ops import HubBotOpsTestCase, _wait_for
+from tests.test_broker_aliases import REPO_ROOT
+from tests.test_hubbot_ops import TOKEN, HubBotOpsTestCase, _wait_for
 
 ROOM = "direct:hubbot"
 BUTTONS = "[선택지]\n✅ 확인 · 바로 실행\n❌ 취소"
@@ -104,8 +107,57 @@ class OneCardTestCase(HubBotOpsTestCase):
         payload = self.request("GET", f"/api/rooms/{room}/messages?limit=100")[1]
         return sorted(payload["messages"], key=lambda m: m["id"])
 
+    def live_messages(self) -> list[dict[str, Any]]:
+        """What an open web page receives from now on."""
+        seen: list[dict[str, Any]] = []
+        ready = threading.Event()
+        stream = harness.urllib.request.urlopen(harness.urllib.request.Request(
+            f"{self.base}/api/stream", headers={"Authorization": f"Bearer {TOKEN}"}), timeout=15)
+        self.addCleanup(stream.close)
+
+        def listen() -> None:
+            kind = ""
+            try:
+                for raw in stream:
+                    line = raw.decode().rstrip("\r\n")
+                    if line.startswith("event:"):
+                        kind = line[6:].strip()
+                        ready.set()
+                    elif line.startswith("data:") and kind == "message":
+                        seen.append(json.loads(line[5:]))
+            except (OSError, ValueError, AttributeError):
+                pass
+
+        threading.Thread(target=listen, daemon=True).start()
+        self.assertTrue(ready.wait(10))
+        return seen
+
     def shown(self, message_id: int, room: str = ROOM) -> str:
         return next(m["text"] for m in self.said(room) if m["id"] == message_id)
+
+
+class AmountsTest(unittest.TestCase):
+    DIFFERENT = [
+        ("S$20", "$20"), ("$20 SGD", "$20"), ("-$50", "$50"), ("환불 -50달러", "50달러"), ("1억 5천만원", "2억 5천만원"),
+        ("1억5천만원", "1억원"), ("2만 5천원", "2만원"), ("$5k", "$5"), ("$1.5M", "$1.5k"), ("$100+$100", "$100"),
+        ("$20 x 3", "$20"), ("월 20달러*12개월", "월 20달러"), ("USD  100 결제", "결제"), ("EUR 20", "20"), ("20 GBP", "20 USD"),
+        ("20엔", "20원"), ("CNY 5", "JPY 5"), ("＄20", "＄30"), ("$1,000", "$100"), ("3천원", "3만원"),
+    ]
+    SAME = [
+        ("$20", "20달러"), ("$20", "US$20"), ("USD 20", "20 USD"), ("＄20", "$20"), ("$5k", "$5,000"), ("₩30,000", "3만원"),
+        ("1억 5천만원", "150,000,000원"), ("1억 5,000만 원", "1억5천만원"), ("2만 5천원", "25,000원"), ("월 $20, 총 $20", "월 $20"),
+        ("PR 446 배포", "PR #446 배포, 2시간 뒤"),
+    ]
+
+    def test_money_is_read_whole(self) -> None:
+        script = (
+            "import { sameAmounts } from './broker/approval_merge.ts';"
+            f"console.log(JSON.stringify({json.dumps(self.DIFFERENT + self.SAME)}.map(([a, b]) => sameAmounts(a, b) && sameAmounts(b, a))));"
+        )
+        done = subprocess.run(["bun", "-e", script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for pair, same in zip(self.DIFFERENT + self.SAME, json.loads(done.stdout), strict=True):
+            self.assertEqual(same, pair in self.SAME, pair)
 
 
 class ApprovalMergeTest(OneCardTestCase):
@@ -220,6 +272,50 @@ class ApprovalMergeTest(OneCardTestCase):
         time.sleep(0.5)
         self.assertEqual(self.pending(), [first["id"]])
 
+    def test_a_chain_of_repeats_ends_in_one_open_card(self) -> None:
+        self.engine.same = every
+        self.engine.go.clear()
+        cards = [self.raise_card(bot, title, summary) for bot, title, summary in (
+            (self.lead, "A1 배포 승인", "검색 수정 배포할까요?"),
+            (self.chief, "검색 수정 배포", "배포해도 될까요?"),
+            (self.lead, "A1에 검색 수정", "올려도 될까요?"))]
+        _wait_for(lambda: len(self.engine.compared) >= 2, description="both comparisons under way")
+        self.engine.go.set()
+        last = cards[-1]["id"]
+        _wait_for(lambda: self.pending() == [last], description="the newest card to stay alone")
+        time.sleep(0.3)
+        self.assertEqual(self.pending(), [last])
+        for old in cards[:2]:
+            self.assertEqual(self.approval(old)["replaced_by"], last)
+            self.assertIn(f"#{last}(으)로 합쳤어요", self.shown(old["relay_message_id"]))
+        told = [m["text"] for bot in (self.lead, self.chief) for m in self.said(f"direct:{bot}") if m["to_id"] == bot]
+        self.assertEqual(told, [], "nobody is told that an open request was dropped")
+
+    def test_a_press_waits_only_for_a_comparison_that_can_touch_the_card(self) -> None:
+        self.engine.same = []
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        self.engine.go.clear()
+        self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.engine.compared, description="the comparison to start")
+        newest = self.raise_card(self.lead, "키 입력", "값을 적어 주세요.", options=None, fields=[
+            {"id": "email", "label": "이메일", "type": "text", "required": True}])
+        started = time.time()
+        self.assertEqual(self.decide(newest, decision="rejected", selected_option=None)[0], 200)
+        self.assertLess(time.time() - started, 2)
+        self.engine.go.set()
+        self.assertEqual(self.approval(first)["status"], "pending")
+
+    def test_open_screens_redraw_the_closed_card_when_the_other_is_answered(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        second = self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.pending() == [second["id"]], description="the older card to close")
+        seen = self.live_messages()
+        self.assertEqual(self.decide(second)[0], 200)
+        redrawn = _wait_for(lambda: [m for m in seen if m["id"] == first["relay_message_id"]], description="the closed card to be sent again")
+        self.assertTrue(redrawn[0]["updated"])
+        self.assertIn("거기서 답하셨어요: 승인 · 진행", redrawn[0]["text"])
+
     def test_hubbot_does_not_ask_what_was_just_answered(self) -> None:
         self.engine.same = every
         first = self.raise_card(self.lead, "주간 지표 목표값 정하기", "세 안 가운데 고를까요?")
@@ -270,6 +366,15 @@ class SettledCardTest(OneCardTestCase):
         self.assertEqual(self.sqlite_one("SELECT text FROM messages WHERE id = ?", (card,))[0], text)
         self.tell("a", text, "open")
         self.assertEqual(self.shown(card), text)
+
+    def test_a_card_answered_before_its_message_is_stored_has_no_buttons(self) -> None:
+        text = CARD.format(act="알파에게 메시지를 보냅니다")
+        self.assertEqual(self.tell("early", text, "done", "ok"), 0, "no message to show yet")
+        card = self.post(text)
+        self.assertIn("확인하셔서 실행했어요", self.shown(card))
+        # The state is this message's alone: the same words again are a new card.
+        self.assertIn("[선택지]", self.shown(self.post(text)))
+        self.assertIn("실행했어요", self.shown(card))
 
     def test_the_same_words_on_two_cards_are_told_apart(self) -> None:
         text = CARD.format(act="알파에게 메시지를 보냅니다")

@@ -47,15 +47,19 @@ pub(crate) fn user_prompt(new: &Value, others: &[Value]) -> String {
 }
 
 /// Read the reply. A request counts only when every part is a plain `true` and
-/// no difference is named. `None` when the reply holds no results.
+/// no difference is named. `None` when the reply does not hold exactly one set
+/// of results: a second one may be quoted from a request.
 pub(crate) fn parse(content: &str, others: &[Value]) -> Option<Vec<i64>> {
-    let rows = content.match_indices('{').find_map(|(start, _)| {
+    let mut found = content.match_indices('{').filter_map(|(start, _)| {
         let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>();
         match values.next()?.ok()?.get_mut("results")?.take() {
             Value::Array(rows) => Some(rows),
             _ => None,
         }
-    })?;
+    });
+    let (Some(rows), None) = (found.next(), found.next()) else {
+        return None;
+    };
     let id_of = |value: &Value| value.get("id").and_then(Value::as_i64);
     let mut same: Vec<i64> = Vec::new();
     for other in others.iter().filter_map(id_of) {
@@ -117,5 +121,12 @@ mod tests {
             r#"{"results":[{"id":4,"act":true,"target":true,"terms":true,"choices":true}]}"#;
         assert_eq!(parse(silent, &others()), Some(vec![]));
         assert_eq!(parse("모르겠습니다", &others()), None);
+        // Two sets of results: one of them may come from a request's own text.
+        let one = format!(r#"{{"results":[{full}]}}"#);
+        assert_eq!(parse(&one, &others()), Some(vec![4]));
+        assert_eq!(
+            parse(&format!(r#"{one} {{"results":[]}}"#), &others()),
+            None
+        );
     }
 }

@@ -70,6 +70,8 @@ pub(crate) struct Answer<'a> {
     /// The exact words of the button. Any other yes counts only right under
     /// its card.
     pub(crate) plain: bool,
+    /// The words of the retry button, which only a retry card has.
+    pub(crate) retry: bool,
     /// The message it was pressed on.
     pub(crate) quoted: Option<&'a str>,
     pub(crate) above: Above<'a>,
@@ -161,6 +163,7 @@ impl Cards<'_> {
 
     fn press(&self, answer: Answer<'_>, to: &str) -> Press {
         let Answer { now, .. } = answer;
+        let has_button = |card: &Stored| !answer.retry || card.batch.preview.contains(RETRY_MARK);
         let (mut cards, others): (Vec<Stored>, Vec<Stored>) = self
             .all()
             .into_iter()
@@ -169,7 +172,10 @@ impl Cards<'_> {
         let quoted = answer.quoted.filter(|text| is_card(text));
         let Some(quoted) = quoted else {
             // Only the newest card: a second "네" must not reach an older one.
-            let Some(card) = cards.pop().filter(|card| card.row.state == OPEN) else {
+            let Some(card) = cards
+                .pop()
+                .filter(|card| card.row.state == OPEN && has_button(card))
+            else {
                 return Press::None;
             };
             let age = now.saturating_sub(card.batch.created_at_ms);
@@ -214,6 +220,9 @@ impl Cards<'_> {
             && card.row.state == OPEN
         {
             return Press::Settled(EXPIRED);
+        }
+        if card.row.state == OPEN && !has_button(&card) {
+            return Press::None;
         }
         match card.row.state.as_str() {
             OPEN if self.claim(&card.row.id, to) => Press::Run(Box::new(card.batch)),
@@ -500,6 +509,7 @@ mod tests {
             sender,
             room: "direct:hubbot",
             plain,
+            retry: false,
             quoted,
             above,
             now,
@@ -623,6 +633,31 @@ mod tests {
         // The older card is still open, but this "yes" was not about it.
         assert_eq!(yes(true, Above::Line(None), 9), Press::None);
         assert_eq!(cards.waiting(HOUR, 0).len(), 1);
+    }
+
+    #[test]
+    fn try_again_runs_only_a_card_that_offers_it() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        let plain = card("a", 1, done(7));
+        cards.stage(&plain).unwrap();
+        let again = |quoted, above| {
+            cards.confirm(Answer {
+                retry: true,
+                ..said("ceo", true, quoted, above, 9)
+            })
+        };
+        // An everyday "다시 시도" next to an unrelated card, however it stands.
+        let shown = Some(plain.preview.as_str());
+        assert_eq!(again(None, Above::Guess(None)), Press::None);
+        assert_eq!(again(None, Above::Line(shown)), Press::None);
+        assert_eq!(again(shown, Above::Line(None)), Press::None);
+        assert_eq!(cards.waiting(9, 0).len(), 1);
+
+        let mut offered = card("b", 2, done(8));
+        offered.preview = retry_card("❌ 1건 실행에 실패했습니다.");
+        cards.stage(&offered).unwrap();
+        assert_eq!(ran(again(Some(&offered.preview), Above::Line(None))), "b");
     }
 
     #[test]
