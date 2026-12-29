@@ -689,3 +689,29 @@ async fn a_turn_that_ends_on_a_look_still_gets_its_conclusion() {
     let (response, _broker) = turn_over_thread("Hunter 답 왔는지 봐 줘", thread, &llm).await;
     assert_eq!(response.text, "아직 답이 없습니다.");
 }
+
+#[tokio::test]
+async fn an_answer_the_model_left_half_written_reaches_the_person_whole() {
+    let calls = AtomicUsize::new(0);
+    let llm = MockHttpServer::start(move |_| {
+        let (text, finish) = match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => (
+                "유튜브 구독은 30명이고 90일 목표는 400회입니다. 신청은 5",
+                "length",
+            ),
+            _ => ("건, 취소는 아직 없습니다.", "stop"),
+        };
+        let mut body = openai_response_text(text);
+        body["choices"][0]["finish_reason"] = json!(finish);
+        (200, body)
+    })
+    .await;
+    let mut thread = asked_back_thread();
+    thread["bare_follow_up"] = json!(false);
+    let (response, _broker) = turn_over_thread("그룹별 실적 가져와", thread, &llm).await;
+    assert_eq!(
+        response.text,
+        "유튜브 구독은 30명이고 90일 목표는 400회입니다. 신청은 5건, 취소는 아직 없습니다."
+    );
+    assert_eq!(llm.requests().len(), 2);
+}

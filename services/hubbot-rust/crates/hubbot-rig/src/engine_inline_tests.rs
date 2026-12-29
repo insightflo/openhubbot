@@ -1,6 +1,7 @@
 use super::*;
 use crate::jobs::HubBotJobKind;
 use crate::llm::TraceRecorder;
+use crate::long_replies::{CLIPPED_REPLY_NOTICE, REPLY_MAX_CHARS};
 use crate::test_support::MockHttpServer;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
@@ -12510,7 +12511,7 @@ fn assert_ellipsis_only_on_notice_lines(text: &str) {
 }
 
 #[test]
-fn clip_reply_preserving_visuals_keeps_5000_char_svg_reply_fully_intact() {
+fn clip_reply_keeps_5000_char_svg_reply_fully_intact() {
     // Live incident #7929: a multi-group fenced SVG reply was clipped at
     // 3,001 chars ending mid-tag (`fill="#1e29…`). A 5,000-char visual reply
     // must now ship 100% intact — `</svg>` and closing fence included, zero
@@ -12525,8 +12526,7 @@ fn clip_reply_preserving_visuals_keeps_5000_char_svg_reply_fully_intact() {
     );
     assert!(reply.contains("</svg>\n```"));
 
-    let clipped =
-        clip_reply_preserving_visuals(&reply, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
+    let clipped = clip_reply(&reply);
     assert_eq!(
         clipped, reply,
         "5k-char visual reply must be preserved 100% intact"
@@ -12535,26 +12535,27 @@ fn clip_reply_preserving_visuals_keeps_5000_char_svg_reply_fully_intact() {
 }
 
 #[test]
-fn clip_reply_preserving_visuals_keeps_short_reply_untouched() {
+fn clip_reply_keeps_short_reply_untouched() {
     let reply = "간단한 답변입니다.";
-    assert_eq!(
-        clip_reply_preserving_visuals(reply, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS),
-        reply
-    );
+    assert_eq!(clip_reply(reply), reply);
 }
 
 #[test]
-fn clip_reply_preserving_visuals_keeps_plain_prose_clipping() {
-    let prose = "나".repeat(PROSE_REPLY_MAX_CHARS + 200);
-    let clipped =
-        clip_reply_preserving_visuals(&prose, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
-    assert_eq!(clipped.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
-    assert!(clipped.starts_with(&"나".repeat(PROSE_REPLY_MAX_CHARS)));
-    assert!(clipped.ends_with('…'));
+fn clip_reply_gives_prose_the_same_room_as_a_drawing() {
+    let long_report = "방문 120회, 신청 5건입니다.\n".repeat(600);
+    assert!(long_report.chars().count() > 9_000);
+    assert_eq!(clip_reply(&long_report), long_report);
+
+    // A runaway answer ends at a whole line, with the notice on its own line.
+    let runaway = "방문 120회, 신청 5건입니다.\n".repeat(3_000);
+    let clipped = clip_reply(&runaway);
+    assert!(clipped.chars().count() <= REPLY_MAX_CHARS + 96);
+    let body = clipped.strip_suffix(CLIPPED_REPLY_NOTICE).expect("notice");
+    assert!(body.ends_with("5건입니다."));
 }
 
 #[test]
-fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
+fn clip_reply_recognizes_every_visual_fence_language() {
     for language in ["svg", "chart", "hubbot-chart", "mermaid", "diagram"] {
         let block = if language == "chart" {
             "```chart\n{\"type\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":1}]}\n```".to_owned()
@@ -12565,9 +12566,8 @@ fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
         };
         let mut reply = format!("시각 블록 보고입니다.\n\n{block}\n\n후속 설명");
         reply.push_str(&"다".repeat(3_200));
-        assert!(reply.chars().count() > PROSE_REPLY_MAX_CHARS);
-        let clipped =
-            clip_reply_preserving_visuals(&reply, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
+        assert!(reply.chars().count() > 3_000);
+        let clipped = clip_reply(&reply);
         assert_eq!(clipped, reply, "```{language} reply must stay intact");
     }
 
@@ -12575,23 +12575,21 @@ fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
     let mut raw = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>".to_owned();
     raw.push_str("\n후속 설명 ");
     raw.push_str(&"다".repeat(3_200));
-    let clipped =
-        clip_reply_preserving_visuals(&raw, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
+    let clipped = clip_reply(&raw);
     assert_eq!(clipped, raw, "raw <svg reply must stay intact");
 }
 
 #[test]
-fn clip_reply_preserving_visuals_closes_incomplete_visual_fence_cleanly() {
+fn clip_reply_closes_incomplete_visual_fence_cleanly() {
     // A visual reply beyond visual_max clips at a clean line boundary; any
     // open element/fence is closed and the `…` notice only ever starts its
     // own trailing line — a half-truncated `<svg` tag never ships.
     let giant = visual_svg_reply_fixture(220);
-    assert!(giant.chars().count() > VISUAL_REPLY_MAX_CHARS);
-    let clipped =
-        clip_reply_preserving_visuals(&giant, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
-    assert!(clipped.chars().count() <= VISUAL_REPLY_MAX_CHARS + 96);
+    assert!(giant.chars().count() > REPLY_MAX_CHARS);
+    let clipped = clip_reply(&giant);
+    assert!(clipped.chars().count() <= REPLY_MAX_CHARS + 96);
     assert_ellipsis_only_on_notice_lines(&clipped);
-    assert!(clipped.ends_with(VISUAL_TRUNCATION_NOTICE.trim_start()));
+    assert!(clipped.ends_with(CLIPPED_REPLY_NOTICE.trim_start()));
     if clipped.contains("<svg") {
         assert!(
             clipped.contains("</svg>"),
@@ -12608,12 +12606,11 @@ fn clip_reply_preserving_visuals_closes_incomplete_visual_fence_cleanly() {
     // clean outside-fence boundary: the fallback closes the element and the
     // fence before appending the notice.
     let bare = visual_svg_block(220);
-    assert!(bare.chars().count() > VISUAL_REPLY_MAX_CHARS);
-    let clipped_bare =
-        clip_reply_preserving_visuals(&bare, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
+    assert!(bare.chars().count() > REPLY_MAX_CHARS);
+    let clipped_bare = clip_reply(&bare);
     assert!(clipped_bare.contains("</svg>"));
     assert!(clipped_bare.contains("\n```"));
-    assert!(clipped_bare.ends_with(VISUAL_TRUNCATION_NOTICE.trim_start()));
+    assert!(clipped_bare.ends_with(CLIPPED_REPLY_NOTICE.trim_start()));
     assert_ellipsis_only_on_notice_lines(&clipped_bare);
     let bare_fence_lines = clipped_bare
         .lines()
@@ -12644,20 +12641,17 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
     assert_eq!(result, reply);
     assert!(!result.contains('…'));
 
-    // Plain prose detached replies keep the historic compact clip.
+    // A written report has the same room as a drawing.
+    let report = "■ 방문: 120회, 목표 400회.\n".repeat(300);
     let prose_output = TurnExecutionOutput {
-        text: "나".repeat(PROSE_REPLY_MAX_CHARS + 50),
+        text: report.clone(),
         staged: false,
         action_id: None,
         job_id: None,
         trace: None,
     };
     let prose_outcome = detached_turn_job_outcome(&Ok(prose_output), None, None);
-    let prose_result = prose_outcome
-        .result
-        .expect("prose detached turn must complete");
-    assert_eq!(prose_result.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
-    assert!(prose_result.ends_with('…'));
+    assert_eq!(prose_outcome.result.expect("prose turn"), report);
 }
 
 fn outreach_followup_test_peers() -> Value {
