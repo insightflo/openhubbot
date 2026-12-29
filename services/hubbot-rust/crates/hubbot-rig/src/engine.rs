@@ -51,7 +51,7 @@ use crate::llm::{
     new_shared_usage_accumulator, new_trace_recorder, record_shared_llm_response,
     record_shared_tool_calls, trace_elapsed_ms,
 };
-use crate::long_replies::{clip_reply, finish_cut_answer, is_cut_answer};
+use crate::long_replies::{answering_until, clip_reply, finish_cut_answer, is_cut_answer};
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
 use crate::org_case::{OrgCaseResponse, OrgCaseStep, case_messages};
@@ -7832,8 +7832,8 @@ impl HubBotEngine {
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
         let synthesis_reserve_ms = routine_synthesis_reserve_ms(budget_ms);
 
-        let loop_result = tokio::time::timeout(budget, async {
-            let deadline = Instant::now() + budget;
+        let deadline = Instant::now() + budget;
+        let routine_turn = async {
             let context_timeout = ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT.min(budget);
             let mut context = tokio::time::timeout(context_timeout, self.broker.fetch_context())
                 .await
@@ -7842,8 +7842,11 @@ impl HubBotEngine {
                 .unwrap_or_default();
             context.turn_room_id = Some(report_room_id.clone());
             let briefing_block = if meta.is_daily_briefing {
-                match tokio::time::timeout(context_timeout, self.broker.list_briefing_items(BRIEFING_ITEMS_PER_POST))
-                    .await
+                match tokio::time::timeout(
+                    context_timeout,
+                    self.broker.list_briefing_items(BRIEFING_ITEMS_PER_POST),
+                )
+                .await
                 {
                     Ok(Ok(mut listed)) => {
                         let later = hold_back_questions(&mut listed.items, now_ms() as i64);
@@ -7869,7 +7872,10 @@ impl HubBotEngine {
                         return Err(format!("briefing queue fetch failed: {error}"));
                     }
                     Err(_) => {
-                        tracing::warn!(routine_id = meta.id, "timed out fetching briefing queue items");
+                        tracing::warn!(
+                            routine_id = meta.id,
+                            "timed out fetching briefing queue items"
+                        );
                         return Err("briefing queue fetch timed out".to_owned());
                     }
                 }
@@ -7879,7 +7885,9 @@ impl HubBotEngine {
             let peers = parse_peer_infos(&context.peers);
             let routine_tools = routine_tool_definitions(meta.allow_bot_outreach);
             let checkpoint = self.capture_scope_checkpoint(
-                TurnScope::Routine { routine_id: meta.id },
+                TurnScope::Routine {
+                    routine_id: meta.id,
+                },
                 &context,
                 None,
                 None,
@@ -8227,8 +8235,9 @@ impl HubBotEngine {
             }
 
             Ok::<String, String>(final_text)
-        })
-        .await;
+        };
+        let loop_result =
+            tokio::time::timeout(budget, answering_until(deadline, routine_turn)).await;
 
         let raw_text = match loop_result {
             Ok(Ok(text)) => text,

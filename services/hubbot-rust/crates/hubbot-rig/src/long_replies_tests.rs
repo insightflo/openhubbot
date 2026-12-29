@@ -93,6 +93,58 @@ async fn writing_on_stops_after_a_few_parts() {
 }
 
 #[tokio::test]
+async fn an_answer_that_went_back_to_work_ends_at_a_whole_line() {
+    let mut worked = part("건\n", false);
+    worked.tool_calls = vec![crate::llm::LlmToolCall {
+        id: "1".to_owned(),
+        name: "read_control".to_owned(),
+        arguments: serde_json::json!({}),
+    }];
+    let (done, asked) = finish("■ 방문: 120회\n■ 신청: 5", vec![Ok(worked)]).await;
+    assert_eq!(asked, 1);
+    assert_eq!(done.text, format!("■ 방문: 120회{UNFINISHED_REPLY_NOTICE}"));
+}
+
+#[tokio::test]
+async fn an_answer_written_on_past_the_budget_is_clipped() {
+    let long = "방문이 하루 10회 늘었습니다.\n".repeat(REPLY_MAX_CHARS / 10);
+    let (done, _) = finish("■ 방문: 12", vec![Ok(part(&long, false))]).await;
+    assert!(done.text.ends_with(CLIPPED_REPLY_NOTICE));
+    assert!(done.text.chars().count() <= REPLY_MAX_CHARS + CLIPPED_REPLY_NOTICE.chars().count());
+}
+
+async fn finish_slowly(deadline: Duration) -> (Duration, String) {
+    let start = Instant::now();
+    let running = CancellationToken::new();
+    let slow = finish_cut_answer(
+        part("■ 방문: 120회\n■ 신청: 5", true),
+        &[],
+        &running,
+        |_| std::future::pending::<Result<LlmTurnResponse, LlmError>>(),
+    );
+    let done = answering_until(start + deadline, slow).await;
+    (start.elapsed(), done.expect("finished").text)
+}
+
+#[tokio::test]
+async fn what_was_written_goes_out_before_the_turn_is_dropped() {
+    let whole_lines = format!("■ 방문: 120회{UNFINISHED_REPLY_NOTICE}");
+    let deadline = DEADLINE_RESERVE + Duration::from_millis(50);
+    let (took, text) = finish_slowly(deadline).await;
+    assert!(took < deadline);
+    assert_eq!(text, whole_lines);
+
+    let (_, text) = finish_slowly(Duration::ZERO).await;
+    assert_eq!(text, whole_lines);
+}
+
+#[test]
+fn writing_on_has_its_own_limit_without_a_deadline() {
+    let now = Instant::now();
+    assert_eq!(write_on_until(now), now + MAX_CONTINUATION_TIME);
+}
+
+#[tokio::test]
 async fn a_cancelled_turn_stays_cancelled() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();

@@ -4,6 +4,8 @@
 //! character cap on every answer that went through a job, and a model that hit
 //! its output limit, whose half answer was sent as if it were finished.
 
+use std::time::{Duration, Instant};
+
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::{LlmError, LlmMessage, LlmTurnResponse};
@@ -18,6 +20,31 @@ pub(crate) const CLIPPED_REPLY_NOTICE: &str = "\n…(응답이 길어 일부만 
 
 /// How often an answer cut by the model's output limit is written on.
 const MAX_CONTINUATIONS: usize = 4;
+
+/// Writing on may take this long in all. The person already waited for the
+/// first part.
+const MAX_CONTINUATION_TIME: Duration = Duration::from_secs(120);
+
+/// Left over before the deadline of a turn, so that what is written still goes
+/// out.
+const DEADLINE_RESERVE: Duration = Duration::from_secs(10);
+
+tokio::task_local! {
+    static ANSWER_DEADLINE: Instant;
+}
+
+/// Run a turn that is dropped at `deadline`. Writing on stops ahead of it.
+pub(crate) async fn answering_until<F: Future>(deadline: Instant, turn: F) -> F::Output {
+    ANSWER_DEADLINE.scope(deadline, turn).await
+}
+
+/// When writing on has to end, seen from `now`.
+fn write_on_until(now: Instant) -> Instant {
+    let own = now + MAX_CONTINUATION_TIME;
+    ANSWER_DEADLINE
+        .try_with(|deadline| deadline.checked_sub(DEADLINE_RESERVE).unwrap_or(now))
+        .map_or(own, |deadline| deadline.min(own))
+}
 
 /// Longest repeated tail looked for when two parts are joined.
 const MAX_OVERLAP_CHARS: usize = 400;
@@ -192,6 +219,7 @@ where
     Ask: FnMut(Vec<LlmMessage>) -> Answer,
     Answer: Future<Output = Result<LlmTurnResponse, LlmError>>,
 {
+    let until = write_on_until(Instant::now());
     for _ in 0..MAX_CONTINUATIONS {
         if cancellation.is_cancelled() {
             return Err(LlmError::Cancelled);
@@ -199,10 +227,19 @@ where
         if response.text.chars().count() >= REPLY_MAX_CHARS {
             break;
         }
-        let part = match ask(continuation_messages(messages, &response.text)).await {
-            Ok(part) => part,
-            Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
-            Err(error) => {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let asked = ask(continuation_messages(messages, &response.text));
+        let part = match tokio::time::timeout(left, asked).await {
+            Err(_) => {
+                tracing::warn!("no time left to write on a cut answer");
+                break;
+            }
+            Ok(Ok(part)) => part,
+            Ok(Err(LlmError::Cancelled)) => return Err(LlmError::Cancelled),
+            Ok(Err(error)) => {
                 tracing::warn!(error = %error, "could not write on a cut answer");
                 break;
             }
@@ -211,12 +248,17 @@ where
             break;
         }
         response.text = join_parts(&response.text, &part.text);
+        // It went back to work instead of writing on. That call is not run here.
+        if !part.tool_calls.is_empty() {
+            break;
+        }
         if !part.truncated {
             response.truncated = false;
+            response.text = clip_reply(&response.text);
             return Ok(response);
         }
     }
-    response.text = close_unfinished(&response.text);
+    response.text = clip_reply(&close_unfinished(&response.text));
     Ok(response)
 }
 
