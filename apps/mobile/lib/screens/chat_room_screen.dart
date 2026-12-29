@@ -2878,7 +2878,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           ? cs.onSurface.withValues(alpha: mutedTextAlpha)
           : null,
     );
-    Widget buildTitleRow({required bool compactNotices}) => Row(
+    Widget buildTitleRow() => Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         if (directPeer != null && !isNarrow) ...[
           Container(
@@ -2929,23 +2930,26 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           const SizedBox(width: 6),
           Text('$memberCount', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: cs.onSurface.withValues(alpha: mutedTextAlpha))),
         ],
-        if (hasHeaderNotices) ...[
-          const SizedBox(width: 6),
-          ChatRoomNoticeBadges(
-            strings: s,
-            needsYouCount: needsYouCount,
-            pendingApprovalsCount: showPendingApprovalsBadge ? pendingRoomApprovals.length : 0,
-            compact: compactNotices,
-            onOpenNeedsYou: showNeedsYouBadge
-                ? () => showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps)
-                : null,
-            onOpenPendingApprovals: showPendingApprovalsBadge
-                ? () => _handlePendingApprovalsBarTap(pendingRoomApprovals)
-                : null,
-          ),
-        ],
       ],
     );
+    Widget buildNoticeBadges({required bool compactNotices}) =>
+        ChatRoomNoticeBadges(
+          strings: s,
+          needsYouCount: needsYouCount,
+          pendingApprovalsCount:
+              showPendingApprovalsBadge ? pendingRoomApprovals.length : 0,
+          compact: compactNotices,
+          onOpenNeedsYou: showNeedsYouBadge
+              ? () => showHubBotOpsSheet(
+                    context,
+                    widget.controller,
+                    onOpenRoom: _openRoomFromHubBotOps,
+                  )
+              : null,
+          onOpenPendingApprovals: showPendingApprovalsBadge
+              ? () => _handlePendingApprovalsBarTap(pendingRoomApprovals)
+              : null,
+        );
 
     return PopScope(
       canPop: !_isSelectionMode,
@@ -3030,7 +3034,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
               const SizedBox(width: 4),
             ],
-            Expanded(
+            Flexible(
+              fit: hasHeaderNotices ? FlexFit.loose : FlexFit.tight,
               child: Semantics(
                 button: canOpenBotInspector,
                 label: canOpenBotInspector
@@ -3059,33 +3064,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                  if (showNeedsYouBadge && showPendingApprovalsBadge)
-                    LayoutBuilder(
-                      builder: (context, constraints) => buildTitleRow(
-                        compactNotices:
-                            ChatRoomNoticeBadges.shouldCompactForTitle(
-                              context: context,
-                              maxWidth: constraints.maxWidth,
-                              title: displayTitleText,
-                              titleStyle: titleTextStyle,
-                              leadingExtrasWidth:
-                                  ((directPeer != null && !isNarrow)
-                                      ? 16.0
-                                      : 0.0) +
-                                  ((directPeer == null &&
-                                          isHubBot &&
-                                          hubbot?.online != false)
-                                      ? 14.0
-                                      : 0.0) +
-                                  (isTaskTopic ? 23.0 : 0.0),
-                              needsYouCount: needsYouCount,
-                              pendingApprovalsCount:
-                                  pendingRoomApprovals.length,
-                            ),
-                      ),
-                    )
-                  else
-                    buildTitleRow(compactNotices: false),
+                  buildTitleRow(),
                   if (directPeer != null &&
                       !directPeer.muted &&
                       directPeer.isBackendDegraded)
@@ -3122,7 +3101,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ],
                     )
                   else if (isHubBot)
-                    Row(children: [
+                    Row(mainAxisSize: MainAxisSize.min, children: [
                       if (hubbot?.isWorking == true || liveWorkItems.isNotEmpty || hasInterruptibleBot)
                         Flexible(child: _buildRoomAppBarWorkIndicator(context, labelKey: const ValueKey('chat-hubbot-working-pill'), controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s)))
                       else
@@ -3178,6 +3157,38 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 ),
               ),
             ),
+            if (hasHeaderNotices) ...[
+              const SizedBox(width: 6),
+              if (showNeedsYouBadge && showPendingApprovalsBadge)
+                buildNoticeBadges(
+                  compactNotices: ChatRoomNoticeBadges.shouldCompactForTitle(
+                    context: context,
+                    maxWidth: MediaQuery.sizeOf(context).width -
+                        (isNarrow ? 44.0 : 56.0) -
+                        (isNarrow ? 4.0 : 16.0) -
+                        (isHubBot
+                            ? (isNarrow ? 144.0 : 192.0)
+                            : (isNarrow ? 108.0 : 192.0)) -
+                        ((isHubBot || (directPeer != null && !directPeer.isHuman))
+                            ? (isNarrow ? 28.0 : 32.0) + (isHubBot ? 8.0 : 4.0)
+                            : 0.0),
+                    title: displayTitleText,
+                    titleStyle: titleTextStyle,
+                    leadingExtrasWidth:
+                        ((directPeer != null && !isNarrow) ? 16.0 : 0.0) +
+                        ((directPeer == null &&
+                                isHubBot &&
+                                hubbot?.online != false)
+                            ? 14.0
+                            : 0.0) +
+                        (isTaskTopic ? 23.0 : 0.0),
+                    needsYouCount: needsYouCount,
+                    pendingApprovalsCount: pendingRoomApprovals.length,
+                  ),
+                )
+              else
+                buildNoticeBadges(compactNotices: false),
+            ],
           ],
         ),
         actions: [

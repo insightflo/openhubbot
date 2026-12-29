@@ -381,7 +381,16 @@ void main() {
         final approvalsBadge = find.byKey(
           ChatRoomNoticeBadges.pendingApprovalsBadgeKey,
         );
+        final inspectorTrigger = find.byKey(
+          const ValueKey('chat-appbar-bot-inspector-trigger'),
+        );
         expect(approvalsBadge, findsOneWidget);
+        expect(inspectorTrigger, findsOneWidget);
+        expect(
+          find.descendant(of: inspectorTrigger, matching: approvalsBadge),
+          findsNothing,
+          reason: 'Notice badge must stay outside the Bot Inspector tap target',
+        );
         expect(
           find.byKey(const ValueKey('room-pending-approvals-bar')),
           findsNothing,
@@ -391,6 +400,17 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('focused-approval-sheet-77')),
+          findsOneWidget,
+        );
+        Navigator.of(
+          tester.element(find.byKey(const ValueKey('focused-approval-sheet-77'))),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        await tester.tap(inspectorTrigger);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('chat-inspector-tab-ledger')),
           findsOneWidget,
         );
         expect(tester.takeException(), isNull);
