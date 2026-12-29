@@ -1439,6 +1439,95 @@ console.log("CLOCK_OK");
                     self.assertIn("record_shared_state", parsed["key_tools"])
                     self.assertIn("markdown", parsed)
 
+    def test_failed_client_retention_30d_and_overflow_eviction(self) -> None:
+        script = r'''
+import { Database } from "bun:sqlite";
+import { createMcpOAuthModule } from "./broker/mcp_oauth.ts";
+let clock = 1_800_000_000_000;
+const DAY = 24 * 60 * 60 * 1000;
+const db = new Database(":memory:");
+const mod = createMcpOAuthModule({
+  db,
+  hubToken: "retention-test-token",
+  enabled: true,
+  now: () => clock,
+  fallbackOrigin: (_req, url) => url.origin,
+});
+const base = "http://127.0.0.1:43211";
+const reg = async (name, ip = "203.0.113.1") => {
+  const u = new URL(base + "/register");
+  const req = new Request(u, {
+    method: "POST",
+    body: JSON.stringify({
+      redirect_uris: ["http://127.0.0.1:9999/cb"],
+      client_name: name,
+      token_endpoint_auth_method: "none",
+    }),
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+  });
+  return await mod.handlePublicRoute(req, u.pathname, "POST", u);
+};
+
+// 1) Unredeemed client survives >24h and <30d under normal volume.
+const r1 = await reg("AuditClient");
+if (r1.status !== 201) throw new Error("initial register " + r1.status);
+const c1 = await r1.json();
+clock += 25 * 60 * 60 * 1000;
+mod.cleanup();
+if (!db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = ?").get(c1.client_id)) {
+  throw new Error("unredeemed client pruned before 30d (at 25h)");
+}
+clock += 28 * DAY; // total 29d + 1h
+mod.cleanup();
+if (!db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = ?").get(c1.client_id)) {
+  throw new Error("unredeemed client pruned before 30d (at 29d)");
+}
+clock += DAY; // total 30d + 1h
+mod.cleanup();
+if (db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = ?").get(c1.client_id)) {
+  throw new Error("unredeemed client not pruned at >=30d");
+}
+
+// 2) Under cap saturation (200 unredeemed >24h old), new registration evicts oldest unredeemed and succeeds.
+const baseTime = clock;
+for (let i = 0; i < 200; i += 1) {
+  db.run(
+    `INSERT INTO mcp_oauth_clients
+      (client_id, client_secret_hash, client_name, redirect_uris_json,
+       token_endpoint_auth_method, hub_id, created_at, last_token_at)
+     VALUES (?, NULL, ?, '["http://127.0.0.1:9999/cb"]', 'none', 'default', ?, NULL)`,
+    [`stale_${i}`, `Stale${i}`, baseTime - 2 * DAY + i],
+  );
+}
+const rOverflow = await reg("LegitAfterStale", "203.0.113.2");
+if (rOverflow.status !== 201) throw new Error("overflow eviction failed: " + rOverflow.status);
+if (db.query("SELECT client_id FROM mcp_oauth_clients WHERE client_id = 'stale_0'").get()) {
+  throw new Error("oldest stale unredeemed client was not evicted");
+}
+const totalAfter = db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get().n;
+if (totalAfter !== 200) throw new Error("expected 200 clients after eviction, got " + totalAfter);
+
+// 3) If all 200 clients are redeemed (last_token_at IS NOT NULL), cap still returns 429.
+db.run("UPDATE mcp_oauth_clients SET last_token_at = ?", [baseTime]);
+const rFull = await reg("BlockedByActive", "203.0.113.3");
+if (rFull.status !== 429) throw new Error("expected 429 when 200 active clients exist, got " + rFull.status);
+console.log("RETENTION_OK");
+'''
+        module_uri = (REPO_ROOT / "broker" / "mcp_oauth.ts").resolve().as_uri()
+        script = script.replace('"./broker/mcp_oauth.ts"', json.dumps(module_uri))
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = Path(tmp) / "retention_check.ts"
+            script_path.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                ["bun", str(script_path)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RETENTION_OK", result.stdout)
+
     def test_protected_resource_metadata_requires_known_origin_fallback(self) -> None:
         # Unregistered client GET /oauth/authorize should not create a nonce/redirect.
         status, headers, body = self._req("GET", "/oauth/authorize?client_id=nope")

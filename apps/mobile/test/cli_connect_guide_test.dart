@@ -755,8 +755,16 @@ void main() {
         find.byKey(const ValueKey('connect-mode-chip-desktop')),
         findsOneWidget,
       );
-      expect(find.text('1 · 앱 설정에 주소 또는 JSON 입력'), findsOneWidget);
+      expect(find.text('1 · Claude · ChatGPT (OAuth 커넥터)'), findsOneWidget);
       expect(find.text('2 · 연결 확인하기'), findsOneWidget);
+      expect(
+        find.textContaining('Customize > Connectors > Add > Add custom connector'),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('connect-desktop-oauth-limits')),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('connect-desktop-url-copy-btn')),
         findsOneWidget,
@@ -769,7 +777,8 @@ void main() {
         find.byKey(const ValueKey('connect-desktop-token-copy-btn')),
         findsOneWidget,
       );
-      expect(find.textContaining('/mcp?peer=desktop-1'), findsOneWidget);
+      expect(find.text('https://hub.example.test/mcp'), findsOneWidget);
+      expect(find.textContaining('/mcp?peer=desktop-1'), findsNothing);
 
       expect(
         find.byKey(const ValueKey('connect-appbot-prompt-copy-btn')),
@@ -792,7 +801,7 @@ void main() {
         tester,
         const ValueKey('connect-desktop-url-copy-btn'),
       );
-      expect(copies.last, 'https://hub.example.test/mcp?peer=desktop-1');
+      expect(copies.last, 'https://hub.example.test/mcp');
 
       await _tapCopyButton(
         tester,

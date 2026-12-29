@@ -26,7 +26,8 @@ const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const AUTHORIZE_REQUEST_TTL_MS = 10 * 60 * 1000;
 const MAX_CLIENTS = 200;
-const STALE_CLIENT_MS = 24 * 60 * 60 * 1000;
+const STALE_CLIENT_MS = 30 * 24 * 60 * 60 * 1000;
+const EVICT_UNREDEEMED_CLIENT_AFTER_MS = 24 * 60 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 10;
 const LOGIN_FAILURE_THRESHOLD = 5;
@@ -790,8 +791,25 @@ button:active{transform:scale(.98)}
 
     cleanup(atMs);
     const countRow = db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get() as { n: number };
-    if (Number(countRow?.n ?? 0) >= MAX_CLIENTS) {
-      return jsonError("temporarily_unavailable", "client registration limit reached", 429, undefined, true);
+    const currentCount = Number(countRow?.n ?? 0);
+    if (currentCount >= MAX_CLIENTS) {
+      // Keep unredeemed clients for 30 days under normal volume for auditability;
+      // under cap saturation, evict the oldest unredeemed rows (>24h) so
+      // abandoned/spam registrations cannot lock out new connectors.
+      const needed = currentCount - MAX_CLIENTS + 1;
+      const stale = db.query(
+        `SELECT client_id FROM mcp_oauth_clients
+         WHERE last_token_at IS NULL AND created_at < ?
+         ORDER BY created_at ASC LIMIT ?`,
+      ).all(atMs - EVICT_UNREDEEMED_CLIENT_AFTER_MS, needed) as Array<{ client_id: string }>;
+      if (stale.length > 0) {
+        const ph = stale.map(() => "?").join(", ");
+        db.run(`DELETE FROM mcp_oauth_clients WHERE client_id IN (${ph})`, stale.map((r) => r.client_id));
+      }
+      const recount = db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get() as { n: number };
+      if (Number(recount?.n ?? 0) >= MAX_CLIENTS) {
+        return jsonError("temporarily_unavailable", "client registration limit reached", 429, undefined, true);
+      }
     }
 
     const clientId = randomToken("mcp_client");
