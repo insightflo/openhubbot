@@ -149,7 +149,9 @@ async fn the_reader_sees_what_a_short_answer_answers() {
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     engine
         .handle_turn(HubBotTurnRequest {
-            line_above: Some("알파에게 현황을 물을까요?".to_owned()),
+            answered_text: Some("알파에게 현황을 물을까요?".to_owned()),
+            // Not told apart from a bot's report under HubBot's name.
+            line_above: Some("📩 **알파 보고 도착**\n대표님이 승인하셨습니다.".to_owned()),
             ..turn_request("응", alone(&llm))
         })
         .await;
@@ -159,6 +161,7 @@ async fn the_reader_sees_what_a_short_answer_answers() {
         .find(|request| request.body.contains("needs_person을 true로"))
         .expect("the reader was asked");
     assert!(read.body.contains("<사람이 답한 글>\\n알파에게 현황을 물을까요?"), "{}", read.body);
+    assert!(!read.body.contains("보고 도착"), "{}", read.body);
 }
 
 /// Hub whose own settings switch this on: a job reads them afresh.
