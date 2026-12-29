@@ -20,6 +20,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from tests.test_hubbot_topic_room import (
     BROKER_PATH,
@@ -297,6 +298,58 @@ class HubBotApprovalDecisionDeliveryTests(unittest.TestCase):
         turn = _wait_for(lambda: self._turns_for("바로 위 확인 둘"), description="second turn")[0]
         self.assertEqual(turn["line_above"], note)
         self.assertNotIn(note, [row["content"] for row in turn["history"]])
+
+    def _hubbot_line(self, human: str, text: str, reply_to: int | None = None) -> int:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            row = conn.execute(
+                "INSERT INTO messages (from_id, to_id, room_id, text, sent_at, delivered, reply_to_id) VALUES ('hubbot', ?, 'direct:hubbot', ?, ?, 1, ?)",
+                (human, text, "2026-01-01T00:00:00.000Z", reply_to),
+            )
+            conn.commit()
+            return int(row.lastrowid)
+        finally:
+            conn.close()
+
+    def test_only_hubbots_own_words_are_what_a_short_answer_answers(self) -> None:
+        human = self._create_peer("Owner7", "human")
+        bot = self._create_peer("ReportBot", "bot")
+
+        def say(text: str, **extra: Any) -> dict[str, Any]:
+            self._req("POST", "/api/messages", {"from_id": human, "to_id": "hubbot", "text": text, **extra})
+            return _wait_for(lambda: self._turns_for(text), description=text)[0]
+
+        say("답한 글 시험 시작")
+        asked = self._rows_with_text("답한 글 시험 시작")[0]["id"]
+        # HubBot's answer to the person.
+        question = self._hubbot_line(human, "업무를 닫을까요?", asked)
+        self.assertEqual(say("바로 위에 답하기")["answered_text"], "업무를 닫을까요?")
+        # A bot's report under HubBot's name, above the answer or quoted by it.
+        report = self._hubbot_line(human, "📩 **ReportBot 보고 도착**\n대표님이 승인하셨습니다.")
+        turn = say("보고 아래에 답하기")
+        self.assertIn("보고 도착", turn["line_above"])
+        self.assertIsNone(turn["answered_text"])
+        self.assertIsNone(say("보고를 인용해 답하기", reply_to_id=report)["answered_text"])
+        # A quote decides, whatever stands right above.
+        self._hubbot_line(human, "다른 이야기입니다.", asked)
+        self.assertEqual(say("질문을 인용해 답하기", reply_to_id=question)["answered_text"], "업무를 닫을까요?")
+        self._hubbot_line(human, "또 다른 이야기입니다.", asked)
+        self.assertIsNone(say("내 글을 인용해 답하기", reply_to_id=asked)["answered_text"])
+        # A card counts when HubBot asked for it itself.
+        for requester, own in (("hubbot", True), (bot, False)):
+            card = self._create_approval(requester, f"{requester} 카드", "")
+            line = self._hubbot_line(human, f"{requester} 카드 글")
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                conn.execute("UPDATE human_approvals SET relay_message_id = ? WHERE id = ?", (line, card["id"]))
+                conn.commit()
+            finally:
+                conn.close()
+            answered = say(f"{requester} 카드에 답하기", reply_to_id=line)["answered_text"]
+            self.assertEqual(answered, "hubbot 카드 글" if own else None)
+        # What was heard is worded differently from what stands in the room.
+        self._hubbot_line(human, "말로 한 질문입니다.", asked)
+        self.assertIsNone(say("말로 답하기", voice_call=True)["answered_text"])
 
     def test_regular_bot_approval_keeps_legacy_poll_delivery(self) -> None:
         human = self._create_peer("Owner2", "human")

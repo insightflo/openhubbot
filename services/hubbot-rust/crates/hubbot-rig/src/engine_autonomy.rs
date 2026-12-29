@@ -74,6 +74,8 @@ pub(super) struct Errand<'a> {
     pub(super) person: &'a str,
     /// The person's own message, when this turn answers one.
     pub(super) said: Option<&'a str>,
+    /// HubBot's own line that message answers.
+    pub(super) answered: Option<&'a str>,
     /// The job, for the limits of an unattended run.
     pub(super) job_id: Option<i64>,
     /// Set when a bot's report started this work; blank when nobody knows whose.
@@ -179,6 +181,7 @@ impl Errand<'_> {
             &action_summary_with_context(action, peers, Some(self.context)),
             text,
             self.said.map(|said| redactor.redact(said)).as_deref(),
+            self.answered.map(|line| redactor.redact(line)).as_deref(),
         );
         let reading = self
             .read(autonomy::READER_PROMPT, &facts)
@@ -363,7 +366,7 @@ pub(super) async fn order_is_clear(
     }
     let messages = [
         LlmMessage::system(autonomy::READER_PROMPT),
-        LlmMessage::user(autonomy::reader_facts(what, text, None)),
+        LlmMessage::user(autonomy::reader_facts(what, text, None, None)),
     ];
     let answer = tokio::time::timeout(
         ORDER_TIMEOUT,
