@@ -317,7 +317,15 @@ class HubBotApprovalDecisionDeliveryTests(unittest.TestCase):
 
         def say(text: str, **extra: Any) -> dict[str, Any]:
             self._req("POST", "/api/messages", {"from_id": human, "to_id": "hubbot", "text": text, **extra})
-            return _wait_for(lambda: self._turns_for(text), description=text)[0]
+            turn = _wait_for(lambda: self._turns_for(text), description=text)[0]
+            _wait_for(
+                lambda: [
+                    r for r in self._rows_with_text("승인 확인했어요")
+                    if r["from_id"] == "hubbot" and r["reply_to_id"] == turn["message_id"]
+                ],
+                description=f"HubBot reply to {text}",
+            )
+            return turn
 
         say("답한 글 시험 시작")
         asked = self._rows_with_text("답한 글 시험 시작")[0]["id"]
