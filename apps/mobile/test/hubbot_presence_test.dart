@@ -250,7 +250,22 @@ void main() {
         find.byKey(const ValueKey('chat-hubbot-working-pill')),
         findsOneWidget,
       );
-      expect(find.textContaining('작업 중'), findsWidgets);
+      expect(
+        find.byKey(const ValueKey('chat-interrupt-bot-btn')),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('chat-hubbot-working-pill')),
+            )
+            .data,
+        matches(RegExp(r'^\d+:\d{2}(:\d{2})?$')),
+      );
+      // Tapping the elapsed time opens the detail sheet with full activity text.
+      await tester.tap(find.byKey(const ValueKey('chat-hubbot-working-pill')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
       expect(find.textContaining('업무 정리 중'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
