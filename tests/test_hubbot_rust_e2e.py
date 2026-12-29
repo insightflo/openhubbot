@@ -896,6 +896,13 @@ class HubBotRustE2ETestCase(unittest.TestCase):
             description="confirmed profile update",
         )
         self.assertEqual(updated["summary"], "조사 담당")
+        # The hub hears what came of the card and takes its buttons away.
+        def answered_card() -> str | None:
+            _, payload = self.broker_request("GET", "/api/rooms/direct:hubbot/messages?limit=20")
+            shown = next(m["text"] for m in payload["messages"] if "worker → reviewer" in m["text"] and m["text"].startswith("🔎"))
+            return shown if "확인하셔서 실행했어요" in shown else None
+
+        self.assertNotIn("[선택지]", _wait_for(answered_card, description="the answered card without buttons"))
 
         # Online target without force: refused before any card is staged.
         self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (bot,))

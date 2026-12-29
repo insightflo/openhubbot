@@ -273,7 +273,7 @@ function identical(a: Row, b: Row): boolean {
 }
 
 /** Whether two requests may be the same matter at all. What a form or a key asks for is never guessed. */
-function comparable(a: Row, b: Row): boolean {
+export function comparable(a: Row, b: Row): boolean {
   if ([a, b].some((row) => hasFields(row) || row.vault_lease_meta_json)) return false;
   if (Boolean(a.multi_select) !== Boolean(b.multi_select)) return false;
   const [left, right] = [a.source_room_id ?? "", b.source_room_id ?? ""];
