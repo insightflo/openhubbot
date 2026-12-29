@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::redact::SecretRedactor;
 use futures::StreamExt;
-use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason, ToolDefinition};
+use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
 use rig_core::error::ProviderError;
 use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, Message, ToolCall, ToolFunction, ToolName,
@@ -2781,7 +2781,11 @@ impl HubBotLlmClient {
                 _ => {}
             }
         }
-        let truncated = matches!(response.finish_reason(), Some(FinishReason::Length));
+        // A reply the provider filtered midway is as unfinished as one that ran out
+        // of output budget.
+        let truncated = response
+            .finish_reason()
+            .is_some_and(|reason| reason.truncated_output());
         let cached_tokens = response
             .usage
             .cached_input_tokens

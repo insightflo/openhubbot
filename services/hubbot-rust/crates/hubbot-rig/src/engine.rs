@@ -51,6 +51,7 @@ use crate::llm::{
     new_shared_usage_accumulator, new_trace_recorder, record_shared_llm_response,
     record_shared_tool_calls, trace_elapsed_ms,
 };
+use crate::long_replies::{clip_reply, finish_cut_answer, is_cut_answer};
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
 use crate::org_case::{OrgCaseResponse, OrgCaseStep, case_messages};
@@ -1380,152 +1381,6 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Visual fence languages whose blocks render as graphics in the app and web
-/// clients (` ```svg `, ` ```chart `, ` ```hubbot-chart `, ` ```mermaid `,
-/// ` ```diagram `). A reply carrying one of these fences — or a raw `<svg`
-/// tag — keeps a much larger reply budget, because clipping inside the block
-/// breaks rendering mid-tag.
-const VISUAL_FENCE_LANGUAGES: [&str; 5] = ["svg", "chart", "hubbot-chart", "mermaid", "diagram"];
-
-/// Reply budget for replies containing a visual block. Typical SVG/mermaid
-/// blocks run 3KB–20KB, so 24k chars keeps every realistic visual intact with
-/// headroom while still bounding runaway replies.
-pub(crate) const VISUAL_REPLY_MAX_CHARS: usize = 24_000;
-
-/// Reply budget for plain prose replies (historic cap, unchanged).
-pub(crate) const PROSE_REPLY_MAX_CHARS: usize = 3_000;
-
-/// Truncation notice appended only after a clipped visual reply is fully
-/// closed (element shut, fence shut), so the `…` marker can never land
-/// inside an `<svg` tag or an open code fence.
-const VISUAL_TRUNCATION_NOTICE: &str = "\n…(응답이 길어 일부만 표시했습니다)";
-
-fn reply_contains_visual_block(text: &str) -> bool {
-    VISUAL_FENCE_LANGUAGES
-        .iter()
-        .any(|language| text.contains(&format!("```{language}")))
-        || text.contains("<svg")
-}
-
-fn fence_marker_count(text: &str) -> usize {
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("```"))
-        .count()
-}
-
-fn has_unclosed_svg_element(text: &str) -> bool {
-    match text.rfind("<svg") {
-        Some(open) => match text.rfind("</svg>") {
-            Some(close) => close < open,
-            None => true,
-        },
-        None => false,
-    }
-}
-
-fn drop_trailing_partial_tag(text: &str) -> &str {
-    if let Some(open) = text.rfind('<')
-        && !text[open..].contains('>')
-    {
-        return &text[..open];
-    }
-    text
-}
-
-/// Clip a visual reply that exceeds `visual_max` without ever shipping a
-/// half-truncated `<svg` tag (live incident: message `#7929` ended in
-/// `fill="#1e29…`).
-///
-/// The cut lands on the newest line boundary at or before the cap that sits
-/// outside any code fence and outside any tag. When no such boundary exists
-/// (e.g. one huge fence from the very first character), the cut falls back to
-/// the newest line boundary at or before the cap; a trailing partial tag is
-/// dropped, an open `<svg` element is closed with `</svg>`, an open code
-/// fence is closed with ` ``` `, and only then is the `…` notice appended —
-/// always after the closed structures, never inside them.
-fn clip_visual_reply_at_clean_boundary(text: &str, visual_max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= visual_max {
-        return text.to_owned();
-    }
-    let cap = visual_max.min(chars.len());
-    let mut clean_cut: Option<usize> = None;
-    let mut any_line_cut: Option<usize> = None;
-    let mut last_open_tag: Option<usize> = None;
-    let mut last_close_tag: Option<usize> = None;
-    let mut fence_open = false;
-    let mut idx = 0usize;
-    while idx < chars.len() {
-        if idx > 0 && idx <= cap && chars[idx - 1] == '\n' {
-            any_line_cut = Some(idx);
-            let inside_tag = match (last_open_tag, last_close_tag) {
-                (Some(open), Some(close)) => open > close,
-                (Some(_), None) => true,
-                _ => false,
-            };
-            if !fence_open && !inside_tag {
-                clean_cut = Some(idx);
-            }
-        }
-        let line_end = chars[idx..]
-            .iter()
-            .position(|&ch| ch == '\n')
-            .map(|offset| idx + offset)
-            .unwrap_or(chars.len());
-        let line: String = chars[idx..line_end].iter().collect();
-        if line.trim_start().starts_with("```") {
-            fence_open = !fence_open;
-        }
-        for (offset, &ch) in chars[idx..line_end].iter().enumerate() {
-            if ch == '<' {
-                last_open_tag = Some(idx + offset);
-            } else if ch == '>' {
-                last_close_tag = Some(idx + offset);
-            }
-        }
-        idx = if line_end < chars.len() {
-            line_end + 1
-        } else {
-            line_end
-        };
-    }
-    let cut = clean_cut.or(any_line_cut).unwrap_or(cap).min(cap);
-    let mut out = drop_trailing_partial_tag(&chars[..cut].iter().collect::<String>()).to_owned();
-    out = out.trim_end().to_owned();
-    if has_unclosed_svg_element(&out) {
-        out.push_str("\n</svg>");
-    }
-    if fence_marker_count(&out) % 2 == 1 {
-        out.push_str("\n```");
-    }
-    out.push_str(VISUAL_TRUNCATION_NOTICE);
-    out
-}
-
-/// Clip a user-facing HubBot reply while preserving rendered visual blocks.
-///
-/// Plain prose replies keep the historic compact cap (`default_max`, `…`
-/// marker appended inline). Replies containing a visual fence (` ```svg `,
-/// ` ```chart `, ` ```hubbot-chart `, ` ```mermaid `, ` ```diagram `) or a raw
-/// `<svg` tag are allowed up to `visual_max` (24k) so multi-group SVG blocks
-/// of 3KB–20KB reach the user 100% intact. A visual reply that still exceeds
-/// `visual_max` is clipped only at clean boundaries with any open element or
-/// fence closed before the truncation notice — a half-truncated `<svg` tag
-/// never ships.
-pub(crate) fn clip_reply_preserving_visuals(
-    text: &str,
-    default_max: usize,
-    visual_max: usize,
-) -> String {
-    if text.chars().count() <= default_max {
-        return text.to_owned();
-    }
-    if !reply_contains_visual_block(text) {
-        return clip_chars(text, default_max);
-    }
-    clip_visual_reply_at_clean_boundary(text, visual_max)
-}
-
 /// Remove trailing `[선택지]` blocks. Execution messages occasionally embed a
 /// single-action menu; batch output owns the only menu so duplicates do not
 /// accumulate at the bottom.
@@ -1993,11 +1848,7 @@ fn detached_turn_job_outcome(
         Ok(output) => Ok(if output.text.trim().is_empty() {
             "foreground turn completed without immediate text".to_owned()
         } else {
-            clip_reply_preserving_visuals(
-                &output.text,
-                PROSE_REPLY_MAX_CHARS,
-                VISUAL_REPLY_MAX_CHARS,
-            )
+            clip_reply(&output.text)
         }),
         Err(error) => Err(friendly_detached_error_message(error)),
     };
@@ -5476,7 +5327,18 @@ async fn complete_with_transient_retry(
                 Some(&response),
                 None,
             );
-            return Ok(response);
+            return finish_if_cut(
+                llm,
+                messages,
+                tools,
+                response,
+                cancellation,
+                context_label,
+                usage,
+                trace,
+                round,
+            )
+            .await;
         }
         Err(error) => {
             record_llm_span(
@@ -5525,7 +5387,18 @@ async fn complete_with_transient_retry(
                 Some(&response),
                 None,
             );
-            Ok(response)
+            finish_if_cut(
+                llm,
+                messages,
+                tools,
+                response,
+                cancellation,
+                context_label,
+                usage,
+                trace,
+                round,
+            )
+            .await
         }
         Err(error) => {
             record_llm_span(
@@ -5541,6 +5414,51 @@ async fn complete_with_transient_retry(
             Err(error)
         }
     }
+}
+
+/// An answer that stopped at the model's output limit is written on to its end
+/// before anyone sees it.
+#[allow(clippy::too_many_arguments)]
+async fn finish_if_cut(
+    llm: &HubBotLlmClient,
+    messages: &[LlmMessage],
+    tools: &[LlmToolDef],
+    response: LlmTurnResponse,
+    cancellation: &CancellationToken,
+    context_label: &str,
+    usage: Option<&SharedUsageAccumulator>,
+    trace: Option<&SharedTraceRecorder>,
+    round: usize,
+) -> Result<LlmTurnResponse, LlmError> {
+    if !is_cut_answer(&response, TRUNCATED_FRAGMENT_MIN_CHARS) {
+        return Ok(response);
+    }
+    tracing::warn!(
+        context = context_label,
+        round = round + 1,
+        chars = response.text.chars().count(),
+        "answer cut by the model's output limit; writing it on"
+    );
+    finish_cut_answer(response, messages, cancellation, |ask| async move {
+        let start = now_offset(trace);
+        let part = llm.complete(&ask, tools, None, cancellation.clone()).await;
+        if let (Some(usage), Ok(part)) = (usage, &part) {
+            record_shared_llm_response(usage, part);
+        }
+        record_llm_span(
+            trace,
+            part.as_ref()
+                .map_or(llm.model_name(), |part| part.model.as_str()),
+            context_label,
+            round,
+            start,
+            now_offset(trace).saturating_sub(start),
+            part.as_ref().ok(),
+            part.as_ref().err(),
+        );
+        part
+    })
+    .await
 }
 
 /// Successful round completion plus observability for the one forced
@@ -14665,11 +14583,7 @@ async fn run_background_job_inner(
             job.title
         ))
     } else {
-        Ok(clip_reply_preserving_visuals(
-            &final_text,
-            PROSE_REPLY_MAX_CHARS,
-            VISUAL_REPLY_MAX_CHARS,
-        ))
+        Ok(clip_reply(&final_text))
     }
 }
 
