@@ -25725,6 +25725,7 @@ const fcmPush = createFcmPushModule({ db });
 // decoupled from broker.remote-hub.ts internals.
 const voice = createVoiceModule({
   db,
+  dataDir: dirname(DB_PATH),
   hubBotSettingStore,
   touchHubBotVoiceCallTtl: () => {
     hubBotVoiceCallUntil = Date.now() + HUB_BOT_VOICE_CALL_TTL_MS;

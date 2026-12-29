@@ -41,6 +41,14 @@ class _ConfigurableVoiceDemoClient extends DemoHubApiClient {
   }
 }
 
+class _FixedVoiceDemoClient extends DemoHubApiClient {
+  _FixedVoiceDemoClient(this.config);
+  final VoiceSttConfig config;
+
+  @override
+  Future<VoiceSttConfig> fetchVoiceConfig() async => config;
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -258,6 +266,75 @@ void main() {
       expect(find.byKey(const Key('local-cohere-stt-card')), findsOneWidget);
     },
   );
+
+  test('TinyASR on the hub is a cloud engine for the app and needs no key', () {
+    final ready = VoiceSttConfig.fromJson({
+      'provider': 'tinyasr',
+      'direct_provider': 'tinyasr',
+      'direct_stt_enabled': true,
+      'tinyasr': {'state': 'ready', 'percent': 100},
+    });
+    expect(ready.shortLabel, 'TinyASR');
+    expect(ready.tinyAsrState, 'ready');
+    // A hub that has never heard of it.
+    expect(VoiceSttConfig.fromJson({'provider': 'device'}).tinyAsrState, '');
+  });
+
+  testWidgets('VoiceSettingsSheet shows TinyASR only when the hub has it', (
+    tester,
+  ) async {
+    for (final hubKnowsIt in [false, true]) {
+      final controller = HubController(
+        enableNotifications: false,
+        clientFactory: (_) => _FixedVoiceDemoClient(
+          VoiceSttConfig.fromJson({
+            'provider': hubKnowsIt ? 'tinyasr' : 'device',
+            'direct_provider': hubKnowsIt ? 'tinyasr' : 'deepgram',
+            'direct_stt_enabled': hubKnowsIt,
+            if (hubKnowsIt) 'tinyasr': {'state': 'ready'},
+          }),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.enterDemoMode();
+      await controller.refreshVoiceConfig();
+      expect(controller.effectiveVoiceEngine, hubKnowsIt ? 'cloud' : 'device');
+      await tester.pumpWidget(
+        MaterialApp(
+          key: ValueKey(hubKnowsIt),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showVoiceSettingsSheet(ctx, controller),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('voice-tinyasr-note')),
+        hubKnowsIt ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('voice-direct-key')),
+        hubKnowsIt ? findsNothing : findsOneWidget,
+      );
+      final select = find.byKey(const ValueKey('voice-provider-select'));
+      await tester.ensureVisible(select);
+      await tester.pumpAndSettle();
+      await tester.tap(select);
+      await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is DropdownMenuItem<String> && w.value == 'tinyasr',
+        ),
+        hubKnowsIt ? findsWidgets : findsNothing,
+      );
+    }
+  });
 
   test('splitChatTextForTts strips markdown/choices and keeps first chunk short', () {
     const longMsg =

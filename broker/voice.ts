@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import type { Database } from "bun:sqlite";
 
 import { RequestValidationError } from "./link_preview";
+import { createTinyAsr } from "./tinyasr";
 import { scrubVaultEnv } from "./vault";
 import { deriveHubBotMode, loadHubBotConfig, type HubBotSettingStore } from "../hubbot_auth";
 import { HUBBOT_ID, HUBBOT_NAME } from "../hubbot_shared.ts";
@@ -30,6 +31,8 @@ type PeerWithAlias = {
 
 export interface VoiceDeps {
   db: Database;
+  /** Folder the hub database is in; local speech models are kept beside it. */
+  dataDir: string;
   hubBotSettingStore: HubBotSettingStore;
   touchHubBotVoiceCallTtl: () => void;
   verifyCloudflareAccess: (req: Request) => Promise<string | null>;
@@ -73,6 +76,7 @@ export function utf8Bytes(value: string): number {
 export function createVoiceModule(deps: VoiceDeps) {
   const {
     db,
+    dataDir,
     hubBotSettingStore,
     touchHubBotVoiceCallTtl,
     verifyCloudflareAccess,
@@ -97,9 +101,12 @@ export function createVoiceModule(deps: VoiceDeps) {
     PeerNotFoundError,
   } = deps;
 
-// Voice STT configuration: Direct API (Deepgram Nova-3 / ElevenLabs Scribe / OpenAI / Groq / Cohere Transcribe 2, zero worker)
+const tinyAsr = createTinyAsr({ dataDir });
+
+// Voice STT configuration: Direct API (Deepgram Nova-3 / ElevenLabs Scribe / OpenAI / Groq / Cohere Transcribe 2, zero worker),
+// TinyASR on this computer (broker/tinyasr.ts, no key)
 // + optional LiveKit WebRTC real-time calls (persisted in hub_settings or env).
-type DirectSttProvider = "deepgram" | "elevenlabs" | "openai" | "groq" | "cohere";
+type DirectSttProvider = "deepgram" | "elevenlabs" | "openai" | "groq" | "cohere" | "tinyasr";
 type VoiceSttProvider = DirectSttProvider | "livekit" | "device" | "none";
 type CloudTtsProvider = "openai" | "elevenlabs" | "google" | "deepgram";
 type VoiceTtsProvider = CloudTtsProvider | "device";
@@ -141,6 +148,8 @@ interface VoiceSttConfig {
 interface StoredVoiceConfig {
   provider?: string;
   direct_api_key?: string;
+  /** Whose key direct_api_key is while a service that needs none (TinyASR, device) is in use. */
+  direct_api_key_provider?: string;
   direct_model?: string;
   direct_base_url?: string;
   tts_provider?: string;
@@ -168,7 +177,7 @@ const MAX_VOICE_AUDIO_BYTES = 15 * 1024 * 1024; // 15 MB
 
 function normalizeDirectProvider(raw: unknown): DirectSttProvider | null {
   const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (s === "deepgram" || s === "elevenlabs" || s === "openai" || s === "groq" || s === "cohere") return s;
+  if (s === "deepgram" || s === "elevenlabs" || s === "openai" || s === "groq" || s === "cohere" || s === "tinyasr") return s;
   return null;
 }
 
@@ -261,6 +270,8 @@ function defaultDirectSttModel(provider: DirectSttProvider): string {
       return "whisper-large-v3-turbo";
     case "cohere":
       return "cohere-transcribe-2.0";
+    case "tinyasr":
+      return "tinyasr";
   }
 }
 
@@ -276,6 +287,8 @@ function defaultDirectSttBaseUrl(provider: DirectSttProvider): string {
       return "https://api.groq.com/openai";
     case "cohere":
       return "https://api.cohere.com";
+    case "tinyasr":
+      return "";
   }
 }
 
@@ -319,6 +332,16 @@ function maskKeyHint(raw: string): string {
   if (!s) return "";
   if (s.length <= 6) return `${s.slice(0, 2)}…`;
   return `${s.slice(0, 4)}…${s.slice(-3)}`;
+}
+
+/**
+ * TinyASR needs no key, so the cloud key saved before it stays usable for
+ * speech playback, calls, and switching back.
+ */
+function keptDirectKey(provider: string, stored: StoredVoiceConfig = readStoredVoiceConfig()): string {
+  return normalizeDirectProvider(stored.provider) === "tinyasr" && stored.direct_api_key_provider === provider
+    ? (stored.direct_api_key ?? "").trim()
+    : "";
 }
 
 function getVoiceSttConfig(): VoiceSttConfig {
@@ -374,8 +397,8 @@ function getVoiceSttConfig(): VoiceSttConfig {
       || (directProvider === "deepgram" && storedTtsProviderNorm === "deepgram")
     )
   ) ? uiTtsKeyShared : "";
-  const directApiKey = uiDirectKey || sharedTtsKeyForDirect || envKeyForProvider;
-  const directModel = (
+  const directApiKey = directProvider === "tinyasr" ? "" : uiDirectKey || sharedTtsKeyForDirect || envKeyForProvider;
+  const directModel = directProvider === "tinyasr" ? defaultDirectSttModel(directProvider) : (
     stored.direct_model
     ?? process.env.PEERS_STT_MODEL
     ?? defaultDirectSttModel(directProvider)
@@ -387,7 +410,9 @@ function getVoiceSttConfig(): VoiceSttConfig {
   ).trim().replace(/\/+$/, "");
 
   const storedProviderRaw = (stored.provider ?? "").trim().toLowerCase();
-  const directSttEnabled = Boolean(directApiKey);
+  const directSttEnabled = directProvider === "tinyasr"
+    ? tinyAsr.status(language).state === "ready"
+    : Boolean(directApiKey);
   // Device STT (Web Speech API on Web, platform speech on Mobile) is the keyless
   // default: it wins whenever no cloud STT key or LiveKit setup exists, or the
   // user explicitly picked "device" in the voice settings dialog.
@@ -434,6 +459,9 @@ function getVoiceSttConfig(): VoiceSttConfig {
       || (resolvedTtsProvider === "deepgram" && directProvider === "deepgram" && directApiKey)
     ) {
       ttsApiKey = directApiKey;
+      ttsReusingSttKey = true;
+    } else if (keptDirectKey(resolvedTtsProvider, stored)) {
+      ttsApiKey = keptDirectKey(resolvedTtsProvider, stored);
       ttsReusingSttKey = true;
     } else {
       ttsApiKey = envTtsKey;
@@ -531,6 +559,8 @@ function publicVoiceSttConfig() {
     direct_api_key_hint: maskKeyHint(cfg.directApiKey),
     direct_model: cfg.directModel,
     direct_base_url: cfg.directBaseUrl,
+    // Lets an app offer TinyASR only on hubs that know it, and show its download.
+    tinyasr: tinyAsr.status(cfg.language),
     tts_provider: cfg.ttsProvider,
     tts_enabled: cfg.ttsEnabled,
     tts_api_key_set: Boolean(cfg.ttsApiKey),
@@ -566,6 +596,8 @@ function resolveElevenLabsApiKey(cfg?: VoiceSttConfig): string {
   if (c.directProvider === "elevenlabs" && c.directApiKey) return c.directApiKey;
   if (c.ttsProvider === "elevenlabs" && c.ttsApiKey) return c.ttsApiKey;
   const stored = readStoredVoiceConfig();
+  const kept = keptDirectKey("elevenlabs", stored);
+  if (kept) return kept;
   if ((stored.tts_provider ?? "").trim().toLowerCase() === "elevenlabs" && (stored.tts_api_key ?? "").trim()) {
     return (stored.tts_api_key ?? "").trim();
   }
@@ -610,15 +642,25 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
 
   if (typeof body.provider === "string") {
     const p = body.provider.trim().toLowerCase();
-    if (p && p !== "device" && p !== "deepgram" && p !== "elevenlabs" && p !== "openai" && p !== "groq" && p !== "cohere" && p !== "livekit") {
-      throw new RequestValidationError("지원하지 않는 음성 STT 제공자입니다 (device, deepgram, elevenlabs, openai, groq, cohere, livekit).");
+    if (p && p !== "device" && p !== "deepgram" && p !== "elevenlabs" && p !== "openai" && p !== "groq" && p !== "cohere" && p !== "tinyasr" && p !== "livekit") {
+      throw new RequestValidationError("지원하지 않는 음성 STT 제공자입니다 (device, deepgram, elevenlabs, openai, groq, cohere, tinyasr, livekit).");
     }
     if (p) next.provider = p;
   }
-  if (typeof body.direct_api_key === "string" && body.direct_api_key.trim()) {
+  const prevDirect = normalizeDirectProvider(prev.provider);
+  const nextDirect = normalizeDirectProvider(next.provider);
+  if (nextDirect === null || nextDirect === "tinyasr") {
+    // Leaving a cloud service, also by way of device or LiveKit: remember whose key it is.
+    if (prevDirect && prevDirect !== "tinyasr" && next.direct_api_key) next.direct_api_key_provider = prevDirect;
+  } else if (next.direct_api_key_provider) {
+    // Another service than the one the kept key is for: that key would only fail there.
+    if (next.direct_api_key_provider !== nextDirect) delete next.direct_api_key;
+    delete next.direct_api_key_provider;
+  }
+  if (nextDirect !== "tinyasr" && typeof body.direct_api_key === "string" && body.direct_api_key.trim()) {
     next.direct_api_key = body.direct_api_key.trim().slice(0, 512);
   }
-  if (typeof body.direct_model === "string" && body.direct_model.trim()) {
+  if (nextDirect !== "tinyasr" && typeof body.direct_model === "string" && body.direct_model.trim()) {
     next.direct_model = body.direct_model.trim().slice(0, 120);
   }
   if (typeof body.direct_base_url === "string") {
@@ -670,6 +712,11 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
   }
   if (typeof body.language === "string" && body.language.trim()) {
     next.language = body.language.trim().slice(0, 16);
+  }
+  if (nextDirect === "tinyasr") {
+    const local = tinyAsr.status(next.language ?? "ko");
+    if (local.state === "no_program") throw new RequestValidationError(local.detail);
+    if (local.state !== "ready") void tinyAsr.install(next.language ?? "ko");
   }
   if (typeof body.agent_name === "string" && body.agent_name.trim()) {
     next.agent_name = body.agent_name.trim().slice(0, 64);
@@ -1957,6 +2004,31 @@ function resolveFfmpegBinary(): string | null {
   return null;
 }
 
+/** 16 kHz mono 16-bit WAV, or null when ffmpeg is missing or can't read the recording. */
+async function convertToWav(audioBytes: Uint8Array, filename: string): Promise<Uint8Array | null> {
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return null;
+  const ext = (filename.includes(".") ? filename.split(".").pop() ?? "" : "").toLowerCase();
+  const workDir = mkdtempSync(join(tmpdir(), "peers-stt-"));
+  try {
+    const inPath = join(workDir, `input.${/^[a-z0-9]{1,8}$/.test(ext) ? ext : "bin"}`);
+    const outPath = join(workDir, "output.wav");
+    writeFileSync(inPath, audioBytes);
+    const proc = Bun.spawn(
+      [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", inPath, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", outPath],
+      { stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 15_000, killSignal: "SIGKILL", env: scrubVaultEnv(process.env) },
+    );
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) return null;
+    const wavBytes = new Uint8Array(readFileSync(outPath));
+    return wavBytes.byteLength <= 44 ? null : wavBytes;
+  } catch {
+    return null;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 async function prepareAudioForCohere(
   audioBytes: Uint8Array,
   mimeType: string,
@@ -1967,32 +2039,19 @@ async function prepareAudioForCohere(
   if (COHERE_NATIVE_AUDIO_FORMATS.has(mimeSubtype) || COHERE_NATIVE_AUDIO_FORMATS.has(ext)) {
     return { bytes: audioBytes, mimeType, filename };
   }
-  const ffmpeg = resolveFfmpegBinary();
-  if (!ffmpeg) return null;
-  const workDir = mkdtempSync(join(tmpdir(), "peers-cohere-stt-"));
-  try {
-    const inPath = join(workDir, `input.${/^[a-z0-9]{1,8}$/.test(ext) ? ext : "bin"}`);
-    const outPath = join(workDir, "output.wav");
-    writeFileSync(inPath, audioBytes);
-    const proc = Bun.spawn(
-      [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", inPath, "-ar", "16000", "-ac", "1", "-f", "wav", outPath],
-      { stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 15_000, killSignal: "SIGKILL", env: scrubVaultEnv(process.env) },
-    );
-    const exitCode = await proc.exited;
-    if (exitCode !== 0) return null;
-    const wavBytes = new Uint8Array(readFileSync(outPath));
-    if (wavBytes.byteLength <= 44) return null;
-    return { bytes: wavBytes, mimeType: "audio/wav", filename: "voice.wav" };
-  } catch {
-    return null;
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+  const wavBytes = await convertToWav(audioBytes, filename);
+  return wavBytes && { bytes: wavBytes, mimeType: "audio/wav", filename: "voice.wav" };
 }
 
 async function handleVoiceTranscribe(req: Request, url: URL) {
   const cfg = getVoiceSttConfig();
   if (!cfg.directSttEnabled) {
+    if (cfg.directProvider === "tinyasr") {
+      return Response.json(
+        { ok: false, error: "tinyasr_not_ready", message: tinyAsr.status(cfg.language).detail },
+        { status: 503 },
+      );
+    }
     return Response.json(
       {
         ok: false,
@@ -2053,6 +2112,32 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
   const rawModel = cfg.directModel || defaultDirectSttModel(provider);
   const base = (cfg.directBaseUrl || defaultDirectSttBaseUrl(provider)).replace(/\/+$/, "");
   const startedAt = Date.now();
+
+  if (provider === "tinyasr") {
+    const wavBytes = await convertToWav(audioBytes, filename);
+    if (!wavBytes) {
+      return Response.json(
+        {
+          ok: false,
+          error: "unsupported_audio_format",
+          message: "녹음을 읽지 못했습니다. TinyASR을 쓰려면 허브 컴퓨터에 ffmpeg가 있어야 합니다.",
+        },
+        { status: 400 },
+      );
+    }
+    const result = await tinyAsr.transcribe(wavBytes, language);
+    if (!result.ok) {
+      return Response.json({ ok: false, error: result.error, message: result.message }, { status: result.status });
+    }
+    return voiceTranscribeJsonResponse({
+      ok: true,
+      text: result.text,
+      provider,
+      model: rawModel,
+      language: result.language,
+      latency_ms: Math.max(1, Date.now() - startedAt),
+    }, result.text, saveOpts);
+  }
 
   try {
     if (provider === "deepgram") {
@@ -2463,6 +2548,8 @@ async function testVoiceTtsConfig(body: Record<string, unknown>) {
       apiKey = inputDirectKey;
     } else if (saved.directProvider === provider && saved.directApiKey) {
       apiKey = saved.directApiKey;
+    } else {
+      apiKey = keptDirectKey(provider);
     }
   }
 
@@ -2582,14 +2669,28 @@ async function testLiveKitSttConfig(body: Record<string, unknown>) {
   const hasDirectKeyInput = typeof body.direct_api_key === "string" && body.direct_api_key.trim().length > 0;
   const shouldTestDirect =
     requestedDirect !== null
-    || (rawProvider !== "livekit" && (hasDirectKeyInput || saved.provider === "deepgram" || saved.provider === "elevenlabs" || saved.provider === "openai" || saved.provider === "groq" || saved.provider === "cohere"));
+    || (rawProvider !== "livekit" && (hasDirectKeyInput || saved.provider === "deepgram" || saved.provider === "elevenlabs" || saved.provider === "openai" || saved.provider === "groq" || saved.provider === "cohere" || saved.provider === "tinyasr"));
 
   if (shouldTestDirect) {
     const provider: DirectSttProvider = requestedDirect ?? saved.directProvider;
+    if (provider === "tinyasr") {
+      const startedAt = Date.now();
+      const checked = await tinyAsr.check(typeof body.language === "string" && body.language.trim() ? body.language : saved.language);
+      return Response.json({
+        ok: checked.ok,
+        server_auth_ok: checked.ok,
+        worker_online: true,
+        provider,
+        latency_ms: checked.ok ? Math.max(1, Date.now() - startedAt) : 0,
+        agent_name: "direct",
+        model: defaultDirectSttModel(provider),
+        detail: checked.detail,
+      });
+    }
     const inputTtsKey = typeof body.tts_api_key === "string" ? body.tts_api_key.trim() : "";
     let apiKey = hasDirectKeyInput
       ? String(body.direct_api_key).trim()
-      : (provider === saved.directProvider ? saved.directApiKey : "");
+      : (provider === saved.directProvider ? saved.directApiKey : keptDirectKey(provider));
     if (!apiKey && provider === "elevenlabs") {
       apiKey = inputTtsKey || resolveElevenLabsApiKey(saved);
     } else if (!apiKey && (provider === "openai" || provider === "deepgram")) {

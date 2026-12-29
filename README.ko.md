@@ -764,6 +764,10 @@ platform_toolsets:
   - **Groq Whisper** (`whisper-large-v3-turbo`)
   - **OpenAI Transcribe** (`gpt-4o-mini-transcribe`) + 커스텀 OpenAI 호환 Base URL (`PEERS_STT_BASE_URL`)
   - 클라우드 키 미설정 시 기기·브라우저 기본 음성 인식으로 자동 폴백합니다.
+- **허브 안에서 돌아가는 TinyASR (키 불필요 · 녹음을 밖으로 보내지 않음)**:
+  - 음성 설정에서 **TinyASR**을 고르면 허브 컴퓨터의 CPU가 한국어와 영어를 받아씁니다. 웹 대시보드와 모바일 앱이 같이 씁니다. 음성 통화는 그대로 LiveKit을 씁니다.
+  - 허브 컴퓨터에서 한 번 빌드합니다: `cd services/tinyasr-stt && cargo build --release --locked`. `ffmpeg`도 있어야 합니다. 모델(한국어 약 40MB)은 처음 저장할 때 내려받아 검사합니다. Docker 이미지에는 아직 들어 있지 않습니다.
+  - 허브가 녹음마다 한 번씩 실행하는 별도 GPL-3.0-or-later 프로그램입니다. [services/tinyasr-stt](./services/tinyasr-stt/README.md)를 참고하세요.
 - **Custom Cloud TTS & 봇별 고유 목소리**:
   - **ElevenLabs** (`eleven_multilingual_v2`, 8종 봇 프리셋 + 내 계정의 클론·커스텀 보이스 `GET /api/voice/voices`), **OpenAI** (`gpt-4o-mini-tts`), **Google Cloud TTS**, **Deepgram Aura**, 무설정 **`device`** TTS 지원.
   - **STT·TTS 키 자동 공유**: OpenAI, ElevenLabs, Deepgram은 같은 제공자를 쓰면 API 키를 한 번만 입력해도 STT와 TTS가 자동 공유합니다.
@@ -838,7 +842,7 @@ platform_toolsets:
 | `CLAUDE_PEERS_HUB_TOKEN` | 허브 | — | 외부·모바일 접속 시 필수 (`chmod 600` 보관) |
 | `CLAUDE_PEERS_DB` / `CLAUDE_PEERS_ATTACHMENT_DIR` | 허브 | `~/.claude-peers.db` | 클라우드·Docker에서는 `/data` 마운트 (`CLAUDE_PEERS_ATTACHMENT_MAX_BYTES=104857600`, 보관 `168`시간) |
 | `CLAUDE_PEERS_STALE_TIMEOUT_MS` | 허브 | `90000` | 하트비트 만료 시간 (90초) |
-| `PEERS_STT_PROVIDER` | Direct STT | 자동 (`deepgram` \| `elevenlabs` \| `groq` \| `openai`) | 미설정 시 `DEEPGRAM_API_KEY` → `ELEVENLABS_API_KEY` → `GROQ_STT_API_KEY` → `OPENAI_STT_API_KEY` 순 자동 판별 |
+| `PEERS_STT_PROVIDER` | Direct STT | 자동 (`deepgram` \| `elevenlabs` \| `groq` \| `openai` \| `tinyasr`) | 미설정 시 `DEEPGRAM_API_KEY` → `ELEVENLABS_API_KEY` → `GROQ_STT_API_KEY` → `OPENAI_STT_API_KEY` 순 자동 판별 |
 | `DEEPGRAM_API_KEY` / `ELEVENLABS_API_KEY` | STT · TTS | — | 같은 제공자의 STT·TTS에서 자동 공유 (`ELEVEN_API_KEY`도 허용) |
 | `GROQ_STT_API_KEY` / `OPENAI_STT_API_KEY` | Direct STT | — | 해당 `PEERS_STT_PROVIDER` 지정 시 `GROQ_API_KEY` / `OPENAI_API_KEY` 폴백 |
 | `PEERS_STT_MODEL` / `PEERS_STT_LANGUAGE` / `PEERS_STT_BASE_URL` | Direct STT | `nova-3` / `scribe_v2` / `whisper-large-v3-turbo` / `gpt-4o-mini-transcribe` · `ko` | 제공자 기본값 오버라이드 |

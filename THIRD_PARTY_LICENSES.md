@@ -20,6 +20,8 @@ Each new entry names the upstream commit it was taken from (see [CONTRIBUTING.md
 | FreeHand | not recorded | `b3d7b512` (2026-12-18) |
 | omega | not recorded | `4ac7f5c2` (2026-12-25) |
 | Hermes Agent | `24cf7437c5652c4401921f499c85ab7f1842d52d` | this pull request (2026-12-28) |
+| tinyasr (crate) | `0.1.0`, pinned in `services/tinyasr-stt/Cargo.lock` | 2026-12-29 |
+| tinyasr (model files, downloaded by the hub) | `39021c5372df3d311c9968583c60331e03ab097b`, pinned in `broker/tinyasr.ts` | 2026-12-29 |
 
 ---
 
@@ -323,3 +325,13 @@ Gemini access unless it is approved by Google. The MIT License above applies to
 the software source code and does not grant permission to reuse Nous Research's
 registered client credentials.
 ```
+
+---
+
+## tinyasr — GNU GPL v3.0 or later
+
+- **Source**: https://github.com/dkaraush/tinyasr, https://crates.io/crates/tinyasr/0.1.0
+- **Affected files**: `services/tinyasr-stt/` only. `peers-tinyasr` links the unmodified crate and is itself GPL-3.0-or-later. The hub starts it as a separate process and links none of it.
+- **License**: GNU General Public License v3.0 or later. Full text: [`services/tinyasr-stt/LICENSE`](./services/tinyasr-stt/LICENSE)
+- **Model files**: GPL-3.0-or-later. They are not in this repository: the hub downloads them from the upstream commit above. Trained mainly on YODAS v3 (https://huggingface.co/datasets/espnet/yodas3, ESPnet, CC BY 3.0, https://creativecommons.org/licenses/by/3.0/).
+- **Voice activity detection**: Silero VAD (https://github.com/snakers4/silero-vad), MIT License, Copyright (c) 2020-present Silero Team. Downloaded with the models, not in this repository.

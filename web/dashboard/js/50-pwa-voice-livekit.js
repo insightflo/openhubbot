@@ -858,6 +858,7 @@ function voiceProviderShortLabel() {
  if (p === 'groq') return 'Groq';
  if (p === 'openai') return 'Whisper';
  if (p === 'cohere') return 'Cohere';
+ if (p === 'tinyasr') return 'TinyASR';
  if (p === 'livekit') {
   const m = String(voiceServerCfg.model || '').toLowerCase();
   if (m.startsWith('elevenlabs/') || m.startsWith('scribe_')) return 'Scribe';
@@ -1110,6 +1111,7 @@ function defaultDirectModelForProvider(p) {
  if (p === 'groq') return 'whisper-large-v3-turbo';
  if (p === 'openai') return 'gpt-4o-mini-transcribe';
  if (p === 'cohere') return 'cohere-transcribe-2.0';
+ if (p === 'tinyasr') return 'tinyasr';
  return 'nova-3';
 }
 function syncVoiceProviderFields(resetDefaultModel = false) {
@@ -1140,6 +1142,11 @@ function syncVoiceProviderFields(resetDefaultModel = false) {
    cohere: 'Cohere API Key',
   };
   const phMap = { deepgram: 'dg_xxxxxxxx…', elevenlabs: 'sk_xxxxxxxx…', groq: 'gsk_xxxxxxxx…', openai: 'sk-xxxxxxxx…', cohere: 'co_xxxxxxxx...' };
+  // TinyASR runs on the hub: there is no key or model to fill in, only the language.
+  const isLocal = p === 'tinyasr';
+  if ($('voiceDirectKeyField')) $('voiceDirectKeyField').hidden = isLocal;
+  if ($('voiceDirectModelField')) $('voiceDirectModelField').hidden = isLocal;
+  if ($('voiceTinyAsrNote')) $('voiceTinyAsrNote').hidden = !isLocal;
   if ($('voiceDirectKeyLabel')) $('voiceDirectKeyLabel').textContent = labelMap[p] || 'API Key';
   if ($('voiceDirectKey')) {
    const isSameSaved = voiceServerCfg.direct_api_key_set && voiceServerCfg.direct_provider === p;
@@ -1400,7 +1407,8 @@ if ($('voiceSettingsForm')) $('voiceSettingsForm').addEventListener('submit', as
   updateVoiceUiState();
   renderMessengerIfOpen();
   const enabled = !!(res.direct_stt_enabled || res.livekit_enabled);
-  status('voiceSettingsStatus', enabled ? t('✅ 저장 완료! ' + voiceProviderShortLabel() + ' 음성 입력이 활성화되었습니다.', '✅ Saved! ' + voiceProviderShortLabel() + ' voice input is now enabled.') : t('✅ 저장되었습니다. API 키를 입력하면 클라우드 STT가 활성화됩니다.', '✅ Saved. Enter an API key to enable cloud STT.'), 'success');
+  const tiny = payload.provider === 'tinyasr' && res.tinyasr?.state !== 'ready';
+  status('voiceSettingsStatus', tiny ? t('✅ 저장했습니다. TinyASR 모델을 받는 중이라 1분쯤 뒤부터 쓸 수 있습니다. 음성 인식 테스트로 확인해 주세요.', '✅ Saved. The TinyASR model is downloading and will be ready in about a minute. Press Test Speech Recognition to check.') : enabled ? t('✅ 저장 완료! ' + voiceProviderShortLabel() + ' 음성 입력이 활성화되었습니다.', '✅ Saved! ' + voiceProviderShortLabel() + ' voice input is now enabled.') : t('✅ 저장되었습니다. API 키를 입력하면 클라우드 STT가 활성화됩니다.', '✅ Saved. Enter an API key to enable cloud STT.'), 'success');
   if ($('voiceDirectKey')) $('voiceDirectKey').value = '';
   if ($('voiceLkKey')) $('voiceLkKey').value = '';
   if ($('voiceLkSecret')) $('voiceLkSecret').value = '';

@@ -5879,6 +5879,7 @@ dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-heigh
   <label><span id="voiceProviderLabel">음성 인식 서비스</span>
    <select id="voiceProviderSelect">
     <option value="device">디바이스 내장 (기본 · 키 불필요)</option>
+    <option value="tinyasr">TinyASR (허브 안에서 처리 · 키 불필요 · 한국어/영어)</option>
     <option value="deepgram">Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)</option>
     <option value="elevenlabs">ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)</option>
     <option value="groq">Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)</option>
@@ -5888,9 +5889,10 @@ dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-heigh
    </select>
   </label>
   <div id="voiceDirectFields">
-   <label><span id="voiceDirectKeyLabel">API Key</span><input id="voiceDirectKey" type="password" autocomplete="off" spellcheck="false" placeholder="API Key"></label>
+   <p class="form-note" id="voiceTinyAsrNote" hidden>녹음을 다른 회사로 보내지 않고 이 허브 컴퓨터에서 받아씁니다. 처음 저장할 때 모델(한국어 약 40MB)을 한 번 내려받습니다.</p>
+   <label id="voiceDirectKeyField"><span id="voiceDirectKeyLabel">API Key</span><input id="voiceDirectKey" type="password" autocomplete="off" spellcheck="false" placeholder="API Key"></label>
    <div class="group">
-    <label style="flex:1">STT 모델<input id="voiceDirectModel" type="text" value="nova-3" placeholder="nova-3"></label>
+    <label id="voiceDirectModelField" style="flex:1">STT 모델<input id="voiceDirectModel" type="text" value="nova-3" placeholder="nova-3"></label>
     <label style="width:120px">언어<select id="voiceLkLang"><option value="ko">한국어 (ko)</option><option value="multi">다국어 (multi)</option><option value="en">영어 (en)</option></select></label>
    </div>
   </div>
@@ -21892,6 +21894,7 @@ function applyStaticLang() {
  const voiceProviderOpts = $('voiceProviderSelect') ? $('voiceProviderSelect').options : [];
  for (const opt of voiceProviderOpts) {
   if (opt.value === 'device') opt.textContent = t('디바이스 내장 (기본 · 키 불필요)', 'Built-in device speech (default · no key required)');
+  else if (opt.value === 'tinyasr') opt.textContent = t('TinyASR (허브 안에서 처리 · 키 불필요 · 한국어/영어)', 'TinyASR (runs on this hub · no key · Korean/English)');
   else if (opt.value === 'deepgram') opt.textContent = t('Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)', 'Deepgram Nova-3 (recommended · one key · ready to use)');
   else if (opt.value === 'elevenlabs') opt.textContent = t('ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)', 'ElevenLabs Scribe v2 (high Korean accuracy · can share TTS key)');
   else if (opt.value === 'groq') opt.textContent = t('Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)', 'Groq Whisper Large v3 (very fast/free · ready to use)');
@@ -21899,6 +21902,7 @@ function applyStaticLang() {
   else if (opt.value === 'cohere') opt.textContent = t('Cohere Transcribe 2 (다국어·한국어 고정밀 · 2B/Nano)', 'Cohere Transcribe 2 (Multilingual high-accuracy · 2B/Nano)');
   else if (opt.value === 'livekit') opt.textContent = t('실시간 통화 서버 음성 인식 (아래 설정 사용)', 'Live call server speech recognition (uses settings below)');
  }
+ setTxt('#voiceTinyAsrNote', '녹음을 다른 회사로 보내지 않고 이 허브 컴퓨터에서 받아씁니다. 처음 저장할 때 모델(한국어 약 40MB)을 한 번 내려받습니다.', 'Speech is transcribed on this hub and never sent to another company. The model (about 40 MB for Korean) is downloaded once, when you first save.');
  setTxt('#voiceSettingsTestBtn .kub-lbl', '음성 인식 테스트', 'Test Speech Recognition');
  setTxt('#voiceTtsTestBtn .kub-lbl', '음성 읽기 테스트', 'Test Speech Output');
  setTxt('#voiceLkTestBtn .kub-lbl', '실시간 통화 테스트', 'Test Live Call');
@@ -37612,6 +37616,7 @@ function voiceProviderShortLabel() {
  if (p === 'groq') return 'Groq';
  if (p === 'openai') return 'Whisper';
  if (p === 'cohere') return 'Cohere';
+ if (p === 'tinyasr') return 'TinyASR';
  if (p === 'livekit') {
   const m = String(voiceServerCfg.model || '').toLowerCase();
   if (m.startsWith('elevenlabs/') || m.startsWith('scribe_')) return 'Scribe';
@@ -37864,6 +37869,7 @@ function defaultDirectModelForProvider(p) {
  if (p === 'groq') return 'whisper-large-v3-turbo';
  if (p === 'openai') return 'gpt-4o-mini-transcribe';
  if (p === 'cohere') return 'cohere-transcribe-2.0';
+ if (p === 'tinyasr') return 'tinyasr';
  return 'nova-3';
 }
 function syncVoiceProviderFields(resetDefaultModel = false) {
@@ -37894,6 +37900,11 @@ function syncVoiceProviderFields(resetDefaultModel = false) {
    cohere: 'Cohere API Key',
   };
   const phMap = { deepgram: 'dg_xxxxxxxx…', elevenlabs: 'sk_xxxxxxxx…', groq: 'gsk_xxxxxxxx…', openai: 'sk-xxxxxxxx…', cohere: 'co_xxxxxxxx...' };
+  // TinyASR runs on the hub: there is no key or model to fill in, only the language.
+  const isLocal = p === 'tinyasr';
+  if ($('voiceDirectKeyField')) $('voiceDirectKeyField').hidden = isLocal;
+  if ($('voiceDirectModelField')) $('voiceDirectModelField').hidden = isLocal;
+  if ($('voiceTinyAsrNote')) $('voiceTinyAsrNote').hidden = !isLocal;
   if ($('voiceDirectKeyLabel')) $('voiceDirectKeyLabel').textContent = labelMap[p] || 'API Key';
   if ($('voiceDirectKey')) {
    const isSameSaved = voiceServerCfg.direct_api_key_set && voiceServerCfg.direct_provider === p;
@@ -38154,7 +38165,8 @@ if ($('voiceSettingsForm')) $('voiceSettingsForm').addEventListener('submit', as
   updateVoiceUiState();
   renderMessengerIfOpen();
   const enabled = !!(res.direct_stt_enabled || res.livekit_enabled);
-  status('voiceSettingsStatus', enabled ? t('✅ 저장 완료! ' + voiceProviderShortLabel() + ' 음성 입력이 활성화되었습니다.', '✅ Saved! ' + voiceProviderShortLabel() + ' voice input is now enabled.') : t('✅ 저장되었습니다. API 키를 입력하면 클라우드 STT가 활성화됩니다.', '✅ Saved. Enter an API key to enable cloud STT.'), 'success');
+  const tiny = payload.provider === 'tinyasr' && res.tinyasr?.state !== 'ready';
+  status('voiceSettingsStatus', tiny ? t('✅ 저장했습니다. TinyASR 모델을 받는 중이라 1분쯤 뒤부터 쓸 수 있습니다. 음성 인식 테스트로 확인해 주세요.', '✅ Saved. The TinyASR model is downloading and will be ready in about a minute. Press Test Speech Recognition to check.') : enabled ? t('✅ 저장 완료! ' + voiceProviderShortLabel() + ' 음성 입력이 활성화되었습니다.', '✅ Saved! ' + voiceProviderShortLabel() + ' voice input is now enabled.') : t('✅ 저장되었습니다. API 키를 입력하면 클라우드 STT가 활성화됩니다.', '✅ Saved. Enter an API key to enable cloud STT.'), 'success');
   if ($('voiceDirectKey')) $('voiceDirectKey').value = '';
   if ($('voiceLkKey')) $('voiceLkKey').value = '';
   if ($('voiceLkSecret')) $('voiceLkSecret').value = '';

@@ -1413,6 +1413,7 @@ function applyStaticLang() {
  const voiceProviderOpts = $('voiceProviderSelect') ? $('voiceProviderSelect').options : [];
  for (const opt of voiceProviderOpts) {
   if (opt.value === 'device') opt.textContent = t('디바이스 내장 (기본 · 키 불필요)', 'Built-in device speech (default · no key required)');
+  else if (opt.value === 'tinyasr') opt.textContent = t('TinyASR (허브 안에서 처리 · 키 불필요 · 한국어/영어)', 'TinyASR (runs on this hub · no key · Korean/English)');
   else if (opt.value === 'deepgram') opt.textContent = t('Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)', 'Deepgram Nova-3 (recommended · one key · ready to use)');
   else if (opt.value === 'elevenlabs') opt.textContent = t('ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)', 'ElevenLabs Scribe v2 (high Korean accuracy · can share TTS key)');
   else if (opt.value === 'groq') opt.textContent = t('Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)', 'Groq Whisper Large v3 (very fast/free · ready to use)');
@@ -1420,6 +1421,7 @@ function applyStaticLang() {
   else if (opt.value === 'cohere') opt.textContent = t('Cohere Transcribe 2 (다국어·한국어 고정밀 · 2B/Nano)', 'Cohere Transcribe 2 (Multilingual high-accuracy · 2B/Nano)');
   else if (opt.value === 'livekit') opt.textContent = t('실시간 통화 서버 음성 인식 (아래 설정 사용)', 'Live call server speech recognition (uses settings below)');
  }
+ setTxt('#voiceTinyAsrNote', '녹음을 다른 회사로 보내지 않고 이 허브 컴퓨터에서 받아씁니다. 처음 저장할 때 모델(한국어 약 40MB)을 한 번 내려받습니다.', 'Speech is transcribed on this hub and never sent to another company. The model (about 40 MB for Korean) is downloaded once, when you first save.');
  setTxt('#voiceSettingsTestBtn .kub-lbl', '음성 인식 테스트', 'Test Speech Recognition');
  setTxt('#voiceTtsTestBtn .kub-lbl', '음성 읽기 테스트', 'Test Speech Output');
  setTxt('#voiceLkTestBtn .kub-lbl', '실시간 통화 테스트', 'Test Live Call');

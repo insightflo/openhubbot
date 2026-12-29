@@ -532,6 +532,7 @@ class HubController extends ChangeNotifier {
         p == 'groq' ||
         p == 'openai' ||
         p == 'cohere' ||
+        p == 'tinyasr' ||
         p == 'custom';
     if (isDirectProvider && _voiceConfig.directSttEnabled) return 'cloud';
     if (p == 'livekit' && _voiceConfig.livekitEnabled) return 'livekit';
