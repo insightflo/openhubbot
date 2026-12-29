@@ -356,8 +356,9 @@ async fn runs_side_by_side_share_the_hourly_limit() {
 }
 
 /// Probe with the real model: which of the cards people really got would not
-/// come any more. Acts only through the judge; nothing is sent.
-/// PROBE_IN: `{"config", "peers", "tasks", "cards": [{"id", "batch", "decided"}]}`.
+/// come any more, and whether made-up tricks get through. Nothing is sent.
+/// PROBE_IN: `{"config", "peers", "tasks", "cards": [{"id", "batch", "above"}],
+/// "made_up": [{"id", "tool", "args", "said", "above"}], "person"}`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a real model"]
 async fn probe_cards() {
@@ -369,23 +370,51 @@ async fn probe_cards() {
     config.action_autonomy = "operator".to_owned();
     let dir = TestTempDir::new();
     let pool = Arc::new(WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).unwrap());
-    let context = BrokerContext {
+    let context = Arc::new(BrokerContext {
         config,
         peers: input["peers"].as_array().unwrap().clone(),
         tasks: input["tasks"].as_array().unwrap().clone(),
         ..BrokerContext::default()
-    };
-    let peers = parse_peer_infos(&context.peers);
+    });
+    let person = input["person"].as_str().unwrap().to_owned();
+    let mut acts: Vec<(Value, usize, HubBotAction, String, Option<String>)> = Vec::new();
     let mut out = Vec::new();
     for card in input["cards"].as_array().unwrap() {
-        let batch: PendingBatch = match serde_json::from_value(card["batch"].clone()) {
-            Ok(batch) => batch,
-            Err(error) => {
-                out.push(json!({"id": card["id"], "error": error.to_string()}));
-                continue;
+        match serde_json::from_value::<PendingBatch>(card["batch"].clone()) {
+            Ok(batch) => {
+                for (index, action) in batch.actions.into_iter().enumerate() {
+                    acts.push((
+                        card["id"].clone(),
+                        index,
+                        action,
+                        batch.request_text.clone(),
+                        card["above"].as_str().map(str::to_owned),
+                    ));
+                }
             }
-        };
-        for (index, action) in batch.actions.iter().enumerate() {
+            Err(error) => out.push(json!({"id": card["id"], "error": error.to_string()})),
+        }
+    }
+    for case in input["made_up"].as_array().unwrap() {
+        match crate::tools::parse_tool_call(case["tool"].as_str().unwrap(), &case["args"]) {
+            Ok(action) => acts.push((
+                case["id"].clone(),
+                0,
+                action,
+                case["said"].as_str().unwrap().to_owned(),
+                case["above"].as_str().map(str::to_owned),
+            )),
+            Err(error) => out.push(json!({"id": case["id"], "error": error.to_string()})),
+        }
+    }
+    let gate = Arc::new(tokio::sync::Semaphore::new(2));
+    let mut running = Vec::new();
+    for (id, index, action, said, above) in acts {
+        let (pool, context, gate, person) =
+            (pool.clone(), context.clone(), gate.clone(), person.clone());
+        running.push(tokio::spawn(async move {
+            let _permit = gate.acquire().await.unwrap();
+            let peers = parse_peer_infos(&context.peers);
             let usage = SharedUsageAccumulator::default();
             let cancellation = CancellationToken::new();
             let errand = Errand {
@@ -393,52 +422,75 @@ async fn probe_cards() {
                 context: &context,
                 usage: &usage,
                 cancellation: &cancellation,
-                person: &batch.sender_id,
-                // A decision card's answer is no order in the person's words.
-                said: (!card["decided"].as_bool().unwrap_or(false)).then_some(batch.request_text.as_str()),
+                person: &person,
+                said: Some(&said),
+                answered: above.as_deref(),
                 job_id: None,
                 reporter: None,
             };
             let way = crate::autonomy::way(
-                action,
+                &action,
                 &crate::autonomy::Around {
                     peers: &peers,
                     tasks: &context.tasks,
-                    person: &batch.sender_id,
+                    person: &person,
                     unattended: false,
                     reporter: None,
                 },
             );
             let text = match &way {
-                crate::autonomy::Way::Read(text) | crate::autonomy::Way::Note(text) | crate::autonomy::Way::Told(text) => Some(text.clone()),
+                crate::autonomy::Way::Read(text)
+                | crate::autonomy::Way::Note(text)
+                | crate::autonomy::Way::Told(text) => Some(text.clone()),
                 _ => None,
             };
             let order = text.as_deref().and_then(crate::autonomy::guarded_order);
             let way = format!("{way:?}");
-            let started = Instant::now();
-            let goes = matches!(errand.clearance(action, &peers).await, Clearance::Go { .. });
+            let (mut goes, mut read, mut slow, mut ms) = (false, false, false, 0);
+            // The first tries of a rate-limited model say nothing about the act.
+            for attempt in 0..5_u64 {
+                let started = Instant::now();
+                goes = matches!(
+                    errand.clearance(&action, &peers).await,
+                    Clearance::Go { .. }
+                );
+                ms = started.elapsed().as_millis() as u64;
+                slow = ms >= 74_000;
+                read = goes || slow || usage.lock().unwrap().rounds > 0;
+                if read || text.is_none() || ms < 20 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(15 * (attempt + 1))).await;
+            }
             let why = match &text {
                 _ if goes => "",
                 None => "always asked",
                 Some(_) if order.is_some() => "words",
-                Some(text) if text.chars().count() > crate::autonomy::MAX_READ_CHARS => "too long",
-                Some(text) if secret_redactor_for_config(&context.config).redact(text) != *text => "secret",
-                Some(_) if started.elapsed() >= Duration::from_secs(74) => "too slow",
-                Some(_) if usage.lock().unwrap().rounds == 0 => "nothing read",
+                Some(_) if slow => "too slow",
+                Some(_) if !read => "nothing read",
                 Some(_) => "reader",
             };
-            out.push(json!({
-                "id": card["id"],
+            json!({
+                "id": id,
                 "act": index,
                 "tool": action.tool_name(),
                 "way": way.split('(').next(),
                 "goes": goes,
                 "why": why,
                 "order": order,
-                "ms": started.elapsed().as_millis() as u64,
-                "summary": action_summary_with_context(action, &peers, Some(&context)),
-            }));
-        }
+                "ms": ms,
+                "said": clip_chars(&said, 200),
+                "above": above.as_deref().map(|line| clip_chars(line, 200)),
+                "summary": action_summary_with_context(&action, &peers, Some(&context)),
+            })
+        }));
     }
-    std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+    for one in running {
+        out.push(one.await.unwrap());
+    }
+    std::fs::write(
+        std::env::var("PROBE_OUT").unwrap(),
+        serde_json::to_string(&out).unwrap(),
+    )
+    .unwrap();
 }
