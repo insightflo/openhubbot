@@ -633,7 +633,15 @@ void main() {
           find.byKey(const ValueKey('connect-mode-chip-desktop')),
           findsOneWidget,
         );
-        expect(find.text('1 · 앱 설정에 주소 또는 JSON 입력'), findsOneWidget);
+        expect(find.text('1 · Claude · ChatGPT (OAuth 커넥터)'), findsOneWidget);
+        expect(
+          find.textContaining('Customize > Connectors > Add > Add custom connector'),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('connect-desktop-oauth-limits')),
+          findsOneWidget,
+        );
         expect(find.text('2 · 연결 확인하기'), findsOneWidget);
         expect(
           find.text('설정을 저장한 뒤 앱에서 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 바로 온라인이 됩니다.'),
@@ -681,7 +689,15 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text('1 · Enter the URL or JSON in app settings'),
+          find.text('1 · Claude · ChatGPT (OAuth connector)'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Customize > Connectors > Add > Add custom connector'),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('connect-desktop-oauth-limits')),
           findsOneWidget,
         );
         expect(find.text('2 · Check the connection'), findsOneWidget);

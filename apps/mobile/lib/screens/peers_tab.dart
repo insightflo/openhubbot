@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/bot_avatar.dart';
 import '../widgets/bot_voice_picker_sheet.dart';
+import '../widgets/desktop_connect_steps.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
@@ -1334,70 +1335,21 @@ class _PeersTabState extends State<PeersTab> {
             ],
           );
 
-          Widget desktopSteps() => Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              stepTitle(
-                s.t(
-                  '1 · 앱 설정에 주소 또는 JSON 입력',
-                  '1 · Enter the URL or JSON in app settings',
-                ),
-              ),
-              SelectableText(
-                mcpUrl,
-                key: const ValueKey('connect-desktop-mcp-url'),
-                style: TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 12,
-                  color: monoAccent,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      key: const ValueKey('connect-desktop-url-copy-btn'),
-                      onPressed: () =>
-                          copy(s.t('연결 주소', 'connection URL'), mcpUrl),
-                      icon: const Icon(Icons.link, size: 16),
-                      label: Text(s.t('주소 복사', 'Copy URL')),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      key: const ValueKey('connect-desktop-json-copy-btn'),
-                      onPressed: () =>
-                          copy(s.t('설정 JSON', 'settings JSON'), mcpJson),
-                      icon: const Icon(Icons.code, size: 16),
-                      label: Text(s.t('JSON 복사', 'Copy JSON')),
-                    ),
-                  ),
-                ],
-              ),
-              if (snippetToken != null) ...[
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.tonalIcon(
-                    key: const ValueKey('connect-desktop-token-copy-btn'),
-                    onPressed: () =>
-                        copy(s.t('허브 토큰', 'hub token'), snippetToken),
-                    icon: const Icon(Icons.key_outlined, size: 16),
-                    label: Text(s.t('허브 토큰 복사', 'Copy hub token')),
-                  ),
-                ),
-              ],
-              stepTitle(s.t('2 · 연결 확인하기', '2 · Check the connection')),
-              noteText(
-                s.t(
-                  '설정을 저장한 뒤 앱에서 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 바로 온라인이 됩니다.',
-                  'After saving the settings, ask the app to "Show the connected bots." If it succeeds, the bot comes online right away.',
-                ),
-              ),
-            ],
-          );
+          Widget desktopSteps() {
+            final parsed = Uri.parse(mcpUrl);
+            final oauthMcpUrl = '${parsed.scheme}://${parsed.authority}${parsed.path}';
+            return DesktopConnectSteps(
+              s: s,
+              isDark: isDark,
+              monoAccent: monoAccent,
+              oauthMcpUrl: oauthMcpUrl,
+              mcpJson: mcpJson,
+              snippetToken: snippetToken,
+              stepTitle: stepTitle,
+              noteText: noteText,
+              onCopy: copy,
+            );
+          }
 
           Widget activeSteps() {
             switch (selectedMode) {

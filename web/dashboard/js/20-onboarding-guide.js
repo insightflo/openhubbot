@@ -78,12 +78,18 @@ function buildInstallWizardSteps(target, includeTok) {
    '① ' + t('연결 주소 (URL)', 'Connection URL') + ': ' + origin + '/mcp',
    '② ' + t('허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', 'Hub token (header value · only for apps without OAuth)') + ': ' + (aiAuth || t('인증 없음', 'No auth required')),
   ].join('\n');
+  const src = typeof CLAUDE_CONNECT_GUIDE_SOURCE !== 'undefined' ? CLAUDE_CONNECT_GUIDE_SOURCE : null;
+  const menuPath = 'Customize > Connectors > Add > Add custom connector';
+  const limitsLineKo = src ? src.limitsKo.join(' · ') : '허브가 먼저 깨울 수 없음 · 90분 미접속 오프라인 · 계정당 받은함 1개 공유 · 30일 미사용/토큰 교체 시 재로그인';
+  const limitsLineEn = src ? src.limitsEn.join(' · ') : 'Cannot wake proactively · 90m idle offline · shared inbox per account · reconnect after 30d idle or token rotation';
+  const menuNoteKo = src ? src.menuNoteKo : '';
+  const menuNoteEn = src ? src.menuNoteEn : '';
   return [
    {
     titleKo: '1단계 · AI 앱 연결 설정 열기 (가장 쉬움)',
     titleEn: 'Step 1 · Open AI App Connection Settings (Easiest)',
-    descKo: 'Python 설치나 SSH 로그인 없이 8종 MCP 툴을 연결합니다. Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다. OAuth를 지원하지 않는 앱(Cursor 등)만 ② 허브 토큰 헤더 또는 JSON을 붙여넣으세요.',
-    descEn: 'Connect all 8 MCP tools without Python or SSH. OAuth connectors such as Claude and ChatGPT only need ① the connection URL; the login window then asks for your hub token (same as dashboard login). Only apps without OAuth (Cursor, etc.) need ② the hub token header or JSON.',
+    descKo: 'Python 설치나 SSH 로그인 없이 MCP 도구를 연결합니다. Claude·ChatGPT 등 OAuth 커넥터는 ' + menuPath + '에서 ① 연결 주소(' + origin + '/mcp, ?peer= 및 토큰 없음)만 입력하고 승인 화면에서 연결하세요. OAuth를 지원하지 않는 앱(Cursor 등)만 ② 허브 토큰 헤더 또는 JSON을 붙여넣으세요. 알아둘 점: ' + limitsLineKo + (menuNoteKo ? ' (' + menuNoteKo + ')' : ''),
+    descEn: 'Connect MCP tools without Python or SSH. For OAuth connectors such as Claude and ChatGPT, open ' + menuPath + ', enter only ① the connection URL (' + origin + '/mcp, no ?peer= or token), and approve on the hub screen. Only apps without OAuth (Cursor, etc.) need ② the hub token header or JSON. Notes: ' + limitsLineEn + (menuNoteEn ? ' (' + menuNoteEn + ')' : ''),
     actionBtn: { labelKo: '💬 AI 앱 연결 창 열기', labelEn: '💬 Open AI App Connection', cls: 'primary', onClick: () => openMcpDialog(selected || '') },
     cmds: [
      { titleKo: '연결 주소 (OAuth 앱은 ①만) + 허브 토큰 헤더 (OAuth 미지원 앱용)', titleEn: 'Connection URL (OAuth apps need ① only) + hub token header (apps without OAuth)', cmd: aiUrlCfg },

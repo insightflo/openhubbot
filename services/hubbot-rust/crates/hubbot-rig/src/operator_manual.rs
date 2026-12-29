@@ -190,6 +190,11 @@ env 파일 탐색 순서:
 - CLAUDE_PEERS_VAULT_ADMIN_KEY: 사람 Vault 잠금 해제용 관리자 키(최소 16자). HUB_TOKEN·마스터 키와 반드시 달라야 하며, 사람 Vault Admin unlock에 필요합니다. 환경변수가 비어 있으면 웹 UI에서 설정·변경할 수 있으며(DB에 scrypt 해시로 저장), 환경변수가 설정되어 있으면 환경변수가 항상 우선합니다.
 - CLAUDE_PEERS_PUBLIC_URL: 공개 허브 주소(예: https://<hub-host>). OAuth issuer·resource와 공유 링크의 기준 origin으로 사용합니다.
 - CLAUDE_PEERS_MCP_OAUTH: 허브 /mcp OAuth 2.1(Claude·ChatGPT 사용자 지정 커넥터용 동적 등록·PKCE) 활성화 플래그. HUB_TOKEN이 있으면 기본 켜짐이며 0이면 새 OAuth 경로가 404가 됩니다.
+- Claude·ChatGPT OAuth 커넥터 안내(메뉴 이름은 12-28 공식 문서 기준이며 변경될 수 있음):
+  - 메뉴 경로: Customize > Connectors > Add > Add custom connector
+  - 연결 주소: 허브 주소 뒤에 /mcp만 입력 (커넥터 등록 칸에 허브 토큰이나 ?peer= 쿼리를 넣지 않음; OAuth 미지원 앱만 헤더·JSON 사용)
+  - 승인: 허브 승인 화면에서 계정마다 다른 봇 이름을 적고 승인 (미로그인 시 같은 화면에서 허브 토큰 입력)
+  - 한계 4가지: ① 허브가 Claude를 먼저 깨울 수 없음 ② 90분 접속이 없으면 오프라인 표시(고장 아님) ③ 한 계정의 모든 대화가 받은함 1개를 함께 씀 ④ 30일 미사용 또는 허브 토큰 교체 시 다시 로그인
 - PEERS_USE_PEER_TOKEN=1 (또는 peers connect --use-peer-token): 단일 피어 브리지(headless CLI·acp·service·herdr·openbot 단일 에이전트·hermes 단일 프로필)가 첫 등록만 허브 토큰으로 하고, 허브가 발급한 피어 전용 토큰을 상태 디렉터리의 state.json(권한 0600)에 저장해 이후 SSE·폴링·하트비트에 사용합니다. 재등록 때마다 이전 자동 발급 토큰은 폐기되어 피어당 활성 자동 토큰은 1개입니다. 운영자가 폐기한 토큰(401 폐기 오류)은 자동 재발급이나 허브 토큰 폴백 없이 즉시 중단되며, 다시 연결하려면 peers connect --reissue-peer-token 을 실행해야 합니다. 모르는 토큰(예: 허브 DB 초기화 등 일반 401)일 때만 지우고 허브 토큰으로 되돌아가 새로 발급받습니다. env 파일은 수정하지 않으며, 그 머신의 모든 봇이 피어 토큰을 쓰면 env 파일에서 허브 마스터 토큰을 지워도 됩니다(peers doctor가 인증 상태를 peer-token으로 표시). 호스트 모드(--config, openbot 호스트, grokbot, hermes 호스트)는 허브 토큰을 그대로 씁니다.
 
 보안·격리:

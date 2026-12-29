@@ -26,7 +26,8 @@ const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const AUTHORIZE_REQUEST_TTL_MS = 10 * 60 * 1000;
 const MAX_CLIENTS = 200;
-const STALE_CLIENT_MS = 24 * 60 * 60 * 1000;
+const STALE_CLIENT_MS = 30 * 24 * 60 * 60 * 1000;
+const EVICT_UNREDEEMED_CLIENT_AFTER_MS = 24 * 60 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 10;
 const LOGIN_FAILURE_THRESHOLD = 5;
@@ -790,8 +791,33 @@ button:active{transform:scale(.98)}
 
     cleanup(atMs);
     const countRow = db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get() as { n: number };
-    if (Number(countRow?.n ?? 0) >= MAX_CLIENTS) {
-      return jsonError("temporarily_unavailable", "client registration limit reached", 429, undefined, true);
+    const currentCount = Number(countRow?.n ?? 0);
+    if (currentCount >= MAX_CLIENTS) {
+      // Keep unredeemed clients for 30 days under normal volume for auditability;
+      // under cap saturation, evict the oldest unredeemed rows (>24h) so
+      // abandoned/spam registrations cannot lock out new connectors.
+      const needed = currentCount - MAX_CLIENTS + 1;
+      const stale = db.query(
+        `SELECT client_id FROM mcp_oauth_clients
+         WHERE last_token_at IS NULL AND created_at < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM mcp_oauth_authorize_requests r
+             WHERE r.client_id = mcp_oauth_clients.client_id AND r.used = 0 AND r.expires_at > ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM mcp_oauth_codes c
+             WHERE c.client_id = mcp_oauth_clients.client_id AND c.used_at IS NULL AND c.expires_at > ?
+           )
+         ORDER BY created_at ASC LIMIT ?`,
+      ).all(atMs - EVICT_UNREDEEMED_CLIENT_AFTER_MS, atMs, atMs, needed) as Array<{ client_id: string }>;
+      if (stale.length > 0) {
+        const ph = stale.map(() => "?").join(", ");
+        db.run(`DELETE FROM mcp_oauth_clients WHERE client_id IN (${ph})`, stale.map((r) => r.client_id));
+      }
+      const recount = db.query("SELECT COUNT(*) AS n FROM mcp_oauth_clients").get() as { n: number };
+      if (Number(recount?.n ?? 0) >= MAX_CLIENTS) {
+        return jsonError("temporarily_unavailable", "client registration limit reached", 429, undefined, true);
+      }
     }
 
     const clientId = randomToken("mcp_client");
@@ -832,27 +858,49 @@ button:active{transform:scale(.98)}
     });
   }
 
-  function existingPeerAliasInfo(alias: string): { existing: string; suggested: string } | null {
+  function isReservedOAuthAlias(alias: string): boolean {
+    const key = alias.trim().normalize("NFKC").toLowerCase();
+    return key === "hubbot" || key === "dashboard";
+  }
+
+  function isPrivilegedPeerRow(row: { id?: string | null; role?: string | null; kind?: string | null }): boolean {
+    const idLower = (row.id ?? "").trim().toLowerCase();
+    const roleLower = (row.role ?? "").trim().toLowerCase();
+    const kindLower = (row.kind ?? "").trim().toLowerCase();
+    return idLower === "hubbot" || idLower === "dashboard" || roleLower === "human" || kindLower === "openbot-host";
+  }
+
+  function existingPeerAliasInfo(alias: string): { existing: string; suggested: string; privileged: boolean } | null {
     const trimmed = alias.trim();
     if (!trimmed) return null;
+    const key = trimmed.normalize("NFKC").toLowerCase();
     try {
       const hit = db
-        .query("SELECT alias FROM peers WHERE LOWER(TRIM(COALESCE(alias, ''))) = LOWER(?) LIMIT 1")
-        .get(trimmed) as { alias: string } | null;
+        .query(
+          `SELECT alias, id, role, kind FROM peers
+           WHERE alias_key = ? OR LOWER(id) = ? OR LOWER(TRIM(COALESCE(alias, ''))) = ?
+           LIMIT 1`,
+        )
+        .get(key, key, key) as { alias: string | null; id: string; role: string | null; kind: string | null } | null;
       if (!hit) return null;
       const all = db
-        .query("SELECT LOWER(TRIM(COALESCE(alias, ''))) AS k FROM peers WHERE alias IS NOT NULL")
-        .all() as Array<{ k: string }>;
-      const taken = new Set(all.map((r) => r.k));
+        .query("SELECT id, alias, alias_key FROM peers")
+        .all() as Array<{ id: string; alias: string | null; alias_key: string | null }>;
+      const taken = new Set<string>();
+      for (const r of all) {
+        if (r.id) taken.add(r.id.normalize("NFKC").toLowerCase());
+        if (r.alias_key) taken.add(r.alias_key.normalize("NFKC").toLowerCase());
+        if (r.alias) taken.add(r.alias.trim().normalize("NFKC").toLowerCase());
+      }
       let suggested = `${trimmed}-2`;
       for (let n = 2; n < 100; n += 1) {
         const cand = /^[A-Za-z0-9_-]+$/.test(trimmed) ? `${trimmed}-${n}` : `${trimmed}${n}`;
-        if (!taken.has(cand.toLowerCase())) {
+        if (!taken.has(cand.normalize("NFKC").toLowerCase())) {
           suggested = cand;
           break;
         }
       }
-      return { existing: hit.alias || trimmed, suggested };
+      return { existing: hit.alias || hit.id || trimmed, suggested, privileged: isPrivilegedPeerRow(hit) };
     } catch {
       return null;
     }
@@ -867,10 +915,14 @@ button:active{transform:scale(.98)}
     resource: string;
     scope: string;
     botNameValue?: string;
+    errorMessage?: string | null;
     duplicateWarning?: { existing: string; suggested: string } | null;
     status?: number;
   }): Response {
     const botName = input.botNameValue ?? input.clientName;
+    const errHtml = input.errorMessage
+      ? `<p class="err" role="alert">${escapeHtml(input.errorMessage)}</p>`
+      : "";
     const dupHtml = input.duplicateWarning
       ? `<div class="err"><strong>이미 있는 봇 이름입니다: ${escapeHtml(input.duplicateWarning.existing)}</strong><br>
 새 계정이면 <b>새 계정 연결</b>을, 30일 뒤 재로그인 등 같은 계정이면 <b>다시 로그인</b>을 고르고 허브 토큰을 다시 입력해 주세요.<br>
@@ -892,6 +944,7 @@ button:active{transform:scale(.98)}
 </div>
 <form method="post" action="/oauth/authorize" autocomplete="off">
  <input type="hidden" name="nonce" value="${escapeHtml(input.nonce)}">
+ ${errHtml}
  ${dupHtml}
  <label for="hub_token">허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)</label>
  <input id="hub_token" name="hub_token" type="password" required autocomplete="off" spellcheck="false">
@@ -1045,7 +1098,20 @@ button:active{transform:scale(.98)}
         resp.headers.set("Retry-After", String(retry));
         return resp;
       }
-      return errorPage(401, "access_denied", "hub token is incorrect");
+      const clientForRetry = getClient(pending.client_id);
+      if (!clientForRetry) return errorPage(401, "access_denied", "hub token is incorrect");
+      const redirectTarget = new URL(pending.redirect_uri);
+      return renderAuthorizePage({
+        nonce,
+        clientName: clientForRetry.client_name,
+        redirectHost: redirectTarget.host,
+        redirectOrigin: redirectTarget.origin,
+        resource: pending.resource,
+        scope: pending.scope,
+        botNameValue: (botNameRaw || clientForRetry.client_name).slice(0, 80),
+        errorMessage: "허브 토큰이 올바르지 않습니다. 다시 입력해 주세요. / Hub token is incorrect. Please try again.",
+        status: 401,
+      });
     }
     resetLoginFailures();
 
@@ -1058,28 +1124,46 @@ button:active{transform:scale(.98)}
     // the suggested unique name or choose reconnect without restarting.
     const wantsReconnect = (params.connect_mode ?? "") === "reconnect" || (params.confirm_duplicate ?? "") === "1";
     if (decision === "approve") {
+      const redirectTarget = new URL(pending.redirect_uri);
+      const rejectPrivileged = (botNameValue: string): Response => renderAuthorizePage({
+        nonce,
+        clientName: client.client_name,
+        redirectHost: redirectTarget.host,
+        redirectOrigin: redirectTarget.origin,
+        resource: pending.resource,
+        scope: pending.scope,
+        botNameValue,
+        errorMessage: "사람·시스템·호스트 봇 이름은 OAuth 연결에 사용할 수 없습니다. 다른 봇 이름을 입력해 주세요. / Cannot bind an OAuth token to a human, system, or host peer. Choose a different bot name.",
+        status: 403,
+      });
       if (wantsReconnect) {
         const existingName = (params.existing_bot_name ?? "").trim();
         if (existingName) {
+          if (isReservedOAuthAlias(existingName)) return rejectPrivileged(client.client_name);
           const hit = existingPeerAliasInfo(existingName);
+          if (hit?.privileged) return rejectPrivileged(hit.suggested);
           alias = (hit ? hit.existing : existingName).slice(0, 80);
         }
-      } else {
-        const dup = existingPeerAliasInfo(alias);
-        if (dup) {
-          const redirectTarget = new URL(pending.redirect_uri);
-          return renderAuthorizePage({
-            nonce,
-            clientName: client.client_name,
-            redirectHost: redirectTarget.host,
-            redirectOrigin: redirectTarget.origin,
-            resource: pending.resource,
-            scope: pending.scope,
-            botNameValue: dup.suggested,
-            duplicateWarning: dup,
-            status: 409,
-          });
-        }
+      }
+      if (isReservedOAuthAlias(alias)) {
+        return rejectPrivileged(`${alias}-bot`.slice(0, 80));
+      }
+      const dup = existingPeerAliasInfo(alias);
+      if (dup?.privileged) {
+        return rejectPrivileged(dup.suggested);
+      }
+      if (!wantsReconnect && dup) {
+        return renderAuthorizePage({
+          nonce,
+          clientName: client.client_name,
+          redirectHost: redirectTarget.host,
+          redirectOrigin: redirectTarget.origin,
+          resource: pending.resource,
+          scope: pending.scope,
+          botNameValue: dup.suggested,
+          duplicateWarning: dup,
+          status: 409,
+        });
       }
     }
 
