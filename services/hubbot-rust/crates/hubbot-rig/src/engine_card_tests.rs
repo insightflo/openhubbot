@@ -394,3 +394,37 @@ async fn an_answer_to_an_alert_below_the_card_does_not_press_it() {
     engine.handle_turn(answer("응", &card.text)).await;
     assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
 }
+
+/// Probe with the real model. PROBE_IN: `{"config", "cases": [{"new", "others"}]}`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real model"]
+async fn probe_same() {
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut running = Vec::new();
+    for case in input["cases"].as_array().unwrap().clone() {
+        let (engine, config, gate) = (engine.clone(), config.clone(), gate.clone());
+        running.push(tokio::spawn(async move {
+            let _permit = gate.acquire().await.unwrap();
+            let started = Instant::now();
+            let answer = engine
+                .find_same_requests(SameRequestsRequest {
+                    new: case["new"].clone(),
+                    others: case["others"].as_array().unwrap().clone(),
+                    config: Some(config),
+                })
+                .await;
+            json!({"id": case["new"]["id"], "ok": answer.ok, "same": answer.same, "error": answer.error,
+                   "ms": started.elapsed().as_millis() as u64})
+        }));
+    }
+    let mut out = Vec::new();
+    for handle in running {
+        out.push(handle.await.unwrap());
+    }
+    std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
