@@ -226,6 +226,10 @@ function classifyBotDiscovery(fields) {
  const scheduled = fields.scheduled || 'unknown';
  const multiBot = fields.multiBot || 'unknown';
 
+ // Strict API surface (no chat UI / leading "API") stays ahead of product names.
+ if (surface === 'api') {
+  return { branch: 'api', rule: 'Q1=api', baseAlias: 'API-Bot', registerKind: 'service', servicePreset: 'openai' };
+ }
  // Check known products FIRST so long explanatory answers (e.g. "(API 서버 경유)" or
  // "협업" read as multi-bot) never override the real product guide.
  if (prod.includes('hermes')) {
@@ -242,19 +246,16 @@ function classifyBotDiscovery(fields) {
  if (prod.includes('claude') && !prod.includes('claude code') && surface !== 'terminal' && alwaysOn !== 'yes') {
   return { branch: 'claude', rule: 'product=claude,Q4!=yes', baseAlias: 'Claude', registerKind: 'service', servicePreset: 'mcp' };
  }
- if (prod.includes('pickle') || prod.includes('피클') || prod.includes('bui') || prod.includes('부이')) {
+ if (prod.includes('pickle') || prod.includes('피클') || /\bbui\b/.test(prod) || prod.includes('부이')) {
   return { branch: 'pickle', rule: 'product=pickle', baseAlias: 'Pickle', registerKind: 'service', servicePreset: 'pickle' };
  }
- if (prod.includes('muse') || prod.includes('뮤즈')) {
+ if (/\bmuse\b/.test(prod) || prod.includes('뮤즈')) {
   return { branch: 'muse', rule: 'product=muse', baseAlias: 'Muse', registerKind: 'service', servicePreset: 'muse' };
  }
- if (prod.includes('grok')) {
+ if (prod.includes('grok') && surface !== 'terminal' && !/\bcli\b/.test(prod)) {
   return { branch: 'rest', rule: 'product=grokbot', baseAlias: 'GrokBot', registerKind: 'service', servicePreset: 'grokbot' };
  }
  // Fallback capability rules only when product name does not identify a known guide.
- if (surface === 'api') {
-  return { branch: 'api', rule: 'Q1=api', baseAlias: 'API-Bot', registerKind: 'service', servicePreset: 'openai' };
- }
  if (alwaysOn === 'yes' && multiBot === 'yes') {
   return { branch: 'openbot', rule: 'Q4=yes,Q5=multi', baseAlias: 'OpenBot-Host', registerKind: 'openbot', servicePreset: '' };
  }
@@ -605,7 +606,7 @@ function bdBranchSummary(res) {
      code: '',
      note: t('등록 직후 나오는 토큰 없는 연결 글을 앱봇 대화창에 붙여넣고, 봇이 요청하면 Vault ID/PW 복사 버튼으로 전달하세요.', 'After registering, paste the token-free connect message into the app-bot chat and share Vault ID/PW via the copy buttons when asked.'),
     },
-    { title: t('2. 5분 루틴 등록 뒤 다음 단계에서 새 온라인 봇 확인', '2. After adding the 5-min routine, verify the new online bot in the next step'), code: '', note: '' },
+    { title: t('2. 등록하면 열리는 전용 안내 창에서 온라인이 됐는지 확인', '2. Check online status in the dedicated guide dialog that opens after registering'), code: '', note: '' },
    ],
    limits: [],
    extraNote: '',
@@ -627,7 +628,7 @@ function bdBranchSummary(res) {
      code: '',
      note: t('등록 직후 나오는 설정 프롬프트를 Muse 대화창에 붙여넣으세요. 토큰 파일 없이 안전한 서러게이트 커넥터로 연결됩니다.', 'Paste the setup prompt into the Muse chat. Connects via the surrogate connector without literal token files.'),
     },
-    { title: t('2. 발신 중심 권장: 완료 후 다음 단계에서 새 온라인 봇 확인', '2. Outbound recommended: verify the new online bot in the next step'), code: '', note: '' },
+    { title: t('2. 발신 중심 권장: 등록하면 열리는 전용 안내 창에서 온라인이 됐는지 확인', '2. Outbound recommended: check online status in the dedicated guide dialog that opens after registering'), code: '', note: '' },
    ],
    limits: [],
    extraNote: '',

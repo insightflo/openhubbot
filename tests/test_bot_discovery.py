@@ -435,6 +435,14 @@ console.log(JSON.stringify({{
   pickleSummary: bdBranchSummary({{ branch: 'pickle', suggestedAlias: 'Pickle' }}).methodKo,
   museSummary: bdBranchSummary({{ branch: 'muse', suggestedAlias: 'Muse' }}).methodKo,
   fallbackOpenbot: classifyBotDiscovery({{ product: '', alwaysOn: 'yes', multiBot: 'yes' }}),
+  claudeApi: classifyBotDiscovery({{ product: 'Claude', surface: bdNormSurface('대화창 없음 (API)') }}),
+  grokApi: classifyBotDiscovery({{ product: 'Grok API', surface: bdNormSurface('대화창 없음 (API)') }}),
+  grokCli: classifyBotDiscovery({{ product: 'Grok CLI', surface: bdNormSurface('터미널'), cmd: 'yes', alwaysOn: 'yes' }}),
+  buildkite: classifyBotDiscovery({{ product: 'Buildkite Agent', surface: 'web', mcp: 'no', cmd: 'yes', alwaysOn: 'yes' }}),
+  appBuilder: classifyBotDiscovery({{ product: 'App Builder', surface: 'web', mcp: 'yes', cmd: 'no', alwaysOn: 'no' }}),
+  museum: classifyBotDiscovery({{ product: 'Museum Guide', surface: 'web', mcp: 'yes', cmd: 'no', alwaysOn: 'no' }}),
+  pickleStep2: bdBranchSummary({{ branch: 'pickle', suggestedAlias: 'Pickle' }}).steps[1].title,
+  museStep2: bdBranchSummary({{ branch: 'muse', suggestedAlias: 'Muse' }}).steps[1].title,
 }}));
 """
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
@@ -453,6 +461,14 @@ console.log(JSON.stringify({{
         self.assertIn("앱봇", out["pickleSummary"])
         self.assertIn("Muse", out["museSummary"])
         self.assertEqual(out["fallbackOpenbot"]["branch"], "openbot")
+        self.assertEqual(out["claudeApi"]["branch"], "api")
+        self.assertEqual(out["grokApi"]["branch"], "api")
+        self.assertEqual(out["grokCli"]["branch"], "cli")
+        self.assertNotEqual(out["buildkite"]["branch"], "pickle")
+        self.assertNotEqual(out["appBuilder"]["branch"], "pickle")
+        self.assertNotEqual(out["museum"]["branch"], "muse")
+        self.assertIn("전용 안내 창", out["pickleStep2"])
+        self.assertIn("전용 안내 창", out["museStep2"])
 
     def test_dashboard_wiring_and_hygiene(self) -> None:
         js = JS_PATH.read_text(encoding="utf-8")
