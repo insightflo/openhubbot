@@ -320,7 +320,7 @@ const SCALE = "(?<=[\\d십백천만억조]\\s*)[십백천만억조]|(?<=\\d\\s*)
 /** Digits, money words and the signs between them, as long as nothing else comes in between. */
 const RUN = new RegExp(`(?:${CURRENCY}|${SCALE}|\\d[\\d.,]*|(?<![A-Z])X(?![A-Z])|[-+×÷*/~→>%,]|\\s)+`, "giu");
 const HAS_CURRENCY = new RegExp(CURRENCY, "iu");
-const SPELLED = /[일이삼사오육륙칠팔구십백천만억조]+\s*(?:원|달러|불|유로|엔|위안|파운드|바트|루피|프랑|페소|동)/gu;
+const SPELLED = /(?:[일이삼사오육륙칠팔구십백천만억조]\s*)+(?:원|달러|불|유로|엔|위안|파운드|바트|루피|프랑|페소|동)/gu;
 
 /**
  * Every place a text speaks of money, in order and each wording once, as it is

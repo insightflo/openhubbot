@@ -118,16 +118,13 @@ mod tests {
 
     #[test]
     fn doubt_is_never_a_match() {
-        let full =
-            r#"{"id":4,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":true,"terms":true,"choices":true}"#;
-        let half =
-            r#"{"id":4,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":false,"terms":true,"choices":true}"#;
+        let full = r#"{"id":4,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":true,"terms":true,"choices":true}"#;
+        let half = r#"{"id":4,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":false,"terms":true,"choices":true}"#;
         assert_eq!(
             parse(&format!(r#"{{"results":[{full},{half}]}}"#), &others()),
             Some(vec![])
         );
-        let silent =
-            r#"{"results":[{"id":4,"new_does":"배포","other_does":"배포","act":true,"target":true,"terms":true,"choices":true}]}"#;
+        let silent = r#"{"results":[{"id":4,"new_does":"배포","other_does":"배포","act":true,"target":true,"terms":true,"choices":true}]}"#;
         assert_eq!(parse(silent, &others()), Some(vec![]));
         let unweighed = full.replace(r#""other_does":"배포","#, "");
         assert_eq!(
