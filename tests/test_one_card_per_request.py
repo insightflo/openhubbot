@@ -1,0 +1,329 @@
+"""One open card per decision, and no buttons on a card that was answered.
+
+A real broker with a mock engine: `/internal/same-requests` says which open
+requests a new one repeats, `/internal/turn` answers what HubBot is sent.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import tests.test_task_status_check as harness
+from tests.test_hubbot_ops import HubBotOpsTestCase, _wait_for
+
+ROOM = "direct:hubbot"
+BUTTONS = "[선택지]\n✅ 확인 · 바로 실행\n❌ 취소"
+CARD = "🔎 실행 전 확인이 필요합니다.\n1. {act}\n\n" + BUTTONS
+
+
+def ago(hours: float) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(hours=hours)
+
+
+def iso(at: datetime) -> str:
+    return at.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class Engine(harness.EngineMock):
+    def __init__(self) -> None:
+        super().__init__()
+        self.compared: list[dict[str, Any]] = []
+        self.turns: list[dict[str, Any]] = []
+        self.same: Any = []
+        self.go = threading.Event()
+        self.go.set()
+        outer, handler = self, self.httpd.RequestHandlerClass
+        original = handler.do_POST
+
+        def do_POST(request: Any) -> None:
+            if request.path not in ("/internal/same-requests", "/internal/turn"):
+                original(request)
+                return
+            body = harness.json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+            if request.path == "/internal/turn":
+                outer.turns.append(body)
+                request.reply({"ok": True, "text": "알겠습니다."})
+                return
+            outer.compared.append(body)
+            outer.go.wait(20)
+            same = outer.same(body) if callable(outer.same) else outer.same
+            request.reply({"ok": same is not None, "same": same or []})
+
+        handler.do_POST = do_POST
+
+
+def every(body: dict[str, Any]) -> list[int]:
+    return [other["id"] for other in body["others"]]
+
+
+class OneCardTestCase(HubBotOpsTestCase):
+    def setUp(self) -> None:
+        self.engine = Engine()
+        self.addCleanup(self.engine.close)
+        self.addCleanup(self.engine.go.set)
+        self.env_overrides = {"HUBBOT_RUST_URL": self.engine.base_url, "HUBBOT_INPUT_COALESCE_MS": "0"}
+        super().setUp()
+        self.human = self.create_peer("Owner", role="human")
+        self.lead = self.create_peer("Lead")
+        self.chief = self.create_peer("Chief")
+        status, payload = self.put_config({
+            "provider": "openai-compat", "base_url": f"{self.engine.base_url}/v1", "model": "mock", "api_key": "sk-test",
+            "user_timezone": "Asia/Seoul",
+        })
+        self.assertEqual(status, 200, payload)
+
+    def raise_card(self, bot: str, title: str, summary: str = "배포할까요?", **extra: Any) -> dict[str, Any]:
+        status, payload = self.request("POST", "/api/approvals", {
+            "requester_id": bot, "title": title, "summary": summary, "options": ["진행", "보류"], **extra})
+        self.assertEqual(status, 201, payload)
+        return payload["approval"]
+
+    def approval(self, card: dict[str, Any] | int) -> dict[str, Any]:
+        wanted = card if isinstance(card, int) else card["id"]
+        status, payload = self.request("GET", "/api/approvals?limit=100")
+        self.assertEqual(status, 200)
+        return next(row for row in payload["approvals"] if row["id"] == wanted)
+
+    def pending(self) -> list[int]:
+        payload = self.request("GET", "/api/approvals?limit=100")[1]
+        open_ids = sorted(row["id"] for row in payload["approvals"] if row["status"] == "pending")
+        self.assertEqual(payload["pending_count"], len(open_ids))
+        inbox = self.request("GET", "/api/ceo-inbox")[1]
+        self.assertEqual(sorted(row["approval_id"] for row in inbox["lanes"]["decide"]) if "lanes" in inbox else open_ids, open_ids)
+        return open_ids
+
+    def decide(self, card: dict[str, Any], choice: str = "진행", **extra: Any) -> tuple[int, Any]:
+        return self.request("POST", f"/api/approvals/{card['id']}/decide", {
+            "decision": "approved", "selected_option": choice, "decided_by": self.human, **extra})
+
+    def said(self, room: str) -> list[dict[str, Any]]:
+        payload = self.request("GET", f"/api/rooms/{room}/messages?limit=100")[1]
+        return sorted(payload["messages"], key=lambda m: m["id"])
+
+    def shown(self, message_id: int, room: str = ROOM) -> str:
+        return next(m["text"] for m in self.said(room) if m["id"] == message_id)
+
+
+class ApprovalMergeTest(OneCardTestCase):
+    def test_word_for_word_the_same_leaves_the_newest(self) -> None:
+        self.engine.same = None  # Not even an answer from the model is needed.
+        first = self.raise_card(self.lead, "A1 배포")
+        second = self.raise_card(self.lead, "A1 배포")
+        third = self.raise_card(self.lead, "A1 배포")
+        self.assertEqual(self.pending(), [third["id"]])
+        for old in (first, second):
+            now = self.approval(old)
+            self.assertEqual((now["status"], now["replaced_by"]), ("cancelled", third["id"]))
+
+        status, payload = self.decide(first)
+        self.assertEqual((status, payload["error"]), (409, "already_decided"))
+        self.assertIn(f"#{third['id']}", payload["message"])
+        self.assertEqual(self.pending(), [third["id"]], "the old press decided nothing")
+
+        self.assertEqual(self.decide(third)[0], 200)
+        answers = [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead]
+        self.assertEqual(len(answers), 1, "one answer, so one run")
+        self.assertIn(f"#{first['id']}, #{second['id']}", answers[0])
+        status, payload = self.decide(third)
+        self.assertEqual(status, 409)
+        self.assertIn("이미 답하신", payload["message"])
+
+    def test_a_different_amount_or_text_keeps_both(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "서버 결제", "월 $20 요금제로 바꿀까요?")
+        second = self.raise_card(self.lead, "서버 결제", "월 $200 요금제로 바꿀까요?")
+        third = self.raise_card(self.lead, "서버 결제", "요금제를 바꿀까요?", fields=[
+            {"id": "email", "label": "이메일", "type": "text", "required": True}], options=None)
+        time.sleep(0.4)
+        self.assertEqual(self.engine.compared, [], "money and forms are never a matter of wording")
+        self.engine.same = []
+        fourth = self.raise_card(self.chief, "A1 배포", "검색 수정만 배포할까요?")
+        fifth = self.raise_card(self.chief, "A1 배포", "검색과 결제 수정을 배포할까요?")
+        _wait_for(lambda: len(self.engine.compared) >= 1, description="a comparison")
+        time.sleep(0.3)
+        self.assertEqual(self.pending(), [card["id"] for card in (first, second, third, fourth, fifth)])
+
+    def test_two_bots_with_the_same_question_get_one_answer(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        second = self.raise_card(self.chief, "[승인] A1에 검색 수정 배포", "리드의 검색 수정을 배포해도 될까요?")
+        _wait_for(lambda: self.pending() == [second["id"]], description="the older card to close")
+        self.assertEqual(self.engine.compared[0]["others"][0]["title"], "A1 배포 승인")
+        old = self.shown(first["relay_message_id"])
+        self.assertNotIn("[선택지]", old)
+        self.assertIn(f"#{second['id']}(으)로 합쳤어요", old)
+        self.assertEqual([m for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], [], "nothing to say yet")
+
+        self.assertEqual(self.decide(second, note="밤 10시 이후에")[0], 200)
+        told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the other bot to hear it")
+        self.assertEqual(len(told), 1)
+        for part in (f"#{first['id']}", f"#{second['id']}", "승인 · 진행 — 밤 10시 이후에", "Chief", "또 실행하거나 다시 여쭙지"):
+            self.assertIn(part, told[0])
+        self.assertIn("거기서 답하셨어요: 승인 · 진행", self.shown(first["relay_message_id"]))
+
+    def test_doubt_or_silence_of_the_model_keeps_both(self) -> None:
+        for answer in ([], None):
+            self.engine.same = answer
+            self.raise_card(self.lead, "A1 배포 승인", f"검색 수정 배포할까요? {answer}")
+            self.raise_card(self.chief, "검색 수정 배포", f"배포해도 될까요? {answer}")
+        _wait_for(lambda: len(self.engine.compared) >= 3, description="comparisons")
+        time.sleep(0.3)
+        self.assertEqual(len(self.pending()), 4)
+
+    def test_the_card_pressed_during_the_comparison_is_the_one_that_stays(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        self.engine.go.clear()
+        second = self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.engine.compared, description="the comparison to start")
+        result: list[Any] = []
+        press = threading.Thread(target=lambda: result.append(self.decide(first)))
+        press.start()
+        time.sleep(0.3)
+        self.assertEqual(result, [], "the press waits a moment for the comparison")
+        self.engine.go.set()
+        press.join(10)
+        self.assertEqual(result[0][0], 200, result)
+        self.assertEqual(self.approval(first)["status"], "approved")
+        closed = self.approval(second)
+        self.assertEqual((closed["status"], closed["replaced_by"]), ("cancelled", first["id"]))
+        self.assertEqual(self.decide(second)[0], 409, "and the other card runs nothing any more")
+
+    def test_a_slow_comparison_never_holds_the_person_up(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        self.engine.go.clear()
+        second = self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.engine.compared, description="the comparison to start")
+        started = time.time()
+        self.assertEqual(self.decide(second)[0], 200)
+        self.assertLess(time.time() - started, 7)
+        self.assertEqual(self.pending(), [first["id"]])
+        self.engine.go.set()
+        _wait_for(lambda: not self.pending(), description="the late comparison to close the other card")
+        self.assertEqual(self.approval(first)["replaced_by"], second["id"])
+        told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the answer")
+        self.assertIn("승인 · 진행", told[0])
+
+    def test_a_change_request_does_not_close_the_other_card(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        self.engine.go.clear()
+        second = self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.engine.compared, description="the comparison to start")
+        self.assertEqual(self.decide(second, decision="revised", selected_option=None, note="범위를 줄여서")[0], 200)
+        self.engine.go.set()
+        time.sleep(0.5)
+        self.assertEqual(self.pending(), [first["id"]])
+
+    def test_hubbot_does_not_ask_what_was_just_answered(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "주간 지표 목표값 정하기", "세 안 가운데 고를까요?")
+        self.assertEqual(self.decide(first)[0], 200)
+        body = {"requester_id": "hubbot", "title": "주간 지표 목표값 지정", "summary": "세 안 가운데 하나를 골라 주세요.", "options": ["진행", "보류"]}
+        status, payload = self.request("POST", "/api/approvals", body)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual((payload["already_answered"]["id"], payload["already_answered"]["answer"]), (first["id"], "승인 · 진행"))
+        self.assertEqual(self.pending(), [])
+        status, payload = self.request("POST", "/api/approvals", {**body, "repeat_reason": "지표가 바뀌었습니다"})
+        self.assertEqual(status, 201, payload)
+        # A bot is never turned away: only HubBot can read the answer and go on.
+        self.assertEqual(self.request("POST", "/api/approvals", {**body, "requester_id": self.chief})[0], 201)
+
+
+class SettledCardTest(OneCardTestCase):
+    def post(self, text: str, hours_ago: float = 0, **extra: Any) -> int:
+        status, payload = self.request("POST", "/api/hubbot/internal/post", {"text": text, "room_id": ROOM, **extra})
+        self.assertEqual(status, 200, payload)
+        self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE id = ?", (iso(ago(hours_ago)), payload["message_id"]))
+        return int(payload["message_id"])
+
+    def tell(self, card_id: str, text: str, state: str, outcome: str | None = None, hours_ago: float = 0, **extra: Any) -> int:
+        made = int((ago(hours_ago).timestamp() - 1) * 1000)
+        status, payload = self.request("POST", "/api/hubbot/internal/confirm-cards", {"cards": [{
+            "id": card_id, "room_id": ROOM, "text": text, "state": state, "outcome": outcome,
+            "created_at_ms": made, "answered_at_ms": None if state == "open" else made + 1500, **extra}]})
+        self.assertEqual(status, 200, payload)
+        return int(payload["shown"])
+
+    def test_an_answered_card_keeps_one_line_and_no_buttons(self) -> None:
+        text = CARD.format(act="알파에게 메시지를 보냅니다")
+        card = self.post(text)
+        self.assertEqual(self.shown(card), text, "an open card has its buttons")
+        self.assertEqual(self.tell("a", text, "done", "running"), 1)
+        self.assertIn("지금 실행하고 있어요", self.shown(card))
+        for outcome, words in (("ok", "실행했어요"), ("started", "끝나면 결과를"), ("failed", "실행하지 못했어요"),
+                               ("partial", "일부가 실패했어요"), ("unknown", "결과를 모릅니다"), (None, "확인하셨어요.")):
+            self.tell("a", text, "done", outcome)
+            shown = self.shown(card)
+            self.assertNotIn("[선택지]", shown)
+            self.assertNotIn("바로 실행", shown)
+            self.assertTrue(shown.startswith("🔎 실행 전 확인이 필요합니다.\n1. 알파에게 메시지를 보냅니다\n\n"), shown)
+            self.assertIn(words, shown.splitlines()[-1])
+            self.assertRegex(shown.splitlines()[-1], r"\d+월 \d+일 \d\d:\d\d에")
+        # HubBot itself still reads the card as it was, and a card that ran
+        # nothing can be pressed again.
+        self.assertEqual(self.sqlite_one("SELECT text FROM messages WHERE id = ?", (card,))[0], text)
+        self.tell("a", text, "open")
+        self.assertEqual(self.shown(card), text)
+
+    def test_the_same_words_on_two_cards_are_told_apart(self) -> None:
+        text = CARD.format(act="알파에게 메시지를 보냅니다")
+        first = self.post(text, hours_ago=2)
+        second = self.post(text, hours_ago=1)
+        self.tell("a", text, "done", "ok", hours_ago=2)
+        self.assertNotIn("[선택지]", self.shown(first))
+        self.assertIn("[선택지]", self.shown(second))
+        self.tell("b", text, "cancelled", hours_ago=1)
+        self.assertIn("취소하셨어요", self.shown(second))
+        self.assertIn("실행했어요", self.shown(first))
+
+    def test_a_retry_has_its_own_buttons_and_loses_them_too(self) -> None:
+        report = "❌ 확인된 1건 실행에 실패했습니다. (성공 0건 · 실패 1건)\n\n1. 보내기\n막힘"
+        text = f"{report}\n\n실패한 일은 아래에서 다시 시도할 수 있습니다.\n\n[선택지]\n🔁 다시 시도\n❌ 취소"
+        card = self.post(text)
+        self.tell("r", text, "done", "ok")
+        shown = self.shown(card)
+        self.assertTrue(shown.startswith(report), shown)
+        self.assertNotIn("다시 시도", shown)
+
+    def test_old_cards_in_the_history_have_no_buttons(self) -> None:
+        text = CARD.format(act="알파에게 메시지를 보냅니다")
+        pressed, declined, left = (self.post(text, hours_ago=at) for at in (100, 90, 80))
+        for card, words, at in ((pressed, "✅ 확인 · 바로 실행", 99), (declined, "❌ 취소", 89)):
+            status, reply = self.request("POST", "/api/messages", {
+                "from_id": self.human, "to_id": "hubbot", "room_id": ROOM, "text": words, "reply_to_id": card})
+            self.assertEqual(status, 201, reply)
+            self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE id = ?", (iso(ago(at)), reply["id"]))
+        self.assertIn("확인하셨어요", self.shown(pressed))
+        self.assertIn("취소하셨어요", self.shown(declined))
+        self.assertIn("하루가 지나 닫혔어요", self.shown(left))
+        for card in (pressed, declined, left):
+            self.assertNotIn("[선택지]", self.shown(card))
+
+    def test_other_choices_stay(self) -> None:
+        menu = "무엇을 볼까요?\n\n[선택지]\n봇 현황\n업무 현황"
+        self.assertEqual(self.shown(self.post(menu, hours_ago=100)), menu)
+        quoted = "카드에 '실행 전 확인이 필요합니다'라고 떴어요.\n\n[선택지]\n네\n아니오"
+        self.assertEqual(self.shown(self.post(quoted, hours_ago=100)), quoted)
+
+    def test_an_answered_approval_shows_the_answer(self) -> None:
+        self.engine.same = []
+        card = self.raise_card(self.lead, "A1 배포")
+        relay = card["relay_message_id"]
+        self.assertIn("[선택지]", self.shown(relay))
+        self.assertEqual(self.decide(card)[0], 200)
+        shown = self.shown(relay)
+        self.assertNotIn("[선택지]", shown)
+        self.assertRegex(shown, r"✅ \d+월 \d+일 \d\d:\d\d에 승인하셨어요: 진행$")
+        declined = self.raise_card(self.lead, "B2 배포")
+        self.assertEqual(self.decide(declined, decision="rejected", selected_option=None)[0], 200)
+        self.assertRegex(self.shown(declined["relay_message_id"]), r"❌ .*거절하셨어요\.$")
+
+
+if __name__ == "__main__":
+    unittest.main()
