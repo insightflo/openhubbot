@@ -11,7 +11,7 @@ const int kMaxModuleLines = 2500;
 const Map<String, int> kLegacyLineCaps = <String, int>{
   'lib/models/hub_models.dart': 6377,
   'lib/state/hub_controller.dart': 6962,
-  'lib/screens/peers_tab.dart': 6042,
+  'lib/screens/peers_tab.dart': 5994,
   'lib/screens/board_tab.dart': 5735,
   'lib/services/demo_hub_client.dart': 4954,
   'lib/screens/chat_room_screen.dart': 5794,
@@ -24,7 +24,6 @@ const Map<String, int> kLegacyLineCaps = <String, int>{
   'lib/screens/chat_room/chat_room_timeline.dart': 3579,
   'lib/services/hub_api_client.dart': 3257,
   'lib/screens/chat_room/chat_room_inspector_sheet.dart': 2833,
-  'lib/screens/chat_room/chat_room_banners_and_chrome.dart': 2582,
   'lib/widgets/bot_avatar.dart': 2663,
   'lib/widgets/chat_visual_blocks.dart': 2653,
 };

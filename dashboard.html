@@ -18489,7 +18489,11 @@ function renderMcpDialog() {
  setTextIfChanged($('mcpPickleVaultTitle'), t('앱봇 Vault 로그인 정보', 'App Bot Vault Credentials'));
  setTextIfChanged($('mcpPickleVaultHint'), t('앱봇이 물어보면 아래 ID/PW를 복사해 알려 주세요. 토큰은 화면에 표시되지 않습니다.', 'When the App Bot asks, copy and share the ID/PW below. The hub token is never shown on screen.'));
  const connectorUrl = location.origin + '/mcp';
- setTextIfChanged($('mcpOAuthHint'), t('Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소(' + connectorUrl + ')만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다. ② 허브 토큰 헤더는 OAuth를 지원하지 않는 앱에서만 필요합니다.', 'OAuth connectors such as Claude and ChatGPT only need ① the connection URL (' + connectorUrl + '); the login window then asks for your hub token (same as dashboard login). ② The hub token header is only needed for apps without OAuth support.'));
+ const claudeGuideSrc = typeof CLAUDE_CONNECT_GUIDE_SOURCE !== 'undefined' ? CLAUDE_CONNECT_GUIDE_SOURCE : null;
+ const claudeGuideSteps = claudeGuideSrc ? (lang === 'en' ? claudeGuideSrc.stepsEn : claudeGuideSrc.stepsKo) : [];
+ const claudeGuideLimits = claudeGuideSrc ? (lang === 'en' ? claudeGuideSrc.limitsEn : claudeGuideSrc.limitsKo) : [];
+ const claudeGuideMenuNote = claudeGuideSrc ? (lang === 'en' ? claudeGuideSrc.menuNoteEn : claudeGuideSrc.menuNoteKo) : '';
+ setTextIfChanged($('mcpOAuthHint'), t('Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다 (' + connectorUrl + ', ?peer= 쿼리 없음). ② 허브 토큰 헤더는 OAuth를 지원하지 않는 앱(Cursor 등)에서만 필요합니다.', 'OAuth connectors such as Claude and ChatGPT only need ① the connection URL (' + connectorUrl + ', no ?peer= query); the login window then asks for your hub token (same as dashboard login). ② The hub token header is only needed for apps without OAuth support (Cursor, etc.).'));
  const cliOnlySummary = $('mcpCliOnlySummary') || document.querySelector('#mcpCliOnlyDetails > summary');
  if (cliOnlySummary) setTextIfChanged(cliOnlySummary, t('고급 · 상시 실행 없이 터미널 MCP 도구만 추가 (Claude Code · Codex · Gemini · agy)', 'Advanced · Add terminal MCP tools only without always-on bot (Claude Code · Codex · Gemini · agy)'));
  if ($('mcpFormatTabs')) $('mcpFormatTabs').setAttribute('aria-label', t('봇 연결 유형 선택', 'Select bot connection type'));
@@ -18541,7 +18545,6 @@ function renderMcpDialog() {
   : hubAuthorizationValue(includeTokChecked);
  const tokenToggle = $('mcpIncludeToken');
  if (tokenToggle) tokenToggle.disabled = !rawTok;
- setTextIfChanged($('mcpUrlBox'), baseUrl);
  setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 · 열린 허브라 허브 토큰이 필요 없습니다', 'No auth required · this open hub does not need a hub token'));
  if ($('mcpCopyAuthBtn')) $('mcpCopyAuthBtn').hidden = !authVal;
 
@@ -18574,6 +18577,9 @@ function renderMcpDialog() {
  }
 
  const isUrlMode = mcpDialogFormat === 'url';
+ // OAuth connectors (URL tab) MUST receive the clean origin/mcp URL without ?peer=
+ // or embedded tokens; non-OAuth static-header/JSON/CLI formats keep baseUrl.
+ setTextIfChanged($('mcpUrlBox'), isUrlMode ? connectorUrl : baseUrl);
  $('mcpUrlOnlyBox').hidden = !isUrlMode;
  $('mcpSnippetStep').hidden = isUrlMode;
  if ($('mcpPickleVaultBox')) $('mcpPickleVaultBox').hidden = !isHttpMode;
@@ -18662,8 +18668,8 @@ function renderMcpDialog() {
   setTextIfChanged($('mcpSnippetBox'), hubAuthPlaceholderHint(authVal) + buildGeminiAgyMcpSnippet(baseUrl, authVal));
  } else if (mcpDialogFormat === 'json') {
   setTextIfChanged($('mcpWhereHint'), t(
-   '1. Cursor 또는 Claude 데스크톱의 설정 파일을 열어 주세요.\n2. 아래 JSON을 통째로 복사해 붙여넣으세요.\n3. 앱을 다시 시작하거나 연결을 새로고침하세요.',
-   '1. Open the settings file for Cursor or Claude Desktop.\n2. Copy and paste the whole JSON block below.\n3. Restart the app or refresh the connection.'
+   'OAuth를 지원하지 않는 앱(Cursor 등)이나 로컬 설정 파일용입니다. Claude·ChatGPT 웹/모바일 OAuth 커넥터는 [URL] 탭의 ' + connectorUrl + '만 입력하세요 (?peer= 및 토큰 헤더 불필요).\n1. Cursor 또는 Claude 데스크톱의 설정 파일을 열어 주세요.\n2. 아래 JSON을 통째로 복사해 붙여넣으세요.\n3. 앱을 다시 시작하거나 연결을 새로고침하세요.',
+   'For apps without OAuth support (Cursor, etc.) or local config files. For Claude/ChatGPT OAuth connectors, use only ' + connectorUrl + ' from the URL tab (no ?peer= and no token header).\n1. Open the settings file for Cursor or Claude Desktop.\n2. Copy and paste the whole JSON block below.\n3. Restart the app or refresh the connection.'
   ));
   setTextIfChanged($('mcpSnippetTitle'), t('Cursor · Claude 데스크톱에 붙여넣는 JSON 설정', 'JSON settings to paste into Cursor / Claude Desktop'));
   const serverCfg = { url: baseUrl };
@@ -18674,10 +18680,21 @@ function renderMcpDialog() {
    },
   }, null, 2));
  } else {
-  setTextIfChanged($('mcpWhereHint'), t(
-   '1. 사용하는 AI 앱의 연결 또는 확장 설정을 열어 주세요.\n2. 주소 입력 칸에 ① 연결 주소를 붙여넣으세요.\n3. 앱의 비밀번호 칸에 ② 허브 토큰을 붙여넣고 저장하세요. (인증이 꺼진 허브는 비밀번호 칸을 비워 두세요)',
-   '1. Open your AI app\'s connection or extension settings.\n2. Paste ① into the address field.\n3. Paste ② into the password field and save. (Leave the password empty on a no-auth hub.)'
-  ));
+  const oauthStepsText = claudeGuideSteps.length
+   ? claudeGuideSteps.map((s, idx) => (idx + 1) + '. ' + s).join('\n')
+   : t(
+    '1. Customize > Connectors > Add > Add custom connector 열기\n2. ' + connectorUrl + ' 만 입력 (?peer=·허브 토큰 넣지 않음)\n3. Add, 이어서 Connect 클릭 후 허브 승인 화면에서 승인',
+    '1. Open Customize > Connectors > Add > Add custom connector\n2. Enter ' + connectorUrl + ' only (no ?peer= or hub token here)\n3. Click Add, then Connect, and approve on the hub screen'
+   );
+  const oauthLimitsText = claudeGuideLimits.length
+   ? '\n' + t('알아둘 점: ', 'Notes: ') + claudeGuideLimits.join(' · ')
+   : '';
+  const oauthMenuText = claudeGuideMenuNote ? '\n' + claudeGuideMenuNote : '';
+  const nonOauthText = '\n' + t(
+   'OAuth를 지원하지 않는 앱(Cursor 등)만 ② 허브 토큰 헤더 또는 [JSON] 탭을 사용하세요.',
+   'Only apps without OAuth support (Cursor, etc.) need ② the hub token header or the JSON tab.'
+  );
+  setTextIfChanged($('mcpWhereHint'), oauthStepsText + oauthLimitsText + oauthMenuText + nonOauthText);
  }
 
  if (isHttpMode) {
@@ -20633,12 +20650,18 @@ function buildInstallWizardSteps(target, includeTok) {
    '① ' + t('연결 주소 (URL)', 'Connection URL') + ': ' + origin + '/mcp',
    '② ' + t('허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', 'Hub token (header value · only for apps without OAuth)') + ': ' + (aiAuth || t('인증 없음', 'No auth required')),
   ].join('\n');
+  const src = typeof CLAUDE_CONNECT_GUIDE_SOURCE !== 'undefined' ? CLAUDE_CONNECT_GUIDE_SOURCE : null;
+  const menuPath = 'Customize > Connectors > Add > Add custom connector';
+  const limitsLineKo = src ? src.limitsKo.join(' · ') : '허브가 먼저 깨울 수 없음 · 90분 미접속 오프라인 · 계정당 받은함 1개 공유 · 30일 미사용/토큰 교체 시 재로그인';
+  const limitsLineEn = src ? src.limitsEn.join(' · ') : 'Cannot wake proactively · 90m idle offline · shared inbox per account · reconnect after 30d idle or token rotation';
+  const menuNoteKo = src ? src.menuNoteKo : '';
+  const menuNoteEn = src ? src.menuNoteEn : '';
   return [
    {
     titleKo: '1단계 · AI 앱 연결 설정 열기 (가장 쉬움)',
     titleEn: 'Step 1 · Open AI App Connection Settings (Easiest)',
-    descKo: 'Python 설치나 SSH 로그인 없이 8종 MCP 툴을 연결합니다. Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다. OAuth를 지원하지 않는 앱(Cursor 등)만 ② 허브 토큰 헤더 또는 JSON을 붙여넣으세요.',
-    descEn: 'Connect all 8 MCP tools without Python or SSH. OAuth connectors such as Claude and ChatGPT only need ① the connection URL; the login window then asks for your hub token (same as dashboard login). Only apps without OAuth (Cursor, etc.) need ② the hub token header or JSON.',
+    descKo: 'Python 설치나 SSH 로그인 없이 MCP 도구를 연결합니다. Claude·ChatGPT 등 OAuth 커넥터는 ' + menuPath + '에서 ① 연결 주소(' + origin + '/mcp, ?peer= 및 토큰 없음)만 입력하고 승인 화면에서 연결하세요. OAuth를 지원하지 않는 앱(Cursor 등)만 ② 허브 토큰 헤더 또는 JSON을 붙여넣으세요. 알아둘 점: ' + limitsLineKo + (menuNoteKo ? ' (' + menuNoteKo + ')' : ''),
+    descEn: 'Connect MCP tools without Python or SSH. For OAuth connectors such as Claude and ChatGPT, open ' + menuPath + ', enter only ① the connection URL (' + origin + '/mcp, no ?peer= or token), and approve on the hub screen. Only apps without OAuth (Cursor, etc.) need ② the hub token header or JSON. Notes: ' + limitsLineEn + (menuNoteEn ? ' (' + menuNoteEn + ')' : ''),
     actionBtn: { labelKo: '💬 AI 앱 연결 창 열기', labelEn: '💬 Open AI App Connection', cls: 'primary', onClick: () => openMcpDialog(selected || '') },
     cmds: [
      { titleKo: '연결 주소 (OAuth 앱은 ①만) + 허브 토큰 헤더 (OAuth 미지원 앱용)', titleEn: 'Connection URL (OAuth apps need ① only) + hub token header (apps without OAuth)', cmd: aiUrlCfg },

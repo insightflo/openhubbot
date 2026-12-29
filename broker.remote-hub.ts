@@ -55,7 +55,7 @@ import {
 } from "./broker/vault";
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
-import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
+import { createMcpOAuthModule, isMcpOAuthPath, type McpOAuthAccessInfo } from "./broker/mcp_oauth";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
@@ -481,6 +481,8 @@ function requestIsHttps(req: Request, url: URL): boolean {
 }
 // Who presented the credential on this request; set once by the auth gate.
 const requestCallers = new WeakMap<Request, PeerTokenCaller>();
+// OAuth 2.1 access metadata bound strictly to `/mcp` (never contains secret tokens).
+const requestMcpOAuthAccess = new WeakMap<Request, McpOAuthAccessInfo>();
 function requestCaller(req: Request): PeerTokenCaller | null {
   return requestCallers.get(req) ?? null;
 }
@@ -18209,13 +18211,16 @@ const messageRoomMetaCols = `cr.name AS room_name,
 
 const messageRoomMetaJoins = `LEFT JOIN chat_rooms cr ON cr.id = m.room_id AND cr.deleted = 0`;
 
-// OpenBot hosts poll on behalf of their children; the IN list varies per host,
-// so the statement is built from the resolved child IDs (never from input).
-function selectUndeliveredForHost(hostId: string): MessageWithAttachments[] {
-  if (isPeerMuted(hostId)) return [];
-  const ids = [hostId, ...hostChildren(hostId).filter((child) => !isPeerMuted(child.id)).map((child) => child.id)];
-  return (db.query(
-    `SELECT m.*,
+function buildUndeliveredSelectSql(
+  targetPlaceholders: string,
+  hasAfterId: boolean,
+  orderByIdOnly: boolean,
+  hasLimit: boolean,
+): string {
+  const afterClause = hasAfterId ? " AND m.id > ?" : "";
+  const orderBy = orderByIdOnly ? "ORDER BY m.id ASC" : "ORDER BY m.sent_at ASC, m.id ASC";
+  const limitClause = hasLimit ? " LIMIT ?" : "";
+  return `SELECT m.*,
        CASE WHEN fp.alias_custom = 1 AND COALESCE(fp.alias, '') <> '' THEN fp.alias ELSE COALESCE(fha.name, fp.alias, m.from_alias, m.from_id) END AS from_display_name,
        fhp.alias AS from_host_alias,
        fp.role AS from_role,
@@ -18231,9 +18236,55 @@ function selectUndeliveredForHost(hostId: string): MessageWithAttachments[] {
      LEFT JOIN peers rp ON rp.id = r.from_id
      LEFT JOIN host_agents rha ON rha.host_id = rp.host_id AND rha.agent_id = rp.agent_id
      ${messageRoomMetaJoins}
-     WHERE m.to_id IN (${ids.map(() => "?").join(", ")})
-     AND m.delivered = 0 ORDER BY m.sent_at ASC, m.id ASC`,
-  ).all(...ids) as MessageRow[]).map(toMessage);
+     WHERE m.to_id IN (${targetPlaceholders})
+     AND m.delivered = 0${afterClause} ${orderBy}${limitClause}`;
+}
+
+function undeliveredTargetIdsForPeer(peer: PeerWithAlias | null, fallbackId: string): string[] {
+  if (peer?.kind === "openbot-host") {
+    if (isPeerMuted(peer.id)) return [];
+    return [peer.id, ...hostChildren(peer.id).filter((child) => !isPeerMuted(child.id)).map((child) => child.id)];
+  }
+  if (isPeerMuted(fallbackId)) return [];
+  return [fallbackId];
+}
+
+function selectUndeliveredForTargets(
+  ids: string[],
+  opts?: { limit?: number; afterId?: number },
+): MessageWithAttachments[] {
+  if (ids.length === 0) return [];
+  const hasAfterId = opts?.afterId !== undefined;
+  const hasLimit = opts?.limit !== undefined;
+  const params: Array<string | number> = [...ids];
+  if (hasAfterId) params.push(opts!.afterId!);
+  if (hasLimit) params.push(opts!.limit!);
+  const sql = buildUndeliveredSelectSql(
+    ids.map(() => "?").join(", "),
+    hasAfterId,
+    hasAfterId || hasLimit,
+    hasLimit,
+  );
+  return (db.query(sql).all(...params) as MessageRow[]).map(toMessage);
+}
+
+function countUndeliveredForTargets(ids: string[], afterId?: number): number {
+  if (ids.length === 0) return 0;
+  const placeholders = ids.map(() => "?").join(", ");
+  const hasAfterId = afterId !== undefined;
+  const params: Array<string | number> = hasAfterId ? [...ids, afterId!] : [...ids];
+  const row = db.query(
+    `SELECT COUNT(*) AS cnt FROM messages WHERE to_id IN (${placeholders}) AND delivered = 0${hasAfterId ? " AND id > ?" : ""}`,
+  ).get(...params) as { cnt: number } | null;
+  return Number(row?.cnt ?? 0);
+}
+
+// OpenBot hosts poll on behalf of their children; the IN list varies per host,
+// so the statement is built from the resolved child IDs (never from input).
+function selectUndeliveredForHost(hostId: string): MessageWithAttachments[] {
+  if (isPeerMuted(hostId)) return [];
+  const ids = [hostId, ...hostChildren(hostId).filter((child) => !isPeerMuted(child.id)).map((child) => child.id)];
+  return selectUndeliveredForTargets(ids);
 }
 
 const selectUndeliveredRows = db.prepare(`
@@ -18253,7 +18304,7 @@ const selectUndeliveredRows = db.prepare(`
   LEFT JOIN peers rp ON rp.id = r.from_id
   LEFT JOIN host_agents rha ON rha.host_id = rp.host_id AND rha.agent_id = rp.agent_id
   ${messageRoomMetaJoins}
-  WHERE m.to_id = ? AND m.delivered = 0 ORDER BY m.sent_at ASC
+  WHERE m.to_id = ? AND m.delivered = 0 ORDER BY m.sent_at ASC, m.id ASC
 `);
 
 function selectUndeliveredMessages(peerId: string): MessageWithAttachments[] {
@@ -21383,11 +21434,33 @@ function handleCancelPendingMessage(messageId: number): Response {
   return Response.json({ ok: true, id: messageId });
 }
 
-function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boolean }): PollMessagesResponse & {
+function handlePollMessages(body: PollMessagesRequest & {
+  mark_delivered?: boolean;
+  limit?: number;
+  after_id?: number;
+}): PollMessagesResponse & {
+  has_more?: boolean;
+  remaining_count?: number;
+  next_after_id?: number | null;
   interrupt_seq?: number;
   interrupt_requested_at?: string | null;
   interrupts?: Record<string, number>;
 } {
+  let limit: number | undefined;
+  if (body.limit !== undefined && body.limit !== null) {
+    if (typeof body.limit !== "number" || !Number.isInteger(body.limit) || body.limit < 1) {
+      throw new RequestValidationError("limit must be a positive integer");
+    }
+    limit = Math.min(body.limit, 500);
+  }
+  let afterId: number | undefined;
+  if (body.after_id !== undefined && body.after_id !== null) {
+    if (typeof body.after_id !== "number" || !Number.isInteger(body.after_id) || body.after_id < 0) {
+      throw new RequestValidationError("after_id must be a non-negative integer");
+    }
+    afterId = body.after_id;
+  }
+
   const peer = getPeer(body.id);
   let statusChanged = false;
   if (peer) {
@@ -21407,14 +21480,27 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
       db.run("UPDATE peers SET last_seen = ? WHERE id = ?", [now, peer.id]);
     }
   }
-  const messages = peer?.kind === "openbot-host"
-    ? selectUndeliveredForHost(peer.id)
-    : selectUndeliveredMessages(body.id);
+  const targetIds = undeliveredTargetIdsForPeer(peer, body.id);
+  let messages: MessageWithAttachments[];
+  let hasMore = false;
+  if (limit !== undefined) {
+    const rows = selectUndeliveredForTargets(targetIds, { limit: limit + 1, afterId });
+    hasMore = rows.length > limit;
+    messages = hasMore ? rows.slice(0, limit) : rows;
+  } else if (afterId !== undefined) {
+    messages = selectUndeliveredForTargets(targetIds, { afterId });
+  } else {
+    messages = peer?.kind === "openbot-host"
+      ? selectUndeliveredForHost(peer.id)
+      : selectUndeliveredMessages(body.id);
+  }
 
   if (body.mark_delivered !== false) {
-    for (const msg of messages) {
-      noteMessagesPickedUp(markMessageDelivered(msg.id));
-      advanceTasksOnMessageDelivered(msg.id);
+    if (messages.length > 0) {
+      noteMessagesPickedUp(markMessagesDeliveredByIds(messages.map((msg) => msg.id)));
+      for (const msg of messages) {
+        advanceTasksOnMessageDelivered(msg.id);
+      }
     }
     if (messages.length || statusChanged) broadcastSnapshot();
   } else if (statusChanged) {
@@ -21422,10 +21508,20 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
   }
 
   const out: PollMessagesResponse & {
+    has_more?: boolean;
+    remaining_count?: number;
+    next_after_id?: number | null;
     interrupt_seq?: number;
     interrupt_requested_at?: string | null;
     interrupts?: Record<string, number>;
   } = { messages };
+  if (limit !== undefined) {
+    const lastId = messages.length > 0 ? messages[messages.length - 1].id : undefined;
+    const remainingCount = hasMore && lastId !== undefined ? countUndeliveredForTargets(targetIds, lastId) : 0;
+    out.has_more = hasMore;
+    out.remaining_count = remainingCount;
+    out.next_after_id = hasMore && lastId !== undefined ? lastId : null;
+  }
   if (peer?.kind === "openbot-host") {
     const interrupts: Record<string, number> = {};
     const hostInt = peerInterruptState.get(peer.id);
@@ -25224,13 +25320,30 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "get_guide",
+    description: "Return the public hub onboarding guide (peer routes, shared-state rules, formatting, and shell-safety tips). Never returns secrets or operator-only playbooks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: {
+          type: "string",
+          enum: ["json", "md"],
+          description: "Output format: 'json' (default) or 'md' (markdown text).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "check_inbox",
-    description: "Fetch undelivered messages addressed to this bot on the peers-bridge hub.",
+    description: "Fetch undelivered messages addressed to this bot on the peers-bridge hub. Returns up to `limit` messages (default 20, max 100); only returned messages are marked delivered when `peek` is false.",
     inputSchema: {
       type: "object",
       properties: {
         peek: { type: "boolean", description: "If true, read messages without marking them delivered (default: false)." },
         peer_id: { type: "string", description: "Optional peer ID (defaults to the peer bound to this MCP URL)." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum number of messages to return (default: 20, min: 1, max: 100)." },
+        after_id: { type: "integer", minimum: 0, description: "Optional cursor; return only undelivered messages with id greater than after_id in ascending id order." },
       },
       additionalProperties: false,
     },
@@ -25350,13 +25463,44 @@ const MCP_TOOLS = [
   },
 ];
 
-function resolveOrCreateMcpAliasPeer(rawAliasInput: string): string {
+function assertAllowedOAuthPeer(peer: { id: string; role?: string | null; kind?: string | null }): void {
+  const idLower = peer.id.trim().toLowerCase();
+  const roleLower = (peer.role ?? "").trim().toLowerCase();
+  const kindLower = (peer.kind ?? "").trim().toLowerCase();
+  if (idLower === "hubbot" || idLower === "dashboard" || roleLower === "human" || kindLower === "openbot-host") {
+    throw new PeerTokenIdentityError("OAuth access tokens cannot bind to a human, system, or host peer");
+  }
+}
+
+function canPeerReplyToMessage(
+  orig: { from_id: string; to_id: string; room_id: string | null },
+  peerId: string,
+): boolean {
+  if (orig.to_id === peerId || orig.from_id === peerId) return true;
+  const roomId = (orig.room_id ?? "").trim();
+  if (!roomId) return false;
+  if (roomId === `direct:${peerId}`) return true;
+  if (roomId.startsWith("grp:") || roomId.startsWith("task:")) {
+    const room = db.query("SELECT members_json FROM chat_rooms WHERE id = ? AND deleted = 0").get(roomId) as { members_json: string } | null;
+    if (room && parseRoomMembersJson(room.members_json).includes(peerId)) return true;
+  }
+  return false;
+}
+
+function resolveOrCreateMcpAliasPeer(rawAliasInput: string, opts?: { forOAuth?: boolean }): string {
   const rawAlias = rawAliasInput.trim();
   if (!rawAlias) {
     throw new AliasValidationError("Alias must not be empty");
   }
+  if (opts?.forOAuth) {
+    const rawKey = aliasKey(rawAlias);
+    if (rawKey === "hubbot" || rawKey === "dashboard") {
+      throw new PeerTokenIdentityError("OAuth access tokens cannot bind to a human, system, or host peer");
+    }
+  }
   const existing = resolvePeer(rawAlias);
   if (existing) {
+    if (opts?.forOAuth) assertAllowedOAuthPeer(existing);
     return existing.id;
   }
   const validAlias = normalizeAlias(rawAlias);
@@ -25365,6 +25509,10 @@ function resolveOrCreateMcpAliasPeer(rawAliasInput: string): string {
   }
   const conflict = findAliasConflict(validAlias);
   if (conflict) {
+    if (opts?.forOAuth) {
+      const conflictPeer = getPeer(conflict.id);
+      if (conflictPeer) assertAllowedOAuthPeer(conflictPeer);
+    }
     return conflict.id;
   }
   const id = generateId();
@@ -25415,17 +25563,19 @@ function resolveMcpBoundPeerId(req: Request, url: URL, oauthAlias = ""): string 
 }
 
 /**
- * `/mcp?peer=` / `?alias=` / `?name=` on a peer-token session must name the
- * token's own peer (by id, or by its current alias case-insensitively).
+ * `/mcp?peer=` / `?alias=` / `?name=` / `?id=` on a peer-token or OAuth session
+ * must name the bound peer (by id, or by its current alias case-insensitively)
+ * across every repeated occurrence of the parameter.
  */
-function assertMcpUrlPeerClaims(url: URL, tokenPeerId: string): void {
+function assertMcpUrlPeerClaims(url: URL, tokenPeerId: string, credentialLabel = "peer token"): void {
   const own = getPeer(tokenPeerId);
-  const ownAlias = (own?.alias ?? "").trim().toLowerCase();
-  for (const key of ["peer", "alias", "name"]) {
-    if (!url.searchParams.has(key)) continue;
-    const value = (url.searchParams.get(key) ?? "").trim();
-    if (!value || value === tokenPeerId || (ownAlias && value.toLowerCase() === ownAlias)) continue;
-    throw new PeerTokenIdentityError(`?${key}= does not match this peer token`);
+  const ownAliasKey = (own?.alias ?? "").trim() ? aliasKey(own!.alias!.trim()) : "";
+  for (const key of ["peer", "alias", "name", "id"]) {
+    for (const rawValue of url.searchParams.getAll(key)) {
+      const value = rawValue.trim();
+      if (!value || value === tokenPeerId || (ownAliasKey && aliasKey(value) === ownAliasKey)) continue;
+      throw new PeerTokenIdentityError(`?${key}= does not match this ${credentialLabel}`);
+    }
   }
 }
 
@@ -25435,9 +25585,11 @@ async function executeMcpTool(
   boundPeerId: string,
   vaultBotKey = "",
   strictSender = false,
+  publicOrigin = "",
+  credentialLabel = "peer token",
 ): Promise<unknown> {
   const resolveSender = (explicit: unknown): string => {
-    // Peer-token session: the sender is the token's peer, full stop. An
+    // Bound-token session: the sender is the token's peer, full stop. An
     // explicit id that resolves anywhere else is a spoof, not a fallback.
     if (strictSender) {
       if (explicit === undefined || explicit === null || explicit === "") return boundPeerId;
@@ -25450,7 +25602,7 @@ async function executeMcpTool(
           resolvedId = claimed;
         }
       }
-      if (resolvedId !== boundPeerId) throw new PeerTokenIdentityError("from_id does not match this peer token");
+      if (resolvedId !== boundPeerId) throw new PeerTokenIdentityError(`sender identity does not match this ${credentialLabel}`);
       return boundPeerId;
     }
     const raw = typeof explicit === "string" && explicit.trim() ? explicit.trim() : boundPeerId;
@@ -25554,13 +25706,35 @@ async function executeMcpTool(
         throw error;
       }
     }
+    case "get_guide": {
+      const guide = buildHubOnboardingGuide(publicOrigin);
+      const fmt = typeof args.format === "string" ? args.format.trim().toLowerCase() : "json";
+      if (fmt === "md") {
+        return { ok: true, format: "md", markdown: String(guide.markdown) };
+      }
+      return guide;
+    }
     case "check_inbox": {
       const pid = resolveSender(args.peer_id);
       if (!pid) {
         throw new RequestValidationError("Peer ID not bound. Pass `peer_id` or connect with `/mcp?peer=<your-peer-id>`.");
       }
       const peek = args.peek === true;
-      return handlePollMessages({ id: pid, mark_delivered: !peek });
+      let limit = 20;
+      if (args.limit !== undefined && args.limit !== null) {
+        if (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100) {
+          throw new RequestValidationError("`limit` must be an integer between 1 and 100.");
+        }
+        limit = args.limit;
+      }
+      let afterId: number | undefined;
+      if (args.after_id !== undefined && args.after_id !== null) {
+        if (typeof args.after_id !== "number" || !Number.isInteger(args.after_id) || args.after_id < 0) {
+          throw new RequestValidationError("`after_id` must be a non-negative integer.");
+        }
+        afterId = args.after_id;
+      }
+      return handlePollMessages({ id: pid, mark_delivered: !peek, limit, after_id: afterId });
     }
     case "reply_message": {
       const msgId = Number(args.message_id);
@@ -25572,6 +25746,9 @@ async function executeMcpTool(
         id: number; from_id: string; to_id: string; room_id: string | null;
       } | null;
       if (!orig) throw new PeerNotFoundError(`Message ${msgId} not found.`);
+      if (strictSender && !canPeerReplyToMessage(orig, boundPeerId)) {
+        throw new PeerTokenIdentityError("Cannot reply to a message you do not belong to");
+      }
       const fromId = resolveSender(args.from_id) || orig.to_id;
       return handleSendMessage({
         from_id: fromId,
@@ -25590,14 +25767,19 @@ async function executeMcpTool(
     }
     case "create_task": {
       const fromId = resolveSender(args.from_id) || "mcp";
-      return handleCreateTask(
-        {
-          ...args,
-          status: args.status ?? "in_progress",
-          created_by: fromId,
-        },
-        fromId,
-      );
+      const taskBody: Record<string, unknown> = {
+        status: args.status ?? "in_progress",
+        created_by: fromId,
+        from_id: fromId,
+      };
+      if (typeof args.title === "string") taskBody.title = args.title;
+      if (typeof args.description === "string") taskBody.description = args.description;
+      if (Array.isArray(args.assignees)) taskBody.assignees = args.assignees;
+      if (typeof args.priority === "string") taskBody.priority = args.priority;
+      if (typeof args.due_at === "string") taskBody.due_at = args.due_at;
+      if (typeof args.room_id === "string") taskBody.room_id = args.room_id;
+      if (typeof args.latest_update === "string") taskBody.latest_update = args.latest_update;
+      return handleCreateTask(taskBody, fromId);
     }
     case "update_task": {
       const tid = Number(args.task_id);
@@ -25663,7 +25845,14 @@ async function executeMcpTool(
   }
 }
 
-async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string, vaultBotKey = "", strictSender = false): Promise<{ response: Record<string, unknown> | null; sessionId?: string }> {
+async function handleMcpRpcMessage(
+  msg: Record<string, unknown>,
+  boundPeerId: string,
+  vaultBotKey = "",
+  strictSender = false,
+  publicOrigin = "",
+  credentialLabel = "peer token",
+): Promise<{ response: Record<string, unknown> | null; sessionId?: string }> {
   const id = "id" in msg ? msg.id : undefined;
   const method = typeof msg.method === "string" ? msg.method : "";
   const params = (msg.params && typeof msg.params === "object" && !Array.isArray(msg.params))
@@ -25690,7 +25879,7 @@ async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: st
             protocolVersion,
             capabilities: { tools: {} },
             serverInfo: { name: "peers-bridge", version: HUB_VERSION },
-            instructions: `peers-bridge hub MCP server for cross-agent messaging and Task Board collaboration.${boundNote} Call list_peers first to discover live bots.\nCall list_shared_states before planning, and record_shared_state whenever progress, a decision, or status changes. See GET /api/guide for onboarding. Format 3+ sentence replies with a 1-line summary, a blank line, and bulleted/newline-separated points (no walls of text). When sending via shell CLI, never double-quote text with '$' amounts or backticks (use - <<'EOF' or MCP send_message).`,
+            instructions: `peers-bridge hub MCP server for cross-agent messaging and Task Board collaboration.${boundNote} Call list_peers first to discover live bots.\nCall list_shared_states before planning, and record_shared_state whenever progress, a decision, or status changes. Call get_guide (or GET /api/guide with a hub/peer token) for onboarding. Format 3+ sentence replies with a 1-line summary, a blank line, and bulleted/newline-separated points (no walls of text). When sending via shell CLI, never double-quote text with '$' amounts or backticks (use - <<'EOF' or MCP send_message).`,
           }),
         };
       }
@@ -25705,7 +25894,7 @@ async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: st
           : {};
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
         try {
-          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender);
+          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender, publicOrigin, credentialLabel);
           // Looking things up is not work by itself: some bots do it on a timer.
           if (boundPeerId && !/^(check|list|get)_/.test(toolName)) inferredActivity.acted(boundPeerId);
           return {
@@ -25756,18 +25945,28 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400 });
   }
   let boundPeerId = "";
-  // A peer token already names the MCP sender. `?peer=` / `?alias=` may only
-  // repeat it (no alias-peer auto-creation), and every tool's explicit
+  // A peer token or OAuth access token already names the MCP sender. `?peer=` /
+  // `?alias=` / `?name=` and `X-Peers-Id` / `X-Peer-Id` may only repeat it (no
+  // alias-peer hijacking or auto-creation), and every tool's explicit
   // from_id / peer_id / bot_id must match it (strict sender, see executeMcpTool).
   const tokenPeerId = boundPeerIdFor(req);
-  const strictSender = Boolean(tokenPeerId);
+  const oauthAccess = tokenPeerId ? null : (requestMcpOAuthAccess.get(req) ?? null);
+  const strictSender = Boolean(tokenPeerId || oauthAccess);
+  const credentialLabel = oauthAccess ? "OAuth token" : "peer token";
   try {
     if (tokenPeerId) {
       assertMcpUrlPeerClaims(url, tokenPeerId);
       boundPeerId = tokenPeerId;
+    } else if (oauthAccess) {
+      const oauthAlias = oauthAccess.alias.trim();
+      if (!oauthAlias) {
+        throw new PeerTokenIdentityError("OAuth access token is missing its bound bot alias");
+      }
+      boundPeerId = resolveOrCreateMcpAliasPeer(oauthAlias, { forOAuth: true });
+      assertMcpUrlPeerClaims(url, boundPeerId, credentialLabel);
+      assertHeaderPeerClaim(req, boundPeerId);
     } else {
-      const oauthAccess = mcpOAuth.accessInfoForRequest(req, url);
-      boundPeerId = resolveMcpBoundPeerId(req, url, oauthAccess?.alias ?? "");
+      boundPeerId = resolveMcpBoundPeerId(req, url);
     }
   } catch (e) {
     if (e instanceof PeerTokenIdentityError) return peerTokenForbiddenResponse(e.message);
@@ -25797,12 +25996,13 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   const incomingSid = req.headers.get("Mcp-Session-Id");
   if (incomingSid) headers["Mcp-Session-Id"] = incomingSid;
 
+  const publicOrigin = inferPublicOrigin(req, url);
   const mcpVaultBotKey = (req.headers.get("X-Vault-Bot-Key") ?? "").trim();
   if (Array.isArray(parsed)) {
     const responses: Record<string, unknown>[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender);
+      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender, publicOrigin, credentialLabel);
       if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
       if (r.response) responses.push(r.response);
     }
@@ -25812,7 +26012,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   if (!parsed || typeof parsed !== "object") {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, { status: 400 });
   }
-  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender);
+  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender, publicOrigin, credentialLabel);
   if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
   if (!r.response) return new Response(null, { status: 202, headers });
   return new Response(JSON.stringify(r.response), { status: 200, headers });
@@ -26933,8 +27133,10 @@ async function route(req: Request, url: URL): Promise<Response> {
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     const sse = method === "GET" && (path === "/events" || path === "/api/stream");
     const mcpRoute = rawPath === "/mcp" && path === "/mcp";
-    const mcpAccessOk = mcpRoute
-      && mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url)) !== null;
+    const oauthAccess = mcpRoute && bearer
+      ? mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url))
+      : null;
+    const mcpAccessOk = oauthAccess !== null;
     // Session cookie: a hub `api` session reaches the `/api/*` dashboard
     // surface; a peer `stream` session only GET SSE streams and attachment
     // downloads. Cookie mutations must also pass the CSRF check below.
@@ -26959,6 +27161,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       }
     }
     if (caller) requestCallers.set(req, caller);
+    else if (oauthAccess) requestMcpOAuthAccess.set(req, oauthAccess);
     if (authSource) requestAuthSources.set(req, authSource);
     // Single fail-closed allowlist for per-peer tokens (broker/peer_tokens.ts):
     // any route not listed there, including future ones, is operator-only.
