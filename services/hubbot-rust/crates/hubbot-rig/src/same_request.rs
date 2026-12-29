@@ -79,7 +79,12 @@ pub(crate) fn parse(content: &str, others: &[Value]) -> Option<Vec<i64>> {
             .get("difference")
             .and_then(Value::as_str)
             .is_none_or(|text| !text.trim().is_empty());
-        if agrees && !differs {
+        let weighed = ["new_does", "other_does"].iter().all(|key| {
+            row.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty())
+        });
+        if agrees && weighed && !differs {
             same.push(other);
         }
     }
@@ -103,10 +108,10 @@ mod tests {
     fn only_a_full_match_is_the_same() {
         let reply = r#"결과 {1}입니다.
 {"results":[
- {"id":1,"difference":"","act":true,"target":true,"terms":true,"choices":true},
- {"id":2,"difference":"금액이 다름","act":true,"target":true,"terms":true,"choices":true},
- {"id":3,"difference":"","act":true,"target":true,"terms":"true","choices":true},
- {"id":9,"difference":"","act":true,"target":true,"terms":true,"choices":true}
+ {"id":1,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":true,"terms":true,"choices":true},
+ {"id":2,"new_does":"배포","other_does":"배포","difference":"금액이 다름","act":true,"target":true,"terms":true,"choices":true},
+ {"id":3,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":true,"terms":"true","choices":true},
+ {"id":9,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":true,"terms":true,"choices":true}
 ]}"#;
         assert_eq!(parse(reply, &others()), Some(vec![1]));
     }
@@ -114,16 +119,21 @@ mod tests {
     #[test]
     fn doubt_is_never_a_match() {
         let full =
-            r#"{"id":4,"difference":"","act":true,"target":true,"terms":true,"choices":true}"#;
+            r#"{"id":4,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":true,"terms":true,"choices":true}"#;
         let half =
-            r#"{"id":4,"difference":"","act":true,"target":false,"terms":true,"choices":true}"#;
+            r#"{"id":4,"new_does":"배포","other_does":"배포","difference":"","act":true,"target":false,"terms":true,"choices":true}"#;
         assert_eq!(
             parse(&format!(r#"{{"results":[{full},{half}]}}"#), &others()),
             Some(vec![])
         );
         let silent =
-            r#"{"results":[{"id":4,"act":true,"target":true,"terms":true,"choices":true}]}"#;
+            r#"{"results":[{"id":4,"new_does":"배포","other_does":"배포","act":true,"target":true,"terms":true,"choices":true}]}"#;
         assert_eq!(parse(silent, &others()), Some(vec![]));
+        let unweighed = full.replace(r#""other_does":"배포","#, "");
+        assert_eq!(
+            parse(&format!(r#"{{"results":[{unweighed}]}}"#), &others()),
+            Some(vec![])
+        );
         assert_eq!(parse("모르겠습니다", &others()), None);
         // Two sets of results: one of them may come from a request's own text.
         let one = format!(r#"{{"results":[{full}]}}"#);
