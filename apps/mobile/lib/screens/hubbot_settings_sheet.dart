@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/hubbot_provider_icon.dart';
 import 'hubbot_ops_sheet.dart';
+import 'hubbot_settings/ask_rules_section.dart';
 import 'hubbot_settings/model_picker_field.dart';
 
 part 'hubbot_settings/providers_tab.dart';

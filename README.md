@@ -261,7 +261,7 @@ Open **`http://127.0.0.1:7899/dashboard`** (or `/board` for the Task Board). The
 ```bash
 TOKEN=$(awk -F= '/^CLAUDE_PEERS_BROKER_AUTH=/{sub(/^Bearer /, "", $2); print $2}' ~/.peers-bridge/hub.env)
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/health
-# → {"status":"ok","version":"0.8.85","peers":0}
+# → {"status":"ok","version":"0.8.86","peers":0}
 
 # Live version check (current hub VERSION + release metadata):
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/version
@@ -795,6 +795,7 @@ Every hub ships with **HubBot**, a built-in AI Chief of Staff that works out of 
 - **Shared-state & capability discovery:** uses `hub_capabilities` auto-discovery alongside `list_shared_states` and `record_shared_state` so HubBot and connected peers share a single operational source of truth.
 - **Safety gate by default:** write/destructive actions default to `confirm_before_action: true`, requiring explicit human approval before executing state-mutating or external actions.
 - **Finish reversible work without asking (off by default):** with `action_autonomy: "operator"` HubBot instructs your own bots, keeps tasks in order and reconnects bots without a confirmation card. Money, deletion, publishing or sending outside, deploys, restarts, installs, accounts, secrets, new bots and new routines still ask, and so does anything it cannot judge. Only a person can turn it on (Settings → Operations).
+- **"Do not ask me again" rules:** once you have approved the same kind of act more than once, HubBot offers a rule on a card, and what you accept is done without a card. You can also just tell it "do not ask me about this again". A rule names one kind of act and the bots it reaches, and everything listed above as always asked still asks. See, switch off or delete rules in Settings → Operations. Ways of working you taught it in chat are offered as skills the same way (two offers a day at most; `HUBBOT_PROPOSALS=0` stops them).
 
 ### Unified Bot Schedule Management (Web Timeline, Card View & Mobile App)
 

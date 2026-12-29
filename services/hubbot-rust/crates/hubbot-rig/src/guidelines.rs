@@ -356,6 +356,8 @@ pub struct SystemPromptInput {
     pub current_time_block: String,
     /// The owner lets HubBot finish reversible work without a card.
     pub works_alone: bool,
+    /// The rules the owner accepted (see `ask_rules`).
+    pub ask_rules_block: String,
 }
 
 /// Replaces every earlier line about asking first.
@@ -459,6 +461,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     if input.works_alone {
         lines.push(WORKS_ALONE_PROMPT.to_owned());
     }
+    push_if_nonempty(&mut lines, &input.ask_rules_block);
     if !input.system_prompt_extra.trim().is_empty() {
         lines.push(format!(
             "추가 지시사항: {}",

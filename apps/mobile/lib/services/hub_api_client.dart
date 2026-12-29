@@ -8,6 +8,7 @@ import '../models/hub_models.dart';
 import '../models/hubbot_provider_logic.dart';
 part 'hub_api_client/hub_api_client_fcm.dart';
 
+part 'hub_api_client/hub_api_client_ask_rules.dart';
 part 'hub_api_client/hub_api_client_vault_admin_key.dart';
 
 class HubApiException implements Exception {
@@ -1477,6 +1478,8 @@ class HubApiClient {
     );
     return HubBotBriefing.fromJson(_firstMapPayload(data, const ['briefing']));
   }
+
+  Future<List<HubBotAskRule>?> fetchHubBotAskRules() => _fetchAskRules();
 
   /// Lists shared decision-memory rules (`GET /hubbot/memories`).
   Future<List<HubBotMemory>> fetchHubBotMemories() async {

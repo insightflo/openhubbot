@@ -255,7 +255,7 @@ docker run -d --name peers-bridge --restart unless-stopped \
 ```bash
 TOKEN=$(awk -F= '/^CLAUDE_PEERS_BROKER_AUTH=/{sub(/^Bearer /, "", $2); print $2}' ~/.peers-bridge/hub.env)
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/health
-# → {"status":"ok","version":"0.8.85","peers":0}
+# → {"status":"ok","version":"0.8.86","peers":0}
 
 # 실시간 버전 확인 (현재 허브 VERSION 및 릴리스 메타데이터):
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/version
@@ -791,6 +791,7 @@ platform_toolsets:
 - **공유 상태 및 기능 자동 탐색:** `hub_capabilities` 자동 탐색과 `list_shared_states` / `record_shared_state` 도구로 허브봇과 연결된 피어가 하나의 운영 진실 원천(SSOT)을 일관되게 조회·기록합니다.
 - **기본 안전 게이트:** 쓰기·파괴적 작업은 기본값 `confirm_before_action: true`로 보호되어 실행 전 반드시 운영자의 명시적 승인을 요청합니다.
 - **되돌릴 수 있는 일은 알아서 하기 (기본 꺼짐):** `action_autonomy: "operator"`로 켜면 우리 봇에게 묻고 일 시키기, 업무 정리, 봇 다시 연결처럼 허브 안에서 되돌릴 수 있는 일은 확인 카드 없이 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포·재시작·설치, 계정·비밀값, 새 봇·루틴은 계속 묻고, 판단이 서지 않는 일도 묻습니다. 사람만 켤 수 있습니다(설정 → 운영 동작).
+- **앞으로 묻지 않기 규칙:** 같은 일을 거듭 승인하시면 허브봇이 "앞으로 묻지 않기" 규칙을 카드로 권하고, 수락하신 일은 카드 없이 합니다. "이런 건 묻지 마"라고 직접 말씀하셔도 됩니다. 규칙은 일 한 가지와 대상 봇을 짚으며, 위의 늘 묻는 일은 규칙이 있어도 묻습니다. 목록 보기·끄기·삭제는 설정 → 운영 동작에 있습니다. 대화에서 거듭 바로잡아 주신 방법은 스킬로도 권합니다(모두 하루 2건까지, `HUBBOT_PROPOSALS=0`이면 권하지 않음).
 
 ### 통합 봇 일정 관리 (웹 타임라인 · 카드 뷰 · 모바일 앱)
 

@@ -2990,6 +2990,62 @@ impl WorkSessionPool {
         )?)
     }
 
+    /// Add to a counter that is no offer, such as the turns since the last look
+    /// back, and return where it stands.
+    pub(crate) fn count_offer(&self, key: &str, by: i64) -> Result<i64, JobsError> {
+        Ok(self.inner.lock_db().query_row(
+            "INSERT INTO hubbot_offers (key, at_ms, count, label) VALUES (?1, 0, ?2, '')
+             ON CONFLICT(key) DO UPDATE SET count = count + ?2
+             RETURNING count",
+            params![key, by],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Remember what HubBot proposed by itself, for good.
+    pub(crate) fn record_offer(&self, key: &str, at_ms: i64, label: &str) -> Result<(), JobsError> {
+        self.inner.lock_db().execute(
+            "INSERT OR REPLACE INTO hubbot_offers (key, at_ms, count, label) VALUES (?, ?, 1, ?)",
+            params![key, at_ms, label],
+        )?;
+        Ok(())
+    }
+
+    /// `since_ms` 0: ever.
+    pub(crate) fn was_offered(&self, key: &str, since_ms: i64) -> Result<bool, JobsError> {
+        Ok(self.inner.lock_db().query_row(
+            "SELECT EXISTS (SELECT 1 FROM hubbot_offers WHERE key = ? AND at_ms > ?)",
+            params![key, since_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn offers_since(&self, since_ms: i64) -> Result<usize, JobsError> {
+        Ok(self.inner.lock_db().query_row(
+            "SELECT COUNT(*) FROM hubbot_offers WHERE at_ms >= ? AND at_ms > 0",
+            params![since_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// What was proposed under keys with this beginning, newest first.
+    pub(crate) fn offered_labels(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT label FROM hubbot_offers
+             WHERE at_ms > 0 AND substr(key, 1, length(?1)) = ?1
+             ORDER BY at_ms DESC LIMIT ?2",
+        )?;
+        let labels = statement
+            .query_map(params![prefix, limit], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(labels)
+    }
+
     /// Remove and return every durable pending outreach row that this bot
     /// report answers: rows whose outreach message the report replies to, or
     /// rows targeting the reporting bot itself (ASCII case-insensitive, the
@@ -3530,6 +3586,12 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_hubbot_own_acts_target
             ON hubbot_own_acts(target_id, at_ms);
+        CREATE TABLE IF NOT EXISTS hubbot_offers (
+            key TEXT PRIMARY KEY,
+            at_ms INTEGER NOT NULL,
+            count INTEGER NOT NULL,
+            label TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS hubbot_compactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scope_key TEXT NOT NULL,

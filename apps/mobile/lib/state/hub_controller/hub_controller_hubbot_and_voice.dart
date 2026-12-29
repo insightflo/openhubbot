@@ -219,6 +219,16 @@ extension HubControllerHubBotAndVoiceExt on HubController {
     return briefing;
   }
 
+  /// What HubBot no longer asks about; `null` when the hub has no such rules.
+  Future<List<HubBotAskRule>?> fetchHubBotAskRules() async =>
+      _client?.fetchHubBotAskRules();
+
+  Future<void> setHubBotAskRule(int id, {required bool enabled}) async =>
+      _client?.setHubBotAskRule(id, enabled: enabled);
+
+  Future<void> deleteHubBotAskRule(int id) async =>
+      _client?.deleteHubBotAskRule(id);
+
   Future<List<HubBotMemory>> fetchHubBotMemories() async {
     final c = _client;
     if (c == null) return _hubBotMemories;
