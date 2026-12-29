@@ -516,6 +516,13 @@ pub enum HubBotAction {
     },
     ListRoutines,
     ListMemories,
+    /// Results against goals: the hub checks every figure and writes the page.
+    ReportResults {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        results: Value,
+    },
     CreateReport {
         title: String,
         summary: String,
@@ -1040,6 +1047,7 @@ impl HubBotAction {
             Self::ListRoutines => "list_routines",
             Self::ListMemories => "list_memories",
             Self::CreateReport { .. } => "create_report",
+            Self::ReportResults { .. } => "report_results",
             Self::ListReports { .. } => "list_reports",
             Self::GetReport { .. } => "get_report",
             Self::ListPendingApprovals => "list_pending_approvals",
@@ -1124,6 +1132,7 @@ impl HubBotAction {
             | Self::ListRoutines
             | Self::ListMemories
             | Self::CreateReport { .. }
+            | Self::ReportResults { .. }
             | Self::ShareFiles { .. }
             | Self::ListReports { .. }
             | Self::GetReport { .. }
@@ -1296,7 +1305,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (56) are advertised by default on foreground chat and
+/// `Core` tools (57) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1467,6 +1476,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("list_routines", ToolSurface::Core, true),
     inspection("list_memories", ToolSurface::Core, true),
     read_control("create_report", ToolSurface::Core, false, false, false),
+    read_control("report_results", ToolSurface::Core, false, false, false),
     inspection("list_reports", ToolSurface::Core, true),
     inspection("get_report", ToolSurface::Core, true),
     inspection("list_pending_approvals", ToolSurface::Core, true),
@@ -2123,6 +2133,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 &["title", "summary", "body_md"],
             ),
         ),
+        report_results_tool_def(),
         tool_def(
             "list_reports",
             "등록된 보고서 목록을 조회합니다. 과거 보고서를 인용하거나 후속 조치를 확인할 때는 추측하지 말고 이 도구로 실제 보고서를 찾으세요. 키워드(q), 분류(category), 방(room_id), 상태(status)로 좁힐 수 있습니다.",
@@ -3208,6 +3219,16 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             room_id: opt_string(args, "room_id"),
             task_id: opt_i64(args, "task_id"),
         }),
+        "report_results" => Ok(HubBotAction::ReportResults {
+            title: req_string(args, "title", name)?,
+            room_id: opt_string(args, "room_id"),
+            results: json!({
+                "headline": args.get("headline"),
+                "period": args.get("period"),
+                "areas": args.get("areas"),
+                "decisions": args.get("decisions"),
+            }),
+        }),
         "list_reports" => Ok(HubBotAction::ListReports {
             q: opt_string_any(args, &["q", "query"]),
             category: opt_string(args, "category"),
@@ -4081,6 +4102,7 @@ pub(crate) fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::DiagnoseStuckTask { task_id, .. } => task_id.is_none_or(positive_id),
         HubBotAction::PlanMission { goal, .. } => nonblank(goal),
         HubBotAction::SaveSharedMemory { title, rule, .. } => nonblank(title) && nonblank(rule),
+        HubBotAction::ReportResults { title, .. } => nonblank(title),
         HubBotAction::CreateReport {
             title,
             summary,
@@ -6031,6 +6053,9 @@ fn action_summary_plain(
         }
         HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
         HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
+        HubBotAction::ReportResults { title, .. } => {
+            format!("성과 보고서 '{}'을(를) 작성합니다", clip_chars(title, 60))
+        }
         HubBotAction::CreateReport { title, .. } => {
             format!("보고서 '{}'을(를) 작성합니다", clip_chars(title, 60))
         }
@@ -6811,6 +6836,9 @@ fn action_preview_lines_plain(
         HubBotAction::HandoffPeer { .. } => lines.extend(peer_handoff::preview(action, peers)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             lines.extend(peer_lifecycle_preview(action, peers));
+        }
+        HubBotAction::ReportResults { title, .. } => {
+            lines.push(format!("제목: {}", clip_chars(title, 80)));
         }
         HubBotAction::CreateReport {
             title,
@@ -8113,6 +8141,83 @@ fn current_context_room_id(ctx: &BrokerContext) -> Option<String> {
         .filter(|room| !room.is_empty())
         .map(str::to_owned)
         .next()
+}
+
+/// Results are handed over as facts. What they mean against the goal is counted
+/// by the hub, so that a figure is never made up and a report never becomes a
+/// list of what was done.
+fn report_results_tool_def() -> LlmToolDef {
+    let figure = |what: &str| json!({"type": ["number", "null"], "description": what});
+    let source = |what: &str| {
+        opt_str_schema(&format!(
+            "{what} 읽은 기록. state:번호, message:번호, task:번호, schedule:번호, approval:번호 가운데 하나"
+        ))
+    };
+    let items = |properties: Value, required: &[&str], what: &str| json!({"type": "array", "description": what, "items": schema_object(properties, required)});
+    let measures = items(
+        json!({
+            "name": str_schema("결과 지표 이름. 발행·작성 건수 같은 활동 수는 넣지 않음"),
+            "unit": opt_str_schema("단위(회, 명, 건, 원)"),
+            "window": opt_str_schema("무엇을 센 값인지(누적, 7일, 28일, 하루). 지난 값과 같은 기준이어야 함"),
+            "better": {"type": ["string", "null"], "enum": ["up", "down", null], "description": "줄수록 좋으면 down"},
+            "value": figure("가장 최근 값. 못 읽었으면 null"),
+            "source": source("value를"),
+            "previous": figure("견줄 지난 값"),
+            "previous_source": source("previous를"),
+            "target": figure("목표치. 정해진 것이 없으면 null"),
+            "target_source": source("target을"),
+            "target_by": opt_str_schema("목표 기한"),
+            "missing": opt_str_schema("value가 null일 때 못 읽은 까닭"),
+            "how": opt_str_schema("value가 null일 때 누가 언제 어떻게 잴지"),
+        }),
+        &["name", "value"],
+        "목표에 다가갔는지 보여 주는 지표. 가장 중요한 것부터",
+    );
+    let next = items(
+        json!({
+            "what": str_schema("지난 결과에서 배운 것을 반영한 다음 수"),
+            "owner": str_schema("담당 봇"),
+            "due": str_schema("날짜"),
+        }),
+        &["what", "owner", "due"],
+        "다음 수",
+    );
+    tool_def(
+        "report_results",
+        "분야별 실적·성과·목표 대비 보고서를 만듭니다. '실적', '성과', '그룹별 보고'를 부탁받으면 글로 길게 쓰거나 create_report를 쓰지 말고 이 도구를 씁니다. 숫자마다 읽은 기록 번호를 적으면 허브가 그 기록에 그 숫자가 있는지 대조하고, 변화와 목표까지의 거리를 세어 보고서를 만듭니다. 기록에 없는 숫자는 거절되므로, 못 읽은 값은 null로 두고 까닭과 잴 방법을 적습니다.",
+        schema_object(
+            json!({
+                "title": str_schema("보고서 제목"),
+                "headline": str_schema("결론 한 문장. 목표에 다가갔는지와 가장 급한 것"),
+                "period": opt_str_schema("기간"),
+                "areas": items(
+                    json!({
+                        "name": str_schema("분야 이름. 사용자가 나눈 이름 그대로"),
+                        "goal": opt_str_schema("사용자가 말한 그 분야의 목표"),
+                        "measures": measures,
+                        "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것"),
+                        "worked": opt_str_schema("통한 것과 그 근거"),
+                        "failed": opt_str_schema("안 통한 것과 그 근거"),
+                        "activity": opt_str_schema("그동안 한 일 한 줄(맨 끝에 접어 둠)"),
+                        "next": next,
+                    }),
+                    &["name", "measures", "next"],
+                    "사용자가 나눈 분야 전부. 기록이 없는 분야도 빼지 않음",
+                ),
+                "decisions": items(
+                    json!({
+                        "question": str_schema("대표가 정할 일"),
+                        "recommend": opt_str_schema("추천과 까닭"),
+                        "by": opt_str_schema("언제까지"),
+                    }),
+                    &["question"],
+                    "사용자만 정할 수 있는 일. 없으면 빈 목록",
+                ),
+                "room_id": opt_str_schema("보고서를 올릴 방 ID(생략 시 현재 대화 방)"),
+            }),
+            &["title", "headline", "areas"],
+        ),
+    )
 }
 
 /// `create_report` HTML preflight guard: `format='html'` promises a rendered
@@ -11026,6 +11131,38 @@ pub async fn execute_broker_action_with_jobs(
             ),
             Err(error) => broker_error("메모리 조회", error),
         },
+        HubBotAction::ReportResults {
+            title,
+            room_id,
+            results,
+        } => {
+            let room = room_id
+                .clone()
+                .filter(|room| !room.trim().is_empty())
+                .or_else(|| {
+                    progress_context
+                        .as_ref()
+                        .map(|context| context.room_id().to_owned())
+                })
+                .or_else(|| current_context_room_id(ctx));
+            let payload = json!({"title": title, "room_id": room, "results": results});
+            match broker.create_report(&payload).await {
+                Ok(mut value) => {
+                    ensure_report_chat_contract(&mut value, title);
+                    let part =
+                        |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                    ActionExecutionResult::success(
+                        format!(
+                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요.\n\n{}\n\n{}",
+                            part("chat_text"),
+                            part("open_marker")
+                        ),
+                        json!({"id": value.get("id")}),
+                    )
+                }
+                Err(error) => broker_error("성과 보고서 작성", error),
+            }
+        }
         HubBotAction::CreateReport {
             title,
             summary,
@@ -13192,6 +13329,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "launch_mission" => json!({"mission_id": 1}),
         "save_shared_memory" => json!({"title": "t", "rule": "r"}),
         "create_report" => json!({"title": "t", "summary": "s", "body_md": "b"}),
+        "report_results" => json!({"title": "t", "headline": "h", "areas": []}),
         "get_report" => json!({"id": 1}),
         "upsert_dossier" => json!({"scope": "s", "title": "t", "summary": "x"}),
         "suppress_false_positive" => json!({"scope": "s", "title": "t", "reason": "x"}),

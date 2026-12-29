@@ -70,6 +70,7 @@ import { resolveHubTenantContext } from "./tenant_context";
 import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
+import { resultsChatText, type ResultsReport } from "./broker/results_report";
 import {
   BRIEFING_DEFAULT_LIST_LIMIT,
   HubBotBriefingError,
@@ -5741,7 +5742,12 @@ const {
   createHubBotReport,
   patchHubBotReport,
   deleteHubBotReport,
-} = createHubBotReportsModule({ db, hubToken: HUB_TOKEN, emitDelta });
+} = createHubBotReportsModule({
+  db,
+  hubToken: HUB_TOKEN,
+  emitDelta,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+});
 
 function hubBotMemoryResponse(memory: SharedMemoryCard): Record<string, unknown> {
   return { ok: true, memory: memoryWithPoisonFlag(memory) };
@@ -6164,6 +6170,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
           id: report.id,
           report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: reportHtmlViewOrigin(req, url) }),
           open_marker: `[[report:${report.id}|${safeTitle}]]`,
+          ...(body.results === undefined ? {} : { chat_text: resultsChatText(JSON.parse(report.sections_json)[0] as ResultsReport) }),
         },
         { status: 201 },
       );
