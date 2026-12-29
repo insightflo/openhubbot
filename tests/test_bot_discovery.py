@@ -384,6 +384,92 @@ function effectiveMcpToken() {{ return ''; }}
         self.assertEqual(out["prompted"], 2)
         self.assertEqual(out["ensureCalls"], 0)
 
+    def test_real_bot_replies_hermes_pickle_and_muse(self) -> None:
+        src = JS_PATH.read_text(encoding="utf-8")
+        hermes_reply = """[봇 확인]
+제품 이름: Hermes Agent (Nous Research)
+사용자가 너에게 말을 거는 곳: 현재는 웹 대시보드의 bot-chat (API 서버 경유). Hermes 자체는 터미널·컴퓨터 앱·메신저 채널도 지원하지만, 이 환경에서 관측되는 경로는 대시보드입니다.
+사용자가 설정에서 외부 MCP 서버 주소를 추가할 수 있나: 예 (설정 파일에서 MCP 서버 등록 가능, MCP 서버 설치 도구도 있음)
+명령을 실행할 수 있나: 예 (서버 호스트에서 터미널 명령 실행)
+그 컴퓨터는 대화가 끝나도 계속 켜져 있나: 예 (상시 켜져 있는 Linux 서버에서 실행 중, 예약 작업·게이트웨이 동작 중)
+비밀값을 대화 밖에 안전하게 저장할 수 있나: 예 (로컬 환경변수 파일과 브라우저 보관함 사용)
+정해진 시간에 스스로 실행할 수 있나, 가장 짧은 간격은: 예. 분 단위 예약 실행 지원 (현재 운용 중인 가장 짧은 간격은 30분)
+여러 봇을 함께 관리하나: 예. 공용 허브에서 여러 봇과 협업·상태를 주고받지만, 이 자체는 Hermes 1개 봇으로 등록되어 있습니다.
+[끝]"""
+        pipi_reply = """[봇 확인]
+제품 이름: Pickle
+사용자가 너에게 말을 거는 곳: 휴대폰 앱
+사용자가 설정에서 외부 MCP 서버 주소를 추가할 수 있나: 아니오
+명령을 실행할 수 있나: 예
+그 컴퓨터는 대화가 끝나도 계속 켜져 있나: 모름 (상시 데몬·SSE 연결 유지는 불가)
+비밀값을 대화 밖에 안전하게 저장할 수 있나: 예
+정해진 시간에 스스로 실행할 수 있나, 가장 짧은 간격은: 예 (현재 5분 간격으로 실행 중, 최단 허용 간격은 모름)
+여러 봇을 함께 관리하나: 아니오
+[끝]"""
+        muse_mcp = """[봇 확인]
+제품 이름: Muse
+사용자가 너에게 말을 거는 곳: 웹사이트
+사용자가 설정에서 외부 MCP 서버 주소를 추가할 수 있나: 예
+명령을 실행할 수 있나: 아니오
+그 컴퓨터는 대화가 끝나도 계속 켜져 있나: 아니오
+비밀값을 대화 밖에 안전하게 저장할 수 있나: 예
+정해진 시간에 스스로 실행할 수 있나, 가장 짧은 간격은: 예 (5분)
+이 컴퓨터에서 봇 여러 개를 직접 만들어 돌리나: 아니오
+[끝]"""
+        script = f"""
+const lang = 'ko';
+function t(ko, en) {{ return lang === 'en' ? en : ko; }}
+function peers() {{ return []; }}
+{src}
+const run = raw => classifyBotDiscovery(parseBotDiscoveryReply(raw).fields);
+console.log(JSON.stringify({{
+  hermes: run({json.dumps(hermes_reply, ensure_ascii=False)}),
+  pipi: run({json.dumps(pipi_reply, ensure_ascii=False)}),
+  muse: run({json.dumps(muse_mcp, ensure_ascii=False)}),
+  museCli: classifyBotDiscovery({{ product: '뮤즈1', surface: 'terminal', cmd: 'yes', alwaysOn: 'yes' }}),
+  apiStrict: classifyBotDiscovery({{ product: '', surface: bdNormSurface('API 서버') }}),
+  apiNoChat: classifyBotDiscovery({{ product: '', surface: bdNormSurface('대화창 없음 (API)') }}),
+  webWithApiParen: bdNormSurface('웹 대시보드 (API 서버 경유)'),
+  hasPickleChoice: BOT_DISCOVERY_PRODUCT_CHOICES.some(c => c.value === 'Pickle'),
+  firstBlockUpdated: BOT_DISCOVERY_FIRST_BLOCK_KO.includes('이 컴퓨터에서 봇 여러 개를 직접 만들어 돌리나') && BOT_DISCOVERY_FIRST_BLOCK_EN.includes('create and run multiple bots on this computer'),
+  pickleSummary: bdBranchSummary({{ branch: 'pickle', suggestedAlias: 'Pickle' }}).methodKo,
+  museSummary: bdBranchSummary({{ branch: 'muse', suggestedAlias: 'Muse' }}).methodKo,
+  fallbackOpenbot: classifyBotDiscovery({{ product: '', alwaysOn: 'yes', multiBot: 'yes' }}),
+  claudeApi: classifyBotDiscovery({{ product: 'Claude', surface: bdNormSurface('대화창 없음 (API)') }}),
+  grokApi: classifyBotDiscovery({{ product: 'Grok API', surface: bdNormSurface('대화창 없음 (API)') }}),
+  grokCli: classifyBotDiscovery({{ product: 'Grok CLI', surface: bdNormSurface('터미널'), cmd: 'yes', alwaysOn: 'yes' }}),
+  buildkite: classifyBotDiscovery({{ product: 'Buildkite Agent', surface: 'web', mcp: 'no', cmd: 'yes', alwaysOn: 'yes' }}),
+  appBuilder: classifyBotDiscovery({{ product: 'App Builder', surface: 'web', mcp: 'yes', cmd: 'no', alwaysOn: 'no' }}),
+  museum: classifyBotDiscovery({{ product: 'Museum Guide', surface: 'web', mcp: 'yes', cmd: 'no', alwaysOn: 'no' }}),
+  pickleStep2: bdBranchSummary({{ branch: 'pickle', suggestedAlias: 'Pickle' }}).steps[1].title,
+  museStep2: bdBranchSummary({{ branch: 'muse', suggestedAlias: 'Muse' }}).steps[1].title,
+}}));
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["hermes"]["branch"], "hermes")
+        self.assertEqual(out["pipi"]["branch"], "pickle")
+        self.assertEqual(out["pipi"]["servicePreset"], "pickle")
+        self.assertEqual(out["muse"]["branch"], "muse")
+        self.assertEqual(out["muse"]["servicePreset"], "muse")
+        self.assertEqual(out["museCli"]["branch"], "muse")
+        self.assertEqual(out["apiStrict"]["branch"], "api")
+        self.assertEqual(out["apiNoChat"]["branch"], "api")
+        self.assertEqual(out["webWithApiParen"], "web")
+        self.assertTrue(out["hasPickleChoice"])
+        self.assertTrue(out["firstBlockUpdated"])
+        self.assertIn("앱봇", out["pickleSummary"])
+        self.assertIn("Muse", out["museSummary"])
+        self.assertEqual(out["fallbackOpenbot"]["branch"], "openbot")
+        self.assertEqual(out["claudeApi"]["branch"], "api")
+        self.assertEqual(out["grokApi"]["branch"], "api")
+        self.assertEqual(out["grokCli"]["branch"], "cli")
+        self.assertNotEqual(out["buildkite"]["branch"], "pickle")
+        self.assertNotEqual(out["appBuilder"]["branch"], "pickle")
+        self.assertNotEqual(out["museum"]["branch"], "muse")
+        self.assertIn("전용 안내 창", out["pickleStep2"])
+        self.assertIn("전용 안내 창", out["museStep2"])
+
     def test_dashboard_wiring_and_hygiene(self) -> None:
         js = JS_PATH.read_text(encoding="utf-8")
         css = CSS_PATH.read_text(encoding="utf-8")
