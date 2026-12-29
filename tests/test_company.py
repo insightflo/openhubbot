@@ -7,6 +7,10 @@ about any hub's owner may be needed for a round to work.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
 from typing import Any
 
 from tests.test_hubbot_ops import _wait_for
@@ -235,3 +239,16 @@ class DataTests(CompanyCase):
         for days, value in ((9, 100), (7, 120), (0, 190)):
             self.save("readings", {"measure_id": self.measure, "value": value, "read_at": ago(days=days, minutes=1), "source_ref": "장부"})
         self.assertAlmostEqual(self.company_now()["measures"][0]["now"]["value"], 70, delta=0.5)
+
+
+class ReadingWordsTests(unittest.TestCase):
+    def test_a_number_is_taken_only_when_it_is_plain(self) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            self.skipTest("bun is required")
+        said = {"지표 12 = 1,052회 (오늘)": 1052, "**지표 12** = 3.5%": 3.5, "지표 12 (구독) = 30명": 30, "지표 12 = 0": 0, "지표 12 = -3": -3, "지표 12 = 못 읽음 (로그인)": "gap",
+                "지표 12 = 1.2만": None, "지표 12 = 2026-12-30 30명": None, "지표 12 = 30~40": None, "지표 12 = 5k": None, "지표 123 = 5": None}
+        script = f"import {{ readingIn }} from {json.dumps(str(Path(__file__).resolve().parents[1] / 'broker/company'))};" \
+                 f"console.log(JSON.stringify({json.dumps(list(said))}.map(words => {{ const got = readingIn(words, 12); return got && (got.value ?? 'gap'); }})));"
+        done = subprocess.run([bun, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual(json.loads(done.stdout), list(said.values()))

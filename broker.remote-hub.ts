@@ -26537,7 +26537,7 @@ const company = createCompanyModule({
     });
   },
   hubCounts: {
-    asked_7d: { label: "최근 7일 동안 사람에게 여쭌 승인", count: () => countSince("SELECT COUNT(*) AS n FROM human_approvals WHERE created_at > ?", 7) },
+    answered_7d: { label: "최근 7일 동안 사람이 답한 승인 카드", count: () => countSince("SELECT COUNT(*) AS n FROM human_approvals WHERE decided_at > ? AND status IN ('approved', 'rejected', 'revised')", 7) },
     done_7d: { label: "최근 7일 동안 끝난 업무", count: () => countSince("SELECT COUNT(*) AS n FROM tasks WHERE completed_at > ?", 7) },
     late_now: { label: "기한이 지났는데 열려 있는 업무", count: () => Number((db.query("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued', 'in_progress') AND due_at IS NOT NULL AND due_at < ?").get(new Date().toISOString()) as { n: number }).n) },
   },

@@ -174,7 +174,7 @@ export function ensureCompanySchema(db: Database): void {
 export function readingIn(text: string, measureId: number): { value: number | null; note: string } | null {
   const line = new RegExp(`지표\\s*#?${measureId}(?!\\d)[^=\\n]{0,80}=\\s*([^\\n]+)`, "u").exec(text.replace(/[*\`]/g, ""))?.[1]?.trim();
   if (!line) return null;
-  const number = /^([-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?)(?!\s*[~만천억]|[\d,.]*\d)/u.exec(line);
+  const number = /^([-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?)(?!\s*(?:[~만천억]|[-–/.]\s*\d|[kKmM]\b)|[\d,.]*\d)/u.exec(line);
   if (number) return { value: Number(number[1]!.replace(/,/g, "")), note: line.slice(number[0].length).trim().slice(0, 200) };
   return /못\s?(읽|잼|쟀)|확인\s?불가|미수집|unread|n\/a/iu.test(line) ? { value: null, note: line.slice(0, 200) } : null;
 }
@@ -229,7 +229,7 @@ export function createCompanyModule(deps: CompanyDeps) {
 
   /** What a task is for, for whoever works on it or looks into it. "" when it belongs to no goal. */
   function goalOf(taskId: number): string {
-    for (const cycle of all<CycleRow>("SELECT * FROM company_cycles WHERE state != 'draft' AND bets_json LIKE ? ORDER BY id DESC LIMIT 3", `%"task_id":${taskId}%`)) {
+    for (const cycle of all<CycleRow>("SELECT * FROM company_cycles WHERE state != 'draft' AND EXISTS (SELECT 1 FROM json_each(bets_json) WHERE json_extract(value, '$.task_id') = ?) ORDER BY id DESC LIMIT 1", taskId)) {
       const bet = betsOf(cycle).find((item) => item.task_id === taskId);
       const unit = bet && unitOf(cycle.unit_id);
       const measure = bet && one<MeasureRow>("SELECT * FROM company_measures WHERE id = ?", bet.measure_id);
@@ -415,7 +415,7 @@ export function createCompanyModule(deps: CompanyDeps) {
       if (missing.length && settled) for (const [id, reading] of await loosely(missing, said_)) found.set(id, reading);
       const quietFor = nowMs - Date.parse(ask.asked_at);
       const over = quietFor > GIVE_UP_MS;
-      if ([...wanted].some((item) => !found.has(item.id)) && !over) {
+      if (wanted.some((item) => !found.has(item.id)) && !over) {
         if (ask.tries === 1 && quietFor > ASK_AGAIN_MS && (settled || !said_.length)) {
           if (!said_.length) deps.reconnect(ask.bot_id);
           const unit = unitOf(ask.unit_id);
@@ -444,7 +444,7 @@ export function createCompanyModule(deps: CompanyDeps) {
       const from = said_.find((item) => item.id === row?.message);
       const quote = flat(row?.quote);
       if (!from || !items.some((item) => item.id === row.id) || quote.length < 2 || !flat(from.text).includes(quote)) continue;
-      const stands = typeof row.value === "number" && [...quote.replace(/,/g, "").matchAll(/[-+]?\d+(?:\.\d+)?/g)].some((match) => Number(match[0]) === row.value);
+      const stands = typeof row.value === "number" && [...quote.replace(/(?<=\d),(?=\d{3})/g, "").matchAll(/(?<![\d.])[-+]?\d+(?:\.\d+)?(?!\s*[만천억]|[\d.]*\d|[kKmM]\b)/g)].some((match) => Number(match[0]) === row.value);
       if (stands || row.value === null) out.set(row.id, { value: row.value, note: quote.slice(0, 200), ref: `message:${from.id}`, at: from.sent_at });
     }
     return out;
@@ -640,6 +640,8 @@ export function createCompanyModule(deps: CompanyDeps) {
     takeDecisions(unit, cycle);
     if (!measuresOf(unit.id).some((measure) => measure.kind === "result")) return true;
     if (cycle) {
+      // Work that could not be handed out the first time.
+      if (deps.mode === "act" && deps.mayAct() && betsOf(cycle).some((bet) => !bet.task_id && !bet.held && bet.outcome !== "dropped")) carryOut(unit, cycle);
       const close = due(cycle, nowMs);
       const ready = measure(unit, close ? iso(Math.max(Date.parse(cycle.started_at), Math.min(Date.parse(cycle.review_at), nowMs) - 12 * HOUR_MS)) : iso(nowMs - Math.min(...measuresOf(unit.id).map((item) => item.read_days)) * DAY_MS));
       if (!close || !ready) return true;
@@ -693,7 +695,7 @@ export function createCompanyModule(deps: CompanyDeps) {
   /** The whole company as data: what the page, the report and HubBot all read. */
   function view() {
     return {
-      mode: deps.mode, tokens_7d: spent(), hub_counts: Object.entries(deps.hubCounts).map(([name, item]) => ({ name, label: item.label })),
+      mode: deps.mode, tokens_7d: spent(), bots: deps.listBots().map(({ id, name }) => ({ id, name })), hub_counts: Object.entries(deps.hubCounts).map(([name, item]) => ({ name, label: item.label })),
       units: units().map((unit) => {
         const { roles_json, approval_id: _approval, ...plain } = unit;
         const roles = parse<Record<string, string>>(roles_json, {});
