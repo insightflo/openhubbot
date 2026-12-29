@@ -7628,30 +7628,50 @@ impl HubBotEngine {
     /// Ask which of the open requests a new approval request repeats. Any
     /// failure is "no answer": the broker then keeps every card.
     pub async fn find_same_requests(&self, request: SameRequestsRequest) -> SameRequestsResponse {
-        if !request.new.is_object() || request.others.is_empty() {
+        let SameRequestsRequest {
+            new,
+            others,
+            config,
+        } = request;
+        if !new.is_object() || others.is_empty() {
             return SameRequestsResponse::failed("nothing to compare");
         }
-        let llm = match self.background_llm_client(request.config).await {
+        let llm = match self.background_llm_client(config).await {
             Ok(client) => client,
             Err(error) => return SameRequestsResponse::failed(error),
         };
-        let messages = vec![
-            LlmMessage::system(same_request::SYSTEM_PROMPT),
-            LlmMessage::user(same_request::user_prompt(&request.new, &request.others)),
-        ];
-        match llm
-            .complete(&messages, &[], None, CancellationToken::new())
-            .await
-        {
-            Ok(response) => match same_request::parse(&response.text, &request.others) {
-                Some(same) => SameRequestsResponse {
-                    ok: true,
-                    same,
-                    error: None,
-                },
-                None => SameRequestsResponse::failed("unusable same-request reply"),
+        let read = async |new: &Value, others: &[Value]| -> Result<Vec<i64>, String> {
+            let messages = vec![
+                LlmMessage::system(same_request::SYSTEM_PROMPT),
+                LlmMessage::user(same_request::user_prompt(new, others)),
+            ];
+            let reply = llm
+                .complete(&messages, &[], None, CancellationToken::new())
+                .await
+                .map_err(|error| error.to_string())?;
+            same_request::parse(&reply.text, others)
+                .ok_or_else(|| "unusable same-request reply".to_owned())
+        };
+        let found = match read(&new, &others).await {
+            Ok(found) => found,
+            Err(error) => return SameRequestsResponse::failed(error),
+        };
+        // One reading can slip, and a wrong match closes a card nobody
+        // answered. So each match is read again the other way round, by itself.
+        let again = others
+            .iter()
+            .filter(|other| same_request::id_of(other).is_some_and(|id| found.contains(&id)))
+            .map(async |other| {
+                let back = read(other, std::slice::from_ref(&new)).await?;
+                Ok::<_, String>(same_request::id_of(other).filter(|_| !back.is_empty()))
+            });
+        match futures::future::try_join_all(again).await {
+            Ok(same) => SameRequestsResponse {
+                ok: true,
+                same: same.into_iter().flatten().collect(),
+                error: None,
             },
-            Err(error) => SameRequestsResponse::failed(error.to_string()),
+            Err(error) => SameRequestsResponse::failed(error),
         }
     }
 
@@ -11949,6 +11969,7 @@ impl HubBotEngine {
             sender: &request.sender_id,
             room: request.reply_room_id(),
             plain: plain || is_cancel_text(&request.text),
+            retry: compact_control_text(&request.text) == "다시시도",
             quoted: request.quoted_text.as_deref(),
             // A spoken card is worded differently in the room than on the card.
             above: match request.line_above.as_deref() {

@@ -26,6 +26,8 @@ const OPEN_LOOKBACK_MS = 14 * DAY_MS;
 /** For this long HubBot is told that the person settled the matter already. */
 const ANSWERED_LOOKBACK_MS = DAY_MS;
 const MAX_OTHERS = 8;
+/** So many open requests are looked through for those worth comparing. */
+const MAX_OPEN = 100;
 const TITLE_MAX = 300;
 const SUMMARY_MAX = 1_500;
 /** Below this share of common letter pairs an answered request is not looked at. */
@@ -71,8 +73,10 @@ export interface ApprovalMergeDeps {
   isReady: () => boolean;
   /** Ids of `others` that ask exactly what `asked` asks, or null when no answer came. */
   askHubBot: (asked: Record<string, unknown>, others: Array<Record<string, unknown>>) => Promise<number[] | null>;
-  /** Close a pending card in favour of another. False when it was answered meanwhile. */
+  /** Close a pending card in favour of another. False when it was answered, or the other one was closed, meanwhile. */
   close: (id: number, keptId: number) => boolean;
+  /** What a closed card says changed: the one that stayed was answered or replaced. */
+  redraw: (id: number) => void;
   /** Tell the bot behind a closed card what became of the one that stayed. */
   tellAsker: (card: MergedCard, keptId: number) => void;
   redact: (text: string) => string;
@@ -94,8 +98,8 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
   const now = deps.now ?? Date.now;
   /** Looks under way, by the card they are about. */
   const looks = new Map<number, Promise<void>>();
-  /** Cards the person has pressed while a look was under way: these stay. */
-  const pressed = new Set<number>();
+  /** Cards the person has pressed while a look was under way, with the presses that wait: these stay. */
+  const pressed = new Map<number, number>();
 
   const read = (id: number) => db.query("SELECT * FROM human_approvals WHERE id = ?").get(id) as Row | null;
 
@@ -104,16 +108,19 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
     return db.query(
       `SELECT * FROM human_approvals WHERE status = 'pending' AND id < ? AND created_at > ? AND target_human_id = ?
         ORDER BY id DESC LIMIT ?`,
-    ).all(card.id, new Date(now() - OPEN_LOOKBACK_MS).toISOString(), card.target_human_id, MAX_OTHERS) as Row[];
+    ).all(card.id, new Date(now() - OPEN_LOOKBACK_MS).toISOString(), card.target_human_id, MAX_OPEN) as Row[];
   }
+
+  const closedFor = (id: number) => db.query("SELECT * FROM human_approvals WHERE replaced_by = ? ORDER BY id").all(id) as Row[];
 
   /** Close `id` in favour of `keptId`; what `id` had taken over goes along. */
   function merge(id: number, keptId: number): boolean {
     const card = read(id);
     if (!card || id === keptId || !deps.close(id, keptId)) return false;
-    const taken = [card, ...(db.query("SELECT * FROM human_approvals WHERE replaced_by = ?").all(id) as Row[])];
+    const before = closedFor(id);
     db.run("UPDATE human_approvals SET replaced_by = ? WHERE replaced_by = ?", [keptId, id]);
-    if (read(keptId)?.status !== "pending") for (const row of taken) tell(row, keptId);
+    for (const row of before) deps.redraw(row.id);
+    if (read(keptId)?.status !== "pending") for (const row of [card, ...before]) tell(row, keptId);
     return true;
   }
 
@@ -128,7 +135,7 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
   }
 
   async function look(card: Row): Promise<void> {
-    const others = openBefore(card).filter((other) => comparable(card, other));
+    const others = openBefore(card).filter((other) => comparable(card, other)).slice(0, MAX_OTHERS);
     if (others.length && !deps.isReady()) return;
     const same = others.length ? await deps.askHubBot(facts(card), others.map(facts)) : [];
     if (same === null) return;
@@ -152,6 +159,7 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
   }
 
   function startLook(card: Row): void {
+    if (looks.has(card.id)) return;
     const running = look(card)
       .catch((error) => console.warn(`[approval-merge] #${card.id}: ${error instanceof Error ? error.message : String(error)}`))
       .finally(() => looks.delete(card.id));
@@ -173,21 +181,31 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
      * that stays.
      */
     async beforeDecision(id: number, maxMs = 4_000): Promise<() => void> {
-      if (looks.size) {
-        pressed.add(id);
+      // A look is about its card and older ones, so only these can touch this one.
+      const about = [...looks].filter(([card]) => card >= id).map(([, look]) => look);
+      if (about.length) {
+        pressed.set(id, (pressed.get(id) ?? 0) + 1);
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
-          Promise.all(looks.values()),
+          Promise.all(about),
           new Promise((resolve) => { timer = setTimeout(resolve, maxMs); }),
         ]);
         clearTimeout(timer);
       }
-      return () => { pressed.delete(id); };
+      return () => {
+        if (!about.length) return;
+        const left = (pressed.get(id) ?? 0) - 1;
+        if (left > 0) pressed.set(id, left);
+        else pressed.delete(id);
+      };
     },
 
     /** This card was answered or withdrawn: the bots behind the closed ones hear it. */
     settled(id: number): void {
-      for (const row of db.query("SELECT * FROM human_approvals WHERE replaced_by = ? ORDER BY id").all(id) as Row[]) tell(row, id);
+      for (const row of closedFor(id)) {
+        deps.redraw(row.id);
+        tell(row, id);
+      }
     },
 
     /** Cards of the same bot that this one took over, for the answer it gets. */
@@ -253,6 +271,7 @@ export function factsOf(row: Row, redact: (text: string) => string): Record<stri
   return {
     id: row.id,
     title: redact(row.title).slice(0, TITLE_MAX),
+    ...(row.title.length > TITLE_MAX ? { title_is_cut: true } : {}),
     summary: redact(row.summary).slice(0, SUMMARY_MAX),
     ...(row.summary.length > SUMMARY_MAX ? { summary_is_cut: true } : {}),
     choices: parseOptions(row.options_json),
@@ -270,9 +289,11 @@ export function answerOf(row: { status: string; selected_option: string | null; 
 }
 
 function identical(a: Row, b: Row): boolean {
+  // Each lease of a key is its own grant.
+  if (a.vault_lease_meta_json || b.vault_lease_meta_json) return false;
   const key = (row: Row) => JSON.stringify([
     row.requester_id, row.target_human_id, row.source_room_id ?? "", row.title.trim(), row.summary.trim(),
-    parseOptions(row.options_json), row.fields_json ?? "", Boolean(row.multi_select), Boolean(row.allow_other), row.vault_lease_meta_json ?? "",
+    parseOptions(row.options_json), row.fields_json ?? "", Boolean(row.multi_select), Boolean(row.allow_other),
   ]);
   return key(a) === key(b);
 }
@@ -283,27 +304,60 @@ export function comparable(a: Row, b: Row): boolean {
   if (Boolean(a.multi_select) !== Boolean(b.multi_select)) return false;
   const [left, right] = [a.source_room_id ?? "", b.source_room_id ?? ""];
   if (left.startsWith("task:") && right.startsWith("task:") && left !== right) return false;
-  return sameAmounts(`${a.title}\n${a.summary}\n${a.options_json ?? ""}`, `${b.title}\n${b.summary}\n${b.options_json ?? ""}`);
+  const [one, other] = [a, b].map((row) => [row.title, row.summary, ...parseOptions(row.options_json)].join("\n"));
+  return sameAmounts(one, other) && sameNames(one, other);
 }
 
 function hasFields(row: Row): boolean {
   return Boolean(row.fields_json) && row.fields_json !== "[]";
 }
 
-/** Money is never a matter of wording. */
+const CURRENCY = "(?:US|SG|HK|NT|AU|CA|NZ|S|A|C|R)?\\$|[€£¥₩₹₫฿₿]"
+  + "|(?<![A-Z])(?:USD|KRW|EUR|JPY|GBP|CNY|RMB|SGD|HKD|TWD|AUD|CAD|NZD|CHF|INR|THB|VND|IDR|MYR|PHP|AED|SEK|NOK|DKK|MXN|BRL|TRY|USDT|USDC|BTC|ETH)(?![A-Z])"
+  // A word like "직원" is no money: these follow a number.
+  + "|(?<=[\\d십백천만억조]\\s*)(?:원|달러|불|유로|엔|위안|파운드|바트|루피|프랑|페소|동(?![가-힣]))";
+const SCALE = "(?<=[\\d십백천만억조]\\s*)[십백천만억조]|(?<=\\d\\s*)(?:[KMB]|BN|MN|MIL|MILLION|BILLION|THOUSAND)(?![A-Z])";
+/** Digits, money words and the signs between them, as long as nothing else comes in between. */
+const RUN = new RegExp(`(?:${CURRENCY}|${SCALE}|\\d[\\d.,]*|(?<![A-Z])X(?![A-Z])|[-+×*/~→>%,]|\\s)+`, "giu");
+const HAS_CURRENCY = new RegExp(CURRENCY, "iu");
+const SPELLED = /[일이삼사오육륙칠팔구십백천만억조]+\s?(?:원|달러|불|유로|엔|위안)/gu;
+
+/**
+ * Every place a text speaks of money, in order and each wording once, as it is
+ * written: with its sign, unit, range, sum or list. Nothing is worked out, so
+ * the same amount in another notation counts as another one.
+ */
+function moneyIn(raw: string): string {
+  // Full-width signs and digits, the minus signs of other keyboards, "1,000".
+  const text = raw.normalize("NFKC").replace(/[−–—﹣]/g, "-").replace(/(?<=\d),(?=\d{3}(?!\d))/g, "");
+  const runs = [...text.matchAll(RUN)].map(([run]) => run).filter((run) => /\d/.test(run) && HAS_CURRENCY.test(run));
+  const spelled = [...text.matchAll(SPELLED)].map(([words]) => words);
+  const plain = [...runs, ...spelled].map((run) => run.trim().replace(/(?<=\d)\s+(?=\d)/g, "_").replace(/\s/g, "").replace(/[.,]+$|^[,]+/g, "").toUpperCase());
+  return JSON.stringify([...new Set(plain)]);
+}
+
+/** Money is never a matter of wording: both texts must write the same amounts. */
 export function sameAmounts(a: string, b: string): boolean {
-  const amounts = (text: string) => new Set(
-    [...text.matchAll(/([$€₩¥]|USD|KRW)?\s?(\d[\d,]*(?:\.\d+)?)\s*(만\s?원|억\s?원|천\s?원|원|달러|USD|KRW|유로)?/gi)]
-      .filter((match) => match[1] || match[3])
-      .map((match) => {
-        const unit = `${match[1] ?? ""}${match[3] ?? ""}`.replace(/\s/g, "").toUpperCase();
-        const scale = unit.includes("억") ? 1e8 : unit.includes("만") ? 1e4 : unit.includes("천") ? 1e3 : 1;
-        const currency = /[$]|USD|달러/.test(unit) ? "$" : /€|유로/.test(unit) ? "€" : /¥/.test(unit) ? "¥" : "₩";
-        return `${currency}${Number(match[2].replaceAll(",", "")) * scale}`;
-      }),
-  );
-  const [left, right] = [amounts(a), amounts(b)];
-  return left.size === right.size && [...left].every((amount) => right.has(amount));
+  return moneyIn(a) === moneyIn(b);
+}
+
+/** Commits, versions and "#12" numbers a text names. */
+function namesIn(text: string): Record<"commits" | "versions" | "numbers", string[]> {
+  const all = (pattern: RegExp) => [...new Set([...text.toLowerCase().matchAll(pattern)].map(([name]) => name))];
+  return {
+    commits: all(/(?<![\p{L}\p{N}])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\p{L}\p{N}])/gu),
+    versions: all(/(?<![\p{L}\p{N}.])v?\d+\.\d+\.\d+(?![\p{N}.])/gu).map((version) => version.replace(/^v/, "")),
+    numbers: all(/#\d+/g),
+  };
+}
+
+/** Two requests that each name their commit, version or item, and share none, are about different things. */
+export function sameNames(a: string, b: string): boolean {
+  const [left, right] = [namesIn(a), namesIn(b)];
+  const share = (one: string[], other: string[]) => !one.length || !other.length
+    || one.some((name) => other.some((known) => name.startsWith(known) || known.startsWith(name)));
+  const all = (names: typeof left) => [...names.commits, ...names.versions, ...names.numbers.map((name) => `${name};`)];
+  return share(left.commits, right.commits) && share(left.versions, right.versions) && share(all(left), all(right));
 }
 
 function parseOptions(raw: string | null): string[] {

@@ -4991,7 +4991,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   if (method === "POST" && sub === "/internal/confirm-cards") {
     const changed = settledCards.tell((await readJsonObject(req)).cards);
     for (const messageId of changed) broadcastCardMessage(messageId);
-    return Response.json({ ok: true, shown: changed.length });
+    return Response.json({ ok: true, shown: changed.length }, { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "POST" && sub === "/internal/share-files") {
     try {
@@ -11524,7 +11524,7 @@ async function alreadyAnsweredForHubBot(body: Record<string, unknown>): Promise<
     roomId: resolveApprovalTaskBinding(body.task_id, normalizeRoomId(body.source_room_id)).roomId,
     multiSelect: body.multi_select === true,
   });
-  return answered ? Response.json({ ok: false, already_answered: answered }) : null;
+  return answered ? Response.json({ ok: false, already_answered: answered }, { headers: { "Cache-Control": "no-store" } }) : null;
 }
 
 function handleCreateHumanApproval(body: Record<string, unknown>): { approval: HumanApprovalPublic; message_id: number } {
@@ -12397,7 +12397,7 @@ function applyHumanApprovalDecision(
   return { ok: true, status: 200, approval, message_id: replyId };
 }
 
-/** Close a request that came up again. It is neither approved nor declined. */
+/** Close a request that came up again. It is neither approved nor declined, and never closes for a card that is closed itself. */
 function closeRepeatedApproval(id: number, keptId: number): boolean {
   const card = getHumanApproval(id);
   if (!card) return false;
@@ -12406,8 +12406,10 @@ function closeRepeatedApproval(id: number, keptId: number): boolean {
     const updated = db.run(
       `UPDATE human_approvals
        SET status = 'cancelled', replaced_by = ?, decision_note = ?, decided_by = ?, decided_at = ?, revision = ?
-       WHERE id = ? AND status = 'pending'`,
-      [keptId, `같은 요청이라 #${keptId}(으)로 합쳤습니다`, HUBBOT_ID, at, card.revision + 1, id],
+       WHERE id = ? AND id <> ? AND status = 'pending'
+         AND EXISTS (SELECT 1 FROM human_approvals kept
+                      WHERE kept.id = ? AND kept.replaced_by IS NULL AND kept.status IN ('pending', 'approved', 'rejected'))`,
+      [keptId, `같은 요청이라 #${keptId}(으)로 합쳤습니다`, HUBBOT_ID, at, card.revision + 1, id, keptId, keptId],
     );
     if (Number(updated.changes) !== 1) return false;
     insertActivityEvent({
@@ -12630,10 +12632,11 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
   if (!trimmedId) return 0;
   const now = new Date().toISOString();
   const note = reason.trim() || "cancelled";
+  let pending: Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }> = [];
   const changed = db.transaction(() => {
-    const pending = db.query(
+    pending = db.query(
       "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
-    ).all(trimmedId) as Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }>;
+    ).all(trimmedId) as typeof pending;
     if (!pending.length) return 0;
     const updated = db.run(
       `UPDATE human_approvals
@@ -12660,6 +12663,10 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
     return count;
   })();
   if (changed > 0) {
+    for (const card of pending) {
+      approvalMerge.settled(card.id);
+      broadcastCardMessage(card.relay_message_id);
+    }
     broadcastSnapshot();
   }
   return changed;
@@ -26455,6 +26462,7 @@ const approvalMerge: ApprovalMerge = createApprovalMerge({
     return result.data.same.map(Number).filter(Number.isInteger);
   },
   close: closeRepeatedApproval,
+  redraw: (id) => broadcastCardMessage(getHumanApproval(id)?.relay_message_id ?? null),
   tellAsker: tellMergedAsker,
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),

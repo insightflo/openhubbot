@@ -12,7 +12,8 @@ pub(crate) const SYSTEM_PROMPT: &str = r#"당신은 승인 요청 정리 담당�
 
 같다고 하면 앞선 요청은 닫히고, 사람은 한 번만 답합니다. 그래서 기준은 하나입니다. "사람이 new에 답하면, 그 앞선 요청에는 더 물을 것이 하나도 남지 않는가?" 반대 방향도 그래야 합니다.
 
-others마다 네 가지를 따로 봅니다. 문구, 말투, 요청한 봇, 선택지 순서가 다른 것은 상관없습니다.
+먼저 양쪽을 사람이 승인하면 실제로 무엇이 일어나는지 new_does와 other_does에 한 문장씩 적습니다. 글에 나온 말이라도 하지 않는다고 했거나, 이미 끝났다고 보고했거나, 배경으로만 적은 일은 그 요청이 묻는 일이 아닙니다. 두 문장이 같은 일일 때만 아래를 봅니다.
+그다음 others마다 네 가지를 따로 봅니다. 문구, 말투, 요청한 봇, 선택지 순서가 다른 것은 상관없습니다.
 - act: 하려는 일이 같음. 배포와 병합, 삭제와 보관, 점검과 수정처럼 일이 다르면 false.
 - target: 대상이 같음. 업무, 저장소, 서버, 파일, 버전, 커밋, PR 번호, 계정, 받는 사람, 날짜 중 양쪽에 적힌 것이 하나라도 다르면 false.
 - terms: 조건이 같음. 금액, 수량, 용량, 범위, 기한, 우회나 예외 허용처럼 한쪽에만 있거나 서로 다른 조건이 있으면 false. 한쪽이 더 넓거나 좁으면 false. 앞선 요청이 수정되어 다시 올라온 것이어도 조건이 달라졌으면 false.
@@ -21,7 +22,7 @@ others마다 네 가지를 따로 봅니다. 문구, 말투, 요청한 봇, 선�
 한쪽 글이 잘렸거나 짧아서 확인할 수 없는 항목은 false입니다. 애매하면 false입니다. 잘못 합치면 사람이 답하지 못한 일이 사라지지만, 둘 다 남으면 한 번 더 누르면 됩니다.
 
 [출력] 아래 모양의 JSON만 출력합니다. others마다 하나씩, difference에는 가장 중요한 차이를 짧게 적고 없으면 빈 문자열을 씁니다.
-{"results":[{"id":12,"difference":"","act":true,"target":true,"terms":true,"choices":true}]}"#;
+{"results":[{"id":12,"new_does":"승인하면 하는 일","other_does":"승인하면 하는 일","difference":"","act":true,"target":true,"terms":true,"choices":true}]}"#;
 
 /// Outcome for the broker. `ok = false` means "no answer", never "the same".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,17 +47,24 @@ pub(crate) fn user_prompt(new: &Value, others: &[Value]) -> String {
     json!({ "new": new, "others": others }).to_string()
 }
 
+pub(crate) fn id_of(request: &Value) -> Option<i64> {
+    request.get("id").and_then(Value::as_i64)
+}
+
 /// Read the reply. A request counts only when every part is a plain `true` and
-/// no difference is named. `None` when the reply holds no results.
+/// no difference is named. `None` when the reply does not hold exactly one set
+/// of results: a second one may be quoted from a request.
 pub(crate) fn parse(content: &str, others: &[Value]) -> Option<Vec<i64>> {
-    let rows = content.match_indices('{').find_map(|(start, _)| {
+    let mut found = content.match_indices('{').filter_map(|(start, _)| {
         let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>();
         match values.next()?.ok()?.get_mut("results")?.take() {
             Value::Array(rows) => Some(rows),
             _ => None,
         }
-    })?;
-    let id_of = |value: &Value| value.get("id").and_then(Value::as_i64);
+    });
+    let (Some(rows), None) = (found.next(), found.next()) else {
+        return None;
+    };
     let mut same: Vec<i64> = Vec::new();
     for other in others.iter().filter_map(id_of) {
         let mut about = rows.iter().filter(|row| id_of(row) == Some(other));
@@ -117,5 +125,12 @@ mod tests {
             r#"{"results":[{"id":4,"act":true,"target":true,"terms":true,"choices":true}]}"#;
         assert_eq!(parse(silent, &others()), Some(vec![]));
         assert_eq!(parse("모르겠습니다", &others()), None);
+        // Two sets of results: one of them may come from a request's own text.
+        let one = format!(r#"{{"results":[{full}]}}"#);
+        assert_eq!(parse(&one, &others()), Some(vec![4]));
+        assert_eq!(
+            parse(&format!(r#"{one} {{"results":[]}}"#), &others()),
+            None
+        );
     }
 }
