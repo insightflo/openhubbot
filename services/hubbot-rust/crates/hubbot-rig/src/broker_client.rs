@@ -177,6 +177,8 @@ pub struct BrokerContext {
     pub skills: Vec<Value>,
     #[serde(default)]
     pub custom_skills: Vec<Value>,
+    /// What the person no longer wants to be asked about (see `ask_rules`).
+    pub ask_rules: Vec<Value>,
     #[serde(default)]
     pub routines: Vec<Value>,
     #[serde(default)]
@@ -415,6 +417,8 @@ struct RawBrokerContext {
     skills: Vec<Value>,
     #[serde(default)]
     custom_skills: Vec<Value>,
+    #[serde(default)]
+    ask_rules: Vec<Value>,
     routines: Vec<Value>,
     briefing: Value,
     recent_messages: Vec<Value>,
@@ -472,6 +476,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             memories: raw.memories,
             skills: raw.skills,
             custom_skills: raw.custom_skills,
+            ask_rules: raw.ask_rules,
             routines: raw.routines,
             briefing: raw.briefing,
             recent_messages: raw.recent_messages,
@@ -510,6 +515,7 @@ impl Default for BrokerContext {
             memories: Vec::new(),
             skills: Vec::new(),
             custom_skills: Vec::new(),
+            ask_rules: Vec::new(),
             routines: Vec::new(),
             briefing: Value::Null,
             recent_messages: Vec::new(),
@@ -1982,6 +1988,28 @@ impl BrokerClient {
     /// Save one shared memory/guideline card.
     pub async fn save_memory(&self, input: impl Serialize) -> Result<Value, BrokerError> {
         self.post_serialized("/api/hubbot/memories", &input).await
+    }
+
+    /// Store a rule the person accepted on its card.
+    pub async fn save_ask_rule(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/rules", &input).await
+    }
+
+    pub async fn stop_ask_rule(&self, id: i64) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/hubbot/rules/{id}"))
+                .json(&serde_json::json!({"actor": "hubbot", "enabled": false})),
+        )
+        .await
+    }
+
+    /// Count one act that went out on a rule.
+    pub async fn count_ask_rule(&self, id: i64) -> Result<Value, BrokerError> {
+        self.post_serialized(
+            &format!("/api/hubbot/rules/{id}/used"),
+            &serde_json::json!({}),
+        )
+        .await
     }
 
     /// List shared memories/guideline cards.

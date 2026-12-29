@@ -1204,6 +1204,8 @@ mod alone;
 use alone::{Clearance, Errand, order_is_clear, own_acts_block};
 #[path = "engine_direction.rs"]
 mod direction;
+#[path = "engine_offers.rs"]
+mod offers;
 use direction::{DirectionCheck, direction_prompts, track_plan_write};
 #[path = "engine_heartbeat.rs"]
 mod heartbeat;
@@ -2032,6 +2034,11 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListSkills { .. }
             | HubBotAction::ReadOperatorManual { .. }
     )
+}
+
+/// Whether the person has to read the card: never by voice.
+fn is_read_before_yes(action: &HubBotAction) -> bool {
+    is_custom_skill_authoring(action) || matches!(action, HubBotAction::ProposeNoAskRule { .. })
 }
 
 fn is_custom_skill_authoring(action: &HubBotAction) -> bool {
@@ -6132,6 +6139,10 @@ pub struct HubBotEngine {
     /// Shared provider failure cooldown circuit breaker across foreground
     /// rounds, routines, and background jobs in this engine instance.
     llm_cooldowns: Arc<ProviderCooldownRegistry>,
+    /// How long after a turn HubBot may propose a rule or a skill by itself.
+    /// `None`: never.
+    propose_after_turn: Option<Duration>,
+    proposing: Arc<tokio::sync::Mutex<()>>,
     /// In-memory map of queued bot-report digestion `job_id` -> origin metadata
     /// so completion routing knows whether a report had a user-initiated origin room.
     digest_origins: Arc<Mutex<HashMap<i64, DigestOriginMeta>>>,
@@ -6445,8 +6456,17 @@ impl HubBotEngine {
             llm_cooldowns: Arc::new(ProviderCooldownRegistry::new(
                 llm_failure_cooldown_from_env(),
             )),
+            propose_after_turn: None,
+            proposing: Arc::default(),
             digest_origins: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Let HubBot propose rules and skills by itself after a turn, unless
+    /// `HUBBOT_PROPOSALS=0`.
+    pub fn with_proposals(mut self) -> Self {
+        self.propose_after_turn = offers::after_turn_from_env();
+        self
     }
 
     /// Override the bot-report coalescing window in milliseconds. `0` flushes
@@ -9238,6 +9258,9 @@ impl HubBotEngine {
             };
             self.activation_close_room_sources(request.reply_room_id(), reason);
         }
+        if let Ok(output) = &outcome {
+            self.propose_after(&request, output);
+        }
         outcome
     }
 
@@ -10307,7 +10330,7 @@ impl HubBotEngine {
                 }
                 // Voice turns can never approve custom skill authoring blind:
                 // full-text review requires a text chat confirmation card.
-                if request.voice_call && is_custom_skill_authoring(&action) {
+                if request.voice_call && is_read_before_yes(&action) {
                     let guidance = CUSTOM_SKILL_VOICE_REJECTION_MESSAGE;
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
@@ -10447,6 +10470,7 @@ impl HubBotEngine {
                 // nothing runs ahead of what the person has yet to decide.
                 let errand = Errand {
                     pool: &self.pool,
+                    broker: &self.broker,
                     context,
                     usage: &usage,
                     cancellation: &cancellation,
@@ -11591,6 +11615,10 @@ impl HubBotEngine {
             current_time_block: context.formatted_current_time_block(),
             cross_room_activity_block,
             works_alone: context.config.works_alone(),
+            ask_rules_block: crate::ask_rules::prompt_block(
+                &crate::ask_rules::rules(&context.ask_rules),
+                peers,
+            ),
         })
     }
 
@@ -12001,7 +12029,7 @@ impl HubBotEngine {
             let spec = registry_spec_for(action);
             let (ok, message) = if let Some(skipped) = skipped {
                 (false, skipped)
-            } else if request.voice_call && is_custom_skill_authoring(action) {
+            } else if request.voice_call && is_read_before_yes(action) {
                 (false, CUSTOM_SKILL_VOICE_REJECTION_MESSAGE.to_owned())
             } else if let Err(denial) = budget_ledger.can_afford(spec) {
                 (false, budget_denial_tool_content(&denial))
@@ -12028,6 +12056,16 @@ impl HubBotEngine {
                     self.defect_sink.report_broker_tool_failure(action, &result);
                     if let HubBotAction::StartBackgroundJob { .. } = action {
                         last_job_id = extract_job_id(&result.data).or(last_job_id);
+                    }
+                    if result.ok
+                        && let HubBotAction::ProposeNoAskRule {
+                            tool,
+                            words,
+                            bot_ids,
+                            ..
+                        } = action
+                    {
+                        self.remember_rule(tool, bot_ids, words, &peers);
                     }
                     if result.ok
                         && let Some((bot_id, outreach_text, was_status_inquiry)) =
@@ -14130,6 +14168,7 @@ async fn run_background_job_inner(
             );
             let errand = Errand {
                 pool: &runtime.pool,
+                broker: &runtime.broker,
                 context: &context,
                 usage: &usage,
                 cancellation: &cancellation,

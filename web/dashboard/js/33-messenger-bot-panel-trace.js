@@ -250,6 +250,8 @@ function humanizeTraceToolPurpose(name, summary) {
   update_room: ['대화방 설정 수정', 'Update room'],
   delete_room: ['대화방 삭제', 'Delete room'],
   decide_approval: ['승인 요청 처리', 'Decide approval'],
+  propose_no_ask_rule: ['묻지 않는 규칙 제안', 'Propose a no-ask rule'],
+  stop_no_ask_rule: ['묻지 않는 규칙 끄기', 'Stop a no-ask rule'],
   vault_proxy_fetch: ['볼트 프록시 조회', 'Fetch via vault proxy'],
   request_vault_lease: ['볼트 임시 임대 요청', 'Request vault lease'],
  };

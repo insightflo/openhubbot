@@ -93,6 +93,7 @@ import {
 } from "./broker/hubbot_files";
 import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
+import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -1514,6 +1515,7 @@ const hubBotOpsHost: HubBotOpsHost = {
 ensureHubBotOpsSchema(db);
 ensureHubBotManualSchema(db);
 ensureHubBotSkillsSchema(db);
+ensureAskRulesSchema(db);
 const hubBotOps = new HubBotOps(db, hubBotOpsHost);
 const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore, {
   hubVersion: HUB_VERSION,
@@ -1526,6 +1528,28 @@ const hubbotManualNotesStore = new HubBotManualNotesStore(db, {
   redactFn: redactSecrets,
 });
 hubBotOps.setSkillsManager(hubBotSkills);
+const askRules = createAskRules({
+  db,
+  hubBotId: HUBBOT_ID,
+  peer: (id) => {
+    const peer = resolvePeer(id);
+    if (!peer) return null;
+    // HubBot writes "name (host)" for a bot that sits on a host.
+    const rows = [peer, peer.host_id ? getPeer(peer.host_id) : null].filter(Boolean);
+    const [seen] = buildHubBotPeerViews(rows as unknown as Array<Record<string, unknown>>);
+    const names = [seen.display_name, seen.agent_name, seen.alias, seen.name, peer.id]
+      .filter((name): name is string => Boolean(name));
+    return {
+      id: peer.id,
+      name: peer.display_name || peer.alias || peer.id,
+      names: seen.host_name ? names.flatMap((name) => [name, `${name} (${seen.host_name})`]) : names,
+      isOwnBot: peer.id !== HUBBOT_ID
+        && ![peer.kind, peer.role].some((value) => ["human", "external", "service"].includes((value ?? "").toLowerCase())),
+    };
+  },
+  runtimeSecrets: () => hubBotRustSecretValues(),
+  redact: redactSecrets,
+});
 
 /** `hub_settings` marker of the one-time startup auto-seed (v7 catalog). */
 const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v7";
@@ -3953,6 +3977,9 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     memories,
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
     custom_skills: hubBotSkills.listCustomSkills().map(slimInternalContextCustomSkill),
+    ask_rules: askRules.list()
+      .filter((rule) => rule.enabled)
+      .map(({ id, tool, words, bots }) => ({ id, tool, words, bot_ids: bots.map((bot) => bot.id) })),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
@@ -5559,6 +5586,16 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     await readOptionalJsonObject(req);
     return Response.json(seedHubBotWelcome());
   }
+  if (sub === "/rules" || /^\/rules\/\d+(?:\/used)?$/.test(sub)) {
+    try {
+      return await handleHubBotRulesRoute(req, sub, method);
+    } catch (error) {
+      if (error instanceof AskRuleError) {
+        return Response.json({ ok: false, error: error.code, message: error.message }, { status: error.status });
+      }
+      throw error;
+    }
+  }
   if (
     sub === "/skills" ||
     sub === "/skills/custom" ||
@@ -6268,6 +6305,44 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
     } catch (error) {
       return hubBotRoutinesErrorResponse(error);
     }
+  }
+  return Response.json({ error: "not_found" }, { status: 404 });
+}
+
+/** What HubBot no longer asks about (broker/ask_rules.ts). */
+async function handleHubBotRulesRoute(req: Request, sub: string, method: string): Promise<Response> {
+  if (method === "GET" && sub === "/rules") {
+    return Response.json({ ok: true, rules: askRules.list() }, { headers: { "Cache-Control": "no-store" } });
+  }
+  const body = await readJsonObject(req, { allowEmpty: true });
+  const actorIds = botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req));
+  const humanOnly = (message: string) => new AskRuleError(message, 403, "human_only");
+  if (method === "POST" && sub === "/rules") {
+    const confirmation = verifiedCeoConfirmation(body, actorIds);
+    if (!confirmation) throw humanOnly("A rule needs the owner's answer to its card");
+    const rule = askRules.create(body, confirmation);
+    broadcastSnapshot();
+    return Response.json({ ok: true, rule }, { status: 201 });
+  }
+  const id = Number(/^\/rules\/(\d+)/.exec(sub)?.[1] ?? 0);
+  if (method === "POST" && sub.endsWith("/used")) {
+    askRules.used(id);
+    return Response.json({ ok: true });
+  }
+  if (method === "PATCH" && id > 0 && !sub.endsWith("/used")) {
+    if (typeof body.enabled !== "boolean") throw new AskRuleError("enabled must be a boolean", 400, "invalid_rule");
+    if (body.enabled && isBotActor(actorIds, completionGuardActorRole(body))) {
+      throw humanOnly("Only a person can switch a rule back on");
+    }
+    const rule = askRules.setEnabled(id, body.enabled);
+    broadcastSnapshot();
+    return Response.json({ ok: true, rule });
+  }
+  if (method === "DELETE" && id > 0 && !sub.endsWith("/used")) {
+    if (isBotActor(actorIds, completionGuardActorRole(body))) throw humanOnly("Only a person can delete a rule");
+    askRules.remove(id);
+    broadcastSnapshot();
+    return Response.json({ ok: true });
   }
   return Response.json({ error: "not_found" }, { status: 404 });
 }
@@ -26544,6 +26619,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/routines\/\d+$/.test(path)) ||
     (method === "GET" && /^\/hubbot\/routines\/\d+$/.test(path)) ||
     (method === "POST" && /^\/hubbot\/routines\/\d+\/run$/.test(path)) ||
+    ((method === "GET" || method === "POST") && path === "/hubbot/rules") ||
+    ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/rules\/\d+$/.test(path)) ||
     ((method === "GET" || method === "PUT") && path === "/hubbot/skills") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/skills/custom") ||
     ((method === "PUT" || method === "DELETE") && /^\/hubbot\/skills\/custom\/[^/]+$/.test(path)) ||

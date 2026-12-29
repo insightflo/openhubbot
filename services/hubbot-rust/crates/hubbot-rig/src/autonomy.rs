@@ -497,6 +497,18 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether these words touch, even by a mention, an act that is always the
+/// person's. For the words of a rule: "발행해 달라고 요청하기" orders nothing
+/// itself, but a rule may not promise it.
+pub(crate) fn names_guarded(words: &str) -> bool {
+    let lower = words.to_lowercase();
+    guarded_order(words).is_some()
+        || GUARDED_KO.iter().any(|word| lower.contains(word))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| GUARDED_EN.contains(&word))
+}
+
 fn never_sent(line: &str) -> bool {
     line.split(CLAUSE_ENDS)
         .any(|clause| NEVER.iter().any(|word| clause.contains(word)) && !forbids_ko(clause))

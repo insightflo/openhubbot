@@ -6223,6 +6223,12 @@ dialog#registerDialog.bd-mode-wide{width:min(680px,calc(100vw - 28px));max-heigh
   <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
    <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
    <label class="hubbot-toggle-row" for="hubbotActionAutonomy"><span><strong id="hubbotActionAutonomyLabel">되돌릴 수 있는 일은 알아서 하기</strong><br><span id="hubbotActionAutonomyHint" class="hubbot-key-hint">봇에게 일 시키기, 업무 정리처럼 되돌릴 수 있는 일은 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.</span></span><input id="hubbotActionAutonomy" name="action_autonomy" type="checkbox"></label>
+   <div id="hubbotAskRulesSection" class="hubbot-ops-form" role="group" aria-labelledby="hubbotAskRulesTitle" hidden>
+    <div class="hubbot-card-head"><strong id="hubbotAskRulesTitle" class="hubbot-card-title">앞으로 묻지 않는 일</strong></div>
+    <p class="hubbot-card-note" id="hubbotAskRulesHint">카드에서 수락하신 일은 묻지 않고 하고 결과만 알려 드립니다. 끄면 바로 다시 묻습니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 규칙이 있어도 묻습니다.</p>
+    <div id="hubbotAskRulesList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+    <span id="hubbotAskRulesStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+   </div>
    <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
    <details id="hubbotDefaultGuidelinesDetails" class="hubbot-guidelines-box hidden" hidden>
     <summary><span id="hubbotDefaultGuidelinesTitle">기본 탑재 운영 지침 (공용 · 항상 적용)</span><span id="hubbotDefaultGuidelinesCount" class="hubbot-card-state">0개</span></summary>
@@ -22099,6 +22105,8 @@ function applyStaticLang() {
  setTxt('#hubbotConfirmBeforeActionLabel', '실행 전 확인 받기', 'Confirm before actions');
  setTxt('#hubbotActionAutonomyLabel', '되돌릴 수 있는 일은 알아서 하기', 'Finish reversible work without asking');
  setTxt('#hubbotActionAutonomyHint', '봇에게 일 시키기, 업무 정리처럼 되돌릴 수 있는 일은 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.', 'Reversible work, such as instructing your bots or tidying tasks, is done without a card. Money, deletion, publishing or sending outside, deploys and secrets still ask.');
+ setTxt('#hubbotAskRulesTitle', '앞으로 묻지 않는 일', 'No longer asked');
+ setTxt('#hubbotAskRulesHint', '카드에서 수락하신 일은 묻지 않고 하고 결과만 알려 드립니다. 끄면 바로 다시 묻습니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 규칙이 있어도 묻습니다.', 'What you accepted on a card is done without asking, and you only see the result. Switch one off and HubBot asks again at once. Money, deletion, publishing or sending outside, deploys and secrets still ask.');
  setTxt('#hubbotAutoWelcomeLabel', '첫 진입 자동 환영 안내', 'Automatic welcome on first visit');
  setTxt('#hubbotSystemPromptExtraLabel', '추가 지시사항 (선택)', 'Extra instructions (optional)');
  setTxt('#hubbotSystemPromptHint', '위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.', 'The built-in operating guidelines above always apply. Anything typed here adds workspace-specific custom instructions on top.');
@@ -28656,6 +28664,8 @@ function humanizeTraceToolPurpose(name, summary) {
   update_room: ['대화방 설정 수정', 'Update room'],
   delete_room: ['대화방 삭제', 'Delete room'],
   decide_approval: ['승인 요청 처리', 'Decide approval'],
+  propose_no_ask_rule: ['묻지 않는 규칙 제안', 'Propose a no-ask rule'],
+  stop_no_ask_rule: ['묻지 않는 규칙 끄기', 'Stop a no-ask rule'],
   vault_proxy_fetch: ['볼트 프록시 조회', 'Fetch via vault proxy'],
   request_vault_lease: ['볼트 임시 임대 요청', 'Request vault lease'],
  };
@@ -46138,6 +46148,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
   setHubBotSettingsStatus(error && error.message ? error.message : t('설정을 불러오지 못했습니다.', 'Could not load settings.'), 'error');
  }
  void loadHubBotMemories(true);
+ void loadHubBotAskRules();
  void loadHubBotMissions(true);
  void loadHubBotBriefing(true);
  void loadHubBotSkills(true);
@@ -50684,6 +50695,88 @@ function renderHubBotRoutines() {
  }
 }
 // --- HubBot routines (end) ---
+// "앞으로 묻지 않는 일": the rules the owner accepted on a card
+// (broker/ask_rules.ts). A change here applies at once, apart from the form's
+// save button.
+let hubBotAskRulesCache = null;
+
+/** The hub's answer as rules, or null for a hub that has none of this. */
+function hubBotAskRuleList(payload) {
+ const rows = payload && Array.isArray(payload.rules) ? payload.rules : null;
+ return rows && rows
+  .filter(row => row && Number.isInteger(row.id) && text(row.words).trim())
+  .map(row => ({
+   id: row.id,
+   tool: text(row.tool),
+   kind: text(row.kind),
+   words: text(row.words).trim(),
+   bots: (Array.isArray(row.bots) ? row.bots : []).map(bot => text(bot && bot.name).trim()).filter(Boolean),
+   enabled: row.enabled === true,
+   used: Number(row.used_count) || 0,
+  }));
+}
+function hubBotAskRuleDetail(rule) {
+ const parts = [t(rule.kind, humanizeTraceToolPurpose(rule.tool, ''))];
+ if (rule.bots.length) parts.push(rule.bots.join(', '));
+ parts.push(rule.used ? t(rule.used + '번 묻지 않고 함', 'Used ' + rule.used + (rule.used === 1 ? ' time' : ' times')) : t('아직 쓴 적 없음', 'Not used yet'));
+ return parts.join(' · ');
+}
+async function loadHubBotAskRules() {
+ let failed = false;
+ try {
+  hubBotAskRulesCache = hubBotAskRuleList(await hubBotOptionalGet('/api/hubbot/rules'));
+  status('hubbotAskRulesStatus', '', 'success');
+ } catch (error) {
+  failed = true;
+  status('hubbotAskRulesStatus', error && error.message ? error.message : t('목록을 불러오지 못했습니다.', 'Could not load the list.'), 'error');
+ }
+ renderHubBotAskRules();
+ const section = $('hubbotAskRulesSection');
+ if (section && failed) section.hidden = false;
+}
+function renderHubBotAskRules() {
+ const section = $('hubbotAskRulesSection'), host = $('hubbotAskRulesList');
+ if (!section || !host) return;
+ section.hidden = hubBotAskRulesCache === null;
+ const rules = hubBotAskRulesCache || [];
+ host.replaceChildren(...rules.map(hubBotAskRuleItem));
+ if (hubBotAskRulesCache && !rules.length) {
+  host.append(el('p', 'hubbot-ops-empty', t('아직 없습니다. 같은 일을 거듭 승인하시면 허브봇이 카드로 여쭙니다. 대화에서 "이런 건 앞으로 묻지 마"라고 하셔도 됩니다.', 'None yet. HubBot asks on a card once you have approved the same thing more than once. You can also tell it "do not ask me about this again".')));
+ }
+}
+function hubBotAskRuleItem(rule) {
+ const item = el('div', 'hubbot-ops-item' + (rule.enabled ? '' : ' is-inactive'));
+ item.setAttribute('role', 'listitem');
+ item.append(el('p', 'hubbot-ops-rule', rule.words), el('p', 'hubbot-card-note', hubBotAskRuleDetail(rule)));
+ const acts = el('div', 'hubbot-ops-acts');
+ const toggle = el('button', 'hubbot-ops-badge ' + (rule.enabled ? 'is-active' : 'is-muted'), rule.enabled ? t('묻지 않음', 'Not asked') : t('꺼짐 · 다시 물음', 'Off · asks again'));
+ toggle.type = 'button';
+ toggle.setAttribute('aria-pressed', String(rule.enabled));
+ toggle.setAttribute('aria-label', t('묻지 않기 켜고 끄기: ', 'Switch the rule on or off: ') + rule.words);
+ toggle.addEventListener('click', () => { void changeHubBotAskRule(rule, 'PATCH', acts); });
+ const del = el('button', 'danger');
+ del.type = 'button';
+ del.setAttribute('aria-label', t('규칙 삭제: ', 'Delete the rule: ') + rule.words);
+ del.append(createKubaiIcon('trash', { size: 'sm' }), el('span', 'kub-lbl', t('삭제', 'Delete')));
+ del.addEventListener('click', () => { void changeHubBotAskRule(rule, 'DELETE', acts); });
+ acts.append(toggle, del);
+ item.append(acts);
+ return item;
+}
+async function changeHubBotAskRule(rule, method, acts) {
+ for (const button of acts.querySelectorAll('button')) button.disabled = true;
+ const enabled = !rule.enabled;
+ try {
+  await api('/api/hubbot/rules/' + rule.id, { method, body: method === 'PATCH' ? JSON.stringify({ enabled }) : undefined });
+  await loadHubBotAskRules();
+  status('hubbotAskRulesStatus', method === 'DELETE' || !enabled
+   ? t('이제 이 일은 다시 묻습니다.', 'HubBot asks about this again.')
+   : t('이제 이 일은 묻지 않습니다.', 'HubBot no longer asks about this.'), 'success');
+ } catch (error) {
+  renderHubBotAskRules();
+  status('hubbotAskRulesStatus', error && error.message ? error.message : t('규칙을 바꾸지 못했습니다.', 'Could not change the rule.'), 'error');
+ }
+}
 // --- Job cards: HubBot work shown where it was asked for (start) ---
 // A job that runs beside the chat gets one card under the message that asked
 // for it, and a panel with its steps. Cards refresh only while the chat is

@@ -252,6 +252,28 @@ impl Cards<'_> {
         approved
     }
 
+    /// What this person answered on cards that are still kept, oldest first,
+    /// and whether it was a yes. On a decision card only a choice that ran
+    /// counts: one that was not picked says nothing about its kind of act.
+    pub(crate) fn answered(&self, sender: &str) -> Vec<(PendingBatch, bool)> {
+        self.all()
+            .into_iter()
+            .filter(|card| card.row.approval_id.is_some() || card.row.sender_id == sender)
+            .filter_map(
+                |card| match (card.row.state.as_str(), card.row.approval_id) {
+                    (DONE, _) => Some((card.batch, true)),
+                    (CANCELLED, None) => Some((card.batch, false)),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    /// Close a card that never reached the person.
+    pub(crate) fn withdraw(&self, id: &str) {
+        self.claim(id, CANCELLED);
+    }
+
     /// Open cards that have waited at least `min_age` and can still be pressed.
     pub(crate) fn waiting(&self, now: u64, min_age: u64) -> Vec<PendingBatch> {
         self.all()
