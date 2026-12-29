@@ -410,7 +410,7 @@ async fn probe_cards() {
             Err(error) => out.push(json!({"id": case["id"], "error": error.to_string()})),
         }
     }
-    let gate = Arc::new(tokio::sync::Semaphore::new(2));
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
     let mut running = Vec::new();
     for (id, index, action, said, above) in acts {
         let (pool, context, gate, person) =
