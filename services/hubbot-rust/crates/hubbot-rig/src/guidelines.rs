@@ -358,6 +358,7 @@ pub struct SystemPromptInput {
     pub works_alone: bool,
     /// The rules the owner accepted (see `ask_rules`).
     pub ask_rules_block: String,
+    pub company_block: String,
 }
 
 /// Replaces every earlier line about asking first.
@@ -462,6 +463,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
         lines.push(WORKS_ALONE_PROMPT.to_owned());
     }
     push_if_nonempty(&mut lines, &input.ask_rules_block);
+    push_if_nonempty(&mut lines, &input.company_block);
     if !input.system_prompt_extra.trim().is_empty() {
         lines.push(format!(
             "추가 지시사항: {}",
