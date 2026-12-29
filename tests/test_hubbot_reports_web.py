@@ -237,7 +237,7 @@ class HubBotReportsStaticTests(unittest.TestCase):
     def test_html_report_module_tokens_and_sandboxed_frame(self) -> None:
         for token in (
             "function hbrRenderHtmlBody(container, report)",
-            "frame.srcdoc = text(report.body_html)",
+            "frame.srcdoc = text(report.view_html || report.body_html)",
             "setAttribute('sandbox', '')",
             "setAttribute('referrerpolicy', 'no-referrer')",
             "function hbrDownloadHtml(report)",

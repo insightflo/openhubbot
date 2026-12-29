@@ -27,11 +27,11 @@ const MAX_DECISIONS = 6;
 /** Two readings closer than this say nothing about a pace. */
 const PACE_MIN_DAYS = 3;
 /** A window that rolls on (7 days, 28 days) can fall as easily as rise: only totals have a pace. */
-const TOTALS: ReadonlySet<string> = new Set(["", "누적", "전체", "total"]);
+const TOTALS: ReadonlySet<string> = new Set(["누적", "전체", "total"]);
 /** Further out than this, a date is no forecast. */
 const PACE_MAX_DAYS = 730;
 
-type Reading = { value: number; source: string; at: string; byPerson: boolean };
+type Reading = { value: number; source: string; at: string; dated: boolean; byPerson: boolean };
 
 export type Measure = {
   name: string;
@@ -80,16 +80,52 @@ const STANDING_LABEL: Record<Standing, string> = {
 
 // --- Reading what the model handed over ------------------------------------
 
+/**
+ * `text` is what a figure may be read from. `said` is what a person said or
+ * chose, which makes a target theirs. `dated` tells whether the time is when the
+ * text was written, not when the row was last touched.
+ */
+type RecordRow = { text: string | null; said: string | null; at: string | null; dated: number; stale: number };
+
 const RECORDS: Record<string, string> = {
-  state: "SELECT topic || ' ' || summary || ' ' || next_action AS text, updated_at AS at, 0 AS person FROM shared_states WHERE id = ?",
-  message: "SELECT m.text, m.sent_at AS at, p.role = 'human' AS person FROM messages m LEFT JOIN peers p ON p.id = m.from_id WHERE m.id = ?",
-  task: "SELECT title || ' ' || description || ' ' || latest_update || ' ' || updates_json AS text, updated_at AS at, 0 AS person FROM tasks WHERE id = ?",
-  schedule: "SELECT title || ' ' || why || ' ' || details AS text, updated_at AS at, 0 AS person FROM bot_schedules WHERE id = ?",
-  approval: "SELECT title || ' ' || summary || ' ' || COALESCE(selected_option, '') || ' ' || COALESCE(decision_note, '') AS text, COALESCE(decided_at, created_at) AS at, status = 'approved' AS person FROM human_approvals WHERE id = ?",
+  state: `SELECT topic || ' ' || summary || ' ' || next_action AS text, NULL AS said, updated_at AS at,
+      revision = 1 AS dated, superseded_by IS NOT NULL AS stale
+    FROM shared_states WHERE id = ? AND poison_flagged = 0`,
+  // HubBot's own messages and the hub's notices only repeat figures from elsewhere.
+  message: `SELECT m.text, CASE WHEN m.from_id = 'dashboard' OR LOWER(COALESCE(p.role, '')) = 'human' THEN m.text END AS said,
+      m.sent_at AS at, 1 AS dated, 0 AS stale
+    FROM messages m LEFT JOIN peers p ON p.id = m.from_id
+    WHERE m.id = ? AND m.from_id <> 'hubbot' AND COALESCE(m.from_kind, '') <> 'system'`,
+  task: `SELECT title || ' ' || description || ' ' || latest_update || ' ' || COALESCE((
+        SELECT group_concat(json_extract(value, '$.text'), ' ') FROM json_each(CASE WHEN json_valid(updates_json) THEN updates_json ELSE '[]' END) WHERE type = 'object'
+      ), '') AS text, NULL AS said, updated_at AS at, 0 AS dated, 0 AS stale
+    FROM tasks WHERE id = ?`,
+  schedule: "SELECT title || ' ' || why || ' ' || details AS text, NULL AS said, updated_at AS at, 0 AS dated, 0 AS stale FROM bot_schedules WHERE id = ?",
+  // With options, only the one picked was approved, not every figure on the card.
+  approval: `SELECT title || ' ' || summary || ' ' || COALESCE(selected_option, '') || ' ' || COALESCE(decision_note, '') || ' ' || COALESCE(answers_json, '') AS text,
+      CASE WHEN status = 'approved' THEN
+        COALESCE(selected_option, '') || ' ' || COALESCE(decision_note, '') || ' ' || COALESCE(answers_json, '')
+        || CASE WHEN COALESCE(options_json, '[]') IN ('', '[]', 'null') THEN ' ' || title || ' ' || summary ELSE '' END
+      END AS said, COALESCE(decided_at, created_at) AS at, 1 AS dated, 0 AS stale
+    FROM human_approvals WHERE id = ?`,
 };
 
 function line(raw: unknown, max: number): string {
   return typeof raw === "string" ? raw.replace(/\s+/g, " ").trim().slice(0, max).trim() : "";
+}
+
+/** A sentence the person will read. One that is too long is sent back, not cut. */
+function sentence(raw: unknown, max: number, where: string, errors: string[]): string {
+  const full = line(raw, Number.MAX_SAFE_INTEGER);
+  if (full.length > max) errors.push(`${where}: ${max}자 안으로 줄이세요(지금 ${full.length}자).`);
+  return full;
+}
+
+/** At most `max` rows. More are sent back, not dropped. */
+function rows(raw: unknown, max: number, where: string, errors: string[]): Record<string, unknown>[] {
+  const all = list(raw);
+  if (all.length > max) errors.push(`${where}: ${max}개까지입니다(지금 ${all.length}개).`);
+  return all.slice(0, max);
 }
 
 function list(raw: unknown): Record<string, unknown>[] {
@@ -103,48 +139,74 @@ function figure(raw: unknown): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-/** Whether a figure stands in a text as a number of its own: 30 is not in 1,300. */
+/** Digits that are no figure: dates, times, versions, record numbers. */
+const NOT_FIGURES = [
+  /\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:T[\d:.]+Z?)?/g,
+  /(?<!\d)\d{1,2}월(?:\s*\d{1,2}일)?/g,
+  /(?<!\d)(?:0?[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)/g,
+  /\d{1,2}:\d{2}(?::\d{2})?/g,
+  /[vV]?\d+(?:\.\d+){2,}/g,
+  /#\s?\d+/g,
+];
+const SCALES: Record<string, number> = { "": 1, 천: 1e3, 만: 1e4, 백만: 1e6, 천만: 1e7, 억: 1e8 };
+
+/** Whether a figure stands in a text as a number of its own: 30 is not in 1,300, in 12-30 or in #30. */
 export function saysFigure(text: string, value: number): boolean {
-  const found = text.replace(/(\d),(?=\d{3}(?!\d))/g, "$1").match(/\d+(?:\.\d+)?/g) ?? [];
-  return found.some((token) => Number(token) === Math.abs(value));
+  let plain = text.replace(/(\d),(?=\d{3}(?!\d))/g, "$1");
+  for (const other of NOT_FIGURES) plain = plain.replace(other, " ");
+  const found = plain.matchAll(/(?<![A-Za-z0-9_.])(?<![A-Za-z]-)(?<!\d\s?[천만억]\s?)([-−]?)(\d+(?:\.\d+)?)(?![\d.]*\d)(?![A-Za-z]+\d)(?:(백만|천만|천|만|억)(?!\s?\d)|(?![천만억]|백만))/g);
+  for (const [, sign, digits, scale] of found) {
+    const said = Number(digits) * SCALES[scale ?? ""] * (sign ? -1 : 1);
+    if (Math.abs(said - value) <= Math.abs(value) * 1e-9) return true;
+  }
+  return false;
 }
 
-function reading(db: Database, raw: unknown, sourceRaw: unknown, where: string, errors: string[]): Reading | null {
+function reading(db: Database, raw: unknown, sourceRaw: unknown, where: string, errors: string[], current = false): Reading | null {
   const value = figure(raw);
-  if (value === null) return null;
+  if (value === null) {
+    if (raw !== null && raw !== undefined && raw !== "") errors.push(`${where}: ${JSON.stringify(raw).slice(0, 40)}은(는) 숫자가 아닙니다. 단위 없이 숫자만 적으세요.`);
+    return null;
+  }
   const source = line(sourceRaw, 60);
   const ref = /^(state|message|task|schedule|approval):(\d+)$/.exec(source);
   if (!ref) {
     errors.push(`${where}: 값 ${value}의 출처가 없습니다. 읽은 기록을 state:번호, message:번호, task:번호, schedule:번호, approval:번호로 적으세요.`);
     return null;
   }
-  const row = db.query(RECORDS[ref[1]]).get(Number(ref[2])) as { text: string | null; at: string | null; person: number | null } | null;
+  const row = db.query(RECORDS[ref[1]]).get(Number(ref[2])) as RecordRow | null;
   if (!row) {
-    errors.push(`${where}: ${source} 기록이 없습니다.`);
+    errors.push(`${where}: ${source}에서 읽을 수 없습니다. 값을 처음 적은 기록을 쓰세요.`);
+    return null;
+  }
+  if (current && row.stale) {
+    errors.push(`${where}: ${source}은(는) 새 기록으로 바뀐 옛 기록입니다. 가장 최근 기록에서 읽으세요.`);
     return null;
   }
   if (!saysFigure(row.text ?? "", value)) {
     errors.push(`${where}: ${source}에 ${value}이(가) 없습니다. 실제로 적힌 값을 쓰거나, 못 읽었으면 value를 비우고 missing에 까닭을 적으세요.`);
     return null;
   }
-  return { value, source, at: row.at ?? "", byPerson: Boolean(row.person) };
+  return { value, source, at: row.at ?? "", dated: Boolean(row.dated), byPerson: saysFigure(row.said ?? "", value) };
 }
 
 function measure(db: Database, raw: Record<string, unknown>, where: string, errors: string[]): Measure {
   const name = line(raw.name, 40);
   const at = `${where} · ${name || "이름 없는 지표"}`;
   if (!name) errors.push(`${at}: 지표 이름이 필요합니다.`);
-  const now = reading(db, raw.value, raw.source, at, errors);
+  const now = reading(db, raw.value, raw.source, at, errors, true);
+  const window = line(raw.window, 20);
+  if (now && !window) errors.push(`${at}: window에 무엇을 센 값인지(누적, 7일, 28일) 적으세요.`);
   const before = reading(db, raw.previous, raw.previous_source, `${at}(지난 값)`, errors);
-  const missing = line(raw.missing, 160);
-  const how = line(raw.how, 160);
+  const missing = sentence(raw.missing, 160, `${at}(missing)`, errors);
+  const how = sentence(raw.how, 160, `${at}(how)`, errors);
   if (figure(raw.value) === null && (!missing || !how)) {
     errors.push(`${at}: 값이 없으면 missing(못 읽은 까닭)과 how(누가 어떻게 잴지)를 모두 적으세요. 0이나 짐작으로 채우지 마세요.`);
   }
   return {
     name,
     unit: line(raw.unit, 12),
-    window: line(raw.window, 20),
+    window,
     better: raw.better === "down" ? "down" : "up",
     now,
     before,
@@ -160,32 +222,32 @@ export function readResults(db: Database, raw: unknown): ResultsReport {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new RequestValidationError("results must be an object");
   const body = raw as Record<string, unknown>;
   const errors: string[] = [];
-  const headline = line(body.headline, 160);
+  const headline = sentence(body.headline, 160, "headline", errors);
   if (!headline) errors.push("headline: 결론 한 문장이 필요합니다.");
-  const areas = list(body.areas).slice(0, MAX_AREAS).map((row, index): Area => {
+  const areas = rows(body.areas, MAX_AREAS, "areas", errors).map((row, index): Area => {
     const name = line(row.name, 40);
     const where = name || `분야 ${index + 1}`;
     if (!name) errors.push(`${where}: 이름이 필요합니다.`);
-    const measures = list(row.measures).slice(0, MAX_MEASURES).map((entry) => measure(db, entry, where, errors));
+    const measures = rows(row.measures, MAX_MEASURES, `${where}(measures)`, errors).map((entry) => measure(db, entry, where, errors));
     if (!measures.length) errors.push(`${where}: 결과 지표가 하나는 필요합니다. 발행 수 같은 활동 수는 activity에 적으세요.`);
-    const next = list(row.next).slice(0, MAX_NEXT).map((step) => ({ what: line(step.what, 200), owner: line(step.owner, 40), due: line(step.due, 30) })).filter((step) => step.what);
+    const next = rows(row.next, MAX_NEXT, `${where}(next)`, errors).map((step) => ({ what: sentence(step.what, 200, `${where}(next)`, errors), owner: line(step.owner, 40), due: line(step.due, 30) })).filter((step) => step.what);
     if (!next.length) errors.push(`${where}: 다음 수(next)가 하나는 필요합니다.`);
     for (const step of next) if (!step.owner || !step.due) errors.push(`${where}: 다음 수 "${step.what.slice(0, 30)}"에 담당(owner)과 날짜(due)가 필요합니다.`);
     return {
       name,
-      goal: line(row.goal, 200),
+      goal: sentence(row.goal, 200, `${where}(goal)`, errors),
       measures,
-      meaning: line(row.meaning, 400),
-      worked: line(row.worked, 300),
-      failed: line(row.failed, 300),
-      activity: line(row.activity, 300),
+      meaning: sentence(row.meaning, 400, `${where}(meaning)`, errors),
+      worked: sentence(row.worked, 300, `${where}(worked)`, errors),
+      failed: sentence(row.failed, 300, `${where}(failed)`, errors),
+      activity: sentence(row.activity, 300, `${where}(activity)`, errors),
       next,
     };
   });
   if (!areas.length) errors.push("areas: 분야가 하나는 필요합니다.");
-  const decisions = list(body.decisions).slice(0, MAX_DECISIONS).map((row) => ({
-    question: line(row.question, 200),
-    recommend: line(row.recommend, 200),
+  const decisions = rows(body.decisions, MAX_DECISIONS, "decisions", errors).map((row) => ({
+    question: sentence(row.question, 200, "decisions(question)", errors),
+    recommend: sentence(row.recommend, 200, "decisions(recommend)", errors),
     by: line(row.by, 30),
   })).filter((row) => row.question);
   if (errors.length) throw new RequestValidationError(`results를 고쳐 다시 부르세요.\n- ${errors.slice(0, 20).join("\n- ")}`);
@@ -213,7 +275,7 @@ export function standing(m: Measure): Standing {
 /** Days to the target at the pace between the two readings, or null when they say nothing about it. */
 export function daysToTarget(m: Measure): number | null {
   const moved = gain(m);
-  if (!TOTALS.has(m.window) || !m.now || !m.before || m.target === null || !moved || moved <= 0 || standing(m) !== "closer") return null;
+  if (!TOTALS.has(m.window.toLowerCase()) || !m.now?.dated || !m.before?.dated || m.target === null || !moved || moved <= 0 || standing(m) !== "closer") return null;
   const apart = (Date.parse(m.now.at) - Date.parse(m.before.at)) / DAY_MS;
   if (!(apart >= PACE_MIN_DAYS)) return null;
   const days = Math.ceil(Math.abs(m.target.value - m.now.value) / (moved / apart));
@@ -221,7 +283,7 @@ export function daysToTarget(m: Measure): number | null {
 }
 
 function num(value: number): string {
-  return value.toLocaleString("ko-KR", { maximumFractionDigits: 2 });
+  return value.toLocaleString("ko-KR", Math.abs(value) < 1 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 2 });
 }
 
 function withUnit(value: number, m: Measure): string {

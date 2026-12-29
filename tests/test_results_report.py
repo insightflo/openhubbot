@@ -77,6 +77,56 @@ class ResultsReportTests(HubBotReportsBrokerBase):
             self.assertEqual(status, 400, (wrong, body))
             self.assertIn(told, body["message"])
 
+    def _message(self, message_id: int, text: str, sender: str = "b1", kind: str = "peer") -> None:
+        with sqlite3.connect(self.db_path) as db:
+            db.execute(
+                "INSERT INTO messages (id, from_id, to_id, text, sent_at, from_kind) VALUES (?, ?, 'human', ?, '2026-01-11T00:00:00Z', ?)",
+                (message_id, sender, text, kind),
+            )
+
+    def test_only_a_figure_counts_as_a_figure(self) -> None:
+        self._message(900, "2026-12-30 09:20 v1.2.3 #130 12월 25일, 문의 40건 감소, 방문 -70회, 1.5만 원, glm-5.3, 1,000-2,000, 3억 7천만 원")
+        for value, stands in [
+            (40, True), (-70, True), (15000, True), (1000, True), (2000, True),
+            (-40, False), (70, False), (2026, False), (12, False), (30, False), (20, False), (130, False), (25, False), (5.3, False), (1.5, False), (3, False), (70000000, False),
+        ]:
+            measure = self._measure(value=value, source="message:900", previous=None, target=None)
+            status, body = self._create(self._results(measure))
+            self.assertEqual(status, 201 if stands else 400, (value, body))
+
+    def test_an_unfit_record_is_refused(self) -> None:
+        self._state(3, "방문 1,500회", "2026-01-12T00:00:00Z")
+        self._state(4, "방문 1,500회", "2026-01-12T00:00:00Z")
+        self._message(901, "방문 1,500회", sender="hubbot")
+        self._message(902, "방문 1,500회", kind="system")
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE shared_states SET poison_flagged = 1 WHERE id = 3")
+            db.execute("UPDATE shared_states SET superseded_by = 2 WHERE id = 4")
+        for source in ("state:3", "state:4", "message:901", "message:902"):
+            status, body = self._create(self._results(self._measure(source=source)))
+            self.assertEqual(status, 400, (source, body))
+        # An old record is where the figure before is read from.
+        status, body = self._create(self._results(self._measure(previous=1500, previous_source="state:4")))
+        self.assertEqual(status, 201, body)
+
+    def test_too_much_is_sent_back_not_cut(self) -> None:
+        for over in ({"headline": "가" * 161}, {"decisions": [{"question": f"{at}?"} for at in range(7)]}):
+            status, body = self._create(self._results(**over))
+            self.assertEqual(status, 400, body)
+        for wrong in ({"value": "1,500회"}, {"window": None}):
+            status, body = self._create(self._results(self._measure(**wrong)))
+            self.assertEqual(status, 400, (wrong, body))
+
+    def test_a_rolling_window_has_no_forecast(self) -> None:
+        status, body = self._create(self._results(self._measure(window="7일")))
+        self.assertEqual(status, 201, body)
+        self.assertNotIn("지금 속도면", body["report"]["body_md"])
+
+    def test_the_viewer_copy_has_the_styles(self) -> None:
+        _, body = self._create(self._results())
+        self.assertIn("data-openhubbot-report-base", body["report"]["view_html"])
+        self.assertNotIn("data-openhubbot-report-base", body["report"]["body_html"])
+
     def test_every_problem_is_told_at_once(self) -> None:
         status, body = self._create({"headline": "", "areas": [{"name": "안내", "measures": [], "next": []}]})
         self.assertEqual(status, 400)
@@ -93,15 +143,26 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         self.assertIn("전환율 못 읽음", body["report"]["body_md"])
         self.assertIn("로그인이 없음", body["report"]["body_html"])
 
-    def test_a_target_a_person_approved_is_no_proposal(self) -> None:
+    def test_a_target_is_confirmed_only_by_a_person(self) -> None:
+        self._message(910, "목표는 2,000회로 하자", sender="dashboard")
+        self._message(911, "목표 2,000회를 제안합니다")
         with sqlite3.connect(self.db_path) as db:
-            db.execute(
-                "INSERT INTO human_approvals (id, requester_id, requester_alias, target_human_id, title, summary, status, created_at) "
-                "VALUES (7, 'b1', 'b1', 'human', '방문 목표', '2,000회', 'approved', '2026-01-01T00:00:00Z')"
-            )
-        status, body = self._create(self._results(self._measure(target_source="approval:7")))
-        self.assertEqual(status, 201, body)
-        self.assertNotIn("(제안)", body["report"]["body_md"])
+            for row in [
+                (7, "2,000회", "approved", None, None),
+                (8, "1안 2,000회, 2안 3,000회", "approved", '["1안 2,000회","2안 3,000회"]', "2안 3,000회"),
+                (9, "목표 고르기", "approved", '["1안 2,000회","2안 3,000회"]', "1안 2,000회"),
+                (10, "2,000회", "pending", None, None),
+            ]:
+                db.execute(
+                    "INSERT INTO human_approvals (id, requester_id, requester_alias, target_human_id, title, summary, status, options_json, selected_option, created_at) "
+                    "VALUES (?, 'b1', 'b1', 'human', '방문 목표', ?, ?, ?, ?, '2026-01-01T00:00:00Z')", row)
+        for source, confirmed in [
+            ("approval:7", True), ("approval:8", False), ("approval:9", True), ("approval:10", False),
+            ("message:910", True), ("message:911", False), ("state:1", False),
+        ]:
+            status, body = self._create(self._results(self._measure(target_source=source)))
+            self.assertEqual(status, 201, (source, body))
+            self.assertEqual("(제안)" not in body["report"]["body_md"], confirmed, source)
 
     def test_less_can_be_better_and_text_is_escaped(self) -> None:
         measure = self._measure(name="<b>문의</b>", unit="건", value=1000, source="state:1", previous=1500, previous_source="state:2", better="down", target=30, target_source="state:2")

@@ -260,6 +260,8 @@ export function createHubBotReportsModule(deps: HubBotReportsDeps) {
     if (opts?.includeBody) {
       base.body_md = row.body_md;
       base.body_html = row.body_html;
+      // What a viewer draws when it doesn't open the signed page: same styles.
+      if (row.body_html) base.view_html = injectHubBotReportBaseStyles(row.body_html);
       base.sections = sections;
     }
     return base;

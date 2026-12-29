@@ -8158,7 +8158,7 @@ fn report_results_tool_def() -> LlmToolDef {
         json!({
             "name": str_schema("결과 지표 이름. 발행·작성 건수 같은 활동 수는 넣지 않음"),
             "unit": opt_str_schema("단위(회, 명, 건, 원)"),
-            "window": opt_str_schema("무엇을 센 값인지(누적, 7일, 28일, 하루). 지난 값과 같은 기준이어야 함"),
+            "window": str_schema("무엇을 센 값인지(누적, 7일, 28일, 하루). 지난 값과 목표치도 같은 기준이어야 함"),
             "better": {"type": ["string", "null"], "enum": ["up", "down", null], "description": "줄수록 좋으면 down"},
             "value": figure("가장 최근 값. 못 읽었으면 null"),
             "source": source("value를"),
@@ -8170,7 +8170,7 @@ fn report_results_tool_def() -> LlmToolDef {
             "missing": opt_str_schema("value가 null일 때 못 읽은 까닭"),
             "how": opt_str_schema("value가 null일 때 누가 언제 어떻게 잴지"),
         }),
-        &["name", "value"],
+        &["name", "value", "window"],
         "목표에 다가갔는지 보여 주는 지표. 가장 중요한 것부터",
     );
     let next = items(
