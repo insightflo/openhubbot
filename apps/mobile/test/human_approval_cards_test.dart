@@ -1062,6 +1062,10 @@ void main() {
         );
         expect(
           find.byKey(const ValueKey('room-pending-approvals-bar')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-appbar-pending-approvals-badge')),
           findsOneWidget,
         );
         expect(
@@ -1072,7 +1076,7 @@ void main() {
     );
 
     testWidgets(
-      'room-pending-approvals-bar tap opens focused sheet when unreachable',
+      'chat-appbar-pending-approvals-badge tap opens focused sheet when unreachable',
       (tester) async {
         final controller = await _fixedApprovalsController([
           unreachableApproval(),
@@ -1091,9 +1095,15 @@ void main() {
           find.byKey(const ValueKey('focused-approval-sheet-77')),
           findsNothing,
         );
-        final bar = find.byKey(const ValueKey('room-pending-approvals-bar'));
-        expect(bar, findsOneWidget);
-        await tester.tap(bar);
+        expect(
+          find.byKey(const ValueKey('room-pending-approvals-bar')),
+          findsNothing,
+        );
+        final badge = find.byKey(
+          const ValueKey('chat-appbar-pending-approvals-badge'),
+        );
+        expect(badge, findsOneWidget);
+        await tester.tap(badge);
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('focused-approval-sheet-77')),
@@ -1103,7 +1113,7 @@ void main() {
     );
 
     testWidgets(
-      'room-pending-approvals-bar has zero overflow at 360x640 @ 1.3x light & dark',
+      'chat-appbar-pending-approvals-badge has zero overflow at 360x640 @ 1.3x light & dark',
       (tester) async {
         tester.view.physicalSize = const Size(360, 640);
         tester.view.devicePixelRatio = 1.0;
@@ -1144,13 +1154,17 @@ void main() {
           );
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
-          final bar = find.byKey(
-            const ValueKey('room-pending-approvals-bar'),
+          expect(
+            find.byKey(const ValueKey('room-pending-approvals-bar')),
+            findsNothing,
           );
-          expect(bar, findsOneWidget);
-          final size = tester.getSize(bar);
-          expect(size.width, lessThanOrEqualTo(360));
-          expect(size.height, greaterThanOrEqualTo(48));
+          final badge = find.byKey(
+            const ValueKey('chat-appbar-pending-approvals-badge'),
+          );
+          expect(badge, findsOneWidget);
+          final size = tester.getSize(badge);
+          expect(size.width, lessThanOrEqualTo(60));
+          expect(size.height, greaterThanOrEqualTo(22));
         }
         expect(overflowErrors, isEmpty);
       },

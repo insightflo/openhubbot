@@ -38,6 +38,7 @@ import '../widgets/rich_message_body.dart';
 import '../widgets/typing_dots.dart';
 import '../widgets/voice_settings_sheet.dart';
 import 'board_tab.dart';
+import 'chat_room/chat_room_notice_badges.dart';
 import 'chat_room/quick_tools_needs_you.dart';
 import 'hubbot_ops_sheet.dart';
 import 'hubbot_report_viewer_screen.dart';
@@ -2863,6 +2864,92 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     // the avatar — `BotAvatarWidget.onTap` stays owned by the avatar picker)
     // opens the inspector sheet.
     final canOpenBotInspector = directPeer != null && !directPeer.isHuman;
+    final needsYouCount = isHubBot ? (hubbot?.needsYouCount ?? 0) : 0;
+    final showNeedsYouBadge = needsYouCount > 0;
+    final showPendingApprovalsBadge =
+        !_zenMode && pendingRoomApprovals.isNotEmpty;
+    final hasHeaderNotices = showNeedsYouBadge || showPendingApprovalsBadge;
+    final displayTitleText = isHubBot ? s.t('허브봇', 'HubBot') : appBarTitle;
+    final titleTextStyle = TextStyle(
+      fontSize: isNarrow ? 15 : 16,
+      fontWeight: FontWeight.w700,
+      letterSpacing: -0.2,
+      color: directPeer != null && !directPeer.isOnline
+          ? cs.onSurface.withValues(alpha: mutedTextAlpha)
+          : null,
+    );
+    Widget buildTitleRow() => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (directPeer != null && !isNarrow) ...[
+          Container(
+            width: 9,
+            height: 9,
+            margin: const EdgeInsets.only(right: 7),
+            decoration: BoxDecoration(
+              color: directPeer.muted
+                  ? AppColors.rose
+                  : directPeer.isOnline ? AppColors.emerald : Colors.transparent,
+              shape: BoxShape.circle,
+              border: !directPeer.isOnline && !directPeer.muted
+                  ? Border.all(color: AppColors.darkMuted, width: 1.8)
+                  : null,
+              boxShadow: directPeer.isOnline && !directPeer.muted
+                  ? [BoxShadow(color: AppColors.emerald.withValues(alpha: 0.55), blurRadius: 5)]
+                  : const [],
+            ),
+          ),
+        ] else if (isHubBot && hubbot?.online != false) ...[
+          Container(
+            key: const ValueKey('chat-hubbot-online-dot'),
+            width: 8,
+            height: 8,
+            margin: const EdgeInsets.only(right: 6),
+            decoration: BoxDecoration(
+              color: AppColors.emerald,
+              shape: BoxShape.circle,
+              boxShadow: [BoxShadow(color: AppColors.emerald.withValues(alpha: 0.5), blurRadius: 5)],
+            ),
+          ),
+        ],
+        if (isTaskTopic) ...[
+          Icon(Icons.assignment_outlined, size: 17, color: isDark ? AppColors.amber : const Color(0xFFB45309)),
+          const SizedBox(width: 6),
+        ],
+        Flexible(
+          child: Text(
+            displayTitleText,
+            key: const ValueKey('chat-appbar-room-title'),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.ellipsis,
+            style: titleTextStyle,
+          ),
+        ),
+        if (!isNarrow && isMulti && memberCount > 0) ...[
+          const SizedBox(width: 6),
+          Text('$memberCount', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: cs.onSurface.withValues(alpha: mutedTextAlpha))),
+        ],
+      ],
+    );
+    Widget buildNoticeBadges({required bool compactNotices}) =>
+        ChatRoomNoticeBadges(
+          strings: s,
+          needsYouCount: needsYouCount,
+          pendingApprovalsCount:
+              showPendingApprovalsBadge ? pendingRoomApprovals.length : 0,
+          compact: compactNotices,
+          onOpenNeedsYou: showNeedsYouBadge
+              ? () => showHubBotOpsSheet(
+                    context,
+                    widget.controller,
+                    onOpenRoom: _openRoomFromHubBotOps,
+                  )
+              : null,
+          onOpenPendingApprovals: showPendingApprovalsBadge
+              ? () => _handlePendingApprovalsBarTap(pendingRoomApprovals)
+              : null,
+        );
 
     return PopScope(
       canPop: !_isSelectionMode,
@@ -2947,7 +3034,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
               const SizedBox(width: 4),
             ],
-            Expanded(
+            Flexible(
+              fit: hasHeaderNotices ? FlexFit.loose : FlexFit.tight,
               child: Semantics(
                 button: canOpenBotInspector,
                 label: canOpenBotInspector
@@ -2976,103 +3064,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                  Row(
-                    children: [
-                      // H2: the green status dot is redundant on phones — the
-                      // subtitle right below already shows online/offline state.
-                      if (directPeer != null && !isNarrow) ...[
-                        Container(
-                          width: 9,
-                          height: 9,
-                          margin: const EdgeInsets.only(right: 7),
-                          decoration: BoxDecoration(
-                            color: directPeer.muted
-                                ? AppColors.rose
-                                : directPeer.isOnline
-                                ? AppColors.emerald
-                                : Colors.transparent,
-                            shape: BoxShape.circle,
-                            border: !directPeer.isOnline && !directPeer.muted
-                                ? Border.all(
-                                    color: AppColors.darkMuted,
-                                    width: 1.8,
-                                  )
-                                : null,
-                            boxShadow: directPeer.isOnline && !directPeer.muted
-                                ? [
-                                    BoxShadow(
-                                      color: AppColors.emerald.withValues(
-                                        alpha: 0.55,
-                                      ),
-                                      blurRadius: 5,
-                                    ),
-                                  ]
-                                : const [],
-                          ),
-                        ),
-                      ] else if (isHubBot && hubbot?.online != false) ...[
-                        // Subtle green `● Online` status dot for HubBot.
-                        Container(
-                          key: const ValueKey('chat-hubbot-online-dot'),
-                          width: 8,
-                          height: 8,
-                          margin: const EdgeInsets.only(right: 6),
-                          decoration: BoxDecoration(
-                            color: AppColors.emerald,
-                            shape: BoxShape.circle,
-                            boxShadow: [
-                              BoxShadow(
-                                color: AppColors.emerald.withValues(alpha: 0.5),
-                                blurRadius: 5,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      if (isTaskTopic) ...[
-                        Icon(
-                          Icons.assignment_outlined,
-                          size: 17,
-                          color: isDark
-                              ? AppColors.amber
-                              : const Color(0xFFB45309),
-                        ),
-                        const SizedBox(width: 6),
-                      ],
-                      Flexible(
-                        child: Text(
-                          isHubBot ? s.t('허브봇', 'HubBot') : appBarTitle,
-                          key: const ValueKey('chat-appbar-room-title'),
-                          maxLines: 1,
-                          softWrap: false,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: isNarrow ? 15 : 16,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.2,
-                            color: directPeer != null && !directPeer.isOnline
-                                ? cs.onSurface.withValues(alpha: mutedTextAlpha)
-                                : null,
-                          ),
-                        ),
-                      ),
-                      // H2: memberCount is omitted on phones — the subtitle
-                      // right below already shows online/total member counts.
-                      if (!isNarrow && isMulti && memberCount > 0) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          '$memberCount',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: cs.onSurface.withValues(
-                              alpha: mutedTextAlpha,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+                  buildTitleRow(),
                   if (directPeer != null &&
                       !directPeer.muted &&
                       directPeer.isBackendDegraded)
@@ -3109,7 +3101,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ],
                     )
                   else if (isHubBot)
-                    Row(children: [
+                    Row(mainAxisSize: MainAxisSize.min, children: [
                       if (hubbot?.isWorking == true || liveWorkItems.isNotEmpty || hasInterruptibleBot)
                         Flexible(child: _buildRoomAppBarWorkIndicator(context, labelKey: const ValueKey('chat-hubbot-working-pill'), controller: widget.controller, roomId: widget.roomId, items: liveWorkItems, interrupting: _interrupting, hasInterruptible: hasInterruptibleBot, onStop: () => _interruptWorkingBots(s)))
                       else
@@ -3165,6 +3157,38 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 ),
               ),
             ),
+            if (hasHeaderNotices) ...[
+              const SizedBox(width: 6),
+              if (showNeedsYouBadge && showPendingApprovalsBadge)
+                buildNoticeBadges(
+                  compactNotices: ChatRoomNoticeBadges.shouldCompactForTitle(
+                    context: context,
+                    maxWidth: MediaQuery.sizeOf(context).width -
+                        (isNarrow ? 44.0 : 56.0) -
+                        (isNarrow ? 4.0 : 16.0) -
+                        (isHubBot
+                            ? (isNarrow ? 144.0 : 192.0)
+                            : (isNarrow ? 108.0 : 192.0)) -
+                        ((isHubBot || (directPeer != null && !directPeer.isHuman))
+                            ? (isNarrow ? 28.0 : 32.0) + (isHubBot ? 8.0 : 4.0)
+                            : 0.0),
+                    title: displayTitleText,
+                    titleStyle: titleTextStyle,
+                    leadingExtrasWidth:
+                        ((directPeer != null && !isNarrow) ? 16.0 : 0.0) +
+                        ((directPeer == null &&
+                                isHubBot &&
+                                hubbot?.online != false)
+                            ? 14.0
+                            : 0.0) +
+                        (isTaskTopic ? 23.0 : 0.0),
+                    needsYouCount: needsYouCount,
+                    pendingApprovalsCount: pendingRoomApprovals.length,
+                  ),
+                )
+              else
+                buildNoticeBadges(compactNotices: false),
+            ],
           ],
         ),
         actions: [
@@ -4147,20 +4171,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               s: s,
               isDark: isDark,
               peer: directPeer,
-            ),
-          if (isHubBot && (hubbot?.needsYouCount ?? 0) > 0)
-            _buildHubBotNeedsYouBanner(
-              context,
-              s: s,
-              isDark: isDark,
-              count: hubbot!.needsYouCount,
-            ),
-          if (!_zenMode && pendingRoomApprovals.isNotEmpty)
-            _buildPendingApprovalsBar(
-              context,
-              s: s,
-              isDark: isDark,
-              approvals: pendingRoomApprovals,
             ),
           if (_zenMode)
             _buildZenIndicatorBar(context, s: s, isDark: isDark),
