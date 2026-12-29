@@ -85,6 +85,8 @@ const PERSON_CHECK_HOURS = 24;
 const MAX_FOLLOWED = 3;
 /** Looking into cases stops here, so that the next look and the briefing are not held up. */
 const STUDY_MS = 20 * MINUTE_MS;
+/** When to try again with a case that the daily limit left unread. */
+const OVER_LIMIT_HOURS = 2;
 /** Waking a person is for outages. A decision is asked from this hour on, until that one. */
 const ASK_FROM_HOUR = 7;
 const ASK_UNTIL_HOUR = 23;
@@ -1502,6 +1504,16 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     // First the way that costs nobody anything. What is left is asked after it failed.
     if (quiet.length && offerOf("reconnect") && (found.act === "decide" || found.act === "tell" || (found.act === "ask_bot" && quiet.includes(found.bot_id)))) return reconnect("여쭙거나 또 묻기 전에 먼저 다시 연결");
     if (found.act === "ask_bot" && silence(found.bot_id, Date.now())) return signal.pressing ? silentAsk("조용한 봇에게 또 묻지 않고 여쭘") : as({ act: "tell" }, "조용한 봇에게 또 묻지 않음");
+    if (found.act === "ask_bot") {
+      // A card the person has not pressed is not a yes, and throwing something away is theirs to say.
+      const unpressed = signal.hint !== undefined && /카드/.test(`${found.cause} ${found.summary}`);
+      const discards = /(폐기|삭제|제거)\s*(해|하여|하고|하시고)\s*(주|줘|달라|두)|지워\s*(주|줘|달라)/u.test(found.message);
+      if (unpressed || discards) {
+        const to = name(found.bot_id);
+        return as({ act: "decide", summary: `${clip(found.cause || found.summary, 140)} ${to ? `${to}에게` : "담당 봇에게"} ${unpressed ? "전할까요?" : "지우라고 할까요?"}` },
+          unpressed ? "누르지 않으신 확인 카드를 봇에게 바로 전하지 않고 여쭘" : "지우라는 말은 대표님이 정하실 일이라 여쭘");
+      }
+    }
     if ((found.act === "close_task" || found.act === "resume_slot") && !grounds(found.act)) return as({ verdict: "waiting", check_after_hours: SOON_HOURS }, "끝났거나 풀렸다는 말이 기록에 없음");
     // A login or a computer cannot be seen from the records, so work that needs one is handed over only by the person.
     const fits = found.needs === "" && finding.botsRead.has(found.bot_id) && deps.corrections.successors().some((bot) => bot.id === found.bot_id) && !silence(found.bot_id, Date.now());
@@ -1754,6 +1766,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
           // A closer look at the very same records outweighs a new glance at them.
           if (last && last.final_verdict !== "problem") await carryOut(item, { ...verdict, verdict: "waiting", offer: null, hours: SILENT_HOURS }, look);
           else if (close && mayStudy("review")) await takeOn(item, "review", verdict, look, others, wanted);
+          // Above the limit a problem waits to be read. The first guess alone was wrong far more often than right.
+          else if (close && verdict.verdict === "problem" && !item.signal.pressing) await carryOut(item, { ...verdict, verdict: "waiting", offer: null, hours: OVER_LIMIT_HOURS }, look);
           else await carryOut(item, verdict, look);
         }
         if (!answer) {

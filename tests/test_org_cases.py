@@ -241,6 +241,38 @@ class ActingTests(OrgCasesCase):
         self.wait_state(f"task:{task_id}", "person")
         self.assertEqual(self.sent(), [])
 
+    def test_what_a_person_left_unpressed_is_not_passed_on_to_a_bot(self) -> None:
+        title = "튜브 설정 유지"
+        approval = self.approve(title, ago(hours=5))
+        self.say("hubbot", self.human, f"🔎 실행 전 확인이 필요합니다.\n도우미에게 메시지를 보냅니다: {title}", ago(hours=4), "direct:hubbot")
+        self.engine.answer = lambda case: {"key": case["key"], "verdict": "fine"}
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude(
+            "problem", "ask_bot", bot_id=self.other, cause="전달 확인 카드가 눌리지 않아 결정이 전해지지 않음", message="현행을 유지해 주세요.",
+            evidence=[{"ref": f"approval:{approval}", "quote": title}])
+        self.begin()
+        note = self.note(f"approval:{approval}")
+        self.assertEqual((note["act"], note["final_act"]), ("ask_bot", "decide"), note)
+        self.settle()
+        self.assertEqual(self.sent(self.other), [])
+        self.assertIn("전할까요?", self.row(f"approval:{approval}")["summary"])
+
+    def test_telling_a_bot_to_throw_something_away_is_asked_first(self) -> None:
+        task_id = self.stalled_task("원장 기록")
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        asked = iter(["보류한 기록은 폐기해 주시고 알려 주세요.", "보류한 기록은 삭제하지 말고 그대로 두고 상태만 알려 주세요."])
+        text = [next(asked)]
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude(
+            "problem", "ask_bot", bot_id=self.other, message=text[0], evidence=[{"ref": f"task:{task_id}", "quote": "원장 기록"}])
+        self.begin()
+        self.assertEqual(self.note(f"task:{task_id}")["final_act"], "decide")
+        self.settle()
+        self.assertEqual(self.sent(self.other), [])
+        text[0] = next(asked)
+        second = self.stalled_task("원장 정리")
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude(
+            "problem", "ask_bot", bot_id=self.other, message=text[0], evidence=[{"ref": f"task:{second}", "quote": "원장 정리"}])
+        self.assertEqual(self.note(f"task:{second}")["final_act"], "ask_bot")
+
     def test_a_row_the_review_never_sees_is_picked_and_taken_on(self) -> None:
         task_id = self.stalled_task("주간 뉴스레터", hours=3)
         self.sqlite_exec(
@@ -315,16 +347,26 @@ class RecordingTests(OrgCasesCase):
 class LimitTests(OrgCasesCase):
     extra = {"PEERS_ORG_CASES_PER_DAY": "1"}
 
-    def test_above_the_daily_limit_the_review_goes_on_alone(self) -> None:
+    def test_above_the_daily_limit_a_guess_waits_until_it_can_be_read(self) -> None:
         tasks = [self.stalled_task(f"일 {n}") for n in range(2)]
-        self.engine.answer = lambda case: problem(case, bot_id=self.worker if case["key"] == f"task:{tasks[0]}" else self.other)
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
         self.engine.step = lambda kind, _talk: conclude("waiting", evidence=[])
         self.begin()
-        _wait_for(lambda: (self.sent() + self.sent(self.other)) or None, description="the question of the review itself")
+        for task_id in tasks:
+            self.wait_state(f"task:{task_id}", "waiting")
         self.settle()
         self.assertEqual(len(self.engine.studied()), 1)
-        self.assertEqual(len(self.sent() + self.sent(self.other)), 1)
+        self.assertEqual(self.sent(), [], "nobody is asked on a guess")
         self.assertNotIn("pick", [kind for kind, _ in self.engine.steps])
+
+    def test_what_is_due_soon_does_not_wait_for_the_limit(self) -> None:
+        self.alone()
+        self.engine.answer = lambda case: problem(case, "decide", summary="다른 봇에게 넘길까요?")
+        self.engine.step = lambda kind, _talk: conclude("waiting", evidence=[])
+        tasks = [self.silent_task(), self.silent_task()]
+        self.begin()
+        for task_id in tasks:
+            self.wait_state(f"task:{task_id}", "problem", "person")
 
 
 class OffTests(OrgCasesCase):
