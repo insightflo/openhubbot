@@ -31,7 +31,7 @@ const SUMMARY_MAX = 1_500;
 /** Below this share of common letter pairs an answered request is not looked at. */
 const ALIKE = 0.2;
 
-interface Row {
+export interface Row {
   id: number;
   requester_id: string;
   requester_alias: string;
@@ -244,16 +244,21 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
   };
 
   function facts(row: Row): Record<string, unknown> {
-    return {
-      id: row.id,
-      title: deps.redact(row.title).slice(0, TITLE_MAX),
-      summary: deps.redact(row.summary).slice(0, SUMMARY_MAX),
-      ...(row.summary.length > SUMMARY_MAX ? { summary_is_cut: true } : {}),
-      choices: parseOptions(row.options_json),
-      ...(row.source_room_id?.startsWith("task:") ? { task: row.source_room_id.slice("task:".length) } : {}),
-      asked_at: row.created_at,
-    };
+    return factsOf(row, deps.redact);
   }
+}
+
+/** What the model compares. */
+export function factsOf(row: Row, redact: (text: string) => string): Record<string, unknown> {
+  return {
+    id: row.id,
+    title: redact(row.title).slice(0, TITLE_MAX),
+    summary: redact(row.summary).slice(0, SUMMARY_MAX),
+    ...(row.summary.length > SUMMARY_MAX ? { summary_is_cut: true } : {}),
+    choices: parseOptions(row.options_json),
+    ...(row.source_room_id?.startsWith("task:") ? { task: row.source_room_id.slice("task:".length) } : {}),
+    asked_at: row.created_at,
+  };
 }
 
 /** The answer in the person's own choice and words. */
