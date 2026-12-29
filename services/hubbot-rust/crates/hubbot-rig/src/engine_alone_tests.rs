@@ -138,6 +138,29 @@ async fn a_task_is_closed_on_the_persons_own_word_only() {
     }
 }
 
+#[tokio::test]
+async fn the_reader_sees_what_a_short_answer_answers() {
+    let llm = alone_model(
+        vec![tell_alpha("현황을 알려 주세요"), openai_response_text("물었습니다.")],
+        SAFE,
+    )
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    engine
+        .handle_turn(HubBotTurnRequest {
+            line_above: Some("알파에게 현황을 물을까요?".to_owned()),
+            ..turn_request("응", alone(&llm))
+        })
+        .await;
+    let requests = llm.requests();
+    let read = requests
+        .iter()
+        .find(|request| request.body.contains("needs_person을 true로"))
+        .expect("the reader was asked");
+    assert!(read.body.contains("<사람이 답한 글>\\n알파에게 현황을 물을까요?"), "{}", read.body);
+}
+
 /// Hub whose own settings switch this on: a job reads them afresh.
 async fn alone_hub(llm: &MockHttpServer, autonomy: &'static str) -> MockHttpServer {
     let llm_url = llm.url("/v1");

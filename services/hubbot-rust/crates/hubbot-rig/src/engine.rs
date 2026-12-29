@@ -10452,6 +10452,10 @@ impl HubBotEngine {
                     cancellation: &cancellation,
                     person: &request.sender_id,
                     said: person_said(request),
+                    answered: request
+                        .quoted_text
+                        .as_deref()
+                        .or(request.line_above.as_deref()),
                     job_id: None,
                     reporter: None,
                 };
@@ -14135,6 +14139,7 @@ async fn run_background_job_inner(
                 cancellation: &cancellation,
                 person: "",
                 said: None,
+                answered: None,
                 job_id: Some(job.id),
                 // A follow-up reads what bots wrote back, from any of them.
                 reporter: match &report_context {
