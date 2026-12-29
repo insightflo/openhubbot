@@ -7,17 +7,18 @@ import type { Database } from "bun:sqlite";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 import { RequestValidationError } from "./link_preview";
-import { buildResultsReport } from "./results_report";
+import { buildResultsReport, type Department } from "./results_report";
 
 export interface HubBotReportsDeps {
   db: Database;
   hubToken: string;
   emitDelta: (name: string, data: unknown) => unknown;
   timeZone: () => string;
+  departments: () => Department[];
 }
 
 export function createHubBotReportsModule(deps: HubBotReportsDeps) {
-  const { db, hubToken: HUB_TOKEN, emitDelta, timeZone } = deps;
+  const { db, hubToken: HUB_TOKEN, emitDelta, timeZone, departments } = deps;
 
   // --- HubBot reports (T1) --------------------------------------------------
   //
@@ -348,7 +349,7 @@ export function createHubBotReportsModule(deps: HubBotReportsDeps) {
     // `results` is the one kind the hub writes itself, from checked figures.
     const body = input.results === undefined
       ? input
-      : { ...input, ...buildResultsReport(db, input.results, input.title, timeZone()) };
+      : { ...input, ...buildResultsReport(db, input.results, input.title, timeZone(), departments()) };
     const title = requiredHubBotReportTitle(body.title);
     const summary = optionalHubBotReportText(body.summary, "summary", 6_000);
     const bodyMd = optionalHubBotReportText(body.body_md, "body_md", HUBBOT_REPORT_BODY_MAX);

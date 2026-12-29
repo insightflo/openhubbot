@@ -170,3 +170,55 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         self.assertEqual(status, 201, body)
         self.assertIn("가까워지는 중", body["report"]["body_md"])
         self.assertNotIn("<b>문의", body["report"]["body_html"])
+
+
+class DepartmentResultsTests(HubBotReportsBrokerBase):
+    """Where the hub keeps goals and readings itself, the report takes them from there."""
+
+    def _company(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        status, payload = self._req("POST", f"/api/hubbot/company/{path}", body)
+        self.assertIn(status, (200, 201), payload)
+        return payload
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._company("units", {"name": "작은 가게", "goal": "오래 가는 가게"})
+        parent = self._req("GET", "/api/hubbot/company")[1]["units"][0]["id"]
+        for name, extra in (("단골 관리", {"target": 30, "target_state": "confirmed", "target_by": "2030-03-31"}), ("새 메뉴", {})):
+            self._company("units", {"name": name, "goal": f"{name}의 목표", "parent_id": parent, "measures": [
+                {"name": "다시 온 손님", "unit": "명", "how": "장부", **extra}, {"name": "보낸 쿠폰", "unit": "장", "kind": "activity", "source": "hub", "how": "done_7d"}]})
+        units = self._req("GET", "/api/hubbot/company")[1]["units"]
+        self.measures = {unit["name"]: next((m["id"] for m in unit["measures"] if m["kind"] == "result"), 0) for unit in units}
+        for value, at in ((10, "2026-01-01T00:00:00Z"), (15, "2026-01-11T00:00:00Z")):
+            self._read("단골 관리", value, at)
+
+    def _read(self, name: str, value: int | None, at: str) -> None:
+        self._company("readings", {"measure_id": self.measures[name], "value": value, "note": "로그인이 풀림", "read_at": at, "source_ref": "장부"})
+
+    def _report(self, *names: str, **over: Any) -> tuple[int, dict[str, Any]]:
+        areas = [{"name": name, "measures": [], "meaning": "뜻", "next": [{"what": "안부 묻기", "owner": "점원", "due": "1/20"}]} for name in names]
+        return self._req("POST", "/api/hubbot/reports", {"title": "성과", "results": {"headline": "단골이 늘었습니다.", "areas": areas, **over}})
+
+    def test_goals_and_figures_come_from_the_hub(self) -> None:
+        status, body = self._report("단골관리", "새 메뉴")
+        self.assertEqual(status, 201, body)
+        md = body["report"]["body_md"]
+        self.assertIn("목표: 단골 관리의 목표", md)
+        self.assertIn("가까워지는 중: 다시 온 손님(지금) 15명 (+5명), 목표 30명의 50%", md)
+        self.assertIn("목표 30명, 3/31까지, 1/1 10명에서 +5명, 지금 속도면 약 30일 뒤 목표", md)
+        self.assertNotIn("(제안)", md)
+        self.assertIn("아직 잰 적이 없습니다.", md)
+        self.assertNotIn("보낸 쿠폰", md)
+
+    def test_no_department_is_left_out_unseen(self) -> None:
+        status, body = self._report("단골 관리")
+        self.assertEqual(status, 400)
+        self.assertIn("새 메뉴", body["message"])
+        status, body = self._report("단골 관리", only_some=True)
+        self.assertEqual(status, 201, body)
+
+    def test_a_failed_reading_is_no_figure(self) -> None:
+        self._read("단골 관리", None, "2026-01-18T00:00:00Z")
+        status, body = self._report("단골 관리", only_some=True)
+        self.assertEqual(status, 201, body)
+        self.assertIn("못 읽음: 로그인이 풀림", body["report"]["body_md"])

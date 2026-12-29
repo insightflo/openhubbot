@@ -71,7 +71,7 @@ import { resolveHubTenantContext } from "./tenant_context";
 import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
-import { resultsChatText, type ResultsReport } from "./broker/results_report";
+import { resultsChatText, type Department, type ResultsReport } from "./broker/results_report";
 import {
   BRIEFING_DEFAULT_LIST_LIMIT,
   HubBotBriefingError,
@@ -5759,6 +5759,7 @@ const {
   hubToken: HUB_TOKEN,
   emitDelta,
   timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  departments: () => company.view().units as Department[],
 });
 
 function hubBotMemoryResponse(memory: SharedMemoryCard): Record<string, unknown> {

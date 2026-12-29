@@ -27,7 +27,7 @@ const MAX_DECISIONS = 6;
 /** Two readings closer than this say nothing about a pace. */
 const PACE_MIN_DAYS = 3;
 /** A window that rolls on (7 days, 28 days) can fall as easily as rise: only totals have a pace. */
-const TOTALS: ReadonlySet<string> = new Set(["누적", "전체", "total"]);
+const TOTALS: ReadonlySet<string> = new Set(["지금", "누적", "전체", "total"]);
 /** Further out than this, a date is no forecast. */
 const PACE_MAX_DAYS = 730;
 
@@ -77,6 +77,48 @@ const STANDING_LABEL: Record<Standing, string> = {
   unread: "못 읽음",
   no_target: "목표치 없음",
 };
+
+/** A department of the hub, as `company.view()` tells it. Its goals and figures are the hub's own. */
+export type Department = {
+  parent_id: number | null;
+  name: string;
+  goal: string;
+  measures: {
+    id: number; name: string; kind: string; better: string; window: string; how: string; unit_label: string; reader: string;
+    target: number | null; target_by: string; target_state: string;
+    now: { value: number | null; at: string };
+    before: { value: number | null; at: string } | null;
+    readings: { value: number | null; note: string; read_at: string }[];
+  }[];
+};
+
+/** How a department's measure is counted, in words. A running total stands by its pace, so by the week. */
+const COUNTED: Record<string, string> = { now: "지금", total: "한 주 속도", day: "하루", "7d": "7일", "28d": "28일" };
+
+const sameName = (one: string, other: string): boolean => one.replace(/\s+/g, "") === other.replace(/\s+/g, "");
+
+function departmentMeasures(unit: Department): Measure[] {
+  return unit.measures.filter((m) => m.kind === "result").slice(0, MAX_MEASURES).map((m) => {
+    const read = (from: { value: number | null; at: string } | null | undefined): Reading | null =>
+      from && from.value !== null ? { value: from.value, source: `measure:${m.id}`, at: from.at, dated: true, byPerson: false } : null;
+    const last = m.readings.at(-1);
+    // The newest try failed: what was read before it is no figure for today.
+    const now = last && last.value === null ? null : read(m.now);
+    const earlier = m.readings.filter((row) => row.value !== null).at(-2);
+    return {
+      name: m.name,
+      unit: m.unit_label,
+      window: COUNTED[m.window] ?? m.window,
+      better: m.better === "down" ? "down" : "up",
+      now,
+      before: read(m.before) ?? (m.window === "total" || !earlier ? null : read({ value: earlier.value, at: earlier.read_at })),
+      target: m.target === null ? null : { value: m.target, source: `measure:${m.id}`, at: "", dated: false, byPerson: m.target_state === "confirmed" },
+      targetBy: m.target_by.replace(/^\d{4}-0?(\d+)-0?(\d+)$/, "$1/$2"),
+      missing: last?.note || (last ? "까닭이 적혀 있지 않습니다." : "아직 잰 적이 없습니다."),
+      how: [m.reader, m.how].filter(Boolean).join(", ") || "잴 봇을 정해야 합니다.",
+    };
+  });
+}
 
 // --- Reading what the model handed over ------------------------------------
 
@@ -218,24 +260,26 @@ function measure(db: Database, raw: Record<string, unknown>, where: string, erro
 }
 
 /** Check and read `results`. Every problem is told at once, so one retry is enough. */
-export function readResults(db: Database, raw: unknown): ResultsReport {
+export function readResults(db: Database, raw: unknown, departments: Department[] = []): ResultsReport {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new RequestValidationError("results must be an object");
   const body = raw as Record<string, unknown>;
   const errors: string[] = [];
   const headline = sentence(body.headline, 160, "headline", errors);
   if (!headline) errors.push("headline: 결론 한 문장이 필요합니다.");
+  const measured = departments.filter((unit) => unit.parent_id !== null && departmentMeasures(unit).length);
   const areas = rows(body.areas, MAX_AREAS, "areas", errors).map((row, index): Area => {
     const name = line(row.name, 40);
     const where = name || `분야 ${index + 1}`;
     if (!name) errors.push(`${where}: 이름이 필요합니다.`);
-    const measures = rows(row.measures, MAX_MEASURES, `${where}(measures)`, errors).map((entry) => measure(db, entry, where, errors));
+    const unit = measured.find((entry) => sameName(entry.name, name));
+    const measures = unit ? departmentMeasures(unit) : rows(row.measures, MAX_MEASURES, `${where}(measures)`, errors).map((entry) => measure(db, entry, where, errors));
     if (!measures.length) errors.push(`${where}: 결과 지표가 하나는 필요합니다. 발행 수 같은 활동 수는 activity에 적으세요.`);
     const next = rows(row.next, MAX_NEXT, `${where}(next)`, errors).map((step) => ({ what: sentence(step.what, 200, `${where}(next)`, errors), owner: line(step.owner, 40), due: line(step.due, 30) })).filter((step) => step.what);
     if (!next.length) errors.push(`${where}: 다음 수(next)가 하나는 필요합니다.`);
     for (const step of next) if (!step.owner || !step.due) errors.push(`${where}: 다음 수 "${step.what.slice(0, 30)}"에 담당(owner)과 날짜(due)가 필요합니다.`);
     return {
       name,
-      goal: sentence(row.goal, 200, `${where}(goal)`, errors),
+      goal: unit?.goal || sentence(row.goal, 200, `${where}(goal)`, errors),
       measures,
       meaning: sentence(row.meaning, 400, `${where}(meaning)`, errors),
       worked: sentence(row.worked, 300, `${where}(worked)`, errors),
@@ -245,6 +289,10 @@ export function readResults(db: Database, raw: unknown): ResultsReport {
     };
   });
   if (!areas.length) errors.push("areas: 분야가 하나는 필요합니다.");
+  if (body.only_some !== true) {
+    const left = measured.filter((unit) => !areas.some((area) => sameName(area.name, unit.name))).map((unit) => unit.name);
+    if (left.length) errors.push(`areas: 빠진 부서가 있습니다: ${left.join(", ")}. 이름을 그대로 적어 넣으세요. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다.`);
+  }
   const decisions = rows(body.decisions, MAX_DECISIONS, "decisions", errors).map((row) => ({
     question: sentence(row.question, 200, "decisions(question)", errors),
     recommend: sentence(row.recommend, 200, "decisions(recommend)", errors),
@@ -409,7 +457,7 @@ function areaHtml(area: Area, timeZone: string): string {
   ].join("");
 }
 
-const RECORD_LABEL: Record<string, string> = { state: "기록", message: "메시지", task: "업무", schedule: "일정", approval: "결정" };
+const RECORD_LABEL: Record<string, string> = { state: "기록", message: "메시지", task: "업무", schedule: "일정", approval: "결정", measure: "지표" };
 
 /** "state:12" as a person reads it: "기록 #12". */
 function sourceLabel(source: string): string {
@@ -419,7 +467,7 @@ function sourceLabel(source: string): string {
 
 function sourcesOf(report: ResultsReport): string[] {
   return report.areas.flatMap((area) => area.measures.filter((m) => m.now).map((m) =>
-    `${area.name} ${measureName(m)}: ${[m.before, m.now].flatMap((read) => (read ? [sourceLabel(read.source)] : [])).join(" → ")}${m.target ? `, 목표 ${sourceLabel(m.target.source)}` : ""}`));
+    `${area.name} ${measureName(m)}: ${[m.before, m.now].flatMap((read) => (read ? [sourceLabel(read.source)] : [])).filter((label, at, all) => all.indexOf(label) === at).join(" → ")}${m.target && m.target.source !== m.now?.source ? `, 목표 ${sourceLabel(m.target.source)}` : ""}`));
 }
 
 export function resultsHtml(report: ResultsReport, title: string, timeZone: string): string {
@@ -481,8 +529,8 @@ export function resultsChatText(report: ResultsReport): string {
 }
 
 /** Turn `results` into the fields of an ordinary report. */
-export function buildResultsReport(db: Database, raw: unknown, titleRaw: unknown, timeZone: string): Record<string, unknown> {
-  const report = readResults(db, raw);
+export function buildResultsReport(db: Database, raw: unknown, titleRaw: unknown, timeZone: string, departments: Department[] = []): Record<string, unknown> {
+  const report = readResults(db, raw, departments);
   const title = line(titleRaw, 120) || "성과 보고";
   return {
     title,

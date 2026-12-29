@@ -3227,6 +3227,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 "period": args.get("period"),
                 "areas": args.get("areas"),
                 "decisions": args.get("decisions"),
+                "only_some": args.get("only_some"),
             }),
         }),
         "list_reports" => Ok(HubBotAction::ListReports {
@@ -8171,7 +8172,7 @@ fn report_results_tool_def() -> LlmToolDef {
             "how": opt_str_schema("value가 null일 때 누가 언제 어떻게 잴지"),
         }),
         &["name", "value", "window"],
-        "목표에 다가갔는지 보여 주는 지표. 가장 중요한 것부터",
+        "목표에 다가갔는지 보여 주는 지표. 가장 중요한 것부터. 회사 목록에 있는 부서면 허브가 채우므로 빈 목록으로 둠",
     );
     let next = items(
         json!({
@@ -8202,7 +8203,7 @@ fn report_results_tool_def() -> LlmToolDef {
                         "next": next,
                     }),
                     &["name", "measures", "next"],
-                    "사용자가 나눈 분야 전부. 기록이 없는 분야도 빼지 않음",
+                    "회사 목록의 부서 전부(이름 그대로). 회사 목록이 없으면 사용자가 나눈 분야 전부. 기록이 없는 분야도 빼지 않음",
                 ),
                 "decisions": items(
                     json!({
@@ -8213,6 +8214,7 @@ fn report_results_tool_def() -> LlmToolDef {
                     &["question"],
                     "사용자만 정할 수 있는 일. 없으면 빈 목록",
                 ),
+                "only_some": {"type": ["boolean", "null"], "description": "사용자가 일부 분야만 물었을 때만 true"},
                 "room_id": opt_str_schema("보고서를 올릴 방 ID(생략 시 현재 대화 방)"),
             }),
             &["title", "headline", "areas"],
