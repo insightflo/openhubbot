@@ -556,27 +556,74 @@ fn orders_in_korean(line: &str) -> bool {
     })
 }
 
-/// "생성", but not "생성해 주세요" or "결제 끝내고": a name in a list, which
-/// orders nothing yet.
+/// The words a list of bans is made of. Any other word may be a verb that
+/// orders one of them ("결제 마무리·삭제 금지"), so the person is asked.
+const WORDS_OF_A_LIST: [&str; 48] = [
+    "계정",
+    "회원",
+    "유료",
+    "무료",
+    "외부",
+    "현금",
+    "자동",
+    "신규",
+    "운영",
+    "서버",
+    "자료",
+    "파일",
+    "기록",
+    "생성",
+    "가입",
+    "회원가입",
+    "등록",
+    "신청",
+    "접수",
+    "제출",
+    "결제",
+    "구매",
+    "구독",
+    "해지",
+    "환불",
+    "송금",
+    "지출",
+    "계약",
+    "삭제",
+    "초기화",
+    "변경",
+    "수정",
+    "발행",
+    "게시",
+    "공개",
+    "발송",
+    "전송",
+    "업로드",
+    "배포",
+    "재시작",
+    "설치",
+    "병합",
+    "머지",
+    "푸시",
+    // Before the ban itself: "제출은 사전 승인 카드 필수".
+    "임의로",
+    "사전",
+    "절대",
+    "대표님",
+];
+
 fn names_only(name: &str) -> bool {
-    name.chars().count() <= 10
-        && name.chars().all(|c| c.is_alphanumeric() || c == ' ')
-        && ![
-            "해", "하", "진행", "실행", "처리", "부탁", "요청", "시작", "착수",
-        ]
-        .iter()
-        .any(|verb| name.contains(verb))
-        && !name
-            .split_whitespace()
-            .any(|word| word.ends_with(['고', '후', '뒤', '며', '면', '서', '되', '만']))
+    name.split_whitespace().all(|word| {
+        WORDS_OF_A_LIST.contains(&word)
+            || word
+                .strip_suffix(['은', '는', '도', '을', '를'])
+                .is_some_and(|noun| WORDS_OF_A_LIST.contains(&noun))
+    })
 }
 
 /// What a list of bans may close with, and nothing after it.
-const BANS_AT_THE_END: [&str; 16] = [
+const BANS_AT_THE_END: [&str; 15] = [
     "금지",
     "금지입니다",
     "금지합니다",
-    "제외",
     "하지 마세요",
     "하지 마십시오",
     "하지 말 것",
@@ -833,6 +880,12 @@ mod tests {
             "계정 생성·결제하되 삭제 금지",
             "계정 생성·결제하지만 삭제 금지",
             "계정 생성은 하지 말고 배포하고·삭제 금지",
+            "계정 생성·결제 마무리·삭제 금지",
+            "계정 생성·결제 끝내·삭제 금지",
+            "계정 생성·메일 보내·삭제 금지",
+            "계정 생성·결제 시켜·삭제 금지",
+            "계정 생성·결제 완료·삭제 금지",
+            "계정 생성·결제·삭제 제외",
             "변경분 푸시나머지해 주세요",
         ] {
             assert!(guarded_order(text).is_some(), "{text}");
