@@ -63,7 +63,9 @@ def verdict(states: dict[int, str], message: str = "") -> dict[str, Any]:
 def every(state: str, message: str = "") -> Any:
     """The same state for every bot that said something, `waiting` for the rest."""
     return lambda look: verdict(
-        {q["id"]: state if bot["replies"] else "waiting" for bot in look["bots"] for q in bot["questions"]}, message)
+        {q["id"]: state if bot["replies"] else "waiting" for bot in look["bots"] for q in bot["questions"]},
+        message if any(bot["replies"] for bot in look["bots"]) else "",
+    )
 
 
 class OwedAnswersTest(HubBotOpsTestCase):
