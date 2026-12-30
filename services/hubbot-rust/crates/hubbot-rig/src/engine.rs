@@ -11660,6 +11660,7 @@ impl HubBotEngine {
             current_time_block: context.formatted_current_time_block(),
             cross_room_activity_block,
             works_alone: context.config.works_alone(),
+            company_block: crate::company::prompt_block(&context.company),
             ask_rules_block: crate::ask_rules::prompt_block(
                 &crate::ask_rules::rules(&context.ask_rules),
                 peers,

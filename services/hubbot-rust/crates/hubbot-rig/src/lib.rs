@@ -11,6 +11,7 @@ pub(crate) mod autonomy;
 pub(crate) mod bot_identity;
 pub mod broker_client;
 pub mod compaction;
+mod company;
 pub mod config;
 pub mod decision;
 pub mod deferred_queue;

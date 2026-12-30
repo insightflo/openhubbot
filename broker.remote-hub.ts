@@ -61,6 +61,7 @@ import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
+import { CompanyError, createCompanyModule, ensureCompanySchema, type CompanyMode } from "./broker/company";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema } from "./broker/approval_merge";
 import { type SettledCards, createSettledCards, ensureSettledCardsSchema } from "./broker/settled_cards";
@@ -4035,6 +4036,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     ask_rules: askRules.list()
       .filter((rule) => rule.enabled)
       .map(({ id, tool, words, bots }) => ({ id, tool, words, bot_ids: bots.map((bot) => bot.id) })),
+    company: company.brief(),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
@@ -5657,6 +5659,16 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       throw error;
     }
   }
+  if (/^\/company(?:\/(?:units|readings|rounds))?$/.test(sub)) {
+    try {
+      return await handleHubBotCompanyRoute(req, sub, method);
+    } catch (error) {
+      if (error instanceof CompanyError) {
+        return Response.json({ ok: false, error: error.code, message: error.message }, { status: error.status });
+      }
+      throw error;
+    }
+  }
   if (
     sub === "/skills" ||
     sub === "/skills/custom" ||
@@ -6406,6 +6418,33 @@ async function handleHubBotRulesRoute(req: Request, sub: string, method: string)
     return Response.json({ ok: true });
   }
   return Response.json({ error: "not_found" }, { status: 404 });
+}
+
+/**
+ * A person at the web page: a signed-in browser session. The hub token is no
+ * person, because bots and scripts hold it too, whatever `actor` they name or
+ * chat message they cite. A hub without a token cannot tell anyone apart, so
+ * there only a named bot is turned away.
+ */
+function isPersonWriting(req: Request, body: Record<string, unknown>): boolean {
+  if (isBotActor(botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req)), completionGuardActorRole(body))) return false;
+  const source = requestAuthSources.get(req);
+  return !HUB_TOKEN || source === "cookie" || source === "cf_access";
+}
+
+/** Goals, measures and rounds (broker/company.ts). Read with the hub token or a session; bots' own tokens are not let in. A person writes them. */
+async function handleHubBotCompanyRoute(req: Request, sub: string, method: string): Promise<Response> {
+  if (method === "GET" && sub === "/company") {
+    return Response.json({ ok: true, ...company.view() }, { headers: { "Cache-Control": "no-store" } });
+  }
+  if (method !== "POST") return Response.json({ error: "not_found" }, { status: 404 });
+  const body = await readJsonObject(req, { allowEmpty: true });
+  if (!isPersonWriting(req, body)) throw new CompanyError("Goals and measures are the owner's to set, from the signed-in web page", 403, "human_only");
+  if (sub === "/company/units") return Response.json({ ok: true, unit: company.saveUnit(body) });
+  if (sub === "/company/readings") company.addReading(body, "person");
+  else if (sub === "/company/rounds") company.startByHand(body);
+  else return Response.json({ error: "not_found" }, { status: 404 });
+  return Response.json({ ok: true, ...company.view() }, { status: 201 });
 }
 
 async function handleHubBotSkillsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
@@ -8942,6 +8981,7 @@ ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
 ensureOrgReviewSchema(db);
 ensureOrgCasesSchema(db);
+ensureCompanySchema(db);
 ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
 
@@ -12627,7 +12667,8 @@ function handleCancelHumanApproval(id: number, body: Record<string, unknown>, re
   return Response.json({ ok: true, approval, already_cancelled: false, cleared_unanswered: clearedUnanswered });
 }
 
-function cancelPendingApprovalsForRequester(requesterId: string, reason = "requester_unregistered"): number {
+/** Every open request of this requester, or only `onlyId`. */
+function cancelPendingApprovalsForRequester(requesterId: string, reason = "requester_unregistered", onlyId = 0): number {
   const trimmedId = requesterId.trim();
   if (!trimmedId) return 0;
   const now = new Date().toISOString();
@@ -12635,14 +12676,14 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
   let pending: Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }> = [];
   const changed = db.transaction(() => {
     pending = db.query(
-      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
-    ).all(trimmedId) as typeof pending;
+      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending' AND ? IN (0, id)",
+    ).all(trimmedId, onlyId) as typeof pending;
     if (!pending.length) return 0;
     const updated = db.run(
       `UPDATE human_approvals
        SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = revision + 1
-       WHERE requester_id = ? AND status = 'pending'`,
-      [note, trimmedId, now, trimmedId],
+       WHERE requester_id = ? AND status = 'pending' AND ? IN (0, id)`,
+      [note, trimmedId, now, trimmedId, onlyId],
     );
     const count = Number(updated.changes) || 0;
     if (count > 0) {
@@ -26588,6 +26629,99 @@ function orgCasesMode(): OrgCasesMode {
   return mode === "record" || mode === "act" ? mode : "off";
 }
 
+/** Null when no judgement came. */
+async function orderMayGoAhead(what: string, text: string): Promise<boolean | null> {
+  const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
+    what, text, config: loadHubBotConfig(hubBotSettingStore),
+  }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
+  return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
+}
+
+/** `PEERS_COMPANY`: "off" (default), "record" (rounds are planned and judged, nothing is started) or "act". */
+function companyMode(): CompanyMode {
+  const mode = (process.env.PEERS_COMPANY ?? "").trim().toLowerCase();
+  return mode === "record" || mode === "act" ? mode : "off";
+}
+
+const orgCases = createOrgCases({
+  db,
+  ask: readOrgCase,
+  goalOf: (taskId) => company.goalOf(taskId),
+  listBots: keptBriefly(orgReviewBots),
+  isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
+  peerLabel: orgReviewName,
+  isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  hubBotId: HUBBOT_ID,
+  settings: {
+    mode: orgCasesMode(),
+    casesPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PER_DAY", 30),
+    // The review's own tokens count too. Above this the review goes on alone.
+    tokensPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_TOKENS_PER_DAY", 3_000_000),
+    pickGapMs: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PICK_GAP_MS", 6 * 60 * 60_000),
+  },
+});
+
+const countSince = (sql: string, days: number): number => Number((db.query(sql).get(new Date(Date.now() - days * 86_400_000).toISOString()) as { n: number }).n);
+
+/** Presses on HubBot's own confirmation cards, which are no approval requests. */
+const confirmCardsAnswered = (days: number): number => Number((db.query("SELECT COUNT(*) AS n FROM hubbot_card_states WHERE answered_at_ms > ?").get(Date.now() - days * 86_400_000) as { n: number }).n);
+
+const company = createCompanyModule({
+  db,
+  mode: companyMode(),
+  hubBotId: HUBBOT_ID,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  mayAct: () => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator",
+  listBots: orgReviewBots,
+  peerLabel: orgReviewName,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  talk: orgCases.talk,
+  botLines: orgCases.botLines,
+  ask: async (step, text) => {
+    const answer = await readOrgCase(step, [{ role: "user", content: text }], hubBotRustTimeoutMs(150_000));
+    return answer?.ok ? { text: answer.text, tokens: answer.input + answer.output } : null;
+  },
+  sendToBot: sendAsHubBot,
+  reconnect: (botId) => correctedOr(false, () => handlePeerReconnectRequest(botId, { mode: "probe" }).status === 200),
+  mayGoAhead: orderMayGoAhead,
+  createTask: (task) => correctedOr(null, () => handleCreateTask({
+    title: task.title, description: task.description, status: "in_progress", assignees: [task.botId], created_by: HUBBOT_ID, from_id: HUBBOT_ID,
+    due_at: task.dueAt, scheduled_at: task.startAt, theme: task.theme, why: task.why, parent_room_id: task.roomId ?? undefined, dispatch: true,
+  }, HUBBOT_ID).task.id),
+  askPerson: ({ title, summary }) => correctedOr(null, () => handleCreateHumanApproval({ requester_id: HUBBOT_ID, title, summary }).approval.id),
+  approval: (id) => {
+    const read = (cardId: number) => db.query("SELECT * FROM human_approvals WHERE id = ?").get(cardId) as { requester_id: string; status: string; decision_note: string | null; replaced_by?: number | null } | null;
+    const card = read(id);
+    // The same request came up again and another card took over: its answer counts for this one.
+    const kept = card?.replaced_by ? read(card.replaced_by) : card;
+    if (!kept) return null;
+    // Whoever asked on that card carries the work out. Then it is not started here a second time.
+    const status = kept.status === "approved" && kept.requester_id !== HUBBOT_ID ? "rejected" : kept.status;
+    return { status, note: kept.decision_note ?? "" };
+  },
+  withdraw: (id) => { cancelPendingApprovalsForRequester(HUBBOT_ID, "회차가 끝나 다음 계획에서 다시 여쭙니다", id); },
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: item.decision ? "approval_mention" : "digest", priority: item.decision ? BRIEFING_QUESTION_PRIORITY + 1 : 5,
+      source_room_id: HUBBOT_ROOM_ID, title: item.title, summary: item.summary, dedup_key: `company:${item.key}`,
+    });
+  },
+  hubCounts: {
+    answered_7d: { label: "최근 7일 동안 사람이 답한 카드", count: () => countSince("SELECT COUNT(*) AS n FROM human_approvals WHERE decided_at > ? AND status IN ('approved', 'rejected', 'revised')", 7) + confirmCardsAnswered(7) },
+    done_7d: { label: "최근 7일 동안 끝난 업무", count: () => countSince("SELECT COUNT(*) AS n FROM tasks WHERE completed_at > ?", 7) },
+    late_now: { label: "기한이 지났는데 열려 있는 업무", count: () => Number((db.query("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued', 'in_progress') AND due_at IS NOT NULL AND due_at < ?").get(new Date().toISOString()) as { n: number }).n) },
+  },
+  onChange: () => broadcastSnapshot(),
+  settings: {
+    tickMs: parseNonNegativeEnvNumber("PEERS_COMPANY_TICK_MS", 5 * 60_000),
+    // Its own share, so that a busy day of the review never starves a round, or the other way round.
+    tokensPerWeek: parseNonNegativeEnvNumber("PEERS_COMPANY_TOKENS_PER_WEEK", 2_000_000),
+  },
+});
+
 const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -26610,24 +26744,7 @@ const orgReview = createOrgReviewModule({
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   sendToBot: sendAsHubBot,
   corrections: orgCorrections,
-  cases: createOrgCases({
-    db,
-    ask: readOrgCase,
-    listBots: keptBriefly(orgReviewBots),
-    isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
-    peerLabel: orgReviewName,
-    isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
-    redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
-    timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
-    hubBotId: HUBBOT_ID,
-    settings: {
-      mode: orgCasesMode(),
-      casesPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PER_DAY", 30),
-      // The review's own tokens count too. Above this the review goes on alone.
-      tokensPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_TOKENS_PER_DAY", 3_000_000),
-      pickGapMs: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PICK_GAP_MS", 6 * 60 * 60_000),
-    },
-  }),
+  cases: orgCases,
   askNow: ({ title, summary }) => {
     try {
       return postHubBotInternalMessage({ text: `[결정 필요] ${title}\n${summary}`, decision_needed: true }).ok;
@@ -26635,12 +26752,7 @@ const orgReview = createOrgReviewModule({
       return false;
     }
   },
-  mayGoAhead: async (what, text) => {
-    const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
-      what, text, config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
-    return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
-  },
+  mayGoAhead: orderMayGoAhead,
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {
       kind: item.decision ? "approval_mention" : "digest",
@@ -27025,6 +27137,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && /^\/hubbot\/routines\/\d+$/.test(path)) ||
     (method === "POST" && /^\/hubbot\/routines\/\d+\/run$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/rules") ||
+    (method === "GET" && path === "/hubbot/company") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/rules\/\d+$/.test(path)) ||
     ((method === "GET" || method === "PUT") && path === "/hubbot/skills") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/skills/custom") ||
@@ -29342,6 +29455,7 @@ watchers.start();
 taskStatusChecks.start();
 scheduleFollowups.start();
 orgReview.start();
+company.start();
 owedAnswers.start();
 // HubBot starts beside the hub, so its first look waits a little.
 const approvalMergeResume = setTimeout(() => approvalMerge.resume(), 30_000);
@@ -29409,6 +29523,7 @@ function shutdownBroker(): void {
   taskStatusChecks.stop();
   scheduleFollowups.stop();
   orgReview.stop();
+  company.stop();
   owedAnswers.stop();
   clearTimeout(approvalMergeResume);
   mcpOAuthCleanupTimer();
