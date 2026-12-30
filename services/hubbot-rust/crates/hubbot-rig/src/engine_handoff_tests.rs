@@ -511,7 +511,7 @@
             let steering_pool_slot = Arc::clone(&steering_pool_slot);
             let steering_job_id = Arc::clone(&steering_job_id);
             let steering_injected = Arc::clone(&steering_injected);
-            MockHttpServer::start(move |_| {
+            MockHttpServer::start(move |req| {
                 let call = llm_calls.fetch_add(1, Ordering::SeqCst);
                 if call == steer_during_call && !steering_injected.load(Ordering::SeqCst) {
                     for _ in 0..200 {
@@ -535,6 +535,40 @@
                 match call {
                     0 => (200, handoff_plan_response()),
                     1..=13 => (200, handoff_list_tasks_response(call, 1)),
+                    14 => {
+                        let instance = req
+                            .body
+                            .split("wp-")
+                            .nth(1)
+                            .map(|rest| {
+                                format!(
+                                    "wp-{}",
+                                    rest.chars()
+                                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                                        .collect::<String>()
+                                )
+                            })
+                            .expect("handoff body quotes working plan instance_id");
+                        (
+                            200,
+                            openai_response_tool_with_ids(&[(
+                                "call_handoff_plan_done",
+                                "todo_write",
+                                json!({
+                                    "goal": "인계 통합 테스트",
+                                    "phase": "complete",
+                                    "expected_instance_id": instance,
+                                    "expected_revision": 1,
+                                    "steps": [{
+                                        "content": "남은 인계 검증 단계",
+                                        "status": "completed",
+                                        "evidence": "검증 완료"
+                                    }],
+                                    "facts": []
+                                }),
+                            )]),
+                        )
+                    }
                     _ => (200, openai_response_text("백그라운드 인계 후 완료")),
                 }
             })
@@ -604,7 +638,11 @@
         );
 
         let requests = llm.requests();
-        assert_eq!(requests.len(), 15, "fourteen pre-handoff rounds plus one fresh handoff answer");
+        assert_eq!(
+            requests.len(),
+            16,
+            "fourteen pre-handoff rounds plus plan completion and final handoff answer"
+        );
         let handoff_body = &requests[14].body;
         assert!(
             handoff_body.contains(&format!("백그라운드 작업 #{} 자동 인계", job.id)),
@@ -639,11 +677,11 @@
         assert_eq!(jobs[0].id, job.id);
 
         let receipt = record.receipt.expect("background usage receipt");
-        assert_eq!(receipt.input_tokens, Some(15));
-        assert_eq!(receipt.output_tokens, Some(15));
-        assert_eq!(receipt.total_tokens, Some(30));
+        assert_eq!(receipt.input_tokens, Some(16));
+        assert_eq!(receipt.output_tokens, Some(16));
+        assert_eq!(receipt.total_tokens, Some(32));
         assert_eq!(
-            receipt.tool_calls, 14,
+            receipt.tool_calls, 15,
             "usage/tool accounting must accumulate across the handoff boundary"
         );
     }

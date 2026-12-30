@@ -2854,7 +2854,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     final rowBusy = _jobRowBusy.contains(job.id);
     final statusColor = switch (job.normalizedStatus) {
       'running' => isDark ? AppColors.teal : AppColors.chatUnreadLight,
-      'queued' => AppColors.amberTextFor(brightness),
+      'queued' || 'waiting' => AppColors.amberTextFor(brightness),
       'completed' => isDark ? AppColors.emerald : AppColors.emeraldLightText,
       'failed' => isDark ? AppColors.rose : AppColors.roseLightText,
       _ => cs.onSurface.withValues(alpha: 0.58),
