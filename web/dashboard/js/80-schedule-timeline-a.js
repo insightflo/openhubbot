@@ -300,6 +300,36 @@ function validateScheduleDraft(draft, bots) {
  return { ok: errors.length === 0, errors, fieldErrors, normalized };
 }
 
+function formatScheduleDisplayTitle(titleText, themeText) {
+ let out = String(titleText || '').trim();
+ const theme = String(themeText || '').trim();
+ if (!out) return '';
+ if (theme) {
+  const lowerOut = out.toLowerCase();
+  const lowerTheme = theme.toLowerCase();
+  if (lowerOut.endsWith(lowerTheme) && out.length > theme.length) {
+   const prefix = out.slice(0, out.length - theme.length).replace(/[\s:·—–-]+$/, '').trim();
+   if (prefix) out = prefix;
+  } else if (lowerOut.startsWith(lowerTheme) && out.length > theme.length) {
+   const sep = out.slice(theme.length).match(/^\s*[:·—–-]+\s*(.+)$/);
+   if (sep && sep[1] && sep[1].trim()) out = sep[1].trim();
+  }
+ }
+ // Collapse consecutive duplicate colon-separated prefixes (e.g. "마감: 마감: Foo" -> "마감: Foo").
+ const colonParts = out.split(/:\s+/);
+ if (colonParts.length >= 2) {
+  const deduped = [colonParts[0].trim()];
+  for (let i = 1; i < colonParts.length; i += 1) {
+   const part = colonParts[i].trim();
+   if (part.toLowerCase() !== deduped[deduped.length - 1].toLowerCase()) {
+    deduped.push(part);
+   }
+  }
+  out = deduped.join(': ');
+ }
+ return out || String(titleText || '').trim();
+}
+
 function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  const doc = typeof document !== 'undefined' ? document : null;
  if (!doc || !item) return null;
@@ -422,7 +452,7 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  btn.appendChild(head);
  const titleSpan = doc.createElement('span');
  titleSpan.className = 'sched-card-title';
- titleSpan.textContent = titleText || '—';
+ titleSpan.textContent = formatScheduleDisplayTitle(titleText, themeText) || '—';
  btn.appendChild(titleSpan);
  if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
  btn.addEventListener('click', event => {
@@ -1901,7 +1931,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   btn.appendChild(topRow);
   const titleEl = doc.createElement('span');
   titleEl.className = 'sched-agenda-title';
-  titleEl.textContent = titleText || '—';
+  titleEl.textContent = formatScheduleDisplayTitle(titleText, themeText) || '—';
   btn.appendChild(titleEl);
   if (whyText) {
    const whyEl = doc.createElement('span');
