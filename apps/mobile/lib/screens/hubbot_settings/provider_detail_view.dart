@@ -46,6 +46,7 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
 
   void _openProviderDetail(String id) {
     if (_busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     final normalized = _normalizeProviderId(id);
     _fillProviderDetailControllers(normalized, _controller.hubBotConfig);
     // The local OpenCodex gateway only works with an endpoint + model, so an
@@ -70,6 +71,8 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
         !_busy &&
         _connectionOf(normalized, s).status != 'connected') {
       unawaited(_startAuth(normalized));
+    } else if (flowRunning) {
+      _revealAfterFrame(_providerPanelKey);
     }
   }
 

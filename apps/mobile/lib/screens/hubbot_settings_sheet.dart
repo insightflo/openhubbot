@@ -429,6 +429,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   final GlobalKey _fallbackEditorKey = GlobalKey(
     debugLabel: 'hubbot-fallback-editor',
   );
+  final ScrollController _scrollCtrl = ScrollController();
 
   double _decisionConfidenceThreshold = 0.70;
   List<HubBotDecisionProviderInfo> _decisionProviders =
@@ -556,6 +557,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _tavilyApiKeyCtrl.dispose();
     _telegramTokenCtrl.dispose();
     _telegramChatIdsCtrl.dispose();
+    _scrollCtrl.dispose();
     super.dispose();
   }
 
@@ -1548,12 +1550,18 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   Future<void> _openUrl(String url) async {
     final s = AppStrings.of(context, _controller);
-    if (url.trim().isEmpty) return;
-    final ok = await launchUrl(
-      Uri.parse(url.trim()),
-      mode: LaunchMode.externalApplication,
-    );
-    if (!ok) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return;
+    bool ok = false;
+    try {
+      final uri = Uri.parse(trimmed);
+      if (uri.hasScheme && (uri.scheme == 'https' || uri.scheme == 'http')) {
+        ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      }
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok && mounted) {
       _setFeedback(
         s.t('브라우저를 열 수 없습니다. 주소를 복사해 주세요.', 'Could not open browser. Copy the URL instead.'),
         isError: true,
@@ -1663,10 +1671,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         _setFeedback(
           next.error.trim().isNotEmpty
               ? next.error
-              : AppStrings.of(context, _controller).t(
-                  '인증에 실패했습니다.',
-                  'Authorization failed.',
-                ),
+              : (next.message.trim().isNotEmpty
+                    ? next.message
+                    : AppStrings.of(context, _controller).t(
+                        '인증에 실패했습니다.',
+                        'Authorization failed.',
+                      )),
           isError: true,
         );
       } else if (HubBotSettingsSheet.hasReachedAuthPollCap(_pollAttempts)) {
@@ -1705,7 +1715,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         _setFeedback(
           next.error.trim().isNotEmpty
               ? next.error
-              : s.t('아직 인증이 완료되지 않았습니다.', 'Authorization is not complete yet.'),
+              : (next.message.trim().isNotEmpty
+                    ? next.message
+                    : s.t('아직 인증이 완료되지 않았습니다.', 'Authorization is not complete yet.')),
           isError: !next.authorized,
         );
       }
@@ -2081,27 +2093,16 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
               // Compact / landscape / split-screen: the whole sheet scrolls so
               // TextFields never collapse to 0px above the soft keyboard.
               if (isCompact) {
-                return SingleChildScrollView(
-                  key: const ValueKey('hubbot-settings-scroll'),
-                  keyboardDismissBehavior:
-                      ScrollViewKeyboardDismissBehavior.onDrag,
+                return _buildSettingsScrollView(
                   padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
                   child: Column(
                     key: const ValueKey('hubbot-settings-sheet'),
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _buildHeader(s, cs),
-                      const SizedBox(height: 8),
-                      _buildTabBar(s, cs, isDark),
-                      const SizedBox(height: 10),
-                      body,
-                      ...footer,
-                    ],
+                    children: [_buildHeader(s, cs), const SizedBox(height: 8), _buildTabBar(s, cs, isDark), const SizedBox(height: 10), body, ...footer],
                   ),
                 );
               }
-
               return Padding(
                 padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
                 child: Column(
@@ -2113,15 +2114,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                     const SizedBox(height: 8),
                     _buildTabBar(s, cs, isDark),
                     const SizedBox(height: 10),
-                    Flexible(
-                      child: SingleChildScrollView(
-                        key: const ValueKey('hubbot-settings-scroll'),
-                        keyboardDismissBehavior:
-                            ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: body,
-                      ),
-                    ),
+                    Flexible(child: _buildSettingsScrollView(padding: const EdgeInsets.only(bottom: 8), child: body)),
                     ...footer,
                   ],
                 ),
