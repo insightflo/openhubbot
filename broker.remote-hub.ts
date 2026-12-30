@@ -7435,9 +7435,10 @@ function recordSharedState(
         const details = `[공용원장 ${kst} KST · ${status}] ${initialBody}`;
         const insertedTaskId = inputTaskId ?? createLinkedTaskForSchedule({ botId: bot.id, title: topic, why, status: initialStatus, actor: bot.id, autoCreated: true }).id;
         linkedTaskId = insertedTaskId;
-        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, source, created_by, updated_by, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
-          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, bot.id, bot.id, now, now]);
+        const inheritedRoomId = resolveEffectiveScheduleRoomId(null, insertedTaskId);
+        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, room_id, source, created_by, updated_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
+          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, inheritedRoomId, bot.id, bot.id, now, now]);
         scheduleRow = getBotScheduleRow(Number(inserted.lastInsertRowid));
         if (!scheduleRow) throw new Error("failed to create shared-state schedule");
         syncTaskFromLinkedItems(insertedTaskId, now, bot.id, initialStatus === "done");
@@ -7459,8 +7460,10 @@ function recordSharedState(
         actor: botId,
         autoCreated: true,
       }).id;
-      db.run("UPDATE bot_schedules SET task_id = ?, updated_at = ? WHERE id = ?", [attachedTaskId, now, scheduleRow.id]);
+      const inheritedRoomId = resolveEffectiveScheduleRoomId(scheduleRow.room_id, attachedTaskId);
+      db.run("UPDATE bot_schedules SET task_id = ?, room_id = ?, updated_at = ? WHERE id = ?", [attachedTaskId, inheritedRoomId, now, scheduleRow.id]);
       scheduleRow.task_id = attachedTaskId;
+      scheduleRow.room_id = inheritedRoomId;
       scheduleChanged = true;
     }
     if (scheduleRow) linkedTaskId = scheduleRow.task_id;
@@ -8973,6 +8976,7 @@ if (!hasColumn("tasks", "business_unit_id")) {
   db.run("ALTER TABLE tasks ADD COLUMN business_unit_id INTEGER");
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_room_id ON tasks(room_id)");
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_org_unit_id ON tasks(org_unit_id)");
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_business_unit_id ON tasks(business_unit_id)");
 
@@ -9009,6 +9013,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(sched
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_status ON bot_schedules(status)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_task_id ON bot_schedules(task_id, status, scheduled_at)");
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_room_id ON bot_schedules(room_id)");
 // Internal schedule auto-wakeup bookkeeping (never emitted in public exact-key projections).
 if (!hasColumn("bot_schedules", "last_wakeup_at")) {
   db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_at TEXT");
@@ -9176,7 +9181,18 @@ function backfillLinkedTasksForScheduleLedger(): void {
   })();
 }
 
+function backfillScheduleRoomIdsFromTasks(): void {
+  db.run(`
+    UPDATE bot_schedules
+    SET room_id = (SELECT TRIM(t.room_id) FROM tasks t WHERE t.id = bot_schedules.task_id)
+    WHERE (room_id IS NULL OR TRIM(room_id) = '')
+      AND task_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = bot_schedules.task_id AND COALESCE(TRIM(t.room_id), '') != '')
+  `);
+}
+
 backfillLinkedTasksForScheduleLedger();
+backfillScheduleRoomIdsFromTasks();
 
 // --- Opt-in bounded voice transcripts and evidence-backed proposals (A10) ---
 db.run(`
@@ -10230,13 +10246,18 @@ function getTaskById(id: number): TaskRow | null {
   return db.query("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | null;
 }
 
-function listTasks(limit = 150, statusFilter = "", assigneeFilter = "", search: { q?: string; ids?: number[] } = {}): TaskPublic[] {
+function listTasks(limit = 150, statusFilter = "", assigneeFilter = "", search: { q?: string; ids?: number[]; roomId?: string } = {}): TaskPublic[] {
   const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 150;
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (statusFilter && VALID_TASK_STATUSES.has(statusFilter as TaskStatus)) {
     clauses.push("status = ?");
     params.push(statusFilter);
+  }
+  const roomIdNeedle = typeof search.roomId === "string" ? search.roomId.trim() : "";
+  if (roomIdNeedle) {
+    clauses.push("(TRIM(COALESCE(room_id, '')) = ? OR TRIM(COALESCE(parent_room_id, '')) = ?)");
+    params.push(roomIdNeedle, roomIdNeedle);
   }
   // Additive `GET /api/tasks` ledger-search filters: case-insensitive keyword
   // match across title/description/room_id (the tasks table has no `topic`
@@ -13101,7 +13122,10 @@ function ensureTaskTopicRoom(task: TaskRow, opts?: { includeHubbot?: boolean }):
     );
   }
   if (task.room_id !== roomId) {
-    db.run("UPDATE tasks SET room_id = ?, updated_at = ?, version = version + 1 WHERE id = ?", [roomId, now, task.id]);
+    db.transaction(() => {
+      db.run("UPDATE tasks SET room_id = ?, updated_at = ?, version = version + 1 WHERE id = ?", [roomId, now, task.id]);
+      propagateTaskRoomIdToSchedules(task.id, roomId, now);
+    })();
   }
   const row = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
@@ -13198,7 +13222,7 @@ function handleCreateTask(
           bot_id, theme, title, why, details, scheduled_at, duration_min, status,
           deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, linkedScheduleStatus, null, "", task.id, null, "unified-task", createdBy, createdBy, now, now],
+        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, linkedScheduleStatus, null, "", task.id, normalizeBotScheduleRoomId(task.room_id), "unified-task", createdBy, createdBy, now, now],
       );
       const scheduleId = Number(insertedSchedule.lastInsertRowid);
       insertActivityEvent({
@@ -13256,6 +13280,7 @@ ${rawDesc}` : (rawDesc || title);
           "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
           [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
         );
+        propagateTaskRoomIdToSchedules(created.id, effectiveRoomId, now);
         joinRoomForDispatch(dispatchRoom, pendingNotify.map((item) => item.targetId), now);
       })();
     }
@@ -13414,6 +13439,9 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       const botIds = botActorIdsForCompletionGuard(body, opts?.actorId);
       const byBot = !ceoConfirmation && body.ceo_confirmed !== true && isBotActor(botIds, completionGuardActorRole(body));
       recordTaskStatusActor(id, byBot ? (botIds[0] ?? HUBBOT_ID) : null);
+    }
+    if (roomId !== existing.room_id || ("room_id" in body && roomId !== null)) {
+      propagateTaskRoomIdToSchedules(id, roomId, now);
     }
     // SSOT cascade: close linked bot_schedules on EVERY done PATCH, not just the
     // first transition. A stale pending/hold/deferred row that re-appeared
@@ -13574,6 +13602,9 @@ function handleTaskFollowup(rawId: string | number, body: Record<string, unknown
       `UPDATE tasks SET status = 'in_progress', room_id = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ?, version = version + 1 WHERE id = ?`,
       [roomId, JSON.stringify(remainingResponded), updatesJson, sent[0], `후속 지시: ${snippet}`, now, nextRevision, id],
     );
+    if (roomId !== existing.room_id) {
+      propagateTaskRoomIdToSchedules(id, roomId, now);
+    }
     insertActivityEvent({
       kind: "task",
       objectKey: objectThreadKey("task", id),
@@ -13740,12 +13771,14 @@ function createLinkedTaskForSchedule(input: {
   status: BotScheduleStatus;
   actor: string;
   autoCreated?: boolean;
+  roomId?: string | null;
 }): TaskRow {
   return insertTaskRecord({
     title: input.title,
     description: input.why || "",
     status: mapScheduleStatusToTaskStatus(input.status),
     assignees: [input.botId || DEFAULT_TASK_OWNER_ID],
+    room_id: input.roomId ?? null,
     created_by: input.actor || "hubbot",
     auto_created: input.autoCreated === true,
   });
@@ -13897,6 +13930,27 @@ function normalizeBotScheduleRoomId(value: unknown): string | null {
   if (typeof value !== "string") throw new RequestValidationError("room_id must be a string");
   const trimmed = value.trim();
   return trimmed ? trimmed.slice(0, 160) : null;
+}
+
+function resolveEffectiveScheduleRoomId(
+  roomId: string | null | undefined,
+  taskId: number | null | undefined,
+): string | null {
+  if (typeof roomId === "string" && roomId.trim()) return roomId.trim().slice(0, 160);
+  if (taskId === null || taskId === undefined || !Number.isInteger(taskId) || taskId <= 0) return null;
+  const parent = db.query("SELECT room_id FROM tasks WHERE id = ?").get(taskId) as { room_id: string | null } | null;
+  return typeof parent?.room_id === "string" && parent.room_id.trim() ? parent.room_id.trim().slice(0, 160) : null;
+}
+
+function propagateTaskRoomIdToSchedules(taskId: number, roomId: string | null | undefined, now: string): void {
+  if (!Number.isInteger(taskId) || taskId <= 0) return;
+  const nextRoomId = typeof roomId === "string" && roomId.trim() ? roomId.trim().slice(0, 160) : null;
+  db.run(
+    `UPDATE bot_schedules
+     SET room_id = ?, updated_at = ?, version = version + 1
+     WHERE task_id = ? AND COALESCE(TRIM(room_id), '') != COALESCE(?, '')`,
+    [nextRoomId, now, taskId, nextRoomId],
+  );
 }
 
 function botSchedulePeerViews(): HubBotPeerView[] {
@@ -14079,14 +14133,15 @@ function insertBotSchedule(body: Record<string, unknown>, headerActorId?: string
     if (taskId === null) {
       // Only request claims count: the defaulted createdBy would mark dashboard posts as bot work.
       const creatorBotActor = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by });
-      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy, autoCreated: creatorBotActor !== null }).id;
+      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy, autoCreated: creatorBotActor !== null, roomId }).id;
     }
+    const effectiveRoomId = resolveEffectiveScheduleRoomId(roomId, taskId);
     const result = db.run(
       `INSERT INTO bot_schedules (
         bot_id, theme, title, why, details, scheduled_at, duration_min, status,
         deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
+      [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, effectiveRoomId, source, createdBy, updatedBy, now, now],
     );
     const scheduleId = Number(result.lastInsertRowid);
     syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }), status === "done");
@@ -14135,6 +14190,7 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   if (hasOwnKey(body, "task_id")) taskId = normalizeExistingLinkedTaskId(body.task_id);
   let roomId = existing.room_id;
   if (hasOwnKey(body, "room_id")) roomId = normalizeBotScheduleRoomId(body.room_id);
+  roomId = resolveEffectiveScheduleRoomId(roomId, taskId);
   let updatedBy = existing.updated_by;
   if (hasOwnKey(body, "updated_by")) updatedBy = requiredBotScheduleText(body.updated_by, "updated_by");
 
@@ -14165,8 +14221,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
     let effectiveTaskId = taskId;
     if (effectiveTaskId === null) {
       const attachBotActor = scheduleSyncActor(body, headerActorId);
-      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy, autoCreated: attachBotActor !== null }).id;
+      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy, autoCreated: attachBotActor !== null, roomId }).id;
     }
+    const effectiveRoomId = resolveEffectiveScheduleRoomId(roomId, effectiveTaskId);
     const updateSql = expectedVersion === null
       ? `UPDATE bot_schedules SET
         bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
@@ -14189,9 +14246,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
         last_wakeup_skip_at = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_at END
       WHERE id = ? AND version = ?`;
     const updateParams = expectedVersion === null
-      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, roomId, updatedBy, now, nextRevision,
+      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, effectiveRoomId, updatedBy, now, nextRevision,
         reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id]
-      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, roomId, updatedBy, now, nextRevision,
+      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, effectiveRoomId, updatedBy, now, nextRevision,
         reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
     if (Number(writeResult.changes) !== 1) {
@@ -14918,6 +14975,7 @@ function buildSeriesOccurrencesWindow(input: {
   fromMs: number;
   toMs: number;
   botId: string;
+  roomId?: string;
   status: BotScheduleStatus | "all";
   themeNeedle: string;
   queryNeedle: string;
@@ -14929,7 +14987,18 @@ function buildSeriesOccurrencesWindow(input: {
   }
   const activeCount = (db.query("SELECT COUNT(*) AS n FROM bot_schedule_series WHERE active = 1").get() as { n: number }).n;
   if (activeCount > 200) throw new RequestVolumeError("too many active schedule series in bounded window");
-  const seriesRows = db.query("SELECT * FROM bot_schedule_series WHERE active = 1 ORDER BY id ASC LIMIT 200").all() as BotScheduleSeriesRow[];
+  const roomIdFilter = typeof input.roomId === "string" ? input.roomId.trim() : "";
+  const seriesRows = roomIdFilter
+    ? (db.query(
+        `SELECT s.*
+         FROM bot_schedule_series s
+         LEFT JOIN tasks t ON t.id = s.task_id
+         WHERE s.active = 1
+           AND (TRIM(COALESCE(s.room_id, '')) = ? OR TRIM(COALESCE(t.room_id, '')) = ?)
+         ORDER BY s.id ASC
+         LIMIT 200`,
+      ).all(roomIdFilter, roomIdFilter) as BotScheduleSeriesRow[])
+    : (db.query("SELECT * FROM bot_schedule_series WHERE active = 1 ORDER BY id ASC LIMIT 200").all() as BotScheduleSeriesRow[]);
   const peers = botSchedulePeerViews();
   const expansionFromMs = input.fromMs - 1440 * 60_000;
   const occurrences: Array<Record<string, unknown>> = [];
@@ -15073,6 +15142,7 @@ function queryBotSchedules(input: {
   from?: unknown;
   to?: unknown;
   bot_id?: unknown;
+  room_id?: unknown;
   status?: unknown;
   theme?: unknown;
   q?: unknown;
@@ -15139,6 +15209,12 @@ function queryBotSchedules(input: {
   } else if (input.bot_id !== undefined && input.bot_id !== null && input.bot_id !== "") {
     throw new RequestValidationError("bot_id must be a string");
   }
+  let roomIdFilter = "";
+  if (typeof input.room_id === "string") {
+    roomIdFilter = input.room_id.trim();
+  } else if (input.room_id !== undefined && input.room_id !== null && input.room_id !== "") {
+    throw new RequestValidationError("room_id must be a string");
+  }
   const rawStatus = typeof input.status === "string" ? input.status.trim().toLowerCase() : "";
   const status = !rawStatus || rawStatus === "all" ? "all" : normalizeBotScheduleStatus(rawStatus);
   const themeNeedle = typeof input.theme === "string" ? input.theme.trim().toLowerCase() : "";
@@ -15153,7 +15229,16 @@ function queryBotSchedules(input: {
     limit = Math.min(500, numeric);
   }
 
-  const rows = db.query("SELECT * FROM bot_schedules ORDER BY scheduled_at ASC, id ASC").all() as BotScheduleRow[];
+  const rows = roomIdFilter
+    ? (db.query(
+        `SELECT s.*
+         FROM bot_schedules s
+         LEFT JOIN tasks t ON t.id = s.task_id
+         WHERE TRIM(COALESCE(s.room_id, '')) = ?
+            OR TRIM(COALESCE(t.room_id, '')) = ?
+         ORDER BY s.scheduled_at ASC, s.id ASC`,
+      ).all(roomIdFilter, roomIdFilter) as BotScheduleRow[])
+    : (db.query("SELECT * FROM bot_schedules ORDER BY scheduled_at ASC, id ASC").all() as BotScheduleRow[]);
   const baseRows = rows.filter((row) => {
     if (idFilter.length && !idFilter.includes(row.id)) return false;
     if (botId && row.bot_id !== botId) return false;
@@ -15204,6 +15289,7 @@ function queryBotSchedules(input: {
       fromMs,
       toMs,
       botId,
+      roomId: roomIdFilter,
       status,
       themeNeedle,
       queryNeedle,
@@ -17122,10 +17208,13 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     }
 
     const now = new Date().toISOString();
-    db.run(
-      "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-      [topicRoomId, sourceRoomId, briefingMessageId, now, createdTaskId],
-    );
+    db.transaction(() => {
+      db.run(
+        "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+        [topicRoomId, sourceRoomId, briefingMessageId, now, createdTaskId],
+      );
+      propagateTaskRoomIdToSchedules(createdTaskId, topicRoomId, now);
+    })();
 
     // Narrow split back-fill (Issue #239): in-flight HubBot -> bot outreach
     // rows that were sent from this source room but landed in the bot's DM
@@ -26100,8 +26189,9 @@ async function executeMcpTool(
     case "list_tasks": {
       const status = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";
       const assignee = typeof args.assignee === "string" ? args.assignee.trim() : "";
+      const roomId = typeof args.room_id === "string" ? args.room_id.trim() : "";
       const limit = Number.isInteger(args.limit) ? Number(args.limit) : 50;
-      return { tasks: listTasks(limit, status, assignee), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() };
+      return { tasks: listTasks(limit, status, assignee, { roomId }), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() };
     }
     case "create_task": {
       const fromId = resolveSender(args.from_id) || "mcp";
@@ -26144,7 +26234,7 @@ async function executeMcpTool(
     case "list_shared_states":
       return listSharedStates(args);
     case "list_schedules":
-      return queryBotSchedules({ bot_id: args.bot_id, status: args.status, from: args.from, to: args.to, limit: args.limit });
+      return queryBotSchedules({ bot_id: args.bot_id, room_id: args.room_id, status: args.status, from: args.from, to: args.to, limit: args.limit });
     case "list_rooms": {
       return {
         rooms: filterChatRooms(
@@ -28247,11 +28337,12 @@ async function route(req: Request, url: URL): Promise<Response> {
           const requested = Number(url.searchParams.get("limit") ?? "200");
           const statusFilter = (url.searchParams.get("status") ?? "").trim().toLowerCase();
           const assigneeFilter = (url.searchParams.get("assignee") ?? "").trim();
+          const roomIdFilter = (url.searchParams.get("room_id") ?? "").trim();
           // Additive ledger-search filters: keyword match + exact id lookup.
           const searchNeedle = (url.searchParams.get("q") ?? "").trim();
           const searchIds = parseLedgerIdList(url.searchParams.get("ids"));
           return jsonResponse(req, {
-            tasks: listTasks(requested, statusFilter, assigneeFilter, { q: searchNeedle, ids: searchIds }),
+            tasks: listTasks(requested, statusFilter, assigneeFilter, { q: searchNeedle, ids: searchIds, roomId: roomIdFilter }),
             counts: taskCounts(),
             auto_task_enabled: isAutoTaskEnabled(),
             auto_split_task_enabled: isAutoSplitTaskEnabled(),
@@ -28262,6 +28353,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             from: url.searchParams.get("from"),
             to: url.searchParams.get("to"),
             bot_id: url.searchParams.get("bot_id"),
+            room_id: url.searchParams.get("room_id"),
             status: url.searchParams.get("status"),
             theme: url.searchParams.get("theme"),
             q: url.searchParams.get("q"),
