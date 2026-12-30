@@ -36697,9 +36697,9 @@ function getTaskInspectorSelectedAssignees() {
   .map(node => node.dataset.botId)
   .filter(Boolean);
 }
-function renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet) {
+function renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, botsList) {
  assigneesBox.replaceChildren();
- const bots = assignableBotsWithHubBot();
+ const bots = Array.isArray(botsList) ? botsList : assignableBotsWithHubBot();
  if (!bots.length) {
   assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
   return;
@@ -36861,7 +36861,7 @@ function renderTaskInspectorIfOpen() {
  const pickerOpen = Boolean(existingPicker && !existingPicker.hidden);
  if (assigneesBox && !pickerOpen && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
-  renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet);
+  renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, assignableBotsWithHubBot());
  }
 
  const canFollowup = canSubmitTaskFollowup(tk, id => peerById.get(id));
