@@ -306,6 +306,7 @@
   if ($('netDiagStatus')) $('netDiagStatus').textContent = t('연결 상태: ' + koState, 'Status: ' + sum.stateLabel);
   if ($('netDiagRtt')) $('netDiagRtt').textContent = sum.rttLabel;
   if ($('netDiagLastSync')) $('netDiagLastSync').textContent = t('최근 동기화: ' + sum.lastSyncLabel, 'Last sync: ' + sum.lastSyncLabel);
+  if (typeof syncConnHealthUi === 'function') syncConnHealthUi(lastNetConnected, sum, koState);
   if ('connected' in patch && prevConn !== lastNetConnected) announceSr(t('연결 상태: ' + koState, 'Connection: ' + sum.stateLabel));
  }
  function recordNetSample(rttMs) {

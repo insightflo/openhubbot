@@ -373,7 +373,11 @@ function readBoardAnalyticsMobilePref() {
  try { return localStorage.getItem(BOARD_ANALYTICS_MOBILE_STORAGE_KEY); } catch { return null; }
 }
 function resolveBoardAnalyticsOpenNow(taskCount) {
- return boardAnalyticsMobileViewport() ? resolveBoardAnalyticsOpenMobile(readBoardAnalyticsMobilePref()) : resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), taskCount);
+ if (boardAnalyticsMobileViewport()) return resolveBoardAnalyticsOpenMobile(readBoardAnalyticsMobilePref());
+ const pref = readBoardAnalyticsPref();
+ if (pref === '1' || pref === 'true') return true;
+ if (pref === '0' || pref === 'false') return false;
+ return false;
 }
 function renderBoardAnalyticsStrip(allTasks) {
  const strip = $('boardAnalyticsStrip');
@@ -385,6 +389,8 @@ function renderBoardAnalyticsStrip(allTasks) {
  const chev = $('boardAnalyticsChev');
  const body = $('boardAnalyticsBody');
  const meta = $('boardAnalyticsHeaderMeta');
+ strip.hidden = !isOpen;
+ if (typeof syncBoardAnalyticsToolbarBtn === 'function') syncBoardAnalyticsToolbarBtn(isOpen);
  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(isOpen));
  if (chev) chev.textContent = isOpen ? '▴' : '▾';
  if (body) body.hidden = !isOpen;
@@ -834,7 +840,8 @@ function renderBoardSwimlanes(visible, allTasksLength, createBoardCard) {
    const addBtn = el('button', 'empty-state-cta', t('+ 새 업무 추가', '+ New task'));
    addBtn.type = 'button';
    addBtn.addEventListener('click', () => {
-    if ($('boardQuickAddInput')) $('boardQuickAddInput').focus();
+    if (typeof openBoardQuickAdd === 'function') openBoardQuickAdd();
+    else if ($('boardQuickAddInput')) $('boardQuickAddInput').focus();
     else openTaskDialog(null);
    });
    emptyBox.append(addBtn);

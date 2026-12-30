@@ -1187,7 +1187,8 @@ function applyStaticLang() {
  setTxt('#fitCamera', '맞춤', 'Fit');
  setTxt('#autoLayout', '자동 정렬', 'Auto layout');
  setTxt('#pauseNotice', '화면이 일시정지되었습니다. 스트림은 유지되며 재개 시 최신 상태를 표시합니다.', 'View paused. The stream stays connected; resume to see the latest state.');
- setTxt('.canvas-head h1', '모든 봇을 하나의 실시간 시그널로.', 'Every bot. One shared signal.');
+ setTxt('.canvas-head h1', '토폴로지', 'Topology');
+ if (typeof syncHomeOverviewLang === 'function') syncHomeOverviewLang();
  setTxt('#legendOnlineText', '온라인', 'Online');
  setTxt('#legendWorkingText', '작업 중', 'Working');
  setTxt('#legendOfflineText', '오프라인', 'Offline');

@@ -986,6 +986,7 @@ function setScheduleMode(open, pushUrl = true) {
  cancelSchedulePointerGesture();
  if (!scheduleOpen) scheduleRenderDeferred = false;
  document.body.classList.toggle('schedule-mode', scheduleOpen);
+ if (typeof syncHomeSurfaceNav === 'function') syncHomeSurfaceNav();
  const space = $('scheduleSpace');
  if (space) space.classList.toggle('hidden', !scheduleOpen);
  const btn = $('toggleSchedule');

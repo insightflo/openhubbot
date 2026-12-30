@@ -819,10 +819,13 @@ function refreshOpenHostPopover() {
  if (popover && !popover.hidden && hostPopoverState.hostId) renderHostPopoverContent();
 }
 function updateCanvasSubtitle() {
- const elSub = $('canvasSubtitle'); if (!elSub) return;
+ const elSub = $('canvasSubtitle');
+ const helpMeta = $('topoHelpHubMeta');
  if (!displayed) return;
  const hub = displayed.hub || {};
- elSub.textContent = text(hub.remote ? t('원격 허브','Remote hub') : t('로컬 허브','Local hub')) + ' · PORT ' + text(hub.port ?? '—') + (inspectorCollapsed ? t(' · ★ 나/봇 클릭으로 대화 · 호스트 클릭으로 하위 봇 확인', ' · click ★ Me/bot to chat · click host for sub-bots') : t(' · ★ 나 클릭으로 대화 · 호스트 클릭으로 하위 봇 · 봇 클릭으로 상세', ' · click ★ Me to chat · click host for sub-bots · click bot to inspect'));
+ const summary = text(hub.remote ? t('원격 허브','Remote hub') : t('로컬 허브','Local hub')) + ' · PORT ' + text(hub.port ?? '0');
+ if (elSub) elSub.textContent = summary;
+ if (helpMeta) helpMeta.textContent = summary;
 }
 function updateWorkingLight() {
  const activeLabels = [], seenAgentKeys = new Set();
@@ -868,6 +871,9 @@ function render() {
  $('queuedCount').textContent = queued;
  updateWorkingLight();
  $('queueLight').classList.toggle('warn', queued > 0); $('queueDot').className = queued > 0 ? 'dot warn' : 'dot off';
+ if (typeof syncTopologyStatusCounts === 'function') {
+  syncTopologyStatusCounts(onBots.length, num($('workingCount') && $('workingCount').textContent), offBots.length, queued);
+ }
  const velocity = num(stats.msg_per_min), scale = Math.max(60, Math.ceil(velocity / 60) * 60), ratio = velocity / scale;
  $('velocity').textContent = velocity.toLocaleString(undefined,{maximumFractionDigits:1}); $('gaugeScale').textContent = '/ ' + scale;
  $('velocityArc').setAttribute('stroke-dasharray', (ratio * 100) + ' 100');
@@ -879,7 +885,7 @@ function render() {
  $('clients').textContent = 'SSE · ' + (num(hub.sse_peer_clients) + num(hub.sse_dashboard_clients)) + ' clients';
  $('peerTotal').textContent = t(peers().length + ' 세션', peers().length + ' sessions'); updateCanvasSubtitle();
  $('updated').textContent = t('갱신 ', 'Updated ') + relative(data.ts);
- renderOptions(); if (registerKind === 'openbot') renderOpenbotRegister(); renderPeers(); renderFlow(); renderSelectedMessages(); renderTopology(); refreshOpenPairPopover(); refreshOpenHostPopover(); updateUnreadBadge(); updateBoardBadge(); renderBoardIfOpen(); if (typeof onScheduleSnapshotUpdate === 'function') onScheduleSnapshotUpdate(displayed); renderMessengerIfOpen(); renderServiceGuideIfOpen(); renderOnboardingIfOpen(); renderInstallWizardIfOpen(); if (selected) refreshEditorLiveStatus(); renderMcpDialogIfOpen(); renderPeerUpdateIfOpen(); renderTelephonyIfOpen(); if (typeof syncHubBotUi === 'function') syncHubBotUi(); checkVoiceCallSnapshotReplies(); if (typeof renderActivityFeedIfOpen === 'function') renderActivityFeedIfOpen(); if (typeof updateActivityFeedBadge === 'function') updateActivityFeedBadge(); if (typeof renderGetStartedIfOpen === 'function') renderGetStartedIfOpen(); if (typeof renderHostCliManagerIfOpen === 'function') renderHostCliManagerIfOpen(); if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
+ renderOptions(); if (registerKind === 'openbot') renderOpenbotRegister(); renderPeers(); renderFlow(); renderSelectedMessages(); renderTopology(); refreshOpenPairPopover(); refreshOpenHostPopover(); updateUnreadBadge(); updateBoardBadge(); renderBoardIfOpen(); if (typeof onScheduleSnapshotUpdate === 'function') onScheduleSnapshotUpdate(displayed); renderMessengerIfOpen(); renderServiceGuideIfOpen(); renderOnboardingIfOpen(); renderInstallWizardIfOpen(); if (selected) refreshEditorLiveStatus(); renderMcpDialogIfOpen(); renderPeerUpdateIfOpen(); renderTelephonyIfOpen(); if (typeof syncHubBotUi === 'function') syncHubBotUi(); checkVoiceCallSnapshotReplies(); if (typeof renderActivityFeedIfOpen === 'function') renderActivityFeedIfOpen(); if (typeof updateActivityFeedBadge === 'function') updateActivityFeedBadge(); if (typeof renderGetStartedIfOpen === 'function') renderGetStartedIfOpen(); if (typeof renderHostCliManagerIfOpen === 'function') renderHostCliManagerIfOpen(); if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard(); if (typeof renderHomeOverviewIfVisible === 'function') renderHomeOverviewIfVisible(); if (typeof refreshQueuePopoverIfOpen === 'function') refreshQueuePopoverIfOpen();
 }
 function renderOptions() {
  const select = $('flowPeer');
@@ -1125,7 +1131,7 @@ function renderTopology() {
   const label = peerLabel(peer), alias = text(peer.alias || peer.id), host = isAgent(peer) ? peers().find(p => p.id === peer.host_id) : null;
   const isLive = online(peer), statusText = isLive ? 'online' : 'offline', color = isHubBot(peer) ? 'var(--teal)' : paintColor(peer);
   if (!isHost(peer)) {
-   const wireStyle = isLive ? 'fill:none;stroke:' + color + ';stroke-opacity:.75' : 'fill:none;stroke:var(--muted);stroke-opacity:.32';
+   const wireStyle = isLive ? 'fill:none;stroke:' + color + ';stroke-opacity:.88' : 'fill:none;stroke:var(--muted);stroke-opacity:.52';
    const wire = addInteractivePath(wires,{d,class:'wire' + (!isLive ? ' offline' : '') + (isActive ? ' traffic' : ''),'data-peer':peer.id,style:wireStyle},label + ' ↔ Broker Hub · ' + statusText);
    wireNodes.set(peer.id,wire);
    if (isActive) { const signal = svg('path',{d,class:'signal' + (motion === 'pulse' ? ' pulse' : '')}); signalNodes.set(peer.id,signal); flow.append(signal); }

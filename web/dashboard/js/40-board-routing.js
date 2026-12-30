@@ -710,6 +710,7 @@ function focusBoardTask(taskId, pushUrl = true) {
 function setBoardMode(open, pushUrl = true) {
  boardOpen = !!open;
  document.body.classList.toggle('board-mode', boardOpen);
+ if (typeof syncHomeSurfaceNav === 'function') syncHomeSurfaceNav();
  const space = $('boardSpace'), btn = $('toggleBoard');
  if (space) space.hidden = !boardOpen;
  if (btn) {
@@ -1282,7 +1283,8 @@ function renderBoard() {
     const addBtn = el('button', 'empty-state-cta', t('+ 새 업무 추가', '+ New task'));
     addBtn.type = 'button';
     addBtn.addEventListener('click', () => {
-     if ($('boardQuickAddInput')) $('boardQuickAddInput').focus();
+     if (typeof openBoardQuickAdd === 'function') openBoardQuickAdd();
+     else if ($('boardQuickAddInput')) $('boardQuickAddInput').focus();
      else openTaskDialog(null);
     });
     emptyBox.append(addBtn);
