@@ -15,14 +15,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import time
 import unittest
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from tests import test_board_topic_colors as live
 from tests.test_issue_478_exec_dashboard_v4_backend import BrokerHarness, _iso
+
+ROOT = Path(__file__).resolve().parents[1]
+DRAWERS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "07d-exec-drilldown-queues.js"
 
 
 def _sqlite_insert_id(db_path: str, sql: str, params: tuple[Any, ...]) -> int:
@@ -759,6 +764,414 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
 
         # Verify the SSOT tasks API was actually called during drilldowns
         self.assertGreaterEqual(int(self.js("window.__exec483TasksApiCalls")), 10)
+
+        # 11. Real Chrome mid-pagination mutation test:
+        #     Open (Org A, Biz X) with pageLimit=2 (4 active tasks -> page 1 shows first 2).
+        #     Before clicking "더 보기", complete the 1st task in SQLite -> server task_ids shrinks 4 -> 3.
+        #     Clicking "더 보기" must detect drift, auto-refetch from offset=0, and yield exact remaining 3 IDs in order!
+        self.js("window.execDrawersState.drilldown.pageLimit = 2;")
+        self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_a']}:{ctx['biz_x']}\"]').click()")
+        self._wait_drawer_tasks_loaded()
+        before_ids = json.loads(
+            self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))")
+        )
+        expected_initial_cell = sorted(cells7[(ctx["org_a"], ctx["biz_x"])])
+        self.assertEqual(before_ids, expected_initial_cell[:2])
+
+        removed_id = expected_initial_cell[0]
+        expected_after_ids = expected_initial_cell[1:]
+        self._sqlite_exec(
+            "UPDATE tasks SET status = 'done', completed_at = ? WHERE id = ?",
+            (_iso(datetime.now(timezone.utc)), removed_id),
+        )
+        # Click "더 보기" -> triggers drift detection & automatic offset=0 reset
+        self.js("document.querySelector('#execDrilldownDrawer [data-exec-load-more=\"1\"]').click()")
+        self._wait_js_cls(
+            "!!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
+            " && document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope]').getAttribute('aria-busy') === 'false'"
+            f" && ![...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].some(el => Number(el.dataset.execTaskId) === {removed_id})"
+        )
+        after_drift_dom_ids = self._collect_all_drawer_task_ids(click_load_more=True)
+        self.assertEqual(after_drift_dom_ids, expected_after_ids)
+        self.assertNotIn(removed_id, after_drift_dom_ids)
+        self.js("window.execDrawersState.drilldown.pageLimit = 100;")
+        self._close_drawer()
+
+
+class ExecV4DrilldownPaginationDriftJsHarnessTests(unittest.TestCase):
+    """Execute the real `fetchExecDrilldownTasks` from 07d-exec-drilldown-queues.js in Node VM
+    against synthetic mid-pagination drift fixtures (remove, insert, reorder, 2+ mutations,
+    bounded-retry guard, and in-flight sequence races)."""
+
+    def test_mid_pagination_drift_reset_bounded_retry_and_seq_races(self) -> None:
+        js_harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const source = fs.readFileSync(process.argv[1], 'utf8');
+
+let apiImpl = async () => { throw new Error('api mock not configured'); };
+let renderCount = 0;
+
+const sandbox = {
+ console,
+ URLSearchParams,
+ Set,
+ Map,
+ Promise,
+ Number,
+ Array,
+ Object,
+ String,
+ Boolean,
+ Math,
+ Date,
+ Error,
+ setTimeout,
+ clearTimeout,
+ requestAnimationFrame: (fn) => fn(),
+ window: {},
+ document: {
+  body: { append() {} },
+  activeElement: null,
+  createElement: () => ({ setAttribute() {}, append() {}, addEventListener() {}, dataset: {} }),
+ },
+ $: () => null,
+ execEl: () => ({ setAttribute() {}, append() {}, addEventListener() {}, dataset: {} }),
+ execStr: (v) => (v == null ? '' : String(v)),
+ execNum: (v) => (Number.isFinite(Number(v)) ? Number(v) : 0),
+ execT: (ko) => ko,
+ execIsEn: () => false,
+ execActiveOverviewData: () => ({ window: '7d', orgs: [], businesses: [], matrix: {}, kpis: { tasks: {} } }),
+ execV4State: { window: '7d', data: null },
+ execShortDateKst: (v) => String(v || ''),
+ execWindowLabel: (w) => String(w || '7d'),
+ displayed: { tasks: [], peers: [], approvals: [] },
+ api: (path, opts) => apiImpl(path, opts),
+};
+sandbox.globalThis = sandbox;
+
+vm.runInNewContext(source, sandbox, { filename: '07d-exec-drilldown-queues.js' });
+
+// Track renders without needing DOM nodes
+sandbox.renderExecDrilldownDrawer = () => { renderCount += 1; };
+
+const { execDrawersState, fetchExecDrilldownTasks } = sandbox.window;
+assert.strictEqual(typeof fetchExecDrilldownTasks, 'function', 'fetchExecDrilldownTasks must be exported');
+
+function resetState() {
+ execDrawersState.drilldown.cache = new Map();
+ execDrawersState.drilldown.tasks = {
+  key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 2,
+  hasMore: false, loading: false, loadingMore: false, error: '',
+  fallbackUsed: false, seq: 0, inFlightKey: '', driftResets: 0,
+ };
+}
+
+function makeServer(getList) {
+ const calls = [];
+ const handler = async (path) => {
+  const qs = new URLSearchParams(path.split('?')[1] || '');
+  const limit = Number(qs.get('limit') || '100');
+  const offset = Number(qs.get('offset') || '0');
+  calls.push({ path, limit, offset });
+  const ids = getList(calls.length, { limit, offset }).slice();
+  const slice = ids.slice(offset, offset + limit);
+  return {
+   ok: true,
+   window: '7d',
+   scope: 'matrix_cell',
+   total: ids.length,
+   offset,
+   limit,
+   has_more: offset + slice.length < ids.length,
+   task_ids: ids,
+   items: slice.map((id) => ({ id, title: 'Task #' + id, status: 'in_progress', assignees: ['bot-a'], assignee_labels: ['Bot A'] })),
+  };
+ };
+ return { calls, handler };
+}
+
+const baseParams = { window: '7d', scope: 'matrix_cell', org_id: 1, business_id: 2, task_filter: 'open', limit: 2, fallbackIds: [] };
+
+(async () => {
+ // 1. Item removed mid-pagination: [1,2,3] -> [2,3], limit=2, offset=2 returns items=[]
+ //    Must auto-reset to offset=0 and finish with exact items=[2,3], taskIds=[2,3], total=2, hasMore=false!
+ {
+  resetState();
+  let serverIds = [1, 2, 3];
+  const srv = makeServer(() => serverIds);
+  apiImpl = srv.handler;
+
+  await fetchExecDrilldownTasks(baseParams, false);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [1, 2]);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.taskIds, [1, 2, 3]);
+  assert.strictEqual(execDrawersState.drilldown.tasks.hasMore, true);
+
+  // Task 1 becomes done before "더 보기"
+  serverIds = [2, 3];
+  await fetchExecDrilldownTasks(baseParams, true);
+
+  const st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [2, 3], 'removed item 1 must be purged and item 3 included');
+  assert.deepStrictEqual(st.taskIds, [2, 3]);
+  assert.strictEqual(st.total, 2);
+  assert.strictEqual(st.offset, 0);
+  assert.strictEqual(st.hasMore, false);
+  assert.strictEqual(st.error, '');
+  assert.deepStrictEqual(srv.calls.map(c => c.offset), [0, 2, 0]);
+ }
+
+ // 2. New item inserted mid-pagination: [1,2,3] -> [4,1,2,3], limit=2
+ {
+  resetState();
+  let serverIds = [1, 2, 3];
+  const srv = makeServer(() => serverIds);
+  apiImpl = srv.handler;
+
+  await fetchExecDrilldownTasks(baseParams, false);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [1, 2]);
+
+  serverIds = [4, 1, 2, 3];
+  await fetchExecDrilldownTasks(baseParams, true);
+  let st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [4, 1], 'must reset to clean offset=0 prefix [4,1]');
+  assert.deepStrictEqual(st.taskIds, [4, 1, 2, 3]);
+  assert.strictEqual(st.total, 4);
+  assert.strictEqual(st.hasMore, true);
+
+  await fetchExecDrilldownTasks(baseParams, true);
+  st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [4, 1, 2, 3]);
+  assert.deepStrictEqual(st.taskIds, [4, 1, 2, 3]);
+  assert.strictEqual(st.total, 4);
+  assert.strictEqual(st.hasMore, false);
+  assert.strictEqual(st.driftResets, 0);
+ }
+
+ // 3. Order changed mid-pagination (same length & set!): [1,2,3] -> [3,2,1], limit=2
+ {
+  resetState();
+  let serverIds = [1, 2, 3];
+  const srv = makeServer(() => serverIds);
+  apiImpl = srv.handler;
+
+  await fetchExecDrilldownTasks(baseParams, false);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [1, 2]);
+
+  serverIds = [3, 2, 1];
+  await fetchExecDrilldownTasks(baseParams, true);
+  let st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [3, 2], 'order change must trigger reset to [3,2]');
+  assert.deepStrictEqual(st.taskIds, [3, 2, 1]);
+  assert.strictEqual(st.total, 3);
+  assert.strictEqual(st.hasMore, true);
+
+  await fetchExecDrilldownTasks(baseParams, true);
+  st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [3, 2, 1]);
+  assert.deepStrictEqual(st.taskIds, [3, 2, 1]);
+  assert.strictEqual(st.hasMore, false);
+ }
+
+ // 4a. 2+ real mutations during pagination then stabilizes:
+ //     [1,2,3,4,5] -> [2,3,4,5] -> [6,2,3,4,5], then load remaining pages cleanly!
+ {
+  resetState();
+  let serverIds = [1, 2, 3, 4, 5];
+  const srv = makeServer(() => serverIds);
+  apiImpl = srv.handler;
+
+  await fetchExecDrilldownTasks(baseParams, false);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [1, 2]);
+
+  serverIds = [2, 3, 4, 5];
+  await fetchExecDrilldownTasks(baseParams, true);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [2, 3]);
+  assert.strictEqual(execDrawersState.drilldown.tasks.driftResets, 1);
+
+  serverIds = [6, 2, 3, 4, 5];
+  await fetchExecDrilldownTasks(baseParams, true);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [6, 2]);
+  assert.strictEqual(execDrawersState.drilldown.tasks.driftResets, 2);
+
+  // Stabilizes: subsequent appends succeed cleanly and reset driftResets to 0
+  await fetchExecDrilldownTasks(baseParams, true);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [6, 2, 3, 4]);
+  assert.strictEqual(execDrawersState.drilldown.tasks.driftResets, 0);
+
+  await fetchExecDrilldownTasks(baseParams, true);
+  const st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [6, 2, 3, 4, 5]);
+  assert.deepStrictEqual(st.taskIds, [6, 2, 3, 4, 5]);
+  assert.strictEqual(st.total, 5);
+  assert.strictEqual(st.hasMore, false);
+  assert.strictEqual(st.error, '');
+ }
+
+ // 4b. Bounded-retry guard under continuous drift (mutating on every single append):
+ //     Stops after 2 resets, never loops infinitely, never corrupts st.items, exposes error + recovers on manual retry!
+ {
+  resetState();
+  let version = 0;
+  const snapshots = [
+   [10, 11, 12],
+   [20, 21, 22],
+   [30, 31, 32],
+   [40, 41, 42],
+  ];
+  const srv = makeServer((callNo, { offset }) => {
+   if (offset > 0 && version < snapshots.length - 1) version += 1;
+   return snapshots[version];
+  });
+  apiImpl = srv.handler;
+
+  await fetchExecDrilldownTasks(baseParams, false); // offset=0 -> [10,11] (v0)
+  await fetchExecDrilldownTasks(baseParams, true);  // offset=2 -> v1 drift -> reset #1 offset=0 -> [20,21]
+  await fetchExecDrilldownTasks(baseParams, true);  // offset=2 -> v2 drift -> reset #2 offset=0 -> [30,31]
+  const callsBeforeCap = srv.calls.length;
+  await fetchExecDrilldownTasks(baseParams, true);  // offset=2 -> v3 drift -> CAP HIT! Must NOT fire offset=0!
+
+  const st = execDrawersState.drilldown.tasks;
+  assert.strictEqual(srv.calls.length, callsBeforeCap + 1, 'bounded-retry guard must stop after 1 request when cap reached');
+  assert.deepStrictEqual(st.items.map(x => x.id), [30, 31], 'must not corrupt items with mismatched v3 slice');
+  assert.deepStrictEqual(st.taskIds, [30, 31, 32], 'must keep items/taskIds consistent when cap halts');
+  assert.ok(st.error.length > 0, 'must report clear error when continuous drift hits retry cap');
+  assert.strictEqual(st.loading, false);
+  assert.strictEqual(st.loadingMore, false);
+
+  // Explicit fresh fetch (Retry) clears cap & loads latest v3 cleanly
+  await fetchExecDrilldownTasks(baseParams, false);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [40, 41]);
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.taskIds, [40, 41, 42]);
+  assert.strictEqual(execDrawersState.drilldown.tasks.error, '');
+  assert.strictEqual(execDrawersState.drilldown.tasks.driftResets, 0);
+ }
+
+ // 5a. In-flight sequence race guard: stale drifted append resolves AFTER newer filter request -> discarded!
+ {
+  resetState();
+  let resolveSlowAppend = null;
+  let callIndex = 0;
+  apiImpl = (path) => {
+   callIndex += 1;
+   if (callIndex === 1) {
+    return Promise.resolve({
+     ok: true, total: 3, offset: 0, limit: 2, has_more: true,
+     task_ids: [1, 2, 3],
+     items: [{ id: 1, title: 'T1' }, { id: 2, title: 'T2' }],
+    });
+   }
+   if (callIndex === 2) {
+    // Slow append that will later resolve with drifted [2,3]
+    return new Promise((resolve) => { resolveSlowAppend = resolve; });
+   }
+   if (callIndex === 3) {
+    // Newer request on different filter resolves immediately
+    return Promise.resolve({
+     ok: true, total: 1, offset: 0, limit: 2, has_more: false,
+     task_ids: [99],
+     items: [{ id: 99, title: 'T99' }],
+    });
+   }
+   throw new Error('Unexpected extra API call #' + callIndex + ': ' + path);
+  };
+
+  const paramsB = { ...baseParams, task_filter: 'overdue' };
+  await fetchExecDrilldownTasks(baseParams, false);
+  const slowPromise = fetchExecDrilldownTasks(baseParams, true); // hangs on callIndex=2
+  await fetchExecDrilldownTasks(paramsB, false); // callIndex=3 finishes
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [99]);
+
+  // Now resolve the stale drifted append from callIndex=2
+  resolveSlowAppend({ ok: true, total: 2, offset: 2, limit: 2, has_more: false, task_ids: [2, 3], items: [] });
+  await slowPromise;
+
+  const st = execDrawersState.drilldown.tasks;
+  assert.strictEqual(callIndex, 3, 'stale drifted append must NOT trigger an offset=0 refetch');
+  assert.deepStrictEqual(st.items.map(x => x.id), [99]);
+  assert.deepStrictEqual(st.taskIds, [99]);
+  assert.strictEqual(st.total, 1);
+  assert.strictEqual(st.loading, false);
+  assert.strictEqual(st.loadingMore, false);
+ }
+
+ // 5b. In-flight sequence race guard during drift-reset inner offset=0 refetch:
+ //     if a newer request supersedes the inner offset=0 refetch, the stale inner response is discarded!
+ {
+  resetState();
+  let resolveSlowReset = null;
+  let callIndex = 0;
+  apiImpl = (path) => {
+   callIndex += 1;
+   if (callIndex === 1) {
+    return Promise.resolve({
+     ok: true, total: 3, offset: 0, limit: 2, has_more: true,
+     task_ids: [1, 2, 3],
+     items: [{ id: 1, title: 'T1' }, { id: 2, title: 'T2' }],
+    });
+   }
+   if (callIndex === 2) {
+    // Append detects drift [1,2,3] -> [2,3]
+    return Promise.resolve({
+     ok: true, total: 2, offset: 2, limit: 2, has_more: false,
+     task_ids: [2, 3],
+     items: [],
+    });
+   }
+   if (callIndex === 3) {
+    // Auto drift-reset offset=0 hangs while a newer user filter request fires
+    return new Promise((resolve) => { resolveSlowReset = resolve; });
+   }
+   if (callIndex === 4) {
+    return Promise.resolve({
+     ok: true, total: 2, offset: 0, limit: 2, has_more: false,
+     task_ids: [77, 78],
+     items: [{ id: 77, title: 'T77' }, { id: 78, title: 'T78' }],
+    });
+   }
+   throw new Error('Unexpected API call #' + callIndex + ': ' + path);
+  };
+
+  const paramsC = { ...baseParams, task_filter: 'review' };
+  await fetchExecDrilldownTasks(baseParams, false);
+  const driftPromise = fetchExecDrilldownTasks(baseParams, true);
+  // Let microtask queue advance so callIndex=2 resolves and callIndex=3 (auto-reset) is in flight
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(typeof resolveSlowReset, 'function', 'drift reset offset=0 request must be in flight');
+
+  await fetchExecDrilldownTasks(paramsC, false); // supersedes callIndex=3
+  assert.deepStrictEqual(execDrawersState.drilldown.tasks.items.map(x => x.id), [77, 78]);
+
+  resolveSlowReset({
+   ok: true, total: 2, offset: 0, limit: 2, has_more: false,
+   task_ids: [2, 3],
+   items: [{ id: 2, title: 'T2' }, { id: 3, title: 'T3' }],
+  });
+  await driftPromise;
+
+  const st = execDrawersState.drilldown.tasks;
+  assert.deepStrictEqual(st.items.map(x => x.id), [77, 78], 'superseded drift-reset response must be discarded');
+  assert.deepStrictEqual(st.taskIds, [77, 78]);
+  assert.strictEqual(st.loading, false);
+ }
+
+ console.log('DRIFT_HARNESS_OK');
+})().catch((err) => {
+ console.error(err);
+ process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_harness, str(DRAWERS_JS_PATH)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"JS harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("DRIFT_HARNESS_OK", proc.stdout)
 
 
 if __name__ == "__main__":

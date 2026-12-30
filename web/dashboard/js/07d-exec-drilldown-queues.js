@@ -10,7 +10,7 @@ var execDrawersState = {
  returnFocus: null,
  drilldown: {
   kind: '', payload: null, taskFilter: 'all', unlinkedCategory: 'all', pageLimit: 100, cache: new Map(),
-  tasks: { key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 100, hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: 0, inFlightKey: '' },
+  tasks: { key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 100, hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: 0, inFlightKey: '', driftResets: 0 },
  },
  human: {
   kind: 'all', roomId: '', data: null, loading: false, error: '', status: '', statusTone: '',
@@ -338,20 +338,32 @@ function execBuildDrilldownFallbackItems(ids) {
  return out;
 }
 
-async function fetchExecDrilldownTasks(params, append) {
+const EXEC_MAX_DRIFT_RESETS = 2;
+
+function execTaskIdArraysEqual(a, b) {
+ if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+ for (let i = 0; i < a.length; i += 1) {
+  if (Number(a[i]) !== Number(b[i])) return false;
+ }
+ return true;
+}
+
+async function fetchExecDrilldownTasks(params, append, _driftResetDepth) {
  const dd = execDrawersState.drilldown;
  const st = dd.tasks;
  if (!params) return;
  const key = execDrilldownCacheKey(params);
+ const resetDepth = Math.max(0, Number(_driftResetDepth) || 0);
 
- if (!append && dd.cache && dd.cache.has(key)) {
-  Object.assign(st, dd.cache.get(key), { key, loading: false, loadingMore: false, error: '', inFlightKey: '' });
+ if (!append && resetDepth === 0 && dd.cache && dd.cache.has(key)) {
+  Object.assign(st, dd.cache.get(key), { key, loading: false, loadingMore: false, error: '', inFlightKey: '', driftResets: 0 });
   renderExecDrilldownDrawer();
   return;
  }
- if (st.inFlightKey === key && ((append && st.loadingMore) || (!append && st.loading))) return;
+ if (resetDepth === 0 && st.inFlightKey === key && ((append && st.loadingMore) || (!append && st.loading))) return;
 
  const offset = append ? st.items.length : 0;
+ const prevTaskIds = append && offset > 0 && Array.isArray(st.taskIds) ? st.taskIds.map(Number) : null;
  const reqSeq = ++st.seq;
  st.key = key;
  st.inFlightKey = key;
@@ -360,14 +372,22 @@ async function fetchExecDrilldownTasks(params, append) {
  if (append) {
   st.loadingMore = true;
  } else {
-  const seedIds = Array.isArray(params.fallbackIds) ? params.fallbackIds.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
+  if (resetDepth === 0) st.driftResets = 0;
   const lim = params.limit || 100;
-  st.items = seedIds.length ? execBuildDrilldownFallbackItems(seedIds.slice(0, lim)) : [];
-  st.taskIds = seedIds;
-  st.total = seedIds.length;
+  if (resetDepth > 0) {
+   st.items = [];
+   st.taskIds = [];
+   st.total = 0;
+   st.hasMore = false;
+  } else {
+   const seedIds = Array.isArray(params.fallbackIds) ? params.fallbackIds.map(Number).filter(n => Number.isInteger(n) && n > 0) : [];
+   st.items = seedIds.length ? execBuildDrilldownFallbackItems(seedIds.slice(0, lim)) : [];
+   st.taskIds = seedIds;
+   st.total = seedIds.length;
+   st.hasMore = seedIds.length > st.items.length;
+  }
   st.offset = 0;
   st.limit = lim;
-  st.hasMore = seedIds.length > st.items.length;
   st.loading = true;
   st.loadingMore = false;
  }
@@ -408,7 +428,21 @@ async function fetchExecDrilldownTasks(params, append) {
   const res = await api('/api/executive-overview/tasks?' + qs.toString());
   if (reqSeq !== st.seq || st.key !== key) return;
   const pageItems = Array.isArray(res && res.items) ? res.items : [];
+  const nextTaskIds = Array.isArray(res && res.task_ids) ? res.task_ids.map(Number) : null;
+  if (append && offset > 0 && prevTaskIds !== null && nextTaskIds !== null && !execTaskIdArraysEqual(prevTaskIds, nextTaskIds)) {
+   if (dd.cache) dd.cache.delete(key);
+   if (execNum(st.driftResets) < EXEC_MAX_DRIFT_RESETS && resetDepth < EXEC_MAX_DRIFT_RESETS) {
+    st.driftResets = execNum(st.driftResets) + 1;
+    st.inFlightKey = '';
+    st.loadingMore = false;
+    await fetchExecDrilldownTasks(params, false, resetDepth + 1);
+    return;
+   }
+   st.error = execT('목록이 연속 변경되어 자동 재조회를 중단했습니다. 다시 시도해 주세요.', 'Task list kept changing during pagination. Please retry.');
+   return;
+  }
   if (append) {
+   st.driftResets = 0;
    const seen = new Set(st.items.map(it => Number(it.id)));
    for (const it of pageItems) {
     if (it && !seen.has(Number(it.id))) {
@@ -419,7 +453,7 @@ async function fetchExecDrilldownTasks(params, append) {
   } else {
    st.items = pageItems;
   }
-  st.taskIds = Array.isArray(res && res.task_ids) ? res.task_ids : st.items.map(it => Number(it.id));
+  st.taskIds = nextTaskIds !== null ? nextTaskIds : st.items.map(it => Number(it.id));
   st.total = execNum(res && res.total != null ? res.total : st.taskIds.length);
   st.offset = execNum(res && res.offset != null ? res.offset : offset);
   st.limit = execNum(res && res.limit != null ? res.limit : (params.limit || 100));
@@ -461,7 +495,7 @@ function openExecDrilldown(kind, payload, triggerEl) {
  dd.cache = new Map();
  dd.tasks = {
   key: '', items: [], taskIds: [], total: 0, offset: 0, limit: Math.max(1, Math.min(500, Number(dd.pageLimit) || 100)),
-  hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: prevSeq + 1, inFlightKey: '',
+  hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: prevSeq + 1, inFlightKey: '', driftResets: 0,
  };
  const drawer = execEnsureDrawerNode('execDrilldownDrawer', 'execDrilldownTitle');
  renderExecDrilldownDrawer();
@@ -522,6 +556,7 @@ function execRenderDrilldownTaskSection(opts) {
   errBox.setAttribute('role', 'alert');
   errBox.append(document.createTextNode(st.error + ' '), execBtn('exec-mini-btn', execT('다시 시도', 'Retry'), () => {
    if (execDrawersState.drilldown.cache) execDrawersState.drilldown.cache.clear();
+   st.driftResets = 0;
    execTriggerDrilldownTasksFetch(false);
   }));
   sec.append(errBox);
