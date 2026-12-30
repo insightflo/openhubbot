@@ -3027,5 +3027,184 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'switching from zai (glm-5.3) to chatgpt-sub omits stale model and base_url',
+      (tester) async {
+        final savedBodies = <Map<String, dynamic>>[];
+        final sseControllers = <StreamController<List<int>>>[];
+        http.Response jsonResp(Object data, [int status = 200]) => http.Response(
+          jsonEncode(data),
+          status,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+        final mock = MockClient.streaming((req, bodyStream) async {
+          final bytes = await bodyStream.fold<List<int>>(
+            <int>[],
+            (acc, chunk) => acc..addAll(chunk),
+          );
+          final body = bytes.isEmpty
+              ? const <String, dynamic>{}
+              : jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+          final p = req.url.path;
+          if (p == '/events') {
+            final c = StreamController<List<int>>();
+            sseControllers.add(c);
+            return http.StreamedResponse(
+              c.stream,
+              200,
+              headers: {'content-type': 'text/event-stream'},
+            );
+          }
+          if (p == '/hubbot/config' && req.method == 'GET') {
+            final r = jsonResp({
+              ..._configPayload(provider: 'zai', mode: 'autonomous'),
+              'configured': true,
+              'auth_type': 'api_key',
+              'model': 'glm-5.3',
+              'base_url': 'https://api.z.ai/api/coding/paas/v4',
+              'providers': [
+                {
+                  'id': 'zai',
+                  'label': 'Z.ai',
+                  'auth_type': 'api_key',
+                  'default_base_url': 'https://api.z.ai/api/coding/paas/v4',
+                  'default_model': 'glm-5.3',
+                  'connected': true,
+                },
+                {
+                  'id': 'chatgpt-sub',
+                  'label': 'ChatGPT 구독 (Codex Device Auth)',
+                  'auth_type': 'subscription',
+                  'api_style': 'cli',
+                  'default_base_url': '',
+                  'default_model': 'gpt-5-codex',
+                  'connected': true,
+                },
+              ],
+            });
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          if (p == '/hubbot/config' && req.method == 'PUT') {
+            savedBodies.add(body);
+            final r = jsonResp({
+              'ok': true,
+              'config': {
+                ..._configPayload(provider: 'chatgpt-sub', mode: 'autonomous'),
+                'configured': true,
+                'auth_type': 'subscription',
+                'model': 'gpt-5-codex',
+                'base_url': '',
+              },
+            });
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          if (p == '/api/version') {
+            final r = jsonResp({
+              'server_version': kAppVersion,
+              'app_version': kAppVersion,
+              'update_available': false,
+            });
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          if (p == '/api/voice/config') {
+            final r = jsonResp({'livekit_enabled': false});
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          if (p == '/api/telephony/config') {
+            final r = jsonResp({'enabled': false});
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          if (p == '/api/peers') {
+            final r = jsonResp({'peers': const []});
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          if (p == '/health') {
+            final r = jsonResp({'status': 'ok'});
+            return http.StreamedResponse(
+              Stream.value(r.bodyBytes),
+              r.statusCode,
+              headers: r.headers,
+            );
+          }
+          final r = jsonResp(const {});
+          return http.StreamedResponse(
+            Stream.value(r.bodyBytes),
+            r.statusCode,
+            headers: r.headers,
+          );
+        });
+        SharedPreferences.setMockInitialValues({});
+        final controller = HubController(
+          enableNotifications: false,
+          reconnectDelays: const [Duration(milliseconds: 20)],
+          maxReconnectAttempts: 1,
+          clientFactory: (profile) => HubApiClient(
+            baseUrl: profile.url,
+            token: profile.token,
+            httpClient: mock,
+          ),
+        );
+        addTearDown(() async {
+          controller.dispose();
+          for (final c in sseControllers) {
+            if (!c.isClosed) await c.close();
+          }
+        });
+        await controller.init();
+        await controller.addAndActivateHub(
+          name: 'Issue 455 Hub',
+          url: 'https://hub.example.test',
+          token: 'tok',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: Scaffold(body: HubBotSettingsSheet(controller: controller)),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        await _openProviderDetail(tester, 'chatgpt-sub');
+        final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
+        await tester.ensureVisible(saveBtn);
+        await tester.tap(saveBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        expect(savedBodies, hasLength(1));
+        expect(savedBodies.single['provider'], 'chatgpt-sub');
+        expect(savedBodies.single['auth_type'], 'subscription');
+        expect(savedBodies.single.containsKey('model'), isFalse);
+        expect(savedBodies.single.containsKey('base_url'), isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

@@ -2357,11 +2357,9 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     if (primaryProviderChanged) {
       next.api_key = "";
       if (!explicitPrimaryBaseUrl) next.base_url = "";
-      // Switching TO `openai-compat` accepts only an explicit patch.model;
-      // the previous provider's model must never be inherited as a stale model.
-      if (next.provider === "openai-compat") {
-        next.model = typeof patch.model === "string" ? patch.model.trim() : "";
-      }
+      // Switching to any different provider accepts only an explicit non-empty
+      // patch.model; the previous provider's model must never be inherited.
+      next.model = typeof patch.model === "string" ? patch.model.trim() : "";
     }
     next.auth_type = spec.auth_type;
     if (next.auth_type !== "api_key") next.api_key = "";
@@ -2372,7 +2370,13 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     // endpoint its key was saved for without leaking it into legacy slots.
     const previousBaseUrl = slotBaseUrl(current.provider, current.base_url);
     const primaryVaultBaseAllowed = primaryProviderChanged && patch.base_url === undefined;
-    next.base_url = slotBaseUrl(next.provider, next.base_url, primaryVaultBaseAllowed);
+    if (spec.api_style === "cli") {
+      // CLI subscription providers never use base_url; always clear even if a
+      // stale value was sent by an older client or stored previously.
+      next.base_url = "";
+    } else {
+      next.base_url = slotBaseUrl(next.provider, next.base_url, primaryVaultBaseAllowed);
+    }
     primaryEndpointChanged = comparableHubBotBaseUrl(next.base_url) !== comparableHubBotBaseUrl(previousBaseUrl);
     if (explicitPrimaryKey) next.api_key = explicitPrimaryKey;
     if (patch.clear_api_key) next.api_key = "";
