@@ -12008,6 +12008,7 @@ impl HubBotEngine {
         format!("{prefix}-{}-{serial}", now_ms())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_pending_batch(
         &self,
         request: &HubBotTurnRequest,
