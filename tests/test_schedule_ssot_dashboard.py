@@ -126,8 +126,8 @@ class ScheduleSsotDashboardTests(unittest.TestCase):
 
         # #25: duplicated theme/prefix text is normalized via formatScheduleDisplayTitle.
         self.assertIn("function formatScheduleDisplayTitle(titleText, themeText)", HTML)
-        self.assertIn("titleSpan.textContent = formatScheduleDisplayTitle(titleText, themeText) || '—';", HTML)
-        self.assertIn("titleEl.textContent = formatScheduleDisplayTitle(titleText, themeText) || '—';", HTML)
+        self.assertIn("titleSpan.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';", HTML)
+        self.assertIn("titleEl.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';", HTML)
         fn_start = HTML.index("function formatScheduleDisplayTitle(")
         fn_end = HTML.index("\nfunction buildScheduleCardElement(", fn_start)
         fn_src = HTML[fn_start:fn_end]

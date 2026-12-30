@@ -55247,7 +55247,7 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  btn.appendChild(head);
  const titleSpan = doc.createElement('span');
  titleSpan.className = 'sched-card-title';
- titleSpan.textContent = formatScheduleDisplayTitle(titleText, themeText) || '—';
+ titleSpan.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';
  btn.appendChild(titleSpan);
  if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
  btn.addEventListener('click', event => {
@@ -56726,7 +56726,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   btn.appendChild(topRow);
   const titleEl = doc.createElement('span');
   titleEl.className = 'sched-agenda-title';
-  titleEl.textContent = formatScheduleDisplayTitle(titleText, themeText) || '—';
+  titleEl.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';
   btn.appendChild(titleEl);
   if (whyText) {
    const whyEl = doc.createElement('span');
