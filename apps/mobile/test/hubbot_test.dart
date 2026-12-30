@@ -2628,4 +2628,404 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('Issue #449 hubbot_auth.ts publicFlow wire contract', () {
+    test('parses waiting/succeeded/failed/paste payloads and legacy aliases', () {
+      final deviceWaiting = HubBotAuthFlow.fromJson({
+        'ok': true,
+        'flow': {
+          'flow_id': 'flow-codex-1',
+          'provider': 'chatgpt-sub',
+          'phase': 'waiting',
+          'authorization_url': 'https://auth.openai.com/codex/device',
+          'user_code': 'ABCD-1234',
+          'accepts_code_paste': false,
+          'cli_installed': true,
+          'message': '브라우저에서 표시된 코드를 입력해 로그인을 완료해 주세요.',
+          'started_at': '2026-12-30T00:00:00.000Z',
+          'expires_at': '2026-12-30T00:10:00.000Z',
+        },
+      });
+      expect(deviceWaiting.flowId, 'flow-codex-1');
+      expect(deviceWaiting.provider, 'chatgpt-sub');
+      expect(deviceWaiting.status, 'waiting');
+      expect(deviceWaiting.isPending, isTrue);
+      expect(deviceWaiting.authorized, isFalse);
+      expect(deviceWaiting.failed, isFalse);
+      expect(deviceWaiting.needsCodeInput, isFalse);
+      expect(deviceWaiting.verificationUrl, 'https://auth.openai.com/codex/device');
+      expect(deviceWaiting.userCode, 'ABCD-1234');
+      expect(deviceWaiting.message, '브라우저에서 표시된 코드를 입력해 로그인을 완료해 주세요.');
+
+      final pasteWaiting = HubBotAuthFlow.fromJson({
+        'ok': true,
+        'flow': {
+          'flow_id': 'flow-claude-1',
+          'provider': 'claude-sub',
+          'phase': 'waiting',
+          'authorization_url': 'https://claude.ai/oauth/authorize',
+          'user_code': null,
+          'accepts_code_paste': true,
+          'cli_installed': true,
+          'message': '브라우저에서 로그인한 뒤 표시되는 코드를 붙여넣어 주세요.',
+        },
+      });
+      expect(pasteWaiting.isPending, isTrue);
+      expect(pasteWaiting.method, 'paste_code');
+      expect(pasteWaiting.needsCodeInput, isTrue);
+      expect(pasteWaiting.verificationUrl, 'https://claude.ai/oauth/authorize');
+      expect(pasteWaiting.userCode, isEmpty);
+
+      final succeeded = HubBotAuthFlow.fromJson({
+        'ok': true,
+        'flow': {
+          'flow_id': 'flow-codex-1',
+          'provider': 'chatgpt-sub',
+          'phase': 'succeeded',
+          'authorization_url': 'https://auth.openai.com/codex/device',
+          'user_code': 'ABCD-1234',
+          'accepts_code_paste': false,
+          'cli_installed': true,
+          'message': 'ChatGPT 구독 로그인 완료!',
+        },
+      });
+      expect(succeeded.authorized, isTrue);
+      expect(succeeded.isPending, isFalse);
+      expect(succeeded.failed, isFalse);
+      expect(succeeded.needsCodeInput, isFalse);
+
+      final failedWithTopLevelError = HubBotAuthFlow.fromJson({
+        'ok': false,
+        'flow': {
+          'flow_id': 'flow-codex-2',
+          'provider': 'chatgpt-sub',
+          'phase': 'failed',
+          'authorization_url': null,
+          'user_code': null,
+          'accepts_code_paste': false,
+          'cli_installed': false,
+          'message': 'codex CLI를 찾을 수 없습니다.',
+        },
+        'error': 'codex CLI를 찾을 수 없습니다.',
+      });
+      expect(failedWithTopLevelError.failed, isTrue);
+      expect(failedWithTopLevelError.isPending, isFalse);
+      expect(failedWithTopLevelError.authorized, isFalse);
+      expect(failedWithTopLevelError.error, 'codex CLI를 찾을 수 없습니다.');
+
+      final legacy = HubBotAuthFlow.fromJson({
+        'flow_id': 'legacy-1',
+        'provider': 'grok-sub',
+        'status': 'pending',
+        'method': 'device_code',
+        'verification_uri': 'https://x.ai/device',
+        'code': 'WXYZ-9876',
+      });
+      expect(legacy.isPending, isTrue);
+      expect(legacy.verificationUrl, 'https://x.ai/device');
+      expect(legacy.userCode, 'WXYZ-9876');
+      expect(legacy.needsCodeInput, isFalse);
+    });
+
+    Future<HubController> createPublicFlowController({
+      required Map<String, dynamic> Function(String provider) startResponse,
+    }) async {
+      final sseControllers = <StreamController<List<int>>>[];
+      final mock = MockClient.streaming((req, bodyStream) async {
+        final rawBody = await bodyStream.bytesToString();
+        Map<String, dynamic> body = const {};
+        if (rawBody.trim().isNotEmpty) {
+          try {
+            final decoded = jsonDecode(rawBody);
+            if (decoded is Map<String, dynamic>) body = decoded;
+          } catch (_) {}
+        }
+        http.StreamedResponse jsonResp(Object data, [int status = 200]) =>
+            http.StreamedResponse(
+              Stream.value(utf8.encode(jsonEncode(data))),
+              status,
+              headers: const {'content-type': 'application/json; charset=utf-8'},
+            );
+        final p = req.url.path;
+        if (p == '/api/stream') {
+          final ctrl = StreamController<List<int>>();
+          sseControllers.add(ctrl);
+          return http.StreamedResponse(
+            ctrl.stream,
+            200,
+            headers: const {'content-type': 'text/event-stream'},
+          );
+        }
+        if (p == '/api/snapshot') {
+          return jsonResp({
+            'peers': [
+              {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
+            ],
+            'recent_messages': const [],
+            'rooms': const [],
+            'tasks': const [],
+            'task_counts': const {},
+            'hubbot': _hubBotPayload(mode: 'builtin_stage1'),
+          });
+        }
+        if (p == '/hubbot/config' && req.method == 'GET') {
+          return jsonResp({
+            ..._configPayload(provider: 'none', mode: 'builtin_stage1'),
+            'configured': false,
+            'auth_type': 'none',
+            'cli_status': [
+              {'id': 'codex', 'label': 'Codex CLI', 'installed': true, 'authenticated': false},
+              {'id': 'claude', 'label': 'Claude Code CLI', 'installed': true, 'authenticated': false},
+            ],
+          });
+        }
+        if (p == '/hubbot/auth/start' && req.method == 'POST') {
+          final provider = body['provider']?.toString() ?? 'chatgpt-sub';
+          return jsonResp(startResponse(provider));
+        }
+        if (p == '/hubbot/auth/status' && req.method == 'GET') {
+          return jsonResp(startResponse('chatgpt-sub'));
+        }
+        if (p == '/hubbot/auth/cancel' && req.method == 'POST') {
+          return jsonResp({
+            'ok': true,
+            'flow': {
+              'flow_id': body['flow_id'] ?? '',
+              'provider': 'chatgpt-sub',
+              'phase': 'cancelled',
+              'authorization_url': null,
+              'user_code': null,
+              'accepts_code_paste': false,
+              'cli_installed': true,
+              'message': '로그인을 취소했습니다.',
+            },
+          });
+        }
+        if (p == '/api/version') {
+          return jsonResp({
+            'server_version': kAppVersion,
+            'app_version': kAppVersion,
+            'update_available': false,
+          });
+        }
+        if (p == '/api/voice/config') return jsonResp({'livekit_enabled': false});
+        if (p == '/api/telephony/config') return jsonResp({'enabled': false});
+        if (p == '/api/peers') return jsonResp({'peers': const []});
+        if (p == '/health') return jsonResp({'status': 'ok'});
+        return jsonResp(const {});
+      });
+      SharedPreferences.setMockInitialValues({});
+      final controller = HubController(
+        enableNotifications: false,
+        reconnectDelays: const [Duration(milliseconds: 20)],
+        maxReconnectAttempts: 1,
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: mock,
+        ),
+      );
+      addTearDown(() async {
+        controller.dispose();
+        for (final c in sseControllers) {
+          if (!c.isClosed) await c.close();
+        }
+      });
+      await controller.init();
+      await controller.addAndActivateHub(
+        name: 'Auth Flow Hub',
+        url: 'https://hub.example.test',
+        token: 'tok',
+      );
+      return controller;
+    }
+
+    testWidgets(
+      'chatgpt-sub renders URL, Open button, user code, message, Scrollbar, unfocuses search, and keeps Cancel reachable at 360x640 @ 1.3x',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final controller = await createPublicFlowController(
+          startResponse: (provider) => {
+            'ok': true,
+            'flow': {
+              'flow_id': 'flow-$provider',
+              'provider': provider,
+              'phase': 'waiting',
+              'authorization_url': 'https://auth.openai.com/codex/device',
+              'user_code': 'HUB-9090',
+              'accepts_code_paste': false,
+              'cli_installed': true,
+              'message': '브라우저에서 표시된 코드를 입력해 로그인을 완료해 주세요.',
+            },
+          },
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: Scaffold(body: HubBotSettingsSheet(controller: controller)),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        await _openTab(tester, 'providers');
+        expect(find.byType(Scrollbar), findsOneWidget);
+
+        // Focus search field before tapping chatgpt-sub to ensure stale IME unfocuses.
+        final searchField = find.byKey(const ValueKey('hubbot-provider-search'));
+        expect(searchField, findsOneWidget);
+        await tester.tap(searchField);
+        await tester.pump();
+        final searchFocus = FocusManager.instance.primaryFocus;
+        expect(searchFocus?.hasFocus, isTrue);
+
+        await _tapVisible(tester, const ValueKey('hubbot-provider-row-chatgpt-sub'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        expect(searchFocus?.hasFocus, isFalse);
+
+        expect(find.byKey(const ValueKey('hubbot-auth-flow-card')), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-open-auth-url-btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-auth-url')), findsOneWidget);
+        expect(find.text('일회용 코드'), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-auth-user-code')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('hubbot-auth-message')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('hubbot-auth-code-field')), findsNothing);
+        expect(
+          tester.getSize(find.byKey(const ValueKey('hubbot-open-auth-url-btn'))).height,
+          greaterThanOrEqualTo(48.0),
+        );
+        expect(
+          tester.getSize(find.byKey(const ValueKey('hubbot-cancel-auth-btn'))).height,
+          greaterThanOrEqualTo(48.0),
+        );
+
+        final cancelBtn = find.byKey(const ValueKey('hubbot-cancel-auth-btn'));
+        await tester.ensureVisible(cancelBtn);
+        await tester.pump();
+        final cancelRect = tester.getRect(cancelBtn);
+        final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
+        final saveRect = tester.getRect(saveBtn);
+        expect(cancelRect.bottom, lessThanOrEqualTo(saveRect.top + 1.0));
+        await tester.tap(cancelBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'claude-sub with accepts_code_paste: true renders code input field cleanly with tight height and IME inset',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final controller = await createPublicFlowController(
+          startResponse: (provider) => {
+            'ok': true,
+            'flow': {
+              'flow_id': 'flow-$provider',
+              'provider': provider,
+              'phase': 'waiting',
+              'authorization_url': 'https://claude.ai/oauth/authorize',
+              'user_code': null,
+              'accepts_code_paste': true,
+              'cli_installed': true,
+              'message': '브라우저에서 로그인한 뒤 표시되는 코드를 붙여넣어 주세요.',
+            },
+          },
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildDarkTheme(),
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                viewInsets: EdgeInsets.only(bottom: 280),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 280),
+                child: Scaffold(body: HubBotSettingsSheet(controller: controller)),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        await _openTab(tester, 'providers');
+        await _tapVisible(tester, const ValueKey('hubbot-provider-row-claude-sub'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        expect(find.byKey(const ValueKey('hubbot-auth-flow-card')), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-open-auth-url-btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-auth-code-field')), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-auth-message')), findsOneWidget);
+        await tester.ensureVisible(find.byKey(const ValueKey('hubbot-auth-code-field')));
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'failed flow with empty error surfaces message once without duplication',
+      (tester) async {
+        final controller = await createPublicFlowController(
+          startResponse: (provider) => {
+            'ok': true,
+            'flow': {
+              'flow_id': 'flow-$provider',
+              'provider': provider,
+              'phase': 'failed',
+              'authorization_url': null,
+              'user_code': null,
+              'accepts_code_paste': false,
+              'cli_installed': false,
+              'message': 'codex CLI를 찾을 수 없습니다.',
+            },
+          },
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: Scaffold(body: HubBotSettingsSheet(controller: controller)),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+
+        await _openProviderDetail(tester, 'chatgpt-sub');
+        expect(find.byKey(const ValueKey('hubbot-auth-flow-card')), findsOneWidget);
+        expect(find.text('인증 실패'), findsOneWidget);
+        expect(find.text('codex CLI를 찾을 수 없습니다.'), findsOneWidget);
+        expect(find.byKey(const ValueKey('hubbot-auth-error')), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
 }

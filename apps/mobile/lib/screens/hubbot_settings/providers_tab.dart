@@ -618,198 +618,237 @@ extension _HubBotSettingsProvidersPart on _HubBotSettingsSheetState {
     bool isDark,
   ) {
     final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
-    return Container(
-      key: const ValueKey('hubbot-auth-flow-card'),
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: accent.withValues(alpha: isDark ? 0.12 : 0.08),
-        // Concentric: wraps AppRadius.md buttons/pills at 12dp inset.
-        borderRadius: BorderRadius.circular(
-          AppRadius.concentric(AppRadius.md, padding: 12),
-        ),
-        border: Border.all(color: accent.withValues(alpha: 0.34)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              _statusChip(
-                flow.authorized
-                    ? s.t('인증 완료', 'Authorized')
-                    : flow.failed
-                    ? s.t('인증 실패', 'Failed')
-                    : s.t('인증 대기', 'Waiting'),
-                flow.authorized
-                    ? AppColors.emerald
-                    : flow.failed
-                    ? AppColors.rose
-                    : AppColors.amber,
-              ),
-              if (flow.provider.trim().isNotEmpty)
-                _statusChip(flow.provider, AppColors.violet),
-            ],
+    final message = flow.message.trim();
+    final error = flow.error.trim();
+    final showMessage = message.isNotEmpty && message != error;
+    final messageColor = flow.failed
+        ? (isDark ? AppColors.rose : AppColors.roseLightText)
+        : flow.authorized
+        ? (isDark ? AppColors.emerald : AppColors.lightTeal)
+        : cs.onSurface.withValues(alpha: 0.78);
+    return KeyedSubtree(
+      key: _providerPanelKey,
+      child: Container(
+        key: const ValueKey('hubbot-auth-flow-card'),
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: isDark ? 0.12 : 0.08),
+          // Concentric: wraps AppRadius.md buttons/pills at 10dp inset.
+          borderRadius: BorderRadius.circular(
+            AppRadius.concentric(AppRadius.md, padding: 10),
           ),
-          if (flow.verificationUrl.trim().isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text(
-              s.t('아래 주소를 브라우저에서 여세요', 'Open this URL in your browser'),
-              style: const TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-              ),
+          border: Border.all(color: accent.withValues(alpha: 0.34)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _statusChip(
+                  flow.authorized
+                      ? s.t('인증 완료', 'Authorized')
+                      : flow.failed
+                      ? s.t('인증 실패', 'Failed')
+                      : s.t('인증 대기', 'Waiting'),
+                  flow.authorized
+                      ? AppColors.emerald
+                      : flow.failed
+                      ? AppColors.rose
+                      : AppColors.amber,
+                ),
+                if (flow.provider.trim().isNotEmpty)
+                  _statusChip(flow.provider, AppColors.violet),
+              ],
             ),
-            const SizedBox(height: 3),
-            SelectableText(
-              flow.verificationUrl,
-              key: const ValueKey('hubbot-auth-url'),
-              style: TextStyle(
-                fontSize: 12,
-                color: isDark
-                    ? AppColors.primaryText
-                    : AppColors.chatUnreadLight,
+            if (flow.verificationUrl.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                s.t('아래 주소를 브라우저에서 여세요', 'Open this URL in your browser'),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
-            ),
+              const SizedBox(height: 2),
+              SelectableText(
+                flow.verificationUrl,
+                key: const ValueKey('hubbot-auth-url'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: isDark
+                      ? AppColors.primaryText
+                      : AppColors.chatUnreadLight,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('hubbot-open-auth-url-btn'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    onPressed: () => _openUrl(flow.verificationUrl),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                    label: Text(s.t('주소 열기', 'Open URL')),
+                  ),
+                  OutlinedButton.icon(
+                    key: const ValueKey('hubbot-copy-auth-url-btn'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    onPressed: () => _copy(
+                      flow.verificationUrl,
+                      s.t('인증 주소', 'authorization URL'),
+                    ),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: Text(s.t('주소 복사', 'Copy URL')),
+                  ),
+                ],
+              ),
+            ],
+            if (flow.userCode.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                s.t('일회용 코드', 'One-time code'),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Row(
+                children: [
+                  Expanded(
+                    child: SelectableText(
+                      flow.userCode,
+                      key: const ValueKey('hubbot-auth-user-code'),
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.4,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('hubbot-copy-user-code-btn'),
+                    tooltip: s.t('코드 복사', 'Copy code'),
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    onPressed: () => _copy(
+                      flow.userCode,
+                      s.t('일회용 코드', 'one-time code'),
+                    ),
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                  ),
+                ],
+              ),
+            ],
+            if (flow.needsCodeInput && !flow.authorized) ...[
+              const SizedBox(height: 8),
+              TextField(
+                key: const ValueKey('hubbot-auth-code-field'),
+                controller: _codeCtrl,
+                enabled: !_busy,
+                textInputAction: TextInputAction.done,
+                scrollPadding: const EdgeInsets.only(bottom: 72),
+                onSubmitted: (_) => _submitCode(),
+                decoration: InputDecoration(
+                  labelText: s.t('인증 코드 붙여넣기', 'Paste authorization code'),
+                  hintText: s.t('브라우저에 표시된 코드', 'Code shown in browser'),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 6),
+              FilledButton.icon(
+                key: const ValueKey('hubbot-submit-code-btn'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _polling ? null : _submitCode,
+                icon: const Icon(Icons.check_rounded, size: 17),
+                label: Text(s.t('코드 확인', 'Submit code')),
+              ),
+            ],
+            if (showMessage) ...[
+              const SizedBox(height: 6),
+              Text(
+                message,
+                key: const ValueKey('hubbot-auth-message'),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.35,
+                  color: messageColor,
+                ),
+              ),
+            ],
+            if (error.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                error,
+                key: const ValueKey('hubbot-auth-error'),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: isDark ? AppColors.rose : AppColors.roseLightText,
+                ),
+              ),
+            ],
             const SizedBox(height: 6),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
-                OutlinedButton.icon(
-                  key: const ValueKey('hubbot-open-auth-url-btn'),
-                  style: OutlinedButton.styleFrom(
+                TextButton.icon(
+                  key: const ValueKey('hubbot-cancel-auth-btn'),
+                  style: TextButton.styleFrom(
                     minimumSize: const Size(48, 48),
                     tapTargetSize: MaterialTapTargetSize.padded,
                   ),
-                  onPressed: () => _openUrl(flow.verificationUrl),
-                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                  label: Text(s.t('주소 열기', 'Open URL')),
+                  onPressed: _busy ? null : _cancelAuth,
+                  icon: const Icon(Icons.close_rounded, size: 16),
+                  label: Text(s.t('인증 취소', 'Cancel')),
                 ),
-                OutlinedButton.icon(
-                  key: const ValueKey('hubbot-copy-auth-url-btn'),
-                  style: OutlinedButton.styleFrom(
+                TextButton.icon(
+                  key: const ValueKey('hubbot-signout-btn'),
+                  style: TextButton.styleFrom(
                     minimumSize: const Size(48, 48),
                     tapTargetSize: MaterialTapTargetSize.padded,
                   ),
-                  onPressed: () => _copy(
-                    flow.verificationUrl,
-                    s.t('인증 주소', 'authorization URL'),
-                  ),
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  label: Text(s.t('주소 복사', 'Copy URL')),
+                  onPressed: _busy ? null : _signOut,
+                  icon: const Icon(Icons.logout_rounded, size: 16),
+                  label: Text(s.t('로그아웃', 'Sign out')),
                 ),
               ],
             ),
           ],
-          if (flow.userCode.trim().isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text(
-              s.t('일회용 코드', 'One-time code'),
-              style: const TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Row(
-              children: [
-                Expanded(
-                  child: SelectableText(
-                    flow.userCode,
-                    key: const ValueKey('hubbot-auth-user-code'),
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.4,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  key: const ValueKey('hubbot-copy-user-code-btn'),
-                  tooltip: s.t('코드 복사', 'Copy code'),
-                  constraints: const BoxConstraints(
-                    minWidth: 48,
-                    minHeight: 48,
-                  ),
-                  onPressed: () => _copy(
-                    flow.userCode,
-                    s.t('일회용 코드', 'one-time code'),
-                  ),
-                  icon: const Icon(Icons.copy_rounded, size: 18),
-                ),
-              ],
-            ),
-          ],
-          if (flow.needsCodeInput && !flow.authorized) ...[
-            const SizedBox(height: 10),
-            TextField(
-              key: const ValueKey('hubbot-auth-code-field'),
-              controller: _codeCtrl,
-              enabled: !_busy,
-              textInputAction: TextInputAction.done,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
-              onSubmitted: (_) => _submitCode(),
-              decoration: InputDecoration(
-                labelText: s.t('인증 코드 붙여넣기', 'Paste authorization code'),
-                hintText: s.t('브라우저에 표시된 코드', 'Code shown in browser'),
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 8),
-            FilledButton.icon(
-              key: const ValueKey('hubbot-submit-code-btn'),
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                tapTargetSize: MaterialTapTargetSize.padded,
-              ),
-              onPressed: _polling ? null : _submitCode,
-              icon: const Icon(Icons.check_rounded, size: 17),
-              label: Text(s.t('코드 확인', 'Submit code')),
-            ),
-          ],
-          if (flow.error.trim().isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              flow.error,
-              style: TextStyle(
-                fontSize: 11.5,
-                color: isDark
-                    ? AppColors.rose
-                    : AppColors.roseLightText,
-              ),
-            ),
-          ],
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              TextButton.icon(
-                key: const ValueKey('hubbot-cancel-auth-btn'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(48, 48),
-                  tapTargetSize: MaterialTapTargetSize.padded,
-                ),
-                onPressed: _busy ? null : _cancelAuth,
-                icon: const Icon(Icons.close_rounded, size: 16),
-                label: Text(s.t('인증 취소', 'Cancel')),
-              ),
-              TextButton.icon(
-                key: const ValueKey('hubbot-signout-btn'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(48, 48),
-                  tapTargetSize: MaterialTapTargetSize.padded,
-                ),
-                onPressed: _busy ? null : _signOut,
-                icon: const Icon(Icons.logout_rounded, size: 16),
-                label: Text(s.t('로그아웃', 'Sign out')),
-              ),
-            ],
-          ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSettingsScrollView({
+    required EdgeInsets padding,
+    required Widget child,
+  }) {
+    return Scrollbar(
+      controller: _scrollCtrl,
+      thumbVisibility: true,
+      child: SingleChildScrollView(
+        key: const ValueKey('hubbot-settings-scroll'),
+        controller: _scrollCtrl,
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: padding,
+        child: child,
       ),
     );
   }

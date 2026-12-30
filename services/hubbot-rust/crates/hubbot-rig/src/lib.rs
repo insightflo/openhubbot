@@ -33,6 +33,7 @@ pub(crate) mod pending_cards;
 pub mod person_questions;
 pub mod redact;
 pub mod request_thread;
+pub mod same_request;
 pub mod schedule_followups;
 pub mod skills;
 pub mod task_status_check;
@@ -55,9 +56,9 @@ pub use deferred_queue::{
 };
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
-    ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest, WatchdogTriageRequest,
-    WatchdogTriageResponse, is_cancel_text, is_confirm_text, parse_job_status,
-    strip_trailing_choice_blocks,
+    SameRequestsRequest, ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest,
+    WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text, is_confirm_text,
+    parse_job_status, strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
@@ -80,6 +81,7 @@ pub use llm::{
 pub use org_case::{OrgCaseResponse, OrgCaseStep};
 pub use org_review::OrgReviewResponse;
 pub use redact::SecretRedactor;
+pub use same_request::SameRequestsResponse;
 pub use schedule_followups::{ScheduleFollowupItem, ScheduleFollowupsResponse};
 pub use skills::{
     HUBBOT_BUILTIN_SKILLS, HubBotBuiltinSkill, PROMPT_SECTION_MAX_CHARS,
