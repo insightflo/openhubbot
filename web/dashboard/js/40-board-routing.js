@@ -499,11 +499,54 @@ function openTaskInspector(taskId, triggerEl = null) {
   if ($('taskInspectorTitle')) $('taskInspectorTitle').focus();
  });
 }
+function resolveBoardListRowState(task, linkedById, nowMs) {
+ const st = String((task && task.status) || 'queued').toLowerCase();
+ if (st === 'done') return 'idle';
+ const prio = String((task && task.priority) || 'normal').toLowerCase();
+ const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+ let isOverdue = false;
+ if (task && task.due_at) {
+  const dueMs = Date.parse(task.due_at);
+  if (Number.isFinite(dueMs) && dueMs < now) isOverdue = true;
+ }
+ if (!isOverdue && task && linkedById instanceof Map) {
+  const linked = linkedById.get(Number(task.id));
+  if (Array.isArray(linked)) {
+   for (const s of linked) {
+    if (!s || s.status === 'done' || s.status === 'cancelled') continue;
+    const schedMs = Date.parse(s.scheduled_at || '');
+    if (Number.isFinite(schedMs) && schedMs < now) { isOverdue = true; break; }
+   }
+  }
+ }
+ if (isOverdue || prio === 'high' || prio === 'urgent') return 'urgent';
+ if (st === 'review') return 'review';
+ if (st === 'in_progress') return 'active';
+ return 'idle';
+}
+function syncBoardListLegendLang() {
+ const leg = $('boardListLegend');
+ if (!leg) return;
+ leg.setAttribute('aria-label', t('행 상태 표시 범례', 'Row status stripe legend'));
+ const labels = {
+  urgent: ['긴급·지연', 'Urgent / Overdue'],
+  review: ['확인 필요', 'Needs review'],
+  active: ['진행 중', 'In progress'],
+  idle: ['대기·완료', 'Queued / Done'],
+ };
+ for (const item of leg.querySelectorAll('.bl-leg-item[data-leg]')) {
+  const pair = labels[item.dataset.leg];
+  const lbl = item.querySelector('.bl-leg-lbl');
+  if (pair && lbl) lbl.textContent = t(pair[0], pair[1]);
+ }
+}
 function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  const table = $('boardListTable');
  if (!table) return;
+ if (typeof syncBoardListLegendLang === 'function') syncBoardListLegendLang();
  table.replaceChildren();
  const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+ const nowMs = Date.now();
  const sorted = sortBoardTasks(visibleTasks, boardListSort.key, boardListSort.dir, linkedById);
  const paged = typeof paginateBoardList === 'function' ? paginateBoardList(sorted) : sorted;
  const thead = document.createElement('thead');
@@ -577,6 +620,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   const isSel = selectedTaskIds.has(tk.id);
   const tr = document.createElement('tr');
   tr.dataset.taskId = String(tk.id);
+  tr.dataset.rowState = typeof resolveBoardListRowState === 'function' ? resolveBoardListRowState(tk, linkedById, nowMs) : 'idle';
   tr.classList.add('board-list-row');
   if (isSel) tr.classList.add('is-selected');
   tr.addEventListener('click', ev => {
@@ -942,7 +986,7 @@ function renderBoard() {
  }
  const createBoardCard = tk => {
   const isSelected = selectedTaskIds.has(tk.id);
-  const card = el('article','task-card' + (tk.priority === 'high' ? ' high' : '') + (isSelected ? ' is-selected' : ''));
+  const card = el('article','task-card task-card--slim' + (tk.priority === 'high' ? ' high' : '') + (isSelected ? ' is-selected' : ''));
   card.dataset.taskId = String(tk.id);
   card.draggable = true;
   card.tabIndex = 0;
@@ -984,8 +1028,8 @@ function renderBoard() {
    }
   });
 
-  const meta = el('div','task-card-meta');
-  const metaLeft = el('span','task-card-meta-left');
+  // Line 1: checkbox + 2-line clamped title + urgent/overdue pill
+  const topRow = el('div', 'task-card-top');
   const selCb = document.createElement('input');
   selCb.type = 'checkbox';
   selCb.className = 'task-select-cb';
@@ -999,9 +1043,26 @@ function renderBoard() {
    card.classList.toggle('is-selected', selCb.checked);
    renderBoardBulkBar();
   });
-  metaLeft.append(selCb, el('span','','#' + tk.id));
-  if (tk.auto_created) metaLeft.append(el('span','task-tag',t('자동','auto')));
-  if (tk.priority === 'high') metaLeft.append(el('span','task-tag high',t('높음','high')));
+  const title = el('h3','task-title',text(tk.title));
+  title.addEventListener('click', ev => {
+   ev.stopPropagation();
+   if (Date.now() - lastDragEndAt < 150) return;
+   openTaskInspector(tk.id, title);
+  });
+  topRow.append(selCb, title);
+  const dueMs = tk.due_at ? Date.parse(tk.due_at) : NaN;
+  const isOverdue = tk.status !== 'done' && Number.isFinite(dueMs) && dueMs < Date.now();
+  if (isOverdue) {
+   topRow.append(el('span', 'task-tag high', t('지연', 'overdue')));
+  } else if (tk.priority === 'high') {
+   topRow.append(el('span', 'task-tag high', t('긴급', 'high')));
+  }
+  card.append(topRow);
+
+  // Line 2: compact topic chip + schedule chip + assignees + updated time
+  const meta = el('div','task-card-meta');
+  const metaLeft = el('span','task-card-meta-left');
+  metaLeft.append(el('span','task-card-id','#' + tk.id));
   const clStats = typeof parseMarkdownChecklist === 'function' ? parseMarkdownChecklist(tk.description) : { total: 0, done: 0 };
   if (clStats.total > 0) {
    const clBadge = el('span', 'task-tag task-cl-badge' + (clStats.done === clStats.total ? ' is-complete' : ''));
@@ -1009,70 +1070,30 @@ function renderBoard() {
    clBadge.title = t('하위 체크리스트 ' + clStats.done + '/' + clStats.total + ' 완료', 'Subtasks ' + clStats.done + '/' + clStats.total + ' completed');
    metaLeft.append(clBadge);
   }
-  const assignees = Array.isArray(tk.assignees) ? tk.assignees : [];
-  const responded = Array.isArray(tk.responded) ? tk.responded : [];
-  if (assignees.length > 1) {
-   metaLeft.append(el('span','task-tag prog', responded.length + '/' + assignees.length + t(' 응답',' replied')));
-  }
-  const updates = Array.isArray(tk.updates) ? tk.updates : [];
-  if (updates.length > 1) {
-   metaLeft.append(el('span','task-tag', updates.length + t('회 업데이트',' updates')));
-  }
   if (typeof createTaskScheduleChipButton === 'function') {
    const schedChip = createTaskScheduleChipButton(tk);
    if (schedChip) metaLeft.append(schedChip);
   }
-  meta.append(metaLeft, el('time','',relative(tk.updated_at || tk.created_at)));
-  card.append(meta);
-
-  const title = el('h3','task-title',text(tk.title));
-  title.addEventListener('click', ev => {
-   ev.stopPropagation();
-   if (Date.now() - lastDragEndAt < 150) return;
-   openTaskInspector(tk.id, title);
-  });
-  card.append(title);
-
+  const assignees = Array.isArray(tk.assignees) ? tk.assignees : [];
+  const responded = Array.isArray(tk.responded) ? tk.responded : [];
   if (assignees.length) {
-   const aWrap = el('div','task-assignees');
-   for (const aid of assignees) {
+   const shownAssignees = assignees.slice(0, 2);
+   for (const aid of shownAssignees) {
     const pObj = peerById.get(aid);
     const act = pObj ? peerActivity(pObj) : {state:'idle'};
     const isResp = responded.includes(aid);
-    const pill = el('span','task-bot-pill' + (act.state === 'working' ? ' working' : (isResp ? ' responded' : '')));
+    const pill = el('span','task-bot-pill task-bot-pill--inline' + (act.state === 'working' ? ' working' : (isResp ? ' responded' : '')));
     const dot = el('i'); dot.style.background = act.state === 'working' ? 'var(--cyan)' : colorForEndpoint(aid);
     pill.append(dot, document.createTextNode(boardAssigneeLabel(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));
-    aWrap.append(pill);
+    metaLeft.append(pill);
    }
-   card.append(aWrap);
-  }
-
-  if (text(tk.latest_update).trim()) {
-   card.append(el('p','task-update',text(tk.latest_update)));
-  } else if (text(tk.description).trim() && text(tk.description).trim() !== text(tk.title).trim()) {
-   card.append(el('p','task-update',text(tk.description)));
-  }
-
-  if (updates.length > 1) {
-   const det = el('details','task-log');
-   if (expandedTaskLogs.has(tk.id)) det.open = true;
-   det.addEventListener('toggle',() => {
-    if (det.open) expandedTaskLogs.add(tk.id);
-    else expandedTaskLogs.delete(tk.id);
-   });
-   det.append(el('summary','',t('📝 진행 기록 (' + updates.length + '건)','📝 Progress log (' + updates.length + ')')));
-   const logList = el('div','task-log-list');
-   for (const u of updates.slice().reverse()) {
-    const itemEl = el('div','task-log-item ' + text(u.kind || 'note'));
-    const head = el('header');
-    const who = u.kind === 'followup' ? t('나 · 후속 지시','Me · Follow-up') : (u.by && u.by !== 'dashboard' ? displayName(u.by) : t('메모','Note'));
-    head.append(el('strong','',who), el('span','',localHourMinute(u.at) || relative(u.at)));
-    itemEl.append(head, el('div','',text(u.text)));
-    logList.append(itemEl);
+   if (assignees.length > 2) {
+    metaLeft.append(el('span', 'task-tag', '+' + (assignees.length - 2)));
    }
-   det.append(logList);
-   card.append(det);
   }
+  const timeEl = el('time','task-card-time',relative(tk.updated_at || tk.created_at));
+  meta.append(metaLeft, timeEl);
+  card.append(meta);
 
   const acts = el('div','task-acts');
   const makeActGroup = (modClass, ariaKo, ariaEn, labelKo, labelEn) => {

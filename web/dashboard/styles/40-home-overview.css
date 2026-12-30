@@ -195,5 +195,93 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  .board-head{padding:6px 10px}
 }
 @media (prefers-reduced-motion: reduce){
- .conn-health-tip{transition:none}
+ .conn-health-tip,.task-card--slim .task-acts{transition:none}
+}
+
+/* --- Wave 2 (#461): Compact Bot Rows, Slim Kanban Cards, 4-State List Stripes & Grouped Global Search --- */
+
+/* 7. #14 Compact 1-2 line bot rows in Bot Manager */
+#inspectorAddPeer.peer-add-cta{min-height:40px;padding:7px 12px;margin-bottom:8px;font-size:12.5px}
+#peerListView .panel-card-body{padding:6px}
+#peerList{display:flex;flex-direction:column;gap:4px}
+#peerList .peer-card.peer-card--compact{padding:6px 9px;margin:0;border-radius:9px;border:1px solid var(--border-subtle);background:var(--panel-2);box-shadow:none;display:grid;gap:4px}
+#peerList .peer-card.peer-card--compact.selected{border-color:var(--teal);background:var(--card-selected-bg)}
+#peerList .peer-card.peer-card--compact.child{margin-left:14px}
+#peerList .peer-card.peer-card--compact .select-peer{padding:0;border:0;background:transparent;box-shadow:none;width:100%;text-align:left}
+#peerList .peer-card.peer-card--compact header{display:flex;align-items:center;gap:7px;min-width:0}
+#peerList .peer-card.peer-card--compact .peer-name{flex:1 1 auto;min-width:0;font-size:12.5px;font-weight:600;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#peerList .peer-card.peer-card--compact .peer-time{flex:0 0 auto;font:500 10.5px/1.2 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap}
+#peerList .peer-card.peer-card--compact footer.peer-compact-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0;padding:0 0 0 26px}
+#peerList .peer-card.peer-card--compact footer.peer-compact-meta .badge{padding:1px 6px;font-size:10px;line-height:1.25}
+#peerList .peer-card.peer-card--compact .peer-update-btn{padding:2px 7px;min-height:22px;font-size:10.5px;line-height:1.2}
+#peerList .peer-card.peer-card--compact .peer-degraded-detail{font-size:11px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#peerList .peer-card.peer-card--compact .peer-reconnect-bar{margin-top:2px;gap:5px}
+
+/* 8. #22 Slim Kanban board cards (3-4 crisp lines; 3-5 cards visible per column) */
+.board-col-body{padding:8px;gap:7px}
+.task-card.task-card--slim{padding:8px 10px;gap:5px;border-radius:10px}
+.task-card.task-card--slim[data-topic-color]{padding-left:13px}
+.task-card.task-card--slim[data-topic-color]::before{left:3px;top:6px;bottom:6px;width:3px}
+.task-card-top{display:flex;align-items:flex-start;gap:6px;min-width:0}
+.task-card-top .task-select-cb{margin-top:2px;flex:0 0 auto}
+.task-card.task-card--slim .task-title{flex:1 1 auto;min-width:0;margin:0;font-size:12.5px;font-weight:600;line-height:1.34;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.task-card-top .task-tag{flex:0 0 auto;margin-top:1px}
+.task-card.task-card--slim .task-card-meta{gap:5px;align-items:center;min-width:0}
+.task-card.task-card--slim .task-card-meta-left{gap:4px;min-width:0;flex:1 1 auto}
+.task-card.task-card--slim .task-card-id,.task-card.task-card--slim .task-card-time{font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0}
+.task-card.task-card--slim .topic-chip--compact{min-height:20px;padding:1px 6px;font-size:10px}
+.task-card.task-card--slim .topic-status-pill{min-height:20px;padding:0 6px;font-size:9.5px}
+.task-card.task-card--slim .task-bot-pill--inline{padding:1px 6px;font-size:10px;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-card.task-card--slim .task-acts{padding-top:5px;gap:4px 5px;transition:opacity 120ms ease-out}
+.task-card.task-card--slim .task-act-label{padding:0 4px;font-size:9.5px}
+.task-card.task-card--slim .task-acts .task-act-btn{padding:3px 6px;font-size:10.5px}
+.task-card.task-card--slim .task-acts .task-act-icon-btn{padding:3px 5px}
+.task-card.task-card--slim:focus-within .task-acts{opacity:1}
+
+/* 9. #16 Task List semantic 4-state left inset indicator (<= 3px, no 40-bot rainbow) */
+.board-list-legend{margin:0;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:4px 2px 8px;font-size:11px;font-weight:600;color:var(--soft)}
+.bl-leg-item{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.bl-leg-bar{display:inline-block;width:3px;height:11px;border-radius:999px;flex-shrink:0}
+.bl-leg-bar.is-urgent{background:#fb7185}
+.bl-leg-bar.is-review{background:#fbbf24}
+.bl-leg-bar.is-active{background:var(--teal)}
+.bl-leg-bar.is-idle{background:var(--border)}
+:root[data-theme="light"] .bl-leg-bar.is-urgent{background:#be123c}
+:root[data-theme="light"] .bl-leg-bar.is-review{background:#b45309}
+:root[data-theme="light"] .bl-leg-bar.is-active{background:var(--teal)}
+:root[data-theme="light"] .bl-leg-bar.is-idle{background:#cbd5e1}
+.board-list-table tbody tr.board-list-row td:first-child,.board-list-table tbody tr.board-list-row[data-topic-color] td:first-child{position:relative;padding-left:14px}
+.board-list-table tbody tr.board-list-row td:first-child::before,.board-list-table tbody tr.board-list-row[data-topic-color] td:first-child::before{content:"";position:absolute;left:3px;top:6px;bottom:6px;width:3px;border-radius:999px;background:var(--list-stripe-color,transparent);pointer-events:none}
+.board-list-table tbody tr.board-list-row[data-row-state="urgent"]{--list-stripe-color:#fb7185}
+.board-list-table tbody tr.board-list-row[data-row-state="review"]{--list-stripe-color:#fbbf24}
+.board-list-table tbody tr.board-list-row[data-row-state="active"]{--list-stripe-color:var(--teal)}
+.board-list-table tbody tr.board-list-row[data-row-state="idle"]{--list-stripe-color:transparent}
+:root[data-theme="light"] .board-list-table tbody tr.board-list-row[data-row-state="urgent"]{--list-stripe-color:#be123c}
+:root[data-theme="light"] .board-list-table tbody tr.board-list-row[data-row-state="review"]{--list-stripe-color:#b45309}
+:root[data-theme="light"] .board-list-table tbody tr.board-list-row[data-row-state="active"]{--list-stripe-color:var(--teal)}
+:root[data-theme="light"] .board-list-table tbody tr.board-list-row[data-row-state="idle"]{--list-stripe-color:transparent}
+
+/* 10. #13 Global Search compact single-line rows, empty-state & grouped sections */
+.gs-empty-hint{margin:2px 4px 6px;padding:7px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--panel-2);font-size:11.5px;color:var(--soft);line-height:1.4}
+.gs-group{display:flex;flex-direction:column;gap:2px;margin-bottom:6px}
+.gs-group:last-child{margin-bottom:0}
+.gs-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px 3px;font-size:11px;font-weight:700;color:var(--soft)}
+.gs-group-head-left{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.gs-group-title{color:var(--soft);letter-spacing:.01em}
+.gs-group-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:17px;padding:0 5px;border-radius:999px;background:var(--panel-2);border:1px solid var(--border-subtle);font:700 10px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--soft)}
+.gs-group-more{padding:2px 8px;min-height:24px;border-radius:999px;border:1px solid var(--border);background:var(--panel-2);color:var(--teal);font-size:11px;font-weight:600;white-space:nowrap}
+.gs-group-more:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.gs-hit.gs-hit--compact{align-items:center;padding:6px 9px;gap:8px;border-radius:8px}
+.gs-hit-body.gs-hit-body--inline{display:flex;align-items:baseline;gap:8px;min-width:0}
+.gs-hit.gs-hit--compact .gs-hit-title{flex:0 1 auto;max-width:56%;font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gs-hit-snippet.gs-hit-snippet--one-line{flex:1 1 auto;min-width:0;font-size:11.5px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gs-hit-type.is-shortcut{background:var(--success-bg);color:var(--success-text)}
+:root[data-theme="light"] .gs-hit-type.is-shortcut{background:#f0fdfa;color:#115e59}
+:root[data-theme="light"] .gs-group-title,:root[data-theme="light"] .gs-group-cnt,:root[data-theme="light"] .gs-empty-hint{color:#334155}
+
+@media (hover: hover){
+ .task-card.task-card--slim .task-acts{opacity:.78}
+ .task-card.task-card--slim:hover .task-acts{opacity:1}
+ #peerList .peer-card.peer-card--compact:hover{border-color:var(--teal)}
+ .gs-group-more:hover{border-color:var(--teal)}
 }
