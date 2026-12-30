@@ -367,8 +367,9 @@ class DataTests(CompanyCase):
         self.assertEqual(self.as_person("units", {"name": "몰래"}, origin="https://evil.example")[0], 403)
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_units"), [(1,)])
         press = self.say("dashboard", "hubbot", "응", ago(), "peer:dashboard:hubbot")
-        status, payload = self.request("POST", "/api/hubbot/company/units", {"name": "새 부서", "actor": "hubbot", "ceo_confirm_message_id": press})
-        self.assertEqual(status, 200, payload)
+        for body in ({"actor": "hubbot"}, {}):
+            status, payload = self.request("POST", "/api/hubbot/company/units", {"name": "새 부서", "ceo_confirm_message_id": press, **body})
+            self.assertEqual((status, payload.get("error")), (403, "human_only"), "a message somebody wrote is no yes to this")
 
     def test_a_running_total_is_judged_by_its_pace(self) -> None:
         self.unit(window="total")
@@ -385,7 +386,7 @@ class ReadingWordsTests(unittest.TestCase):
         said = {("지표 12 = 1,052회 (오늘)", "회"): 1052, ("**지표 12** = 3.5%", "%"): 3.5, ("지표 12 (구독) = 30명", "명"): 30, ("지표 12 = 0", "명"): 0, ("지표 12 = -3", "명"): -3, ("지표 12 = \u22123", "명"): -3,
                 ("지표 12 = 1,824 (12-30 07:57, 스튜디오)", "회"): 1824, ("지표 12 = 못 읽음 (로그인 2번 실패)", "명"): "gap", ("지표 12 = 5일", "일"): 5, ("지표 12 = 30 views", ""): 30,
                 **{(f"지표 12 = {words}", unit): None for words, unit in (("1.2만", "명"), ("1.2조", ""), ("1.5B", ""), ("3백명", "명"), ("1.2e3", ""), ("5k", ""), ("30~40", ""), ("30\uff5e40명", "명"), ("2026-12-30 30명", "명"), ("2026년 12월 5명", "명"),
-                    ("10:20 기준 5명", "명"), ("10/20", ""), ("1,2345", ""), ("$5", ""), ("30회", "명"), ("5일", ""), ("30명, 실제 10명", "명"), ("30명 (목표)", "명"), ("약 30명", "명"), ("숫자 (잰 시각, 본 곳)", "명"))},
+                    ("10:20 기준 5명", "명"), ("10/20", ""), ("1,2345", ""), ("$5", ""), ("30회", "명"), ("5일", ""), ("30명, 실제 10명", "명"), ("30명 (목표)", "명"), ("30명 (대략)", "명"), ("30명 (실제 10)", "명"), ("30명 (못 읽음)", "명"), ("30명 이상", "명"), ("30 이하", ""), ("30명쯤", "명"), ("약 30명", "명"), ("숫자 (잰 시각, 본 곳)", "명"))},
                 ("지표 12: 목표=30명, 실제=10명", "명"): None, ("지표 12 목표 = 30명", "명"): None, ("지표 123 = 5", ""): None, ("지표 12 = 5\n지표 12 = 6", ""): None}
         script = f"import {{ readingIn }} from {json.dumps(str(Path(__file__).resolve().parents[1] / 'broker/company_numbers'))};" \
                  f"console.log(JSON.stringify({json.dumps(list(said))}.map(([words, unit]) => {{ const got = readingIn(words, {{ id: 12, unit }}); return got && (got.value ?? 'gap'); }})));"
