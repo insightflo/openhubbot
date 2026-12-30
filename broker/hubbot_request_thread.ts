@@ -122,7 +122,7 @@ function answersCard(text: string): boolean {
 /** An ack, a card answer or a bare "so?" continues a request instead of starting one. */
 export function continuesRequest(text: string): boolean {
   const trimmed = text.trim();
-  if (/^(?:✅|❌|✏️)/.test(trimmed)) return true;
+  if (/^(?:✅|❌|✏️|🔁)/.test(trimmed)) return true;
   const value = compact(trimmed);
   if (!value) return true;
   if (answersCard(trimmed) || ACK_TEXTS.has(value)) return true;

@@ -507,6 +507,7 @@ fn unattended_routine_allows_reads_decision_cards_and_only_preapproved_outreach(
             since_id: None,
         },
         HubBotAction::CreateDecisionCard {
+            repeat_reason: None,
             title: "승인이 필요합니다".to_owned(),
             summary: None,
             peer_id: None,
@@ -721,6 +722,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
             "create_decision_card",
             json!({"title": "배포 승인", "summary": "근거", "bot_id": "Hunter", "room_id": "task:7"}),
             HubBotAction::CreateDecisionCard {
+                repeat_reason: None,
                 title: "배포 승인".to_owned(),
                 summary: Some("근거".to_owned()),
                 peer_id: Some("Hunter".to_owned()),
@@ -1187,6 +1189,7 @@ async fn executes_update_peer_with_display_name_resolution() {
 async fn executes_create_decision_card_with_resolved_requester_and_human_target() {
     let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 12}))).await;
     let action = HubBotAction::CreateDecisionCard {
+        repeat_reason: None,
         title: "배포 승인".to_owned(),
         summary: Some("검증 근거를 검토해 주세요".to_owned()),
         peer_id: Some("Hunter".to_owned()),
@@ -1235,6 +1238,7 @@ async fn create_decision_card_parses_and_forwards_structured_options_and_fields(
     .expect("structured create_decision_card should parse");
     match &action {
         HubBotAction::CreateDecisionCard {
+            repeat_reason: None,
             options,
             multi_select,
             allow_other,
@@ -7905,6 +7909,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
     assert!(message_result.ok, "{}", message_result.message);
 
     let card_action = HubBotAction::CreateDecisionCard {
+        repeat_reason: None,
         title: "릴리스 승인".to_owned(),
         summary: Some("승인할까요?".to_owned()),
         peer_id: None,
@@ -7956,6 +7961,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         ..BrokerContext::default()
     };
     let dm_card = HubBotAction::CreateDecisionCard {
+        repeat_reason: None,
         title: "일반 승인".to_owned(),
         summary: None,
         peer_id: None,
