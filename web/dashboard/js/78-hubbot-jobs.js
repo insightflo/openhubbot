@@ -1180,6 +1180,7 @@ function initialMessengerLandingRoom() {
 function scheduleInitialMessengerLanding(attempt = 0) {
  workspaceAutoOpenLater(() => {
   if (workspaceSurfaceHashPresent() || boardOpen || scheduleOpen) return;
+  if (document.body && document.body.classList.contains('overview-mode') && !isStandalonePwa()) return;
   if (!displayed) {
    if (bootstrapInFlight && attempt < 40) scheduleInitialMessengerLanding(attempt + 1);
    return;

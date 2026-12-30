@@ -440,6 +440,10 @@ function handleOverviewItemAction(item, triggerEl) {
 }
 
 function renderHomeOverview(force) {
+ if (typeof renderExecDashboardV4 === 'function') {
+  renderExecDashboardV4(force);
+  return;
+ }
  const host = $('homeOverviewSpace');
  if (!host) return;
  const snap = typeof displayed !== 'undefined' ? displayed : null;
