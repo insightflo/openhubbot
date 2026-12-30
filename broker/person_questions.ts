@@ -43,6 +43,8 @@ const AGAIN_DAYS = [2, 4, 7];
 /** Shown this often without an answer and without a deadline, it is only named now and then. */
 const MAX_SHOWN = 4;
 const PARKED_DAYS = 14;
+/** Titles in one line of the briefing. */
+const MAX_NAMED = 4;
 const DAYS_BEFORE_DUE = [3, 1];
 /** Shown a moment ago is not worth showing again. */
 const REST_MS = 12 * HOUR_MS;
@@ -109,12 +111,16 @@ export interface PersonQuestionRow {
   shown_message_id: number | null;
   rang_at: string;
   next_at: string;
+  /** After a look without an answer: not read before this time. */
+  retry_at: string;
   read_at: string;
   attempts: number;
   outcome: string;
   /** When the question arose. */
   created_at: string;
   closed_at: string;
+  /** The question that speaks for this one too. It ended here and hears that one's outcome. */
+  follows: number | null;
   /** 1 once the person heard that it ended without an answer. */
   told: number;
 }
@@ -236,11 +242,13 @@ export function ensurePersonQuestionSchema(db: Database): void {
     shown_message_id INTEGER,
     rang_at TEXT NOT NULL DEFAULT '',
     next_at TEXT NOT NULL DEFAULT '',
+    retry_at TEXT NOT NULL DEFAULT '',
     read_at TEXT NOT NULL DEFAULT '',
     attempts INTEGER NOT NULL DEFAULT 0,
     outcome TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     closed_at TEXT NOT NULL DEFAULT '',
+    follows INTEGER,
     told INTEGER NOT NULL DEFAULT 0
   )`);
   db.run("CREATE INDEX IF NOT EXISTS idx_person_questions_state ON person_questions(hub_id, state, key)");
@@ -272,9 +280,9 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     db.query("SELECT * FROM person_questions WHERE hub_id = ? AND id = ?").get(hubId, id) as PersonQuestionRow | null;
   const openRows = (where = "", ...params: Array<string | number>): PersonQuestionRow[] =>
     db.query(`SELECT * FROM person_questions WHERE hub_id = ? AND ${OPEN} ${where} ORDER BY id`).all(hubId, ...params) as PersonQuestionRow[];
-  /** A record's own questions: `key` for the first one, `key#2` and on for the others. */
+  /** A record's own questions: `key` for the first one, `key` and a number on the next line for the others. */
   const openOf = (key: string): PersonQuestionRow[] =>
-    openRows("AND (key = ? OR substr(key, 1, ?) = ?)", key, key.length + 1, `${key}#`);
+    openRows("AND (key = ? OR substr(key, 1, ?) = ?)", key, key.length + 1, `${key}\n`);
 
   function save(id: number, patch: Partial<PersonQuestionRow>): void {
     const entries = Object.entries(patch);
@@ -317,19 +325,36 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       if (row.approval_id !== null && row.own_card === 1 && state !== "answered") deps.cancelCard(row.approval_id, clip(outcome, 200));
       if (next) finishRecord(row, next);
     })();
+    tellFollowers(row, state, outcome, next);
+  }
+
+  /** Others asked the same: their marks end with it, and their bots hear what came of it. */
+  function tellFollowers(row: PersonQuestionRow, state: State, outcome: string, next: string): void {
+    const waiting = db.query("SELECT * FROM person_questions WHERE hub_id = ? AND follows = ?").all(hubId, row.id) as PersonQuestionRow[];
+    for (const other of waiting) {
+      save(other.id, { follows: null });
+      if (other.source === "ledger" && !finishRecord(other, next || outcome)) continue;
+      if (other.bot_id === row.bot_id || !deps.isBot(other.bot_id)) continue;
+      deps.tellBot(other.bot_id, state === "answered" || state === "settled"
+        ? `[결정 전달] "${other.title || row.title}"은 다른 봇이 여쭌 "${row.title}"과 같은 질문이라 한 번만 여쭸고, 이렇게 끝났습니다: ${clip(outcome, 200)}\n이 결과가 답이 되는지 확인하고 이어 가 주세요. 같은 일을 두 번 하지 말고, 돈, 삭제, 외부 발송·발행, 배포가 필요하면 승인 요청을 따로 올려 주세요.`
+        : `[허브봇] 대표님께 여쭙던 "${other.title || row.title}"을 닫았습니다. ${clip(outcome, 200)}. 승인된 것이 아니니 진행하지 말고, 아직 필요한 일이면 새 기한과 함께 원장에 다시 적어 주세요.`);
+    }
   }
 
   /** The record behind a question that ended, once none of its questions is open any more. */
-  function finishRecord(row: PersonQuestionRow, next: string): void {
-    if (row.source !== "ledger") return;
+  function finishRecord(row: PersonQuestionRow, next: string): boolean {
+    if (row.source !== "ledger") return false;
     const key = recordKey(row);
-    if (openOf(key).length) return;
-    const mark = db.query("SELECT ledger_id FROM person_question_marks WHERE hub_id = ? AND key = ?").get(hubId, key) as { ledger_id: number | null } | null;
+    if (openOf(key).length) return false;
+    const mark = db.query("SELECT ledger_id, fingerprint FROM person_question_marks WHERE hub_id = ? AND key = ?").get(hubId, key) as { ledger_id: number | null; fingerprint: string } | null;
     const ledger = mark?.ledger_id ? markedRow(mark.ledger_id) : null;
-    if (ledger) deps.clearMark(ledger.id, clip(next, 240));
+    // The bot wrote something new under the mark: that is read first, not wiped.
+    if (!ledger || fingerprint(ledger) !== mark!.fingerprint) return false;
+    deps.clearMark(ledger.id, clip(next, 240));
+    return true;
   }
 
-  const recordKey = (row: PersonQuestionRow): string => row.key.replace(/#\d+$/, "");
+  const recordKey = (row: PersonQuestionRow): string => row.key.split("\n")[0]!;
   const markedRow = (id: number): LedgerRow | null =>
     db.query("SELECT * FROM shared_states WHERE id = ? AND superseded_by IS NULL AND needs_ceo_decision = 1").get(id) as LedgerRow | null;
 
@@ -366,6 +391,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
 
   /** The raiser saw that it is over. */
   function settle(key: string, outcome: string, nowMs = Date.now()): void {
+    if (!on) return;
     for (const row of openOf(key)) close(row, "settled", outcome, nowMs);
   }
 
@@ -415,12 +441,14 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     for (const row of rows) {
       const taskId = Number(/^task:(\d+)$/.exec(row.source_room_id ?? "")?.[1] ?? 0) || null;
       const isReview = row.dedup_key.startsWith("task-review:");
-      // A question about a date stays in the queue two days past it. Any other one has the usual time there.
+      // The usual time in the queue says nothing about the matter. A date does, and only
+      // the ones from `schedule_followups` stay in the queue two days past it.
       const dated = row.expires_at !== null && row.expires_at !== row.created_at + BRIEFING_QUESTION_TTL_MS;
+      const extra = row.dedup_key.startsWith("schedule-followup:") ? 2 * DAY_MS : 0;
       db.transaction(() => {
         raise({
           key: `queue:${row.dedup_key}`, source: isReview ? "task" : "queue", botId: row.bot_id, taskId, title: row.title, summary: row.summary,
-          askedAt: iso(row.created_at), dueAt: dated ? iso(row.expires_at! - 2 * DAY_MS) : null,
+          askedAt: iso(row.created_at), dueAt: dated ? iso(row.expires_at! - extra) : null,
           // Its answer is the button on the task.
           ...(isReview ? { card: false, ready: { question: `${row.title}. ${row.summary}` } } : {}),
         }, nowMs);
@@ -492,7 +520,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     return [...wordsOf(text)].filter((word) => all.some((known) => known.startsWith(word) || word.startsWith(known))).length;
   };
 
-  /** What people wrote since then, and how likely it is about this matter. */
+  /** What people wrote since then, and how likely it is about this matter: 0 when nothing says so. */
   function said(about: { botId: string; taskId: number | null; title: string; text: string; asked?: PersonQuestionRow }, sinceMs: number, nowMs: number): Array<{ message: Message; score: number }> {
     const words = wordsOf(about.text);
     const title = wordsOf(about.title);
@@ -500,13 +528,16 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const shownAt = about.asked?.last_shown_at ? Date.parse(about.asked.last_shown_at) : 0;
     return (db.query(
       `SELECT id, text, sent_at, room_id, reply_to_id FROM messages WHERE from_id IN (${marks(humans)}) AND COALESCE(from_kind, '') != 'system' AND sent_at > ?
+          AND NOT EXISTS (SELECT 1 FROM human_approvals a WHERE a.decided_at = messages.unanswered_cleared_at)
         ORDER BY id DESC LIMIT 400`,
     ).all(...humans, iso(Math.max(sinceMs, nowMs - LOOKBACK_MS))) as Message[]).map((message) => {
       const at = Date.parse(message.sent_at);
       const near = message.room_id === `direct:${about.botId}` || (about.taskId !== null && message.room_id === `task:${about.taskId}`)
         || (shownAt > 0 && message.room_id === deps.homeRoomId && at >= shownAt && at <= shownAt + REPLY_MS);
       const answers = message.reply_to_id !== null && message.reply_to_id === about.asked?.shown_message_id;
-      return { message, score: common(words, message.text) + common(title, message.text) * 2 + (near ? 2 : 0) + (answers ? 3 : 0) };
+      const shared = common(words, message.text) + common(title, message.text) * 2;
+      // The same room or the same hour alone says nothing: most of it is about something else.
+      return { message, score: answers ? shared + 5 : shared ? shared + (near ? 2 : 0) : 0 };
     });
   }
 
@@ -518,7 +549,8 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const approvals = (db.query(
       "SELECT * FROM human_approvals WHERE status IN ('approved', 'rejected', 'revised') AND decided_at > ? ORDER BY id DESC LIMIT 300",
     ).all(iso(Math.max(sinceMs, nowMs - LOOKBACK_MS))) as ApprovalRow[])
-      .map((card) => ({ card, score: common(words, `${card.title} ${card.summary}`) + (card.requester_id === about.botId ? 2 : 0) }))
+      .map((card) => ({ card, shared: common(words, `${card.title} ${card.summary}`) }))
+      .map(({ card, shared }) => ({ card, score: shared ? shared + (card.requester_id === about.botId ? 1 : 0) : 0 }))
       .filter((entry) => entry.score >= 2).sort((a, b) => b.score - a.score || b.card.id - a.card.id).slice(0, 10)
       .map(({ card }) => ({
         by: card.requester_id,
@@ -579,14 +611,14 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       const line = (name: string, max: number) => deps.redact(clip(typeof row[name] === "string" ? row[name] as string : "", max));
       const verdict = row.verdict;
       if (verdict !== "ask" && verdict !== "settled" && verdict !== "internal" && verdict !== "same") continue;
-      const quote = flat(typeof row.quote === "string" ? row.quote : "");
+      const quote = deps.redact(flat(typeof row.quote === "string" ? row.quote : ""));
       const source = list.find((item) => item.ref === row.ref);
       // "Settled" ends a question, so it needs the person's words: not the mark that says it is open.
       if (verdict === "settled" && (!source || row.ref === "mark" || quote.length < 2 || !flat(source.text).includes(quote))) continue;
       const [, kind, number] = /^(question|card)-(\d+)$/.exec(typeof row.same_as === "string" ? row.same_as.trim() : "") ?? [];
       const same = kind === "question" && others.has(Number(number)) ? { question: Number(number) } : kind === "card" && cards.has(Number(number)) ? { card: Number(number) } : {};
       if (verdict === "same" && same.question === undefined && same.card === undefined) continue;
-      const options = [...new Set((Array.isArray(row.options) ? row.options : []).filter((option): option is string => typeof option === "string").map((option) => clip(option, 60)).filter(Boolean))].slice(0, 4);
+      const options = [...new Set((Array.isArray(row.options) ? row.options : []).filter((option): option is string => typeof option === "string").map((option) => deps.redact(clip(option, 60))).filter(Boolean))].slice(0, 4);
       const item: Item = {
         verdict, ref: String(row.ref ?? ""), quote, same, title: line("title", 120), question: line("question", 300), situation: line("situation", 400),
         options: options.length >= 2 ? options : [], recommend: line("recommend", 60), reason: line("reason", 160),
@@ -688,8 +720,8 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const taken = new Set(own.map((item) => item.key));
     const nextKey = (): string => {
       let part = 1;
-      while (taken.has(part === 1 ? key : `${key}#${part}`)) part += 1;
-      const free = part === 1 ? key : `${key}#${part}`;
+      while (taken.has(part === 1 ? key : `${key}\n${part}`)) part += 1;
+      const free = part === 1 ? key : `${key}\n${part}`;
       taken.add(free);
       return free;
     };
@@ -700,7 +732,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
         const other = get(item.same.question)!;
         if (item.due && item.due !== other.due_at && own.some((entry) => entry.id === other.id)) save(other.id, { due_at: item.due });
         // Another bot asks the same: its question speaks for both, and this mark waits with it.
-        if (!own.some((entry) => entry.id === other.id)) kept += 1;
+        if (!own.some((entry) => entry.id === other.id)) {
+          db.run("DELETE FROM person_questions WHERE hub_id = ? AND key = ? AND follows IS NOT NULL", [hubId, key]);
+          insert({ ...base, key, title: deps.redact(clip(row.topic, 120)), state: "settled", outcome: `질문 #${other.id}과 같은 일`, closed_at: iso(nowMs), told: 1, follows: other.id }, nowMs);
+          kept += 1;
+        }
       } else if (item.same.card !== undefined) {
         const card = cardOf(item.same.card)!;
         insert({ ...base, key: nextKey(), title: card.title, question: clip(card.summary, 200) || card.title, situation: clip(row.summary, 400), due_at: item.due, approval_id: card.id }, nowMs);
@@ -723,38 +759,51 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     }
   }
 
+  /** Withdraws the card that was laid down here, never a bot's own. */
+  function takeCardBack(row: PersonQuestionRow): void {
+    if (row.own_card !== 1 || row.approval_id === null) return;
+    deps.cancelCard(row.approval_id, "질문을 고쳐 다시 여쭙니다");
+    save(row.id, { approval_id: null, own_card: 0 });
+  }
+
   /** A question from another module that still has to be put into words. */
   async function readNew(nowMs: number): Promise<boolean> {
-    const row = openRows("AND state = 'new' AND next_at <= ?", iso(nowMs))[0];
+    const row = openRows("AND state = 'new' AND retry_at <= ?", iso(nowMs))[0];
     if (!row) return false;
     const seen = look({ bot_id: row.bot_id, task_id: row.task_id, since: row.created_at, topic: row.title, text: row.situation }, [], nowMs);
     const raw = await ask(seen.payload, row.key, nowMs);
     const item = raw ? parse(raw, seen, nowMs)[0] : undefined;
     const left = item ? await leftToBots(row.bot_id, item) : false;
-    if (get(row.id)?.state !== "new") return true;
+    const fresh = get(row.id);
+    // Answered while HubBot was reading: the next tick closes it with that answer.
+    if (fresh?.state !== "new" || (fresh.approval_id !== null && cardOf(fresh.approval_id)?.status !== "pending")) return true;
     const attempts = row.attempts + 1;
     if (!raw && attempts < MAX_ATTEMPTS) {
-      save(row.id, { attempts, next_at: retryAt(attempts, nowMs) });
+      save(row.id, { attempts, retry_at: retryAt(attempts, nowMs) });
       return true;
     }
-    const open = { state: "open" as const, attempts: 0, next_at: "", read_at: iso(nowMs) };
+    const open = { state: "open" as const, attempts: 0, retry_at: "", read_at: iso(nowMs) };
     if (!item) {
       save(row.id, open);
     } else if (item.same.question !== undefined) {
       const other = get(item.same.question)!;
       db.transaction(() => {
         if (row.due_at && (!other.due_at || row.due_at < other.due_at)) save(other.id, { due_at: row.due_at });
-        close(row, "settled", `질문 #${other.id}과 같은 일`, nowMs);
+        close(fresh, "settled", `질문 #${other.id}과 같은 일`, nowMs);
+        save(row.id, { follows: other.id });
       })();
     } else if (item.same.card !== undefined) {
+      takeCardBack(fresh);
       save(row.id, { ...open, approval_id: item.same.card });
     } else if (item.verdict === "settled") {
-      close(row, "settled", `이미 정해짐: ${item.quote}`, nowMs);
+      close(fresh, "settled", `이미 정해짐: ${item.quote}`, nowMs);
       passOn(row.bot_id, row.title, item, seen.list);
     } else if (left) {
-      close(row, "settled", LEFT, nowMs);
+      close(fresh, "settled", LEFT, nowMs);
       leave(row.bot_id, item);
     } else {
+      // A card nobody has been shown yet is laid down again with the new words.
+      if (fresh.shown_count === 0) takeCardBack(fresh);
       save(row.id, { ...open, ...fields(item), due_at: row.due_at || item.due, minor: item.verdict === "internal" ? 1 : 0 });
     }
     return true;
@@ -777,11 +826,12 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     if (!row) return false;
     const seen = look({ bot_id: row.bot_id, task_id: row.task_id, since: row.created_at, topic: row.title, text: `${row.situation}\n${row.question}` }, [], nowMs, row);
     const raw = await ask(seen.payload, due ? row.key : `${SAID_LOOK}${row.key}`, nowMs);
-    if (get(row.id)?.state !== "open") return true;
+    const fresh = get(row.id);
+    if (fresh?.state !== "open") return true;
     save(row.id, { read_at: iso(nowMs) });
     const item = raw ? parse(raw, seen, nowMs)[0] : undefined;
     if (item?.verdict !== "settled") return true;
-    close(row, "settled", `이미 정해짐: ${item.quote}`, nowMs, `이미 정해짐: ${item.quote}`);
+    close(fresh, "settled", `이미 정해짐: ${item.quote}`, nowMs, `이미 정해짐: ${item.quote}`);
     passOn(row.bot_id, row.title, item, seen.list);
     return true;
   }
@@ -866,10 +916,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     }
     const ended = db.query("SELECT * FROM person_questions WHERE hub_id = ? AND state = 'expired' AND told = 0 ORDER BY id").all(hubId) as PersonQuestionRow[];
     const parked = openRows("AND next_at <= ?", iso(nowMs + HOUR_MS)).filter(isParked);
-    const names = (rows: PersonQuestionRow[]) => `${rows.slice(0, 4).map((row) => clip(row.title, 40)).join(", ")}${rows.length > 4 ? ` 외 ${rows.length - 4}건` : ""}`;
+    // Only what is named counts as told. The others are named by the next briefing.
+    const names = (rows: PersonQuestionRow[]) => `${rows.slice(0, MAX_NAMED).map((row) => clip(row.title, 40)).join(", ")}${rows.length > MAX_NAMED ? ` 외 ${rows.length - MAX_NAMED}건` : ""}`;
     note = {
-      ended: ended.map((row) => row.id),
-      parked: parked.map((row) => row.id),
+      ended: ended.slice(0, MAX_NAMED).map((row) => row.id),
+      parked: parked.slice(0, MAX_NAMED).map((row) => row.id),
       text: [
         later ? `여쭐 것이 ${later}건 더 있습니다. 다음 브리핑에서 차례로 여쭙겠습니다.` : "",
         ended.length ? `답을 받지 못한 채 기한이 지나 닫은 것: ${names(ended)}.` : "",
@@ -880,11 +931,18 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
 
   /** The briefing went out with these items. */
   function wasShown(keys: string[], messageId: number, nowMs = Date.now()): void {
+    if (!on) return;
     db.transaction(() => {
       for (const key of keys) {
         const row = key.startsWith(PERSON_QUESTION_KEY) ? get(Number(key.slice(PERSON_QUESTION_KEY.length))) : null;
         if (row) shown(row, messageId, nowMs);
       }
+    })();
+  }
+
+  /** The briefing went out with the note, whether or not it had any items. */
+  function noteWasShown(nowMs = Date.now()): void {
+    db.transaction(() => {
       for (const id of note.ended) save(id, { told: 1 });
       for (const id of note.parked) save(id, { next_at: iso(nowMs + PARKED_DAYS * DAY_MS - 2 * HOUR_MS) });
     })();
@@ -956,6 +1014,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     settle,
     intoBriefing,
     briefingNote: () => note.text,
+    noteWasShown,
     wasShown,
     tick,
     /** For the status page and the self-audit. */

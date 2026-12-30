@@ -4081,12 +4081,14 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
     || body.kind === "daily_briefing"
     || body.routine_kind === "daily_briefing";
   // How many questions still wait is counted by code, never by the model that words the briefing.
-  if (isDailyBriefing && personQuestions.briefingNote()) text += `\n\n${personQuestions.briefingNote()}`;
+  const questionsNote = isDailyBriefing ? personQuestions.briefingNote() : "";
+  if (questionsNote) text += `\n\n${questionsNote}`;
   const decisionNeeded = body.decision_needed === true || body.kind === "decision";
   const explicitNotify = body.notify === true;
   const incidentMarker = parseIncidentMarker(text);
   const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
+  if (questionsNote) personQuestions.noteWasShown();
   // Issue #213: only outbound hubbot -> human messages stay unread until
   // POST /api/messages/read. A non-human (bot) target has no read-ack client,
   // so it keeps the legacy immediate-delivered behavior.
@@ -5037,7 +5039,8 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const limitParam = url.searchParams.get("limit");
     const limit = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : BRIEFING_DEFAULT_LIST_LIMIT;
     const hubId = url.searchParams.get("hub_id");
-    personQuestions.intoBriefing();
+    // Only the run that writes the briefing asks for it. Anybody else just looks.
+    if (url.searchParams.get("prepare") === "1" && (hubId ?? BRIEFING_DEFAULT_HUB_ID) === BRIEFING_DEFAULT_HUB_ID) personQuestions.intoBriefing();
     const listed = listPendingBriefingItems(db, { limit, hubId });
     return Response.json(
       { ok: true, items: listed.items, overflow_count: listed.overflow_count, total_pending: listed.total_pending },

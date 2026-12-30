@@ -1100,7 +1100,8 @@ impl BrokerClient {
         .await
     }
 
-    /// List pending items awaiting the next daily briefing routine.
+    /// List pending items for the daily briefing that is being written now
+    /// (`prepare`: the broker first puts today's questions to the person in).
     pub async fn list_briefing_items(
         &self,
         limit: usize,
@@ -1108,7 +1109,7 @@ impl BrokerClient {
         let clamped = limit.clamp(1, 100);
         self.send_json(self.request(
             Method::GET,
-            &format!("/api/hubbot/internal/briefing-items?limit={clamped}"),
+            &format!("/api/hubbot/internal/briefing-items?limit={clamped}&prepare=1"),
         ))
         .await
     }
