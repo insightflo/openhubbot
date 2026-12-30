@@ -273,6 +273,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         .list_jobs(None, 1_000_000)
         .unwrap_or_default();
     let active = jobs.iter().filter(|job| !job.is_terminal()).count();
+    let waiting = jobs.iter().filter(|job| job.status.is_waiting()).count();
     let chat_session =
         serde_json::to_value(state.engine.pool().chat_session_snapshot("direct:hubbot"))
             .unwrap_or(Value::Null);
@@ -283,6 +284,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "active_jobs": active,
         "queued_jobs": state.engine.pool().queued_len(),
         "running_jobs": state.engine.pool().running_len(),
+        "waiting_jobs": waiting,
         "total_jobs": jobs.len(),
         "chat_session": chat_session,
         "chat_work_split_enabled": state.engine.chat_work_split_enabled(),
@@ -536,10 +538,10 @@ async fn message_job(
             "message is required",
         ));
     }
-    state
+    let job = state
         .engine
-        .pool()
-        .steer_job(id, &message)
+        .steer_or_resume_job(id, &message)
+        .await
         .map_err(|error| job_error_response(error, "job_message_failed"))?;
     if request.accept_direction {
         state
@@ -548,7 +550,7 @@ async fn message_job(
             .accept_job_direction(id)
             .map_err(|error| job_error_response(error, "job_message_failed"))?;
     }
-    let job = get_job_or_error(&state, id)?;
+    let job = get_job_or_error(&state, job.id)?;
     Ok(Json(json!({"ok": true, "job": job})))
 }
 

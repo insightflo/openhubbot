@@ -133,7 +133,7 @@ impl WorkSessionPool {
         Ok(())
     }
 
-    /// Store a direction finding while the job still runs. A verdict that
+    /// Store a direction finding while the job is still open. A verdict that
     /// arrives after the end no longer describes anything the job can fix.
     pub(crate) fn save_job_direction(
         &self,
@@ -143,7 +143,7 @@ impl WorkSessionPool {
         self.lock_db().execute(
             "UPDATE hubbot_job_progress SET direction_json = ?
              WHERE job_id = ? AND EXISTS (
-                SELECT 1 FROM hubbot_jobs WHERE id = ? AND status IN ('queued', 'running')
+                SELECT 1 FROM hubbot_jobs WHERE id = ? AND status IN ('queued', 'running', 'waiting')
              )",
             params![serde_json::to_string(direction)?, job_id, job_id],
         )?;
@@ -186,7 +186,11 @@ impl WorkSessionPool {
         let mut result = JobCards::default();
         for job in &jobs {
             let progress = stored.remove(&job.id).unwrap_or_default();
-            if !job.is_terminal() {
+            let actively_executing = matches!(
+                job.status,
+                HubBotJobStatus::Queued | HubBotJobStatus::Running
+            );
+            if actively_executing {
                 result.active.push(json!({
                     "id": job.id,
                     "room_id": job.source_room_id,
@@ -195,7 +199,7 @@ impl WorkSessionPool {
                 }));
             }
             if !shows_card(job, &progress) {
-                result.pending += usize::from(!job.is_terminal());
+                result.pending += usize::from(actively_executing);
                 continue;
             }
             let snapshot = live.for_job(job.id).map(|telemetry| telemetry.snapshot());

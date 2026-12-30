@@ -1272,6 +1272,7 @@ pub fn parse_job_status(value: &str) -> Option<HubBotJobStatus> {
     match value.trim().to_ascii_lowercase().as_str() {
         "queued" => Some(HubBotJobStatus::Queued),
         "running" => Some(HubBotJobStatus::Running),
+        "waiting" => Some(HubBotJobStatus::Waiting),
         "completed" => Some(HubBotJobStatus::Completed),
         "failed" => Some(HubBotJobStatus::Failed),
         "cancelled" | "canceled" => Some(HubBotJobStatus::Cancelled),
@@ -7433,6 +7434,13 @@ impl HubBotEngine {
                     .filter_map(|report| report.origin_outreach_id)
                     .max(),
             });
+        let resume_waiting_id = binding.as_ref().and_then(|binding| {
+            self.pool
+                .find_waiting_job_for_plan(&binding.scope_key, Some(binding.instance_id.as_str()))
+                .ok()
+                .flatten()
+                .map(|job| job.id)
+        });
         let input = bot_report_digestion_job_input_with_schedules(
             bot_id,
             &reports_to_digest,
@@ -7450,9 +7458,23 @@ impl HubBotEngine {
                 .filter_map(|report| report.report_message_id)
                 .collect(),
         });
-        match self.spawn_background_job_with_config(input, config) {
+        let dispatch_result = if let Some(waiting_id) = resume_waiting_id {
+            match self.resume_waiting_job_with_config(
+                waiting_id,
+                None,
+                input.clone(),
+                config.clone(),
+            ) {
+                Ok(job) => Ok(job),
+                Err(_) => self.spawn_background_job_with_config(input, config),
+            }
+        } else {
+            self.spawn_background_job_with_config(input, config)
+        };
+        match dispatch_result {
             Ok(job) => tracing::info!(
                 job_id = job.id,
+                resumed = resume_waiting_id == Some(job.id),
                 bot = %bot_id,
                 reports = reports_to_digest.len(),
                 duplicate_reports = duplicate_count,
@@ -8724,18 +8746,23 @@ impl HubBotEngine {
         }
     }
 
-    /// Enqueue one background job using a fresh broker context when possible.
-    pub async fn spawn_background_job(
-        &self,
-        input: HubBotJobInput,
-    ) -> Result<HubBotJobRecord, EngineError> {
+    async fn resolve_background_config(&self) -> HubBotConfig {
         let mut context = self.broker.fetch_context().await.unwrap_or_default();
         if context.config.canonical_provider() == "none" {
             self.clear_cached_auth_config();
         } else if let Some(cached) = self.cached_auth_config() {
             context.config = context.config.overlay_cached_credentials(&cached);
         }
-        self.spawn_background_job_with_config(input, context.config)
+        context.config
+    }
+
+    /// Enqueue one background job using a fresh broker context when possible.
+    pub async fn spawn_background_job(
+        &self,
+        input: HubBotJobInput,
+    ) -> Result<HubBotJobRecord, EngineError> {
+        let config = self.resolve_background_config().await;
+        self.spawn_background_job_with_config(input, config)
     }
 
     /// Re-attach executors to jobs re-queued by restart recovery and post the
@@ -8803,6 +8830,122 @@ impl HubBotEngine {
         } else {
             Ok(spawn_background_job_with_runtime(&runtime, input)?)
         }
+    }
+
+    /// Resume an existing `waiting` job in place with fresh turn input (for
+    /// example a bound bot report or a follow-up steering instruction) while
+    /// preserving the job's original id, title, original request prompt, and
+    /// chat card.
+    pub fn resume_waiting_job_with_config(
+        &self,
+        job_id: i64,
+        steering_note: Option<&str>,
+        followup: HubBotJobInput,
+        config: HubBotConfig,
+    ) -> Result<HubBotJobRecord, EngineError> {
+        let runtime = BackgroundRuntime {
+            broker: Arc::clone(&self.broker),
+            pool: self.pool.clone(),
+            config,
+            extended_tools: self.extended_tools,
+            outreach_followups: self.outreach_followup_state(),
+            defect_sink: self.defect_sink.clone(),
+            heartbeat: self.progress_heartbeat,
+            llm_cooldowns: Arc::clone(&self.llm_cooldowns),
+        };
+        let plan_scope_override = followup
+            .report_context
+            .as_ref()
+            .and_then(|ctx| ctx.binding.as_ref())
+            .map(|binding| binding.scope_key.clone())
+            .or_else(|| {
+                self.pool
+                    .linked_working_plan(job_id)
+                    .ok()
+                    .flatten()
+                    .map(|plan| plan.scope_key)
+            });
+        let extras = BackgroundJobExtras {
+            report_context: followup.report_context.clone(),
+            is_outreach_followup: followup.is_outreach_followup,
+            is_bot_report_child: followup.is_bot_report_child,
+            request_anchor: followup.request_anchor.clone(),
+            turn_prompt_override: Some(followup.prompt),
+            plan_scope_override,
+        };
+        let digest_origin = extras.report_context.as_ref().map(|ctx| DigestOriginMeta {
+            bot_id: ctx.stable_bot_id.clone(),
+            origin_room_id: ctx
+                .origin_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|room| !room.is_empty())
+                .map(str::to_owned),
+            file_report_ids: ctx.file_report_ids.clone(),
+        });
+        let launch = |runtime: BackgroundRuntime, extras: BackgroundJobExtras| {
+            let job_runtime = runtime.clone();
+            runtime
+                .pool
+                .resume_waiting_job(job_id, steering_note, move |job, cancellation, steering| {
+                    let runtime = job_runtime.clone();
+                    let extras = extras.clone();
+                    async move {
+                        run_background_job(runtime, job, cancellation, steering, extras).await
+                    }
+                })
+        };
+        if let Some(meta) = digest_origin {
+            let mut map = lock_mutex(&self.digest_origins);
+            let job = launch(runtime, extras)?;
+            map.insert(job.id, meta);
+            Ok(job)
+        } else {
+            Ok(launch(runtime, extras)?)
+        }
+    }
+
+    /// Steer an actively queued/running job or seamlessly resume a `waiting`
+    /// job with the operator's follow-up instruction.
+    pub async fn steer_or_resume_job(
+        &self,
+        job_id: i64,
+        message: &str,
+    ) -> Result<HubBotJobRecord, JobsError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(JobsError::Validation(
+                "steering message must not be empty".to_owned(),
+            ));
+        }
+        let Some(current) = self.pool.get_job(job_id)? else {
+            return Err(JobsError::NotFound(job_id));
+        };
+        if current.status == HubBotJobStatus::Waiting {
+            let config = self.resolve_background_config().await;
+            let followup_prompt = format!(
+                "{}\n\n[작업 진행 대기 재개 — 사용자 후속 지시]\n{}",
+                current.prompt, message
+            );
+            let mut input = HubBotJobInput::background(current.title.clone(), followup_prompt)
+                .allowing_safe_outreach(current.allow_safe_outreach);
+            if let Some(room_id) = current.source_room_id.as_deref() {
+                input = input.from_room(room_id);
+            }
+            if let Some(actor) = current.requested_by.as_deref() {
+                input = input.requested_by(actor);
+            }
+            return self
+                .resume_waiting_job_with_config(job_id, Some(message), input, config)
+                .map_err(|error| match error {
+                    EngineError::Jobs(jobs_err) => jobs_err,
+                    other => JobsError::InvalidData(other.to_string()),
+                });
+        }
+        self.pool.steer_job(job_id, message)?;
+        self.pool
+            .get_job(job_id)?
+            .ok_or(JobsError::NotFound(job_id))
     }
 
     /// Handle one foreground user turn. This function never blocks the new
@@ -12848,6 +12991,8 @@ struct BackgroundJobExtras {
     is_outreach_followup: bool,
     is_bot_report_child: bool,
     request_anchor: Option<RequestAnchor>,
+    turn_prompt_override: Option<String>,
+    plan_scope_override: Option<String>,
 }
 
 impl BackgroundJobExtras {
@@ -12871,6 +13016,8 @@ fn spawn_background_job_with_runtime(
         is_outreach_followup: input.is_outreach_followup,
         is_bot_report_child: input.is_bot_report_child,
         request_anchor: input.request_anchor.clone(),
+        turn_prompt_override: None,
+        plan_scope_override: None,
     };
     runtime
         .pool
@@ -13398,6 +13545,8 @@ async fn resume_after_restart(
             is_outreach_followup: flags & RESUME_FLAG_OUTREACH_FOLLOWUP != 0,
             is_bot_report_child: flags & RESUME_FLAG_BOT_REPORT != 0,
             request_anchor: runtime.pool.request_anchor(job.id),
+            turn_prompt_override: None,
+            plan_scope_override: None,
         };
         let job_runtime = runtime.clone();
         runtime
@@ -13666,7 +13815,10 @@ async fn run_background_job_inner(
         is_outreach_followup,
         is_bot_report_child,
         request_anchor,
+        turn_prompt_override,
+        plan_scope_override,
     } = extras;
+    let effective_prompt: String = turn_prompt_override.unwrap_or_else(|| job.prompt.clone());
     let mut context = match runtime.broker.fetch_context().await {
         Ok(mut context) => {
             if context.config.canonical_provider() != "none" {
@@ -13775,15 +13927,28 @@ async fn run_background_job_inner(
     let mut prompt_context = background_prompt_context(&context, &report_plan_block);
     let prompt_engine = HubBotEngine::new(runtime.broker.clone(), runtime.pool.clone());
     let scope = TurnScope::BackgroundJob { job_id: job.id };
-    let checkpoint = prompt_engine.capture_scope_checkpoint(
+    let mut checkpoint = prompt_engine.capture_scope_checkpoint(
         scope,
         &prompt_context,
         job.source_room_id.as_deref(),
         Some(&job),
     );
+    let brain_scope_key = plan_scope_override
+        .clone()
+        .or_else(|| scope_key_for_turn_scope(&checkpoint.scope));
+    if let Some(ref override_scope) = plan_scope_override
+        && checkpoint.working_plan_context.is_empty()
+    {
+        let plan_context = runtime
+            .pool
+            .render_working_plan_context(override_scope)
+            .unwrap_or_default();
+        let digest_context = checkpoint.turn_digest_context.clone();
+        checkpoint = checkpoint.with_brain_context(plan_context, digest_context);
+    }
     let mut job_user_message = format!(
         "백그라운드 작업 #{}\n제목: {}\n\n{}",
-        job.id, job.title, job.prompt
+        job.id, job.title, effective_prompt
     );
     // Read at run time, not when the job was queued: other bots may have
     // answered the same request while this job waited for its turn.
@@ -13811,7 +13976,7 @@ async fn run_background_job_inner(
         &prompt_context,
         &peers,
         false,
-        &job.prompt,
+        &effective_prompt,
         &job_user_message,
         &checkpoint,
         None,
@@ -13840,7 +14005,7 @@ async fn run_background_job_inner(
                 &progress_context,
                 Arc::clone(&runtime.broker),
                 usage.clone(),
-                &job.prompt,
+                &effective_prompt,
                 &cancellation,
             )
         })
@@ -13864,7 +14029,6 @@ async fn run_background_job_inner(
     let mut executed_tool_details: Vec<String> = Vec::new();
     let mut executed_tool_summaries: Vec<String> = Vec::new();
     let mut actual_tool_executions: usize = 0;
-    let brain_scope_key = scope_key_for_turn_scope(&checkpoint.scope);
     let mut brain_redactor = secret_redactor_for_config(&context.config);
     let mut external_tool_outcomes: Vec<String> = Vec::new();
     let mut rounds_since_todo_write = 0_usize;
@@ -14390,8 +14554,14 @@ async fn run_background_job_inner(
                     report_context.as_ref(),
                 );
                 if round_had_todo_write && result.ok {
+                    let plan_scope = report_context
+                        .as_ref()
+                        .and_then(|ctx| ctx.binding.as_ref())
+                        .map(|binding| binding.scope_key.as_str())
+                        .or(brain_scope_key.as_deref())
+                        .unwrap_or(HUBBOT_ROOM_ID);
                     track_plan_write(
-                        brain_scope_key.as_deref().unwrap_or(HUBBOT_ROOM_ID),
+                        plan_scope,
                         DirectionCheck {
                             pool: &runtime.pool,
                             telemetry: &telemetry,

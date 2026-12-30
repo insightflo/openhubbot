@@ -348,7 +348,11 @@ class _JobProgressSheetState extends State<_JobProgressSheet> {
         detail: step.detail,
         stateLabel: step.isDone
             ? _s.t('끝남', 'Done')
-            : (isNow ? _s.t('지금 하는 중', 'In progress') : ''),
+            : (isNow
+                  ? (_card.isWaiting
+                        ? _s.t('진행 대기', 'Waiting')
+                        : _s.t('지금 하는 중', 'In progress'))
+                  : ''),
       );
     }
 

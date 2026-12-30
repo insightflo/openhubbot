@@ -1,5 +1,5 @@
 /* HUBBOT_JOBS_START */
-const HUBBOT_JOB_STATUSES = ['queued', 'running', 'completed', 'failed', 'cancelled'];
+const HUBBOT_JOB_STATUSES = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'];
 const HUBBOT_JOB_KINDS = ['background', 'subagent', 'detached_turn', 'routine'];
 const HUBBOT_JOB_FILTERS = ['all', 'active', 'completed', 'failed_cancelled'];
 let hubBotJobsCache = [];
@@ -93,7 +93,7 @@ function parseHubBotSteeringNotes(raw) {
 }
 function normalizeHubBotJobStatus(value) {
  const raw = text(value).trim().toLowerCase();
- if (raw === 'pending' || raw === 'waiting') return 'queued';
+ if (raw === 'pending') return 'queued';
  if (raw === 'in_progress' || raw === 'active') return 'running';
  if (raw === 'done' || raw === 'succeeded' || raw === 'ok' || raw === 'success') return 'completed';
  if (raw === 'error' || raw === 'failure') return 'failed';
@@ -187,12 +187,13 @@ function hubBotRuntimeBadgeInfo(rt) {
  return { state: 'bun', className: 'is-bun', label: t('Bun 런타임', 'Bun runtime') };
 }
 function isHubBotJobActive(job) {
- return Boolean(job && (job.status === 'queued' || job.status === 'running'));
+ return Boolean(job && (job.status === 'queued' || job.status === 'running' || job.status === 'waiting'));
 }
 function hubBotJobCounts(jobs) {
  const list = Array.isArray(jobs) ? jobs : [];
  let running = 0;
  let queued = 0;
+ let waiting = 0;
  let completed = 0;
  let failed = 0;
  let cancelled = 0;
@@ -200,11 +201,12 @@ function hubBotJobCounts(jobs) {
   if (!job) continue;
   if (job.status === 'running') running += 1;
   else if (job.status === 'queued') queued += 1;
+  else if (job.status === 'waiting') waiting += 1;
   else if (job.status === 'completed') completed += 1;
   else if (job.status === 'failed') failed += 1;
   else if (job.status === 'cancelled') cancelled += 1;
  }
- return { running, queued, active: running + queued, completed, failed, cancelled, total: list.length };
+ return { running, queued, waiting, active: running + queued + waiting, completed, failed, cancelled, total: list.length };
 }
 function hubBotActiveJobCount() {
  const fromList = hubBotJobCounts(hubBotJobsCache).active;
@@ -216,6 +218,12 @@ function hubBotActiveJobCount() {
 }
 function hubBotJobCountersText(counts) {
  const c = counts || hubBotJobCounts([]);
+ if (c.waiting > 0) {
+  return t(
+   '실행 중 ' + c.running + ' · 진행 대기 ' + c.waiting + ' · 대기 ' + c.queued + ' · 전체 ' + c.total,
+   'Running ' + c.running + ' · Waiting ' + c.waiting + ' · Queued ' + c.queued + ' · Total ' + c.total
+  );
+ }
  return t(
   '실행 중 ' + c.running + ' · 대기 ' + c.queued + ' · 전체 ' + c.total,
   'Running ' + c.running + ' · Queued ' + c.queued + ' · Total ' + c.total
@@ -224,6 +232,7 @@ function hubBotJobCountersText(counts) {
 function hubBotJobStatusLabel(statusKey) {
  const key = normalizeHubBotJobStatus(statusKey);
  if (key === 'running') return t('실행 중', 'Running');
+ if (key === 'waiting') return t('진행 대기', 'Waiting');
  if (key === 'completed') return t('완료', 'Completed');
  if (key === 'failed') return t('실패', 'Failed');
  if (key === 'cancelled') return t('취소됨', 'Cancelled');
@@ -507,7 +516,7 @@ function renderHubBotJobs() {
   item.append(meta);
   const receiptText = job.receipt ? formatUsageReceiptBadge(job.receipt, lang !== 'en') : '';
   if (receiptText) item.append(el('p', 'hubbot-usage-receipt', receiptText));
-  if (job.status === 'running' && job.progress_detail) {
+  if ((job.status === 'running' || job.status === 'waiting') && job.progress_detail) {
    item.append(el('p', 'hubbot-job-detail', job.progress_detail));
   } else if (job.status === 'completed' && job.result_summary) {
    item.append(el('p', 'hubbot-job-detail', job.result_summary));
