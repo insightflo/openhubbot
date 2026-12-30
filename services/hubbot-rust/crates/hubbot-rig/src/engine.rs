@@ -61,6 +61,10 @@ use crate::owed_answers::{
     turn_room,
 };
 use crate::pending_cards::{self, Above, Answer, Cards, Press};
+use crate::person_questions::{
+    PERSON_QUESTIONS_SYSTEM_PROMPT, PersonQuestionsResponse, parse_person_questions,
+    person_questions_user_prompt,
+};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
     ANSWER_BEFORE_CARD_GUIDANCE, BARE_FOLLOW_UP_GUIDANCE, RequestAnchor, RequestThread,
@@ -1093,6 +1097,15 @@ pub struct SameRequestsRequest {
 pub struct ScheduleFollowupsRequest {
     #[serde(default)]
     pub bot: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
+/// One record that waits for a person, with what the person said since.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersonQuestionsRequest {
+    #[serde(default)]
+    pub look: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -7649,6 +7662,39 @@ impl HubBotEngine {
                 None => ScheduleFollowupsResponse::failed("unusable schedule follow-up reply"),
             },
             Err(error) => ScheduleFollowupsResponse::failed(error.to_string()),
+        }
+    }
+
+    /// Turn a record that waits for a person into questions the person can answer.
+    /// Any failure is "no answer": the broker asks again, then in the record's words.
+    pub async fn read_person_questions(
+        &self,
+        request: PersonQuestionsRequest,
+    ) -> PersonQuestionsResponse {
+        if !request.look.is_object() {
+            return PersonQuestionsResponse::failed("no record to read");
+        }
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return PersonQuestionsResponse::failed(error),
+        };
+        let messages = vec![
+            LlmMessage::system(PERSON_QUESTIONS_SYSTEM_PROMPT),
+            LlmMessage::user(person_questions_user_prompt(&request.look)),
+        ];
+        match llm
+            .complete(&messages, &[], None, CancellationToken::new())
+            .await
+        {
+            Ok(response) => match parse_person_questions(&response.text) {
+                Some(items) => PersonQuestionsResponse {
+                    ok: true,
+                    items,
+                    error: None,
+                },
+                None => PersonQuestionsResponse::failed("unusable person question reply"),
+            },
+            Err(error) => PersonQuestionsResponse::failed(error.to_string()),
         }
     }
 

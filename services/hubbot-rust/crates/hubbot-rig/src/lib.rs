@@ -31,6 +31,7 @@ pub mod org_case;
 pub mod org_review;
 pub mod owed_answers;
 pub(crate) mod pending_cards;
+pub mod person_questions;
 pub mod redact;
 pub mod request_thread;
 pub mod same_request;

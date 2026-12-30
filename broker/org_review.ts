@@ -156,7 +156,11 @@ export interface OrgReviewDeps {
   /** Lets HubBot look into a case by itself. Without it the review stands alone. */
   cases?: OrgCases;
   /** Asks the person at once, for what cannot wait for the briefing. False when it did not go out. */
-  askNow?: (item: { title: string; summary: string }) => boolean;
+  askNow?: (item: { key: string; botId: string | null; dueAt: string; title: string; summary: string }) => boolean;
+  /** True while another module takes every decision and spreads them over the briefings by itself. */
+  asksEveryDecision?: () => boolean;
+  /** A case ended by itself: whoever still asks about it can stop. */
+  onSettled?: (key: string) => void;
   /** Rust judges a text that would set a bot to work: false when a person has to decide first, null when no judgement came. */
   mayGoAhead: (what: string, text: string) => Promise<boolean | null>;
   queueBriefing: (item: { key: string; decision: boolean; botId: string | null; title: string; summary: string }) => void;
@@ -1201,6 +1205,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   /** Ends a case. A problem that is over is worth one line, anything else is not. */
   function settle(row: CaseRow, nowMs: number, over = false): void {
     clearIncident(row, "일이 풀려 닫습니다.");
+    deps.onSettled?.(row.key);
     if (row.state === "fixed" || (row.state !== "problem" && row.state !== "person")) {
       if (row.state === "fixed") saveCase(row.key, { ...row, state: "closed", next_at: "" });
       else db.run("DELETE FROM org_review_cases WHERE key = ?", [row.key]);
@@ -1241,7 +1246,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       saveCase(row.key, { ...row, next_at: iso(nowMs + hours * HOUR_MS - Number(localTime(iso(nowMs)).slice(14, 16)) * MINUTE_MS) });
       return true;
     }
-    if (deps.cases.askedNow(iso(nowMs - DAY_MS)) >= MAX_ASKED_NOW_PER_DAY || !deps.askNow({ title: clip(row.title, 100), summary: row.pending })) return false;
+    if (deps.cases.askedNow(iso(nowMs - DAY_MS)) >= MAX_ASKED_NOW_PER_DAY || !deps.askNow({ key: row.key, botId: row.bot_id || null, dueAt: signal.dueAt, title: clip(row.title, 100), summary: row.pending })) return false;
     deps.cases.noteAsked(row.title);
     saveCase(row.key, { ...row, pending: "", told_at: iso(nowMs) });
     return true;
@@ -1253,8 +1258,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const rows = db.query(
       `SELECT * FROM org_review_cases WHERE pending != '' AND state = 'person'
         ORDER BY decision DESC, CASE area WHEN 'promise' THEN 0 WHEN 'owner' THEN 1 WHEN 'progress' THEN 1 WHEN 'failure' THEN 2 ELSE 3 END, opened_at LIMIT ?`,
-    ).all(Math.max(0, max - already)) as CaseRow[];
+    ).all(deps.asksEveryDecision?.() ? -1 : Math.max(0, max - already)) as CaseRow[];
+    let room = Math.max(0, max - already);
     for (const row of rows) {
+      if (!(row.decision === 1 && deps.asksEveryDecision?.()) && room-- <= 0) continue;
       deps.queueBriefing({
         key: `case:${row.key}`, decision: row.decision === 1, botId: row.bot_id || null,
         title: `${row.decision === 1 ? "결정 필요" : "살펴볼 일"}: ${clip(row.title, 100)}`, summary: row.pending,
