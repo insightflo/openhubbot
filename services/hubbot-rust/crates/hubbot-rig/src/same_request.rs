@@ -85,6 +85,15 @@ pub(crate) fn parse(content: &str, others: &[Value]) -> Option<Vec<i64>> {
                 .and_then(Value::as_str)
                 .is_some_and(|text| !text.trim().is_empty())
         });
+        if let Ok(path) = std::env::var("PROBE_ROWS") {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            writeln!(file, "{row}").unwrap();
+        }
         // Which part kept two requests apart, without a word of either.
         tracing::info!(
             other,

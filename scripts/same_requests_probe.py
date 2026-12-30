@@ -44,10 +44,11 @@ def main() -> None:
         source.write_text(json.dumps({"config": config, "cases": cases * args.rounds}, ensure_ascii=False))
         done = subprocess.run(["cargo", "test", "-p", "hubbot-rig", "--lib", "probe_same", "--", "--ignored"],
                               cwd=ROOT / "services/hubbot-rust", capture_output=True, text=True,
-                              env={**os.environ, "PROBE_IN": str(source), "PROBE_OUT": str(result)})
+                              env={**os.environ, "PROBE_IN": str(source), "PROBE_OUT": str(result), "PROBE_ROWS": str(Path(tmp) / "rows")})
         if not result.exists():
             raise SystemExit(SECRET.sub("[masked]", done.stdout[-1500:] + done.stderr[-1500:]))
         answers = json.loads(result.read_text())
+        rows = [json.loads(SECRET.sub("[masked]", line)) for line in (Path(tmp) / "rows").read_text().splitlines()] if (Path(tmp) / "rows").exists() else []
     titles = {fact["id"]: fact["title"][:90] for case in cases for fact in (case["new"], *case["others"])}
     votes: dict[tuple[int, int], int] = {}
     for answer in answers:
@@ -58,6 +59,8 @@ def main() -> None:
         "kept_apart_without_model": sum(case["kept_apart"] for case in cases), "rounds": args.rounds,
         "errors": sorted({answer["error"] for answer in answers if answer.get("error")}), "failed": sum(not answer["ok"] for answer in answers),
         "seconds_median_max": [sorted(a["ms"] for a in answers)[len(answers) // 2] / 1000, max(a["ms"] for a in answers) / 1000] if answers else [],
+        # Each reading: "id" is the request the new one was held against (the second reading goes the other way round).
+        "readings": rows if len(cases) <= 4 else [],
         "same": [{"older": a, "newer": b, "rounds": n, "older_title": titles[a], "newer_title": titles[b]} for (a, b), n in sorted(votes.items())],
     }
     Path(args.out).write_text(json.dumps(summary, ensure_ascii=False, indent=1))
