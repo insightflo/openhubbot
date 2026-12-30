@@ -226,7 +226,7 @@ class ApprovalMergeTest(OneCardTestCase):
         self.assertEqual(self.decide(second, note="밤 10시 이후에")[0], 200)
         told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the other bot to hear it")
         self.assertEqual(len(told), 1)
-        for part in (f"#{first['id']}", f"#{second['id']}", "승인 · 진행 — 밤 10시 이후에", "Chief", "또 실행하거나 다시 여쭙지"):
+        for part in (f"#{first['id']}", f"#{second['id']}", "승인 · 진행 — 밤 10시 이후에", "Chief", "또 하거나 다시 여쭙지"):
             self.assertIn(part, told[0])
         self.assertIn("거기서 답하셨어요: 승인 · 진행", self.shown(first["relay_message_id"]))
 
@@ -352,6 +352,7 @@ class ApprovalMergeTest(OneCardTestCase):
         status, payload = self.request("POST", "/api/approvals", {**body, "repeat_reason": "지표가 바뀌었습니다"})
         self.assertEqual(status, 201, payload)
         self.assertTrue(payload["approval"]["summary"].endswith("\n\n다시 여쭙는 까닭: 지표가 바뀌었습니다"), payload)
+        self.assertEqual(self.request("POST", "/api/approvals", {**body, "summary": body["summary"] + "\n다시 여쭙는 까닭: 새 지표입니다"})[0], 201)
 
     def answers_to(self, bot: str) -> list[str]:
         return [m["text"] for m in self.said(f"direct:{bot}") if m["to_id"] == bot]
@@ -363,7 +364,7 @@ class ApprovalMergeTest(OneCardTestCase):
         self.assertEqual(len(self.answers_to(self.lead)), 1)
 
         # The bot itself again, then another one: each hears the answer, nothing is approved anew.
-        for bot, title, words in ((self.lead, "v0.2.8 운영 배포", "이미 실행했으면 또 실행하지 말고"), (self.chief, "v0.2.8을 올려도 될까요", "Lead이(가) 맡습니다")):
+        for bot, title, words in ((self.lead, "v0.2.8 운영 배포", "이미 했으면 또 하지 말고"), (self.chief, "v0.2.8을 올려도 될까요", "Lead이(가) 맡습니다")):
             before = len(self.answers_to(bot))
             again = self.raise_card(bot, title, "v0.2.8을 배포해도 될까요?")
             _wait_for(lambda: self.pending() == [], description="the repeat to close")
