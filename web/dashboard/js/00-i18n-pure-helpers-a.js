@@ -794,7 +794,7 @@ function filterBoardTasks(tasks, opts = {}) {
   if (!tk || typeof tk !== 'object') return false;
   const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
   if (hideDone && tk.status === 'done') return false;
-  if (highOnly && String(tk.priority || '').toLowerCase() !== 'high') return false;
+  if (highOnly && !['high', 'urgent'].includes(String(tk.priority || '').toLowerCase())) return false;
   if (unassignedOnly && assignees.length > 0) return false;
   if (assigneeFilter && !assignees.includes(assigneeFilter)) return false;
   if (q) {
@@ -1074,6 +1074,7 @@ function sortBoardTasks(tasks, sortKey = 'updated', sortDir = 'desc', linkedSche
  };
  const prioRank = p => {
   const v = String(p || 'normal').toLowerCase();
+  if (v === 'urgent') return 4;
   if (v === 'high') return 3;
   if (v === 'low') return 1;
   return 2;

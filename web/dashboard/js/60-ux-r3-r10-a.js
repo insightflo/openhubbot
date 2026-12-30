@@ -1787,10 +1787,11 @@ function boardListFilterKey() {
  const status = typeof boardStatusFilter !== 'undefined' ? String(boardStatusFilter || '') : '';
  const flags = [typeof boardHighOnly !== 'undefined' && boardHighOnly ? '1' : '0', typeof boardUnassignedOnly !== 'undefined' && boardUnassignedOnly ? '1' : '0', typeof boardHideDone !== 'undefined' && boardHideDone ? '1' : '0'].join('');
  const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? JSON.stringify(boardMultiFilterCriteria) : '';
+ const colFilters = typeof boardListColumnFiltersSig === 'function' ? boardListColumnFiltersSig() : '';
  const sort = typeof boardListSort !== 'undefined' && boardListSort ? String(boardListSort.key || '') + '.' + String(boardListSort.dir || '') : '';
  const view = typeof boardViewMode !== 'undefined' ? String(boardViewMode) : '';
  const sortBy = typeof boardSortBy !== 'undefined' ? String(boardSortBy || '') : '';
- return [query, filter, assignee, status, flags, multi, sort, view, sortBy].join('|');
+ return [query, filter, assignee, status, flags, multi, colFilters, sort, view, sortBy].join('|');
 }
 // Called from computeBoardContentSig before renderBoard compares signatures, so filter changes reset to page 1.
 function boardListPageSig() {
@@ -1838,9 +1839,12 @@ function syncBoardListPageForTask(tid) {
    resolveName: displayName,
   })
   : allTasks;
- const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
+ const multiVisible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
   ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
   : baseVisible;
+ const visible = typeof applyBoardListColumnFilters === 'function'
+  ? applyBoardListColumnFilters(multiVisible)
+  : multiVisible;
  const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
  const sorted = typeof sortBoardTasks === 'function'
   ? sortBoardTasks(visible, boardListSort.key, boardListSort.dir, linkedById)
