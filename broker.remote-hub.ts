@@ -12698,8 +12698,8 @@ function answeredBeforeNote(card: MergedCard, kept: HumanApprovalPublic): string
   const next = kept.status === "rejected"
     ? "거절하신 일이니 실행하지 마세요."
     : own
-      ? "이 답은 한 번 실행하는 것에 대한 답입니다. 이미 실행했으면 또 실행하지 말고, 아직이면 이 답대로 한 번만 실행하세요."
-      : `승인된 일의 실행은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 실행하지 말고, 이 답을 기다리던 나머지 일만 이어 가세요.`;
+      ? "이 답은 한 번에 대한 답입니다. 답대로 이미 했으면 또 하지 말고, 아직이면 한 번만 하세요. 미루거나 고치라는 답이면 실행하지 마세요."
+      : `이 답에 따르는 일은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 하지 말고, 이 답을 기다리던 나머지 일만 이어 가세요. 미루거나 고치라는 답이면 나머지 일도 멈추세요.`;
   return [
     `📌 [이미 답하신 승인 #${card.id}] ${card.title}`,
     `같은 요청 #${kept.id} '${kept.title}'에 먼저 답하셨습니다: ${answerOf(kept)}`,
@@ -12720,7 +12720,7 @@ function tellMergedAsker(card: MergedCard, keptId: number): void {
     : kept.decided_at !== null && kept.decided_at < card.askedAt ? answeredBeforeNote(card, kept) : [
       `📌 [합친 승인 #${card.id}] ${card.title}`,
       `같은 요청 #${kept.id} '${kept.title}'에 답이 나왔습니다: ${answerOf(kept)}`,
-      `승인된 일의 실행은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 실행하거나 다시 여쭙지 말고, 이 답을 기다리던 나머지 일만 이어 가세요.`,
+      `이 답에 따르는 일은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 하거나 다시 여쭙지 말고, 이 답을 기다리던 나머지 일만 이어 가세요. 미루거나 고치라는 답이면 나머지 일도 멈추세요.`,
     ].join("\n");
   if (isHubBotTargetId(card.requesterId)) {
     const sent = handleHubBotSendMessage({ from_id: from.id, from_alias: from.alias, from_role: "human", text, attachments: [], reply_to_id: null });
@@ -26910,7 +26910,7 @@ const approvalMerge: ApprovalMerge = createApprovalMerge({
       new: asked,
       others,
       config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(waiting ? 45_000 : 150_000) });
+    }, { timeoutMs: waiting ? hubBotRustTimeoutMs(45_000) : hubBotRustRoutineTimeoutMs() });
     if (!result.ok || result.status < 200 || result.status >= 300 || result.data?.ok !== true || !Array.isArray(result.data.same)) return null;
     return result.data.same.map(Number).filter(Number.isInteger);
   },

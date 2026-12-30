@@ -31,6 +31,8 @@ const OPEN_LOOKBACK_MS = 14 * DAY_MS;
 /** For this long a question the person answered is not asked again. */
 const ANSWERED_LOOKBACK_MS = DAY_MS;
 const MAX_OTHERS = 8;
+/** Of what was answered already, only the likeliest: every one more makes the comparison slower. */
+const MAX_ANSWERED = 4;
 /** So many open requests are looked through for those worth comparing. */
 const MAX_OPEN = 100;
 const TITLE_MAX = 300;
@@ -133,11 +135,11 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
       .map((other) => ({ other, score: alike(words, `${other.title} ${other.summary}`) }))
       .filter(({ score }) => score >= ALIKE)
       .sort((a, b) => b.score - a.score)
-      .slice(0, MAX_OTHERS)
+      .slice(0, MAX_ANSWERED)
       .map(({ other }) => other);
   }
 
-  /** The same for a stored card, unless its bot says why it asks again or the setting is off. */
+  /** The same, unless its bot says why it asks again or the setting is off. */
   const mayBeAnswered = (card: Row) => (deps.keepsAnswers?.() ?? true) && !saysWhyAgain(card.summary) ? answeredLike(card) : [];
 
   const closedFor = (id: number) => db.query("SELECT * FROM human_approvals WHERE replaced_by = ? ORDER BY id").all(id) as Row[];
@@ -285,7 +287,7 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
         multi_select: asked.multiSelect ? 1 : 0, allow_other: 0, vault_lease_meta_json: null, status: "pending",
         decision_note: null, selected_option: null, created_at: new Date(now()).toISOString(), decided_at: null, replaced_by: null,
       };
-      const others = answeredLike(card);
+      const others = mayBeAnswered(card);
       if (!others.length) return null;
       const same = await deps.askHubBot(facts(card), others.map(facts), true).catch(() => null);
       const found = others.filter((other) => same?.includes(other.id)).sort(byLatestAnswer)[0];
