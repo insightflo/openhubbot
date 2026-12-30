@@ -472,7 +472,9 @@ function withUnit(value: number, m: Measure): string {
 }
 
 function measureName(m: Measure): string {
-  return m.window && m.window !== COUNTED.now ? `${m.name}(${m.window})` : m.name;
+  // "28일 조회" says by itself what it covers.
+  const saysSo = /\d+\s?일|(?:하루|한 ?주|한 ?달|주간|월간)/.test(m.name);
+  return m.window && m.window !== COUNTED.now && !saysSo ? `${m.name}(${m.window})` : m.name;
 }
 
 function day(iso: string, timeZone: string): string {
