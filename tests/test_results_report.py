@@ -4,9 +4,10 @@ and laid out with the conclusion first."""
 from __future__ import annotations
 
 import sqlite3
+import urllib.request
 from typing import Any
 
-from tests.test_hubbot_reports import HubBotReportsBrokerBase
+from tests.test_hubbot_reports import TOKEN, HubBotReportsBrokerBase
 
 
 class ResultsReportTests(HubBotReportsBrokerBase):
@@ -176,7 +177,13 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
     """Where the hub keeps goals and readings itself, the report takes them from there."""
 
     def _company(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        status, payload = self._req("POST", f"/api/hubbot/company/{path}", body)
+        # Goals are the owner's to set, so from a signed-in page.
+        if not getattr(self, "cookie", ""):
+            session = urllib.request.Request(f"{self.base}/api/auth/session", data=b"{}", method="POST",
+                                             headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "Origin": self.base})
+            with urllib.request.urlopen(session, timeout=5.0) as response:
+                self.cookie = response.headers["Set-Cookie"].split(";")[0]
+        status, payload = self._req("POST", f"/api/hubbot/company/{path}", body, token=None, headers={"Cookie": self.cookie, "Origin": self.base})
         self.assertIn(status, (200, 201), payload)
         return payload
 
