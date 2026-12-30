@@ -22,7 +22,7 @@ pub(crate) const PERSON_QUESTIONS_SYSTEM_PROMPT: &str = r#"당신은 HubBot의 �
 - open_questions: 이미 여쭙고 있는 질문과 카드. from_this_record가 붙은 것은 같은 기록에서 나온 질문입니다.
 
 [verdict] 정할 일마다 하나를 고릅니다. 기록 하나에 서로 다른 결정이 여럿이면 나눕니다(5개까지).
-- settled: decided나 person_said에 바로 이 일에 대한 답이 있음. ref에 그 글의 ref, quote에 답이 되는 부분을 한 글자도 바꾸지 말고 옮깁니다. decided는 answer에서 옮깁니다. 비슷한 다른 일에 대한 답, "확인했어" 같은 인사, 봇의 보고, 짐작은 답이 아닙니다. 조금이라도 애매하면 settled가 아닙니다.
+- settled: decided나 person_said에 바로 이 일에 대한 답이 있음. ref에 그 글의 ref, quote에 답이 되는 부분을 한 글자도 바꾸지 말고 옮깁니다. decided는 answer에서, person_said는 무엇에 대한 답인지 보이는 만큼 옮깁니다. quotes_the_question이 붙은 말은 이 질문에 바로 답한 것입니다. 비슷한 다른 일에 대한 답, "확인했어" 같은 인사, 봇의 보고, 짐작은 답이 아닙니다. 조금이라도 애매하면 settled가 아닙니다.
 - same: open_questions에 같은 결정을 묻는 것이 있음. same_as에 그 id를 적습니다. 대상·금액·기한이 다르면 같은 질문이 아닙니다.
 - internal: 돈, 삭제, 외부 발송·발행, 배포, 계약·약관, 계정·보안, 대표님의 취향이나 방향과 상관없이 봇들끼리 정하고 쉽게 되돌릴 수 있는 작은 선택. 망설여지면 ask입니다.
 - ask: 그 밖에 대표님이 정해야 하는 일

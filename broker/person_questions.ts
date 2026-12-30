@@ -178,8 +178,8 @@ type LedgerRow = { id: number; bot_id: string; topic_key: string; topic: string;
 type ApprovalRow = { id: number; requester_id: string; title: string; summary: string; status: string; selected_option: string | null; decision_note: string | null; created_at: string; decided_at: string | null; replaced_by?: number | null };
 type QueueRow = { id: number; bot_id: string | null; source_room_id: string | null; title: string; summary: string; dedup_key: string; created_at: number; expires_at: number | null };
 type Message = { id: number; text: string; sent_at: string; room_id: string | null; reply_to_id: number | null };
-/** `by`: the bot that asked, on an approval. */
-type Source = { ref: string; text: string; by?: string };
+/** `by`: the bot that asked, on an approval. `quoted`: a message that quotes the question itself. */
+type Source = { ref: string; text: string; by?: string; quoted?: boolean };
 
 type Item = {
   verdict: "ask" | "settled" | "internal" | "same";
@@ -199,6 +199,9 @@ const OPEN = "state IN ('new', 'open')";
 /** `schedule_followups` books these slots, a week before the date. */
 const ASK_SLOT_PREFIX = "대표님께 여쭙기:";
 const ASK_AHEAD_MS = 7 * DAY_MS;
+
+/** Words that stand in any question or answer and so tie none to another, with their endings. */
+const GENERIC = /^(?:확인|승인|거절|수정|결정|여부|요청|일정|완료|대기|진행|업무|필요|관련|대표|허브봇|질문|답변|선택|추천|보류|처리|검토|내용|오늘|내일|그건|이건|저건|그거|이거|그대로|좋아|해줘|할게|하자|네네|알겠|감사|부탁)\p{L}{0,4}$|^(?:the|and|for|yes|no|ok|okay|to|of|is|it|this|that|please|approved?|confirm(?:ed)?|reject(?:ed)?|decision|decide|done|task|request|pending)$/u;
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 const flat = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -333,7 +336,12 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const waiting = db.query("SELECT * FROM person_questions WHERE hub_id = ? AND follows = ?").all(hubId, row.id) as PersonQuestionRow[];
     for (const other of waiting) {
       save(other.id, { follows: null });
-      if (other.source === "ledger" && !finishRecord(other, next || outcome)) continue;
+      if (other.source === "ledger") {
+        const mark = db.query("SELECT ledger_id FROM person_question_marks WHERE hub_id = ? AND key = ?").get(hubId, recordKey(other)) as { ledger_id: number | null } | null;
+        // Its bot took the mark off meanwhile.
+        if (!mark?.ledger_id || !markedRow(mark.ledger_id)) continue;
+        finishRecord(other, next || outcome);
+      }
       if (other.bot_id === row.bot_id || !deps.isBot(other.bot_id)) continue;
       deps.tellBot(other.bot_id, state === "answered" || state === "settled"
         ? `[결정 전달] "${other.title || row.title}"은 다른 봇이 여쭌 "${row.title}"과 같은 질문이라 한 번만 여쭸고, 이렇게 끝났습니다: ${clip(outcome, 200)}\n이 결과가 답이 되는지 확인하고 이어 가 주세요. 같은 일을 두 번 하지 말고, 돈, 삭제, 외부 발송·발행, 배포가 필요하면 승인 요청을 따로 올려 주세요.`
@@ -378,8 +386,8 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       ...(input.approvalId ? { approval_id: input.approvalId } : {}),
       ...(input.ready ? {
         state: "open" as const, question: deps.redact(clip(input.ready.question, 300)),
-        options_json: JSON.stringify((input.ready.options ?? []).map((option) => clip(option, 60)).slice(0, 4)),
-        recommend: clip(input.ready.recommend ?? "", 60), reason: deps.redact(clip(input.ready.reason ?? "", 160)), read_at: iso(nowMs),
+        options_json: JSON.stringify((input.ready.options ?? []).map((option) => deps.redact(clip(option, 60))).slice(0, 4)),
+        recommend: deps.redact(clip(input.ready.recommend ?? "", 60)), reason: deps.redact(clip(input.ready.reason ?? "", 160)), read_at: iso(nowMs),
       } : {}),
     };
     if (known) {
@@ -513,7 +521,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
 
   // -- Reading -------------------------------------------------------------
 
-  const wordsOf = (text: string): Set<string> => new Set(flat(text).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 2));
+  const wordsOf = (text: string): Set<string> => new Set(flat(text).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 2 && !GENERIC.test(word)));
   /** Endings differ in many languages, so the start of a word is enough. */
   const common = (words: Set<string>, text: string): number => {
     const all = [...words];
@@ -521,7 +529,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   };
 
   /** What people wrote since then, and how likely it is about this matter: 0 when nothing says so. */
-  function said(about: { botId: string; taskId: number | null; title: string; text: string; asked?: PersonQuestionRow }, sinceMs: number, nowMs: number): Array<{ message: Message; score: number }> {
+  function said(about: { botId: string; taskId: number | null; title: string; text: string; asked?: PersonQuestionRow }, sinceMs: number, nowMs: number): Array<{ message: Message; score: number; quoted: boolean }> {
     const words = wordsOf(about.text);
     const title = wordsOf(about.title);
     const humans = [...deps.humanIds(), "dashboard"];
@@ -537,7 +545,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       const answers = message.reply_to_id !== null && message.reply_to_id === about.asked?.shown_message_id;
       const shared = common(words, message.text) + common(title, message.text) * 2;
       // The same room or the same hour alone says nothing: most of it is about something else.
-      return { message, score: answers ? shared + 5 : shared ? shared + (near ? 2 : 0) : 0 };
+      return { message, quoted: answers, score: answers ? shared + 5 : shared ? shared + (near ? 2 : 0) : 0 };
     });
   }
 
@@ -546,10 +554,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const zoneAt = (at: string) => local(Date.parse(at));
     const text = (value: string, max: number) => deps.redact(clip(value, max));
     const words = wordsOf(`${about.title} ${about.text}`);
+    const title = wordsOf(about.title);
     const approvals = (db.query(
       "SELECT * FROM human_approvals WHERE status IN ('approved', 'rejected', 'revised') AND decided_at > ? ORDER BY id DESC LIMIT 300",
     ).all(iso(Math.max(sinceMs, nowMs - LOOKBACK_MS))) as ApprovalRow[])
-      .map((card) => ({ card, shared: common(words, `${card.title} ${card.summary}`) }))
+      .map((card) => ({ card, shared: common(title, `${card.title} ${card.summary}`) ? common(words, `${card.title} ${card.summary}`) : 0 }))
       .map(({ card, shared }) => ({ card, score: shared ? shared + (card.requester_id === about.botId ? 1 : 0) : 0 }))
       .filter((entry) => entry.score >= 2).sort((a, b) => b.score - a.score || b.card.id - a.card.id).slice(0, 10)
       .map(({ card }) => ({
@@ -558,18 +567,18 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       }));
     const messages = said(about, sinceMs, nowMs).filter((entry) => entry.score >= 2).sort((a, b) => b.score - a.score || b.message.id - a.message.id).slice(0, 12)
       .sort((a, b) => a.message.id - b.message.id)
-      .map(({ message }) => ({ ref: `said-${message.id}`, at: zoneAt(message.sent_at), text: text(message.text, 400) }));
+      .map(({ message, quoted }) => ({ quoted, view: { ref: `said-${message.id}`, at: zoneAt(message.sent_at), text: text(message.text, 400), ...(quoted ? { quotes_the_question: true } : {}) } }));
     const task = about.taskId === null ? null
       : db.query("SELECT title, status, latest_update FROM tasks WHERE id = ?").get(about.taskId) as { title: string; status: string; latest_update: string | null } | null;
     return {
       payload: {
-        decided: approvals.map((row) => row.view), person_said: messages,
+        decided: approvals.map((row) => row.view), person_said: messages.map((row) => row.view),
         ...(task ? { task: { title: text(task.title, 140), status: task.status, latest: text(task.latest_update ?? "", 300) } } : {}),
       },
       list: [
         // The answer is what settles it, not what was asked.
         ...approvals.map(({ view, by }) => ({ ref: view.ref, text: view.answer, by })),
-        ...messages.map((row) => ({ ref: row.ref, text: row.text })),
+        ...messages.map(({ view, quoted }) => ({ ref: view.ref, text: view.text, quoted })),
       ],
     };
   }
@@ -615,6 +624,8 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       const source = list.find((item) => item.ref === row.ref);
       // "Settled" ends a question, so it needs the person's words: not the mark that says it is open.
       if (verdict === "settled" && (!source || row.ref === "mark" || quote.length < 2 || !flat(source.text).includes(quote))) continue;
+      // A bare "yes" is an answer only where it is plain what it answers.
+      if (verdict === "settled" && source!.by === undefined && !source!.quoted && !wordsOf(quote).size) continue;
       const [, kind, number] = /^(question|card)-(\d+)$/.exec(typeof row.same_as === "string" ? row.same_as.trim() : "") ?? [];
       const same = kind === "question" && others.has(Number(number)) ? { question: Number(number) } : kind === "card" && cards.has(Number(number)) ? { card: Number(number) } : {};
       if (verdict === "same" && same.question === undefined && same.card === undefined) continue;
@@ -676,6 +687,10 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   const leave = (botId: string, item: Item): void => deps.tellBot(botId,
     `[허브봇] "${item.title}"은 대표님께 여쭙지 않고 맡은 범위 안에서 정하셔도 됩니다.${item.recommend ? ` 추천은 "${item.recommend}"입니다.` : ""} 정한 내용을 원장에 적어 주세요. 돈, 삭제, 외부 발송·발행, 배포, 비밀값, 설치가 필요하면 하지 말고 승인 요청을 올려 주세요.`);
 
+  /** What this one is said to repeat ended while HubBot was reading, so the matter is read again. */
+  const isGone = (item: Item): boolean => (item.same.question !== undefined && !["new", "open"].includes(get(item.same.question)?.state ?? ""))
+    || (item.same.card !== undefined && cardOf(item.same.card)?.status !== "pending");
+
   /** One marked record of the ledger whose words nobody has read yet. */
   async function readLedger(nowMs: number): Promise<boolean> {
     for (const row of markedLedger()) {
@@ -697,7 +712,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       for (const item of items) if (await leftToBots(row.bot_id, item)) left.add(item);
       const now = markedRow(row.id);
       // Changed while HubBot was reading: the next look sees it as it is now.
-      if (!now || fingerprint(now) !== print) return true;
+      if (!now || fingerprint(now) !== print || items.some(isGone)) return true;
       db.transaction(() => {
         db.run(`INSERT INTO person_question_marks (hub_id, key, fingerprint, ledger_id, attempts, next_at) VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(hub_id, key) DO UPDATE SET fingerprint = excluded.fingerprint, ledger_id = excluded.ledger_id, attempts = excluded.attempts, next_at = excluded.next_at`,
@@ -716,6 +731,8 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
 
   /** Turns what HubBot read in a record into open questions. */
   function applyLedger(row: LedgerRow, key: string, own: PersonQuestionRow[], items: Item[], left: Set<Item>, nowMs: number): void {
+    // What it shared with others is read anew.
+    db.run("DELETE FROM person_questions WHERE hub_id = ? AND key = ? AND follows IS NOT NULL", [hubId, key]);
     const base = { source: "ledger" as const, bot_id: row.bot_id, task_id: row.task_id, state: "open" as const, read_at: iso(nowMs), created_at: row.created_at };
     const taken = new Set(own.map((item) => item.key));
     const nextKey = (): string => {
@@ -733,7 +750,6 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
         if (item.due && item.due !== other.due_at && own.some((entry) => entry.id === other.id)) save(other.id, { due_at: item.due });
         // Another bot asks the same: its question speaks for both, and this mark waits with it.
         if (!own.some((entry) => entry.id === other.id)) {
-          db.run("DELETE FROM person_questions WHERE hub_id = ? AND key = ? AND follows IS NOT NULL", [hubId, key]);
           insert({ ...base, key, title: deps.redact(clip(row.topic, 120)), state: "settled", outcome: `질문 #${other.id}과 같은 일`, closed_at: iso(nowMs), told: 1, follows: other.id }, nowMs);
           kept += 1;
         }
@@ -776,7 +792,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const left = item ? await leftToBots(row.bot_id, item) : false;
     const fresh = get(row.id);
     // Answered while HubBot was reading: the next tick closes it with that answer.
-    if (fresh?.state !== "new" || (fresh.approval_id !== null && cardOf(fresh.approval_id)?.status !== "pending")) return true;
+    if (fresh?.state !== "new" || (fresh.approval_id !== null && cardOf(fresh.approval_id)?.status !== "pending") || (item && isGone(item))) return true;
     const attempts = row.attempts + 1;
     if (!raw && attempts < MAX_ATTEMPTS) {
       save(row.id, { attempts, retry_at: retryAt(attempts, nowMs) });
@@ -793,8 +809,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
         save(row.id, { follows: other.id });
       })();
     } else if (item.same.card !== undefined) {
-      takeCardBack(fresh);
-      save(row.id, { ...open, approval_id: item.same.card });
+      const card = item.same.card;
+      db.transaction(() => {
+        takeCardBack(fresh);
+        save(row.id, { ...open, approval_id: card });
+      })();
     } else if (item.verdict === "settled") {
       close(fresh, "settled", `이미 정해짐: ${item.quote}`, nowMs);
       passOn(row.bot_id, row.title, item, seen.list);
@@ -803,8 +822,10 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       leave(row.bot_id, item);
     } else {
       // A card nobody has been shown yet is laid down again with the new words.
-      if (fresh.shown_count === 0) takeCardBack(fresh);
-      save(row.id, { ...open, ...fields(item), due_at: row.due_at || item.due, minor: item.verdict === "internal" ? 1 : 0 });
+      db.transaction(() => {
+        if (fresh.shown_count === 0) takeCardBack(fresh);
+        save(row.id, { ...open, ...fields(item), due_at: row.due_at || item.due, minor: item.verdict === "internal" ? 1 : 0 });
+      })();
     }
     return true;
   }
@@ -942,6 +963,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
 
   /** The briefing went out with the note, whether or not it had any items. */
   function noteWasShown(nowMs = Date.now()): void {
+    if (!on) return;
     db.transaction(() => {
       for (const id of note.ended) save(id, { told: 1 });
       for (const id of note.parked) save(id, { next_at: iso(nowMs + PARKED_DAYS * DAY_MS - 2 * HOUR_MS) });

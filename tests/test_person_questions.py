@@ -313,6 +313,39 @@ out({ state: rows()[0].state, seen: log.looks.filter((look) => look.mode === "ag
 """)
         self.assertEqual(data, {"state": "open", "seen": []})
 
+    def test_words_that_stand_everywhere_tie_nothing_together(self) -> None:
+        data = self.run_js("""
+answer = (look) => look.mode === "again" ? look.decided.concat(look.person_said).map((row) => ({ verdict: "settled", ref: row.ref, quote: "확인" })) : [ask("일정에 올릴지 확인: 행사 등록 승인 여부")];
+mark("행사 등록 승인 여부 확인");
+await tick(2); brief();
+now += HOUR;
+say("확인했어, 승인"); say("일정 확인", "direct:bot1"); say("행사장 앞이야. 확인");
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, status, decided_at, created_at) VALUES (50, 'bot1', '서버 재시작 승인 요청', '일정 확인 필요', 'approved', ?, ?)", [iso(now), iso(now)]);
+now += HOUR; await tick(2);
+const seen = log.looks.at(-1);
+out({ state: rows()[0].state, said: seen.person_said, decided: seen.decided });
+""")
+        self.assertEqual(data["state"], "open", "a bare word is no answer, even beside a word of the question")
+        self.assertEqual(([row["text"] for row in data["said"]], data["decided"]), (["행사장 앞이야. 확인"], []))
+
+    def test_what_ended_during_the_look_is_read_again(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("부스 신청")];
+mark("부스");
+await tick(2); brief();
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, created_at) VALUES (70, 'bot3', '항공권', '항공권 결제', ?)", [iso(now)]);
+mark("행사 부스", { bot_id: "bot2" });
+q.raise({ key: "queue:flight", source: "queue", botId: "bot2", title: "항공권 건", summary: "살지 여쭙니다" }, now);
+answer = (look) => {
+  if (look.mark.topic === "항공권 건" && look.open_questions.some((one) => one.id === "card-70")) { db.run("UPDATE human_approvals SET status = 'approved', decided_at = ? WHERE id = 70", [iso(now + 1)]); return [{ verdict: "same", same_as: "card-70" }]; }
+  if (look.mark.topic === "행사 부스" && look.open_questions.some((one) => one.id === "question-1")) { q.settle("ledger:bot1:부스", "풀림", now); return [{ verdict: "same", same_as: "question-1" }]; }
+  return [ask(look.mark.topic)];
+};
+await tick(6);
+out(rows().map((row) => [row.title, row.state, row.follows, row.approval_id === 70]));
+""")
+        self.assertEqual(data, [["부스 신청", "settled", None, False], ["항공권 건", "open", None, False], ["행사 부스", "open", None, False]])
+
     def test_a_record_that_changed_under_the_answer_is_read_not_wiped(self) -> None:
         data = self.run_js("""
 answer = () => [ask("부스 신청")];

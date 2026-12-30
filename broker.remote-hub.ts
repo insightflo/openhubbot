@@ -12376,20 +12376,22 @@ function withdrawHubBotCard(id: number, reason: string): void {
   const card = getHumanApproval(id);
   if (card?.status !== "pending") return;
   const at = new Date().toISOString();
-  const updated = db.run(
-    "UPDATE human_approvals SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ? WHERE id = ? AND status = 'pending'",
-    [reason, HUBBOT_ID, at, card.revision + 1, id],
-  );
-  if (Number(updated.changes) !== 1) return;
-  insertActivityEvent({
-    kind: "approval",
-    objectKey: objectThreadKey("approval", id),
-    roomId: objectThreadKey("approval", id),
-    actorId: HUBBOT_ID,
-    revision: card.revision + 1,
-    summary: `승인 취소: ${card.title}`,
-    payload: { action: "cancelled", approval_id: id, reason },
-  });
+  db.transaction(() => {
+    const updated = db.run(
+      "UPDATE human_approvals SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ? WHERE id = ? AND status = 'pending'",
+      [reason, HUBBOT_ID, at, card.revision + 1, id],
+    );
+    if (Number(updated.changes) !== 1) return;
+    insertActivityEvent({
+      kind: "approval",
+      objectKey: objectThreadKey("approval", id),
+      roomId: objectThreadKey("approval", id),
+      actorId: HUBBOT_ID,
+      revision: card.revision + 1,
+      summary: `승인 취소: ${card.title}`,
+      payload: { action: "cancelled", approval_id: id, reason },
+    });
+  })();
   broadcastSnapshot();
 }
 
