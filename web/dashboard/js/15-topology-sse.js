@@ -896,6 +896,20 @@ function renderOptions() {
  }
  syncSelectionControls();
 }
+function dedupePeerTags(rawTags) {
+ const out = [];
+ const seen = new Set();
+ for (const item of Array.isArray(rawTags) ? rawTags : []) {
+  if (!item) continue;
+  const label = String(item.label || '').trim();
+  if (!label) continue;
+  const key = label.toLowerCase();
+  if (seen.has(key)) continue;
+  seen.add(key);
+  out.push({ className: String(item.className || 'badge'), label });
+ }
+ return out;
+}
 function renderPeers() {
  renderDeletedPeers();
  const list = $('peerList'); list.replaceChildren(); const visible = filtered(); $('listCount').textContent = visible.length + ' of ' + peers().length;
@@ -920,44 +934,71 @@ function renderPeers() {
   const isDegraded = peerDegraded(peer);
   const backendErr = peerBackendError(peer);
   const reconnectBusy = peerReconnectInFlight.has(peer.id);
-  const card = el('article','peer-card' + (child ? ' child' : '') + (online(peer) ? '' : ' offline') + (peer.id === selected ? ' selected' : ''));
-  const label = peerLabel(peer), alias = text(peer.alias || peer.id), shown = (child ? '↳ ' : '') + label + (isAgent(peer) ? ' (' + alias + ')' : ''); const button = el('button','select-peer'); button.type = 'button'; button.setAttribute('aria-label', 'Inspect ' + shown); button.addEventListener('click',() => selectPeer(peer.id));
+  const card = el('article','peer-card peer-card--compact' + (child ? ' child' : '') + (online(peer) ? '' : ' offline') + (peer.id === selected ? ' selected' : ''));
+  const label = peerLabel(peer), alias = text(peer.alias || peer.id), shown = (child ? '↳ ' : '') + label + (isAgent(peer) && alias && alias !== label ? ' (' + alias + ')' : '');
+  const summary = isHost(peer) ? [text(peer.summary).trim(), t(agentCount(peer) + '개 하위 봇', agentCount(peer) + ' sub-bots')].filter(Boolean).join(' · ') : text(peer.summary).trim();
+  const detailTip = [peer.id, summary, text(peer.cwd).trim()].filter(Boolean).join(' · ');
+  const button = el('button','select-peer');
+  button.type = 'button';
+  button.setAttribute('aria-label', 'Inspect ' + shown);
+  if (detailTip) button.title = detailTip;
+  button.addEventListener('click',() => selectPeer(peer.id));
   const head = el('header'), name = el('span','peer-name',shown), dot = el('i', isDegraded ? 'dot warn' : (online(peer) ? 'dot' : 'dot off'));
-  if (isDegraded) dot.title = backendErr || t('API 끊김', 'API Degraded');
+  dot.title = isDegraded ? (backendErr || t('API 끊김', 'API Degraded')) : (online(peer) ? t('온라인', 'Online') : t('오프라인', 'Offline'));
+  const seen = el('span','peer-time',relative(peer.last_seen));
+  seen.title = t('최근 활동', 'Last active') + ': ' + text(peer.last_seen);
   const cardAv = createBotAvatarEl(peer, 'sm');
-  if (cardAv) head.append(cardAv, name, dot);
-  else head.append(name, dot);
-  button.append(head,el('div','peer-id',peer.id)); card.append(button);
-  const badges = el('footer');
-  if (isHost(peer)) badges.append(el('span','badge host','host'));
-  else if (isAgent(peer)) badges.append(el('span','badge openbot','openbot'));
+  if (cardAv) head.append(cardAv, name, dot, seen);
+  else head.append(name, dot, seen);
+  button.append(head);
+  card.append(button);
+  const rawTags = [];
+  if (isHost(peer)) rawTags.push({ className: 'badge host', label: 'host' });
+  else if (isAgent(peer)) rawTags.push({ className: 'badge openbot', label: 'openbot' });
   else if (isService(peer)) {
    const sc = peer.service_config;
-   badges.append(el('span','badge service', sc && sc.adapter === 'web' ? (sc.cloud_connected ? t('자체 연결됨', 'direct') : t('자체 연결', 'direct setup')) : (sc && sc.adapter === 'mcp' ? (sc.provider === 'pickle' ? 'HTTP API' : 'MCP') : ('service · ' + (sc ? sc.adapter : 'api')))));
+   rawTags.push({
+    className: 'badge service',
+    label: sc && sc.adapter === 'web'
+     ? (sc.cloud_connected ? t('자체 연결됨', 'direct') : t('자체 연결', 'direct setup'))
+     : (sc && sc.adapter === 'mcp' ? (sc.provider === 'pickle' ? 'HTTP API' : 'MCP') : ('service · ' + (sc ? sc.adapter : 'api'))),
+   });
   }
-  badges.append(el('span','badge',peer.role || (isHost(peer) ? 'host' : isAgent(peer) ? 'openbot' : 'peer')));
+  const roleLabel = text(peer.role || (isHost(peer) ? 'host' : isAgent(peer) ? 'openbot' : 'peer')).trim();
+  if (roleLabel) rawTags.push({ className: 'badge', label: roleLabel });
+  const uniqueTags = dedupePeerTags(rawTags);
+  const badges = el('footer', 'peer-compact-meta');
+  if (uniqueTags.length) {
+   const primaryTag = uniqueTags[0];
+   badges.append(el('span', primaryTag.className, primaryTag.label));
+   if (uniqueTags.length > 1 && !isDegraded) {
+    badges.append(el('span', uniqueTags[1].className, uniqueTags[1].label));
+   }
+  }
+  const pendingCount = num(peer.undelivered_count);
+  const unansweredBadge = peerUnansweredBadge(peer);
+  let actionNode = null;
   if (isDegraded) {
    const degBadge = el('span','badge degraded-pill');
    degBadge.append(createKubaiIcon('alert', { size: 'sm' }), el('span', 'kub-lbl', t('API 끊김', 'API Degraded')));
    degBadge.title = backendErr || t('로컬 봇 API 연결이 끊겼습니다', 'Local bot API is unreachable');
    degBadge.setAttribute('aria-label', degBadge.textContent + (backendErr ? ': ' + backendErr : ''));
-   badges.append(degBadge);
-  } else {
-   badges.append(el('span',online(peer) ? 'badge ok' : 'badge off',online(peer) ? 'online' : 'offline'));
-  }
-  if (isMuted(peer)) {
+   actionNode = degBadge;
+  } else if (peerUpdateAttention(peer)) {
+   const updBtn = el('button','peer-update-btn',peerUpdateBadgeLabel(peer));
+   updBtn.type = 'button';
+   updBtn.title = peerVersionLabel(peer) + ' · ' + t('클릭해 1클릭 업데이트', 'Click for 1-click update');
+   updBtn.addEventListener('click',event => { event.stopPropagation(); openPeerUpdateDialog(peer); });
+   actionNode = updBtn;
+  } else if (unansweredBadge) {
+   actionNode = unansweredBadge;
+  } else if (pendingCount > 0) {
+   actionNode = el('span','badge warn',t(pendingCount + '건 대기', pendingCount + ' pending'));
+  } else if (isMuted(peer)) {
    const mb = el('span','badge warn');
    mb.append(createKubaiIcon('pause', { size: 'sm' }), el('span', 'kub-lbl', t('일시정지','paused')));
-   badges.append(mb);
-  }
-  if (isNotifyMuted(peer)) {
-   const nb = el('span','badge notify-muted-badge');
-   nb.append(createKubaiIcon('bell-off', { size: 'sm' }));
-   nb.title = t('알림 꺼짐','Alerts muted');
-   nb.setAttribute('aria-label', nb.title);
-   badges.append(nb);
-  }
-  if (!online(peer) && peer.wake_hook && peer.wake_hook.configured) {
+   actionNode = mb;
+  } else if (!online(peer) && peer.wake_hook && peer.wake_hook.configured) {
    const cdMs = peer.wake_hook.cooldown_until ? Date.parse(peer.wake_hook.cooldown_until) : 0;
    const inCd = Number.isFinite(cdMs) && cdMs > Date.now();
    const wakeLbl = inCd
@@ -966,20 +1007,16 @@ function renderPeers() {
    const wb = el('span', inCd ? 'badge warn' : 'badge');
    wb.append(createKubaiIcon(inCd ? 'clock' : 'bolt', { size: 'sm' }), el('span', 'kub-lbl', wakeLbl));
    if (peer.wake_hook.last_detail) wb.title = peer.wake_hook.last_detail;
-   badges.append(wb);
+   actionNode = wb;
+  } else if (isNotifyMuted(peer)) {
+   const nb = el('span','badge notify-muted-badge');
+   nb.append(createKubaiIcon('bell-off', { size: 'sm' }));
+   nb.title = t('알림 꺼짐','Alerts muted');
+   nb.setAttribute('aria-label', nb.title);
+   actionNode = nb;
   }
-  const pendingCount = num(peer.undelivered_count);
-  const unansweredBadge = peerUnansweredBadge(peer);
-  if (unansweredBadge) badges.append(unansweredBadge);
-  if (pendingCount > 0) badges.append(el('span','badge warn',t(pendingCount + '건 대기', pendingCount + ' pending')));
-  if (peerUpdateAttention(peer)) {
-   const updBtn = el('button','peer-update-btn',peerUpdateBadgeLabel(peer));
-   updBtn.type = 'button';
-   updBtn.title = peerVersionLabel(peer) + ' · ' + t('클릭해 1클릭 업데이트', 'Click for 1-click update');
-   updBtn.addEventListener('click',event => { event.stopPropagation(); openPeerUpdateDialog(peer); });
-   badges.append(updBtn);
-  }
-  card.append(badges);
+  if (actionNode) badges.append(actionNode);
+  if (badges.childNodes.length) card.append(badges);
   if (isDegraded && backendErr) {
    const errDetail = el('div', 'peer-degraded-detail', backendErr);
    errDetail.title = backendErr;
@@ -1004,9 +1041,7 @@ function renderPeers() {
    recBar.append(probeBtn, restartBtn);
    card.append(recBar);
   }
-  const summary = isHost(peer) ? [text(peer.summary).trim(), t(agentCount(peer) + '개 하위 봇', agentCount(peer) + ' sub-bots')].filter(Boolean).join(' · ') : text(peer.summary).trim();
-  if (summary) card.append(el('p','',summary)); if (peer.cwd) card.append(el('small','',peer.cwd));
-  const seen = el('small','',t('최근 활동','Last active') + ' · ' + relative(peer.last_seen)); seen.title = text(peer.last_seen); card.append(seen); list.append(card);
+  list.append(card);
  }
 }
 function renderDeletedPeers() {

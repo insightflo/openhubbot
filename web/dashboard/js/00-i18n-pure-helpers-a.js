@@ -1807,7 +1807,7 @@ function buildGlobalSearchResults(options = {}) {
  else if (filter === 'tasks') items = taskHits.slice(0, limit);
  else if (filter === 'bots') items = botHits.slice(0, limit);
  else items = [...roomHits, ...botHits, ...taskHits, ...msgHits].sort(byScore).slice(0, limit);
- return { counts, items };
+ return { counts, items, groups: { rooms: roomHits, messages: msgHits, tasks: taskHits, bots: botHits } };
 }
 function computeBoardAnalytics(tasks, resolveName) {
  const list = Array.isArray(tasks) ? tasks : [];

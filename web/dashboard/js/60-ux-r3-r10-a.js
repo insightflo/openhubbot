@@ -37,11 +37,16 @@ if ($('reducedMotionBtn')) {
 applyReducedMotion(reducedMotionEnabled, false);
 
 // W1: Global Cross-Room Search Dialog (Cmd+Shift+F)
+const GS_GROUP_ORDER = ['rooms', 'messages', 'tasks', 'bots'];
+const GS_GROUP_PREVIEW_LIMIT = 5;
+const GS_GROUP_EXPANDED_LIMIT = 30;
+const GS_EMPTY_RECENT_LIMIT = 5;
 let globalSearchFilter = 'all';
 let globalSearchHits = [];
 let globalSearchActiveIdx = 0;
 let globalSearchPrevFocus = null;
 let globalSearchSuppressFocusRestore = false;
+let globalSearchExpandedGroups = new Set();
 
 function appendHighlightedText(parent, rawText, query) {
  const segs = splitHighlightSegments(rawText, query);
@@ -124,6 +129,85 @@ function collectSearchableRooms() {
  }
  return out;
 }
+function buildGlobalSearchEmptyItems(res, allRooms) {
+ const out = [];
+ const seen = new Set();
+ const groups = (res && res.groups) || {};
+ const pinnedIds = new Set((Array.isArray(allRooms) ? allRooms : []).filter(r => r && r.pinned).map(r => String(r.id || '')));
+ const roomList = Array.isArray(groups.rooms) ? groups.rooms : [];
+ const taskList = Array.isArray(groups.tasks) ? groups.tasks : [];
+ const botList = Array.isArray(groups.bots) ? groups.bots : [];
+ const pushHit = (hit, isPinned) => {
+  if (!hit || out.length >= GS_EMPTY_RECENT_LIMIT) return;
+  const key = String(hit.id || (hit.type + ':' + hit.title));
+  if (seen.has(key)) return;
+  seen.add(key);
+  out.push(isPinned ? { ...hit, pinned: true } : hit);
+ };
+ for (const r of roomList) {
+  if (pinnedIds.has(String(r.roomId || ''))) pushHit(r, true);
+ }
+ for (const tk of taskList) {
+  if (tk.status !== 'done') pushHit(tk, false);
+ }
+ for (const r of roomList) {
+  pushHit(r, false);
+ }
+ for (const b of botList) {
+  pushHit(b, false);
+ }
+ return out;
+}
+function buildGlobalSearchQuickShortcuts() {
+ return [
+  { type: 'shortcut', id: 'shortcut:overview', shortcut: 'overview', title: t('홈 / 개요', 'Home / Overview'), subtitle: t('전체 현황 요약 보기', 'Open executive overview'), meta: t('이동', 'Go') },
+  { type: 'shortcut', id: 'shortcut:board', shortcut: 'board', title: t('업무 현황판', 'Task Board'), subtitle: t('칸반 보드 · 리스트 열기', 'Open Kanban board & list'), meta: t('이동', 'Go') },
+  { type: 'shortcut', id: 'shortcut:chat', shortcut: 'chat', title: t('대화방', 'Chat Rooms'), subtitle: t('허브봇 · 봇 대화방 열기', 'Open HubBot & bot chat rooms'), meta: t('이동', 'Go') },
+  { type: 'shortcut', id: 'shortcut:schedule', shortcut: 'schedule', title: t('일정', 'Schedule'), subtitle: t('시간표 · 일정 관리 열기', 'Open schedule & timeline'), meta: t('이동', 'Go') },
+  { type: 'shortcut', id: 'shortcut:new_task', shortcut: 'new_task', title: t('새 업무 등록', 'New Task'), subtitle: t('새 업무 카드 바로 만들기', 'Create a new task right away'), meta: t('실행', 'Run') },
+ ];
+}
+function buildGroupedGlobalSearchPlan(res, options = {}) {
+ const query = String(options.query || '').trim();
+ const filter = String(options.filter || 'all');
+ const expanded = options.expanded instanceof Set ? options.expanded : new Set();
+ const previewLimit = Number.isFinite(options.previewLimit) && options.previewLimit > 0 ? options.previewLimit : GS_GROUP_PREVIEW_LIMIT;
+ const expandedLimit = Number.isFinite(options.expandedLimit) && options.expandedLimit > 0 ? options.expandedLimit : GS_GROUP_EXPANDED_LIMIT;
+ if (!query && filter === 'all') {
+  const recentItems = buildGlobalSearchEmptyItems(res, options.allRooms);
+  const shortcuts = buildGlobalSearchQuickShortcuts();
+  return { mode: 'empty', recentItems, shortcuts, flatHits: [...recentItems, ...shortcuts] };
+ }
+ const groups = (res && res.groups) || { rooms: [], messages: [], tasks: [], bots: [] };
+ const groupLabels = {
+  rooms: [t('대화방', 'Rooms'), 'rooms'],
+  messages: [t('메시지', 'Messages'), 'messages'],
+  tasks: [t('업무', 'Tasks'), 'tasks'],
+  bots: [t('봇', 'Bots'), 'bots'],
+ };
+ const keys = filter === 'all' ? GS_GROUP_ORDER : [filter];
+ const sections = [];
+ const flatHits = [];
+ for (const key of keys) {
+  const arr = Array.isArray(groups[key]) ? groups[key] : [];
+  if (!arr.length) continue;
+  const isSingleFilter = filter !== 'all';
+  const isExpanded = expanded.has(key);
+  const cap = isExpanded ? expandedLimit : (isSingleFilter ? Math.min(15, expandedLimit) : previewLimit);
+  const visibleItems = arr.slice(0, cap);
+  const remaining = Math.max(0, arr.length - visibleItems.length);
+  sections.push({
+   key,
+   label: (groupLabels[key] && groupLabels[key][0]) || key,
+   total: arr.length,
+   visibleItems,
+   hasMore: remaining > 0 && visibleItems.length < expandedLimit,
+   remaining,
+  });
+  for (const item of visibleItems) flatHits.push(item);
+ }
+ return { mode: 'grouped', sections, flatHits };
+}
 function syncGlobalSearchLang() {
  const filters = $('globalSearchFilters');
  if (filters) {
@@ -158,6 +242,27 @@ function syncGlobalSearchActiveDom() {
 function jumpToGlobalSearchHit(hit) {
  if (!hit) return;
  closeGlobalSearch(false);
+ if (hit.type === 'shortcut') {
+  if (hit.shortcut === 'overview') {
+   if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+   if (typeof setBoardMode === 'function' && typeof boardOpen !== 'undefined' && boardOpen) setBoardMode(false, false);
+   if (typeof setScheduleMode === 'function' && typeof scheduleOpen !== 'undefined' && scheduleOpen) setScheduleMode(false, false);
+   if (typeof setHomeSurface === 'function') setHomeSurface('overview');
+  } else if (hit.shortcut === 'board') {
+   if (typeof navigateToWorkspaceTarget === 'function') navigateToWorkspaceTarget({ type: 'board' });
+   else if (typeof setBoardMode === 'function') setBoardMode(true);
+  } else if (hit.shortcut === 'chat') {
+   const targetRoom = (typeof activeRoomId !== 'undefined' && activeRoomId && activeRoomId !== 'all') ? activeRoomId : 'direct:hubbot';
+   if (typeof navigateToWorkspaceTarget === 'function') navigateToWorkspaceTarget({ type: 'room', roomId: targetRoom });
+   else if (typeof openMessengerRoom === 'function') openMessengerRoom(targetRoom);
+  } else if (hit.shortcut === 'schedule') {
+   if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+   if (typeof setScheduleMode === 'function') setScheduleMode(true);
+  } else if (hit.shortcut === 'new_task') {
+   if (typeof openTaskDialog === 'function') openTaskDialog(null);
+  }
+  return;
+ }
  if (typeof navigateToWorkspaceTarget === 'function') {
   if (hit.type === 'room') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'direct:hubbot' }); return; }
   if (hit.type === 'messages') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'direct:hubbot', msgId: hit.msgId }); return; }
@@ -213,7 +318,13 @@ function renderGlobalSearch() {
   resolveRoomId: resolveSearchMessageRoomId,
   limit: 60,
  });
- globalSearchHits = res.items;
+ const plan = buildGroupedGlobalSearchPlan(res, {
+  query,
+  filter: globalSearchFilter,
+  expanded: globalSearchExpandedGroups,
+  allRooms,
+ });
+ globalSearchHits = plan.flatHits;
  const filters = $('globalSearchFilters');
  if (filters) {
   for (const key of ['all', 'rooms', 'messages', 'tasks', 'bots']) {
@@ -224,9 +335,81 @@ function renderGlobalSearch() {
    btn.setAttribute('aria-pressed', String(btn.dataset.gsFilter === globalSearchFilter));
   }
  }
- if (totalEl) totalEl.textContent = t(globalSearchHits.length + '건', globalSearchHits.length + ' results');
  list.replaceChildren();
- if (!globalSearchHits.length) {
+ const typeLabels = {
+  room: t('대화방', 'ROOM'),
+  messages: t('메시지', 'MSG'),
+  tasks: t('업무', 'TASK'),
+  bots: t('봇', 'BOT'),
+  shortcut: t('이동', 'GO'),
+ };
+ let optCounter = 0;
+ const buildHitRow = hit => {
+  const idx = optCounter++;
+  const isShortcut = hit.type === 'shortcut';
+  const btn = el('button', 'gs-hit gs-hit--compact' + (isShortcut ? ' gs-hit--shortcut' : '') + (idx === globalSearchActiveIdx ? ' active' : ''));
+  btn.type = 'button';
+  btn.id = 'gsOpt-' + idx;
+  btn.setAttribute('role', 'option');
+  btn.setAttribute('aria-selected', String(idx === globalSearchActiveIdx));
+  const badge = el('span', 'gs-hit-type' + (isShortcut ? ' is-shortcut' : ''), hit.pinned ? t('고정', 'PIN') : (typeLabels[hit.type] || hit.type));
+  const body = el('span', 'gs-hit-body gs-hit-body--inline');
+  const titleEl = el('span', 'gs-hit-title');
+  appendHighlightedText(titleEl, hit.title, query);
+  body.append(titleEl);
+  const subText = hit.subtitle || hit.snippet || '';
+  if (subText) {
+   const snipEl = el('span', 'gs-hit-snippet gs-hit-snippet--one-line');
+   appendHighlightedText(snipEl, subText, query);
+   body.append(snipEl);
+  }
+  const roomKindMeta = hit.roomKind === 'task'
+   ? t('주제방', 'Topic')
+   : (hit.roomKind === 'direct'
+    ? '1:1'
+    : (hit.roomKind === 'all' ? t('전체', 'all') : (hit.roomKind === 'group' ? t('그룹', 'group') : t('대화방', 'room'))));
+  const metaTxt = hit.meta
+   ? hit.meta
+   : (hit.sentAt
+    ? relative(hit.sentAt)
+    : (hit.type === 'room' ? roomKindMeta : (hit.type === 'bots' ? (hit.role || 'bot') : '')));
+  const metaEl = el('span', 'gs-hit-meta', metaTxt);
+  btn.append(badge, body, metaEl);
+  btn.addEventListener('mousemove', () => {
+   if (globalSearchActiveIdx !== idx) { globalSearchActiveIdx = idx; syncGlobalSearchActiveDom(); }
+  });
+  btn.addEventListener('click', () => jumpToGlobalSearchHit(hit));
+  return btn;
+ };
+
+ if (plan.mode === 'empty') {
+  if (totalEl) totalEl.textContent = t('빠른 이동 · 최근 ' + plan.recentItems.length + '건', 'Quick jump · ' + plan.recentItems.length + ' recent');
+  const hint = el('p', 'gs-empty-hint', t('검색어를 입력하면 대화방·메시지·업무·봇을 카테고리별로 찾습니다.', 'Type to search rooms, messages, tasks, and bots grouped by category.'));
+  list.append(hint);
+  if (plan.recentItems.length) {
+   const recSec = el('section', 'gs-group');
+   recSec.dataset.gsGroup = 'recent';
+   const recHead = el('div', 'gs-group-head');
+   recHead.append(el('span', 'gs-group-title', t('최근 · 고정 항목', 'Recent & Pinned')), el('span', 'gs-group-cnt', String(plan.recentItems.length)));
+   recSec.append(recHead);
+   for (const hit of plan.recentItems) recSec.append(buildHitRow(hit));
+   list.append(recSec);
+  }
+  const scSec = el('section', 'gs-group');
+  scSec.dataset.gsGroup = 'shortcuts';
+  const scHead = el('div', 'gs-group-head');
+  scHead.append(el('span', 'gs-group-title', t('빠른 이동 · 실행', 'Quick Jump & Actions')), el('span', 'gs-group-cnt', String(plan.shortcuts.length)));
+  scSec.append(scHead);
+  for (const hit of plan.shortcuts) scSec.append(buildHitRow(hit));
+  list.append(scSec);
+  globalSearchActiveIdx = Math.max(0, Math.min(globalSearchActiveIdx, globalSearchHits.length - 1));
+  syncGlobalSearchActiveDom();
+  return;
+ }
+
+ const matchedTotal = globalSearchFilter === 'all' ? (res.counts.all || 0) : (res.counts[globalSearchFilter] || 0);
+ if (totalEl) totalEl.textContent = t(matchedTotal + '건', matchedTotal + ' results');
+ if (!plan.sections.length) {
   input.removeAttribute('aria-activedescendant');
   const box = el('div', 'empty-state');
   box.append(el('p', 'empty', query.trim()
@@ -238,6 +421,7 @@ function renderGlobalSearch() {
    clrBtn.addEventListener('click', () => {
     input.value = '';
     globalSearchFilter = 'all';
+    globalSearchExpandedGroups.clear();
     globalSearchActiveIdx = 0;
     renderGlobalSearch();
     input.focus();
@@ -248,45 +432,27 @@ function renderGlobalSearch() {
   return;
  }
  globalSearchActiveIdx = Math.max(0, Math.min(globalSearchActiveIdx, globalSearchHits.length - 1));
- const typeLabels = {
-  room: t('대화방', 'ROOM'),
-  messages: t('메시지', 'MSG'),
-  tasks: t('업무', 'TASK'),
-  bots: t('봇', 'BOT'),
- };
- globalSearchHits.forEach((hit, idx) => {
-  const btn = el('button', 'gs-hit' + (idx === globalSearchActiveIdx ? ' active' : ''));
-  btn.type = 'button';
-  btn.id = 'gsOpt-' + idx;
-  btn.setAttribute('role', 'option');
-  btn.setAttribute('aria-selected', String(idx === globalSearchActiveIdx));
-  const badge = el('span', 'gs-hit-type', typeLabels[hit.type] || hit.type);
-  const body = el('span', 'gs-hit-body');
-  const titleEl = el('span', 'gs-hit-title');
-  appendHighlightedText(titleEl, hit.title, query);
-  body.append(titleEl);
-  const subText = hit.subtitle || hit.snippet || '';
-  if (subText) {
-   const snipEl = el('span', 'gs-hit-snippet');
-   appendHighlightedText(snipEl, subText, query);
-   body.append(snipEl);
+ for (const sec of plan.sections) {
+  const secEl = el('section', 'gs-group');
+  secEl.dataset.gsGroup = sec.key;
+  const headEl = el('div', 'gs-group-head');
+  const headLeft = el('span', 'gs-group-head-left');
+  headLeft.append(el('span', 'gs-group-title', sec.label), el('span', 'gs-group-cnt', String(sec.total)));
+  headEl.append(headLeft);
+  if (sec.hasMore) {
+   const moreBtn = el('button', 'gs-group-more', t('더 보기 (+' + sec.remaining + ')', 'Show more (+' + sec.remaining + ')'));
+   moreBtn.type = 'button';
+   moreBtn.addEventListener('click', () => {
+    globalSearchExpandedGroups.add(sec.key);
+    renderGlobalSearch();
+    input.focus();
+   });
+   headEl.append(moreBtn);
   }
-  const roomKindMeta = hit.roomKind === 'task'
-   ? t('주제방', 'Topic room')
-   : (hit.roomKind === 'direct'
-    ? '1:1'
-    : (hit.roomKind === 'all' ? t('전체', 'all') : (hit.roomKind === 'group' ? t('그룹', 'group') : t('대화방', 'room'))));
-  const metaTxt = hit.sentAt
-   ? relative(hit.sentAt)
-   : (hit.type === 'room' ? roomKindMeta : (hit.type === 'bots' ? (hit.role || 'bot') : ''));
-  const metaEl = el('span', 'gs-hit-meta', metaTxt);
-  btn.append(badge, body, metaEl);
-  btn.addEventListener('mousemove', () => {
-   if (globalSearchActiveIdx !== idx) { globalSearchActiveIdx = idx; syncGlobalSearchActiveDom(); }
-  });
-  btn.addEventListener('click', () => jumpToGlobalSearchHit(hit));
-  list.append(btn);
- });
+  secEl.append(headEl);
+  for (const hit of sec.visibleItems) secEl.append(buildHitRow(hit));
+  list.append(secEl);
+ }
  syncGlobalSearchActiveDom();
 }
 function openGlobalSearch() {
@@ -296,6 +462,7 @@ function openGlobalSearch() {
  if (dlg.open) { input.focus(); input.select(); return; }
  globalSearchPrevFocus = document.activeElement;
  globalSearchSuppressFocusRestore = false;
+ globalSearchExpandedGroups.clear();
  globalSearchActiveIdx = 0;
  syncGlobalSearchLang();
  renderGlobalSearch();
@@ -316,6 +483,7 @@ if ($('globalSearchFilters')) {
   const btn = ev.target.closest('button[data-gs-filter]');
   if (!btn) return;
   globalSearchFilter = btn.dataset.gsFilter || 'all';
+  globalSearchExpandedGroups.clear();
   globalSearchActiveIdx = 0;
   renderGlobalSearch();
   if ($('globalSearchInput')) $('globalSearchInput').focus();
@@ -323,6 +491,7 @@ if ($('globalSearchFilters')) {
 }
 if ($('globalSearchInput')) {
  const globalSearchDebounce = createDebouncedInputHandler(() => {
+  globalSearchExpandedGroups.clear();
   globalSearchActiveIdx = 0;
   renderGlobalSearch();
  }, 120);
