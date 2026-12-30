@@ -2546,6 +2546,81 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
 #boardSpace.is-board-compact .task-card[data-topic-color]::before{left:3px;top:5px;bottom:5px;width:3px}
 #boardSpace.is-board-compact .board-list-table tbody tr[data-topic-color] td:first-child{padding-left:12px}
 #boardSpace.is-board-compact .board-list-table tbody tr[data-topic-color] td:first-child::before{left:3px;top:4px;bottom:4px;width:3px}
+/* --- Issue #470 Phase 2: Task Inspector Topic Room, WorkingPlan Steps & Linked Schedules --- */
+.ti-room-row{display:flex;min-width:0}
+.ti-room-row[hidden]{display:none!important}
+.ti-room-link{display:flex;align-items:center;gap:7px;width:100%;min-height:34px;padding:7px 10px;border-radius:9px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);text-align:left;cursor:pointer;font-size:12px}
+:root[data-theme="light"] .ti-room-link{background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
+.ti-room-link:focus-visible,.ti-sched-row:focus-visible,.ti-sched-add-btn:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.ti-room-link-kicker{flex-shrink:0;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:700;background:var(--primary-bg);border:1px solid var(--primary-border);color:var(--teal)}
+:root[data-theme="light"] .ti-room-link-kicker{background:#f0fdfa;border-color:#5eead4;color:#0f766e}
+.ti-room-link-name{min-width:0;flex:1;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ti-room-link-id{flex-shrink:0;max-width:110px;font:600 10.5px ui-monospace,SFMono-Regular,monospace;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root[data-theme="light"] .ti-room-link-id{color:#475569}
+.ti-room-link-go{flex-shrink:0;font-size:11px;font-weight:700;color:var(--teal)}
+:root[data-theme="light"] .ti-room-link-go{color:#0f766e}
+.ti-plan-section[hidden]{display:none!important}
+.ti-plan-head,.ti-sched-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ti-plan-head h3,.ti-sched-head h3{margin:0;display:inline-flex;align-items:center;gap:5px}
+.ti-plan-badge,.ti-sched-cnt{font:700 11px ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;padding:2px 8px;border-radius:999px;background:var(--panel-2);border:1px solid var(--border-subtle);color:var(--teal)}
+.ti-plan-badge.is-complete{background:var(--success-bg);border-color:var(--ok-border);color:var(--success-text)}
+:root[data-theme="light"] .ti-plan-badge,:root[data-theme="light"] .ti-sched-cnt{background:#f0fdfa;border-color:#99f6e4;color:#0f766e}
+:root[data-theme="light"] .ti-plan-badge.is-complete{background:#ecfdf5;border-color:#6ee7b7;color:#065f46}
+.ti-plan-track{height:5px;border-radius:999px;background:#1e293b;overflow:hidden}
+:root[data-theme="light"] .ti-plan-track{background:#e2e8f0}
+.ti-plan-fill{display:block;width:100%;height:100%;border-radius:999px;background:var(--teal);transform-origin:left center;transition:transform 140ms ease-out}
+.ti-plan-fill.is-complete{background:#10b981}
+:root[data-theme="light"] .ti-plan-fill{background:#0f766e}
+:root[data-theme="light"] .ti-plan-fill.is-complete{background:#059669}
+.ti-plan-list{list-style:none;margin:0;padding:0;display:grid;gap:5px}
+.ti-plan-step{display:flex;align-items:flex-start;gap:7px;padding:6px 8px;border-radius:8px;border:1px solid var(--border-subtle);background:#131c2b;color:var(--text);font-size:12px;line-height:1.4}
+:root[data-theme="light"] .ti-plan-step{background:#f8fafc;border-color:#dbe3ee;color:#0f172a}
+.ti-plan-step.st-done .ti-plan-step-title{color:var(--muted)}
+:root[data-theme="light"] .ti-plan-step.st-done .ti-plan-step-title{color:#475569}
+.ti-plan-step-num{flex-shrink:0;min-width:18px;font:700 10.5px ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--muted);text-align:right;padding-top:1px}
+.ti-plan-step-ico{flex-shrink:0;width:16px;text-align:center;font-weight:700;font-size:12px;line-height:1.3}
+.ti-plan-step-ico.st-done{color:#34d399}
+.ti-plan-step-ico.st-in-progress{color:var(--teal)}
+.ti-plan-step-ico.st-waiting{color:#fbbf24}
+.ti-plan-step-ico.st-pending{color:var(--muted)}
+:root[data-theme="light"] .ti-plan-step-ico.st-done{color:#047857}
+:root[data-theme="light"] .ti-plan-step-ico.st-in-progress{color:#0f766e}
+:root[data-theme="light"] .ti-plan-step-ico.st-waiting{color:#b45309}
+.ti-plan-step-main{flex:1;min-width:0;display:grid;gap:2px}
+.ti-plan-step-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px;min-width:0}
+.ti-plan-step-title{min-width:0;flex:1;font-weight:600;overflow-wrap:anywhere}
+.ti-plan-step-assignee{flex-shrink:0;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;background:var(--panel-2);border:1px solid var(--border-subtle);color:var(--soft)}
+:root[data-theme="light"] .ti-plan-step-assignee{background:#e2e8f0;border-color:#cbd5e1;color:#334155}
+.ti-plan-step-detail{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+:root[data-theme="light"] .ti-plan-step-detail{color:#475569}
+.ti-sched-list{display:grid;gap:5px}
+.ti-sched-empty-wrap{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ti-sched-empty{margin:0}
+.ti-sched-add-btn{flex-shrink:0;padding:4px 10px;border-radius:999px;border:1px solid var(--primary-border);background:var(--primary-bg);color:var(--primary-text);font-size:11px;font-weight:700;cursor:pointer}
+:root[data-theme="light"] .ti-sched-add-btn{background:#0f766e;border-color:#0f766e;color:#ffffff}
+.ti-sched-row{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border-radius:8px;border:1px solid var(--border-subtle);background:#131c2b;color:var(--text);text-align:left;cursor:pointer;font-size:12px}
+:root[data-theme="light"] .ti-sched-row{background:#f8fafc;border-color:#dbe3ee;color:#0f172a}
+.ti-sched-pill{flex-shrink:0;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--soft)}
+.ti-sched-pill.st-done{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
+.ti-sched-pill.st-running{border-color:var(--work-stroke);background:var(--work-bg);color:var(--work-text)}
+.ti-sched-pill.st-wait{border-color:var(--wait-stroke);background:var(--wait-bg);color:var(--wait-text)}
+.ti-sched-pill.st-error{border-color:var(--dead-pill-stroke);background:var(--dead-pill-bg);color:var(--dead-pill-text)}
+:root[data-theme="light"] .ti-sched-pill{background:#f1f5f9;border-color:#cbd5e1;color:#334155}
+:root[data-theme="light"] .ti-sched-pill.st-done{background:#ecfdf5;border-color:#6ee7b7;color:#065f46}
+:root[data-theme="light"] .ti-sched-pill.st-running{background:#f0fdfa;border-color:#5eead4;color:#0f766e}
+:root[data-theme="light"] .ti-sched-pill.st-wait{background:#fffbeb;border-color:#fcd34d;color:#92400e}
+:root[data-theme="light"] .ti-sched-pill.st-error{background:#fff1f2;border-color:#fda4af;color:#9f1239}
+.ti-sched-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ti-sched-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ti-sched-meta{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:root[data-theme="light"] .ti-sched-meta{color:#475569}
+@media(hover:hover){
+ .ti-room-link:hover,.ti-sched-row:hover{border-color:var(--teal)}
+ :root[data-theme="light"] .ti-room-link:hover,:root[data-theme="light"] .ti-sched-row:hover{border-color:#0f766e}
+}
+@media(prefers-reduced-motion:reduce){
+ .ti-plan-fill{transition:none}
+}
  /* --- Post-v0.8.0 UX: Hippo AI 3-Part Onboarding (#getStartedDialog) & CLI Daemon Manager (#hostCliManagerDialog) --- */
  .get-started-btn{background:#0b3324;color:#86efac;border-color:#15803d;font-weight:600}
  :root[data-theme="light"] .get-started-btn{background:#dcfce7;color:#14532d;border-color:#86efac}
@@ -3886,10 +3961,25 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ktm-bp-row-sub{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ktm-bp-row-time{flex-shrink:0;font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
 .ktm-bp-pill{flex-shrink:0;display:inline-flex;align-items:center;padding:1px 7px;font-size:9.5px;font-weight:700;border-radius:999px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--muted)}
-.ktm-bp-pill.st-running{border-color:var(--work-stroke);background:var(--work-bg);color:var(--work-text)}
+.ktm-bp-pill.st-running,.ktm-bp-pill.st-in_progress{border-color:var(--work-stroke);background:var(--work-bg);color:var(--work-text)}
 .ktm-bp-pill.st-done{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
 .ktm-bp-pill.st-error{border-color:var(--dead-pill-stroke);background:var(--dead-pill-bg);color:var(--dead-pill-text)}
-.ktm-bp-pill.st-wait{border-color:var(--wait-stroke);background:var(--wait-bg);color:var(--wait-text)}
+.ktm-bp-pill.st-wait,.ktm-bp-pill.st-review{border-color:var(--wait-stroke);background:var(--wait-bg);color:var(--wait-text)}
+.ktm-bp-room-summary{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;margin:0 0 10px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2);font-size:10.5px;color:var(--muted)}
+.ktm-bp-room-summary strong{color:var(--text);font-size:11px}
+.ktm-bp-room-summary-counts{font-variant-numeric:tabular-nums;font-weight:700;color:var(--teal)}
+.ktm-bp-task-card{display:flex;flex-direction:column;gap:3px;padding:4px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--panel-2)}
+.ktm-bp-task-card .ktm-bp-row{padding:4px 6px}
+.ktm-bp-plan-badge{flex-shrink:0;display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:700;font-variant-numeric:tabular-nums;border:1px solid var(--ok-border);background:var(--panel);color:var(--teal)}
+.ktm-bp-plan-badge.is-complete{background:var(--success-bg);color:var(--success-text)}
+.ktm-bp-plan-mini{display:flex;align-items:center;gap:6px;padding:3px 7px 4px;font-size:10px;color:var(--muted);min-width:0}
+.ktm-bp-plan-mini-step{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ktm-bp-nested-scheds{display:flex;flex-direction:column;gap:2px;margin:0 2px 2px 10px;padding:3px 0 0 8px;border-left:1px solid var(--ktm-tab-border)}
+.ktm-bp-nested-sched{display:flex;align-items:center;gap:6px;width:100%;min-height:26px;padding:4px 7px;text-align:left;background:var(--panel);border:1px solid var(--border-subtle);border-radius:8px;color:var(--text);cursor:pointer}
+.ktm-bp-nested-sched-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:1px}
+.ktm-bp-nested-sched-title{font-size:10.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-bp-nested-sched-meta{font-size:9.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-bp-nested-sched:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
 .ktm-bp-status-line{display:flex;align-items:center;gap:6px;padding:6px 8px;margin-bottom:10px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2);font-size:10.5px;color:var(--muted)}
 
 /* Work step modal (#ktmWorkStepDialog) — 2-pane step checklist + detail */
@@ -4048,7 +4138,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .ktm-sidechat-child{margin-left:10px}
 }
 @media (hover:hover){
- .ktm-bp-close:hover,.ktm-dialog-x:hover,.ktm-bp-tab:hover,.ktm-bp-row:hover,.ktm-step-item:hover,.ktm-bp-sec-toggle:hover,.ktm-trace-row:hover{border-color:var(--cyan);color:var(--text);background:var(--panel-2)}
+ .ktm-bp-close:hover,.ktm-dialog-x:hover,.ktm-bp-tab:hover,.ktm-bp-row:hover,.ktm-bp-nested-sched:hover,.ktm-step-item:hover,.ktm-bp-sec-toggle:hover,.ktm-trace-row:hover{border-color:var(--teal);color:var(--text);background:var(--panel-2)}
  .ktm-sidechat-add-btn:hover{border-color:var(--cyan);color:var(--text)}
  .ktm-sidechat-toggle:hover{color:var(--text);border-color:var(--border-subtle)}
  .kt-trace-toggle:hover{color:var(--text);border-color:var(--ktm-tab-border)}
@@ -5738,6 +5828,7 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
   </header>
   <div class="task-inspector-body">
    <button type="button" id="taskInspectorJumpSource" class="task-inspector-jump" hidden><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">원본 메시지로 이동</span></button>
+   <div id="taskInspectorRoomRow" class="ti-room-row" hidden></div>
    <form id="taskInspectorForm" class="form" style="margin:0">
     <input type="hidden" id="taskInspectorId" value="">
     <label><span id="taskInspectorTitleLbl">제목</span><input type="text" id="taskInspectorTitle" maxlength="140" required></label>
@@ -5783,6 +5874,21 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
      <input type="text" id="taskInspectorSubtaskInput" maxlength="200" placeholder="+ 하위 할 일 추가…" aria-label="하위 할 일 추가">
      <button type="submit" id="taskInspectorSubtaskAdd" aria-label="하위 할 일 추가">+ 추가</button>
     </form>
+   </section>
+   <section id="taskInspectorPlanSection" class="task-inspector-section ti-plan-section" aria-label="실행 계획 단계" hidden>
+    <div class="ti-plan-head">
+     <h3 id="taskInspectorPlanLbl"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">실행 계획 단계</span></h3>
+     <span id="taskInspectorPlanBadge" class="ti-plan-badge">0/0</span>
+    </div>
+    <div id="taskInspectorPlanTrack" class="ti-plan-track" hidden><span id="taskInspectorPlanFill" class="ti-plan-fill"></span></div>
+    <ol id="taskInspectorPlanList" class="ti-plan-list"></ol>
+   </section>
+   <section id="taskInspectorSchedulesSection" class="task-inspector-section ti-schedules-section" aria-label="연결된 예약 일정">
+    <div class="ti-sched-head">
+     <h3 id="taskInspectorSchedulesLbl"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결된 예약 일정</span></h3>
+     <span id="taskInspectorSchedulesBadge" class="ti-sched-cnt">0</span>
+    </div>
+    <div id="taskInspectorSchedulesList" class="ti-sched-list"></div>
    </section>
    <section class="task-inspector-section">
     <h3 id="taskInspectorFollowupLbl"><span class="kub-ico-slot" data-kub-ico="reply" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">후속 지시 보내기</span></h3>
@@ -30845,6 +30951,7 @@ const botPanelState = {
  returnFocus: null,
 };
 const botPanelScheduleCache = { rows: [], loaded: false, promise: null };
+const botPanelRoomCache = { schedulesByRoom: new Map(), tasksByRoom: new Map(), promises: new Map() };
 const ktmWorkStepState = {
  taskId: 0,
  title: '',
@@ -31345,16 +31452,35 @@ function collectRoomPanelTasks(roomId) {
  const isTaskRoom = rid.startsWith('task:');
  const parsedTaskId = typeof taskIdFromRoomId === 'function' ? taskIdFromRoomId(rid) : num(rid.slice(5));
  const taskId = isTaskRoom && parsedTaskId ? String(parsedTaskId) : '';
- const rows = (typeof boardTasks === 'function' ? boardTasks() : []).filter(tk => tk && (tk.room_id === roomId || (isTaskRoom && String(tk.id) === taskId)));
- return sortBotPanelWorkTasks(rows);
+ const pool = [];
+ const boardList = typeof boardTasks === 'function' ? boardTasks() : [];
+ if (Array.isArray(boardList)) pool.push(...boardList);
+ const cached = rid && botPanelRoomCache.tasksByRoom.has(rid) ? botPanelRoomCache.tasksByRoom.get(rid) : [];
+ if (Array.isArray(cached)) pool.push(...cached);
+ const matched = pool.filter(tk => tk && (tk.room_id === roomId || (isTaskRoom && String(tk.id) === taskId)));
+ const seen = new Set();
+ const deduped = [];
+ for (const tk of matched) {
+  const key = text(tk && tk.id).trim();
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  deduped.push(tk);
+ }
+ return sortBotPanelWorkTasks(deduped);
 }
 function botPanelScheduleRowKey(row) {
- const direct = text(row && (row.occurrence_key || row.id)).trim();
- if (direct) return direct;
+ const idKey = row && row.id != null ? text(row.id).trim() : '';
+ if (idKey) return 'id:' + idKey;
+ const occKey = text(row && row.occurrence_key).trim();
+ if (occKey) return 'occ:' + occKey;
  return [text(row && row.series_id), text(row && row.task_id), text(row && row.scheduled_at), text(row && row.bot_id), text(row && row.title)].join('|');
 }
 function collectRoomPanelSchedules(roomId, linkedTaskIds = new Set()) {
+ const rid = text(roomId).trim();
  const rows = [];
+ if (rid && botPanelRoomCache.schedulesByRoom.has(rid)) {
+  rows.push(...botPanelRoomCache.schedulesByRoom.get(rid));
+ }
  try {
   const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
   if (st && Array.isArray(st.schedules)) rows.push(...st.schedules);
@@ -31533,7 +31659,36 @@ function botPanelSeriesAsScheduleRows(rows) {
   });
  });
 }
+async function fetchRoomPanelScopedData(roomId) {
+ const rid = text(roomId).trim();
+ if (!rid || typeof api !== 'function') return false;
+ if (botPanelRoomCache.promises.has(rid)) return botPanelRoomCache.promises.get(rid);
+ const p = (async () => {
+  let ok = false;
+  const [schedRes, taskRes] = await Promise.all([
+   api('/api/schedules?room_id=' + encodeURIComponent(rid) + '&limit=200').catch(() => null),
+   api('/api/tasks?room_id=' + encodeURIComponent(rid) + '&limit=100').catch(() => null),
+  ]);
+  if (schedRes && schedRes.ok !== false && Array.isArray(schedRes.schedules)) {
+   botPanelRoomCache.schedulesByRoom.set(rid, schedRes.schedules);
+   mergeBotPanelScheduleRows(schedRes.schedules);
+   ok = true;
+  }
+  if (taskRes && taskRes.ok !== false && Array.isArray(taskRes.tasks)) {
+   botPanelRoomCache.tasksByRoom.set(rid, taskRes.tasks);
+   ok = true;
+  }
+  return ok;
+ })().catch(() => false).finally(() => { botPanelRoomCache.promises.delete(rid); });
+ botPanelRoomCache.promises.set(rid, p);
+ return p;
+}
 async function ensureRoomPanelSchedulesLoaded() {
+ const rid = text(botPanelState.roomId || activeRoomId).trim();
+ if (rid && (rid.startsWith('task:') || rid.startsWith('grp:'))) {
+  const scopedOk = await fetchRoomPanelScopedData(rid);
+  if (scopedOk) return true;
+ }
  if (botPanelScheduleCache.loaded) return true;
  if (botPanelScheduleCache.promise) return botPanelScheduleCache.promise;
  botPanelScheduleCache.promise = (async () => {
@@ -31708,6 +31863,158 @@ function renderKtmBotPanel() {
  else if (botPanelState.activeTab === 'approvals') renderBotPanelApprovalsTab(body, model);
  else renderBotPanelLedgerTab(body, model);
 }
+function botPanelPlanProgressForTask(tk) {
+ if (typeof collectTaskWorkingPlanSteps === 'function') return collectTaskWorkingPlanSteps(tk);
+ const wp = tk && ((tk.working_plan && typeof tk.working_plan === 'object') ? tk.working_plan : (tk.workingPlan && typeof tk.workingPlan === 'object' ? tk.workingPlan : null));
+ const raw = wp ? (Array.isArray(wp) ? wp : (Array.isArray(wp.steps) ? wp.steps : [])) : (tk && Array.isArray(tk.steps) ? tk.steps : []);
+ if (!raw.length) return { steps: [], doneCount: 0, totalCount: 0, goal: '', phase: '' };
+ const steps = [];
+ let doneCount = 0;
+ for (const item of raw) {
+  if (!item || typeof item !== 'object') continue;
+  const title = text(item.content != null ? item.content : (item.title != null ? item.title : (item.label != null ? item.label : item.name))).trim();
+  if (!title) continue;
+  const stRaw = text(item.status || item.state).trim().toLowerCase();
+  const status = (stRaw === 'completed' || stRaw === 'done' || stRaw === 'ok' || stRaw === 'succeeded' || stRaw === 'success') ? 'done'
+   : ((stRaw === 'in_progress' || stRaw === 'running' || stRaw === 'active' || stRaw === 'working' || stRaw === 'doing') ? 'in_progress'
+   : ((stRaw === 'waiting' || stRaw === 'blocked' || stRaw === 'review' || stRaw === 'hold' || stRaw === 'paused') ? 'waiting' : 'pending'));
+  if (status === 'done') doneCount += 1;
+  steps.push({ number: steps.length + 1, title, status, assignee: text(item.owner_bot_id || item.assignee || item.owner).trim(), detail: text(item.evidence || item.detail || item.summary).trim() });
+ }
+ return { steps, doneCount, totalCount: steps.length, goal: text(wp && wp.goal).trim(), phase: text(wp && wp.phase).trim() };
+}
+function buildRoomUnifiedTaskTree(roomTasks, roomSchedules) {
+ const tasks = Array.isArray(roomTasks) ? roomTasks.filter(Boolean) : [];
+ const schedules = Array.isArray(roomSchedules) ? roomSchedules.filter(Boolean) : [];
+ const taskIdSet = new Set(tasks.map(tk => text(tk.id).trim()).filter(Boolean));
+ const schedulesByTaskId = new Map();
+ const unlinkedSchedules = [];
+ const seenSched = new Set();
+ for (const scd of schedules) {
+  const key = botPanelScheduleRowKey(scd);
+  if (key && seenSched.has(key)) continue;
+  if (key) seenSched.add(key);
+  const tidKey = scd.task_id != null && text(scd.task_id).trim() !== '' ? text(scd.task_id).trim() : '';
+  if (tidKey && taskIdSet.has(tidKey)) {
+   if (!schedulesByTaskId.has(tidKey)) schedulesByTaskId.set(tidKey, []);
+   schedulesByTaskId.get(tidKey).push(scd);
+  } else {
+   unlinkedSchedules.push(scd);
+  }
+ }
+ return { schedulesByTaskId, unlinkedSchedules };
+}
+function openBotPanelTaskDetail(tk, triggerEl = null) {
+ if (!tk || typeof tk !== 'object') return;
+ const tid = Number(tk.id);
+ if (Number.isInteger(tid) && tid > 0 && typeof openTaskInspector === 'function') {
+  if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+  if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+  if (typeof ceoInboxPinnedTask !== 'undefined') ceoInboxPinnedTask = tk;
+  if (typeof focusBoardTask === 'function') focusBoardTask(tid);
+  else if (typeof setBoardMode === 'function') setBoardMode(true);
+  requestAnimationFrame(() => openTaskInspector(tid, null));
+  return;
+ }
+ openKtmWorkStepDialog(tk, triggerEl);
+}
+function openBotPanelScheduleItem(scd, triggerEl = null) {
+ if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+ if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+ if (scd && typeof openTaskScheduleFromChip === 'function') {
+  openTaskScheduleFromChip(scd, triggerEl);
+  return;
+ }
+ if (scd && scd.id != null && typeof openSchedLedgerSchedule === 'function') {
+  void openSchedLedgerSchedule(scd.id, triggerEl);
+  return;
+ }
+ if (typeof setScheduleMode === 'function') setScheduleMode(true);
+ if (scd && typeof openScheduleInspector === 'function') {
+  requestAnimationFrame(() => openScheduleInspector(scd, triggerEl));
+ }
+}
+function botPanelScheduleRowStatus(scd) {
+ if (typeof scheduleLinkageStatusMeta === 'function') return scheduleLinkageStatusMeta(scd && scd.status);
+ const st = text(scd && scd.status).trim().toLowerCase();
+ if (st === 'done' || st === 'completed') return { label: t('완료', 'Done'), cls: 'st-done' };
+ if (st === 'in_progress' || st === 'running') return { label: t('진행 중', 'In progress'), cls: 'st-running' };
+ if (st === 'hold') return { label: t('보류', 'On hold'), cls: 'st-wait' };
+ if (st === 'deferred') return { label: t('이연', 'Deferred'), cls: 'st-wait' };
+ if (st === 'cancelled' || st === 'canceled' || st === 'missed' || st === 'failed') return { label: t('취소', 'Cancelled'), cls: 'st-error' };
+ return { label: t('예정', 'Pending'), cls: 'st-pending' };
+}
+function botPanelScheduleTimeLabel(scd) {
+ if (typeof formatScheduleKstLocal === 'function') return formatScheduleKstLocal(scd && scd.scheduled_at);
+ return localHourMinute(scd && scd.scheduled_at) || relative(scd && scd.scheduled_at);
+}
+function botPanelNestedScheduleRow(scd) {
+ const btn = el('button', 'ktm-bp-nested-sched');
+ btn.type = 'button';
+ btn.dataset.scheduleId = text(scd.id);
+ const titleTxt = text(scd.title || ('#' + scd.id)).trim();
+ btn.setAttribute('aria-label', t('예약 ' + titleTxt + ' 열기', 'Open schedule ' + titleTxt));
+ const stMeta = botPanelScheduleRowStatus(scd);
+ btn.append(el('span', 'ktm-bp-pill ' + stMeta.cls, stMeta.label));
+ const main = el('span', 'ktm-bp-nested-sched-main');
+ main.append(el('span', 'ktm-bp-nested-sched-title', clipText(titleTxt, 36)));
+ const metaBits = [];
+ const timeTxt = botPanelScheduleTimeLabel(scd);
+ if (timeTxt) metaBits.push(timeTxt);
+ const botId = text(scd.bot_id).trim();
+ const botTxt = text(scd.bot_alias).trim() || (botId && typeof displayName === 'function' ? displayName(botId) : botId);
+ if (botTxt) metaBits.push(botTxt);
+ if (metaBits.length) main.append(el('span', 'ktm-bp-nested-sched-meta', metaBits.join(' · ')));
+ btn.append(main);
+ btn.addEventListener('click', () => openBotPanelScheduleItem(scd, btn));
+ return btn;
+}
+function botPanelRoomTaskCard(tk, linkedSchedules) {
+ const card = el('div', 'ktm-bp-task-card');
+ card.dataset.taskId = text(tk.id);
+ const plan = botPanelPlanProgressForTask(tk);
+ const row = el('button', 'ktm-bp-row ktm-bp-task-btn');
+ row.type = 'button';
+ const st = text(tk.status).trim();
+ row.setAttribute('aria-label', t('업무 #' + tk.id + ' ' + tk.title + ' 상세 열기', 'Open task #' + tk.id + ' ' + tk.title + ' details'));
+ const main = el('span', 'ktm-bp-row-main');
+ main.append(el('span', 'ktm-bp-row-title', '#' + tk.id + ' ' + clipText(tk.title, 38)));
+ main.append(el('span', 'ktm-bp-row-sub', clipText(tk.latest_update || tk.description || taskRoomStatusLabel(st), 42)));
+ row.append(main);
+ if (plan.totalCount > 0) {
+  const isAllDone = plan.doneCount === plan.totalCount;
+  const planBadge = el(
+   'span',
+   'ktm-bp-plan-badge' + (isAllDone ? ' is-complete' : ''),
+   t(plan.doneCount + '/' + plan.totalCount + ' 완료', plan.doneCount + '/' + plan.totalCount + ' done')
+  );
+  row.append(planBadge);
+ }
+ row.append(el('span', 'ktm-bp-pill st-' + st, taskRoomStatusLabel(st)));
+ row.append(el('span', 'ktm-bp-row-time', relative(tk.updated_at || tk.created_at)));
+ row.addEventListener('click', () => openBotPanelTaskDetail(tk, row));
+ card.append(row);
+ if (plan.totalCount > 0) {
+  const activeStep = plan.steps.find(s => s.status === 'in_progress' || s.status === 'waiting')
+   || plan.steps.find(s => s.status !== 'done')
+   || plan.steps[plan.steps.length - 1];
+  if (activeStep) {
+   const mini = el('div', 'ktm-bp-plan-mini');
+   mini.append(
+    el('span', '', t('단계 ' + activeStep.number + '/' + plan.totalCount, 'Step ' + activeStep.number + '/' + plan.totalCount)),
+    el('span', 'ktm-bp-plan-mini-step', clipText(activeStep.title, 38))
+   );
+   card.append(mini);
+  }
+ }
+ if (Array.isArray(linkedSchedules) && linkedSchedules.length) {
+  const nested = el('div', 'ktm-bp-nested-scheds');
+  nested.setAttribute('aria-label', t('연결된 예약 일정', 'Linked schedules'));
+  for (const scd of linkedSchedules.slice(0, 6)) nested.append(botPanelNestedScheduleRow(scd));
+  card.append(nested);
+ }
+ return card;
+}
 function botPanelTaskRow(tk) {
  const row = el('button', 'ktm-bp-row');
  row.type = 'button';
@@ -31717,6 +32024,15 @@ function botPanelTaskRow(tk) {
  main.append(el('span', 'ktm-bp-row-title', '#' + tk.id + ' ' + clipText(tk.title, 40)));
  main.append(el('span', 'ktm-bp-row-sub', clipText(tk.latest_update || tk.description || taskRoomStatusLabel(st), 44)));
  row.append(main);
+ const plan = botPanelPlanProgressForTask(tk);
+ if (plan.totalCount > 0) {
+  const isAllDone = plan.doneCount === plan.totalCount;
+  row.append(el(
+   'span',
+   'ktm-bp-plan-badge' + (isAllDone ? ' is-complete' : ''),
+   t(plan.doneCount + '/' + plan.totalCount + ' 완료', plan.doneCount + '/' + plan.totalCount + ' done')
+  ));
+ }
  const pill = el('span', 'ktm-bp-pill st-' + st, taskRoomStatusLabel(st));
  row.append(pill);
  row.append(el('span', 'ktm-bp-row-time', relative(tk.updated_at || tk.created_at)));
@@ -31731,6 +32047,75 @@ function renderBotPanelWorkTab(body, model) {
   const line = el('div', 'ktm-bp-status-line');
   line.append(el('span', '', activity.state === 'working' ? t('작업 중', 'Working') : (activity.state === 'waiting' ? t('승인 대기', 'Waiting') : t('상태', 'Status'))), el('span', '', clipText(activity.detail, 60)));
   body.append(line);
+ }
+ const buckets = [
+  { key: 'today', label: t('오늘', 'Today') },
+  { key: 'yesterday', label: t('어제', 'Yesterday') },
+  { key: 'older', label: t('이전', 'Earlier') },
+ ];
+ if (model.mode === 'room') {
+  const allRoomTasks = [...(model.tasks.today || []), ...(model.tasks.yesterday || []), ...(model.tasks.older || [])];
+  const tree = buildRoomUnifiedTaskTree(allRoomTasks, model.schedules || []);
+  const summary = el('div', 'ktm-bp-room-summary');
+  summary.append(
+   el('strong', '', t('주제방 -> 업무·일정', 'Topic Room -> Tasks & Schedules')),
+   el('span', 'ktm-bp-room-summary-counts', t('업무 ' + allRoomTasks.length + ' · 예약 ' + model.scheduledCount, allRoomTasks.length + ' tasks · ' + model.scheduledCount + ' schedules'))
+  );
+  body.append(summary);
+  let anyRoomWork = false;
+  for (const bucket of buckets) {
+   const items = model.tasks[bucket.key] || [];
+   if (!items.length) continue;
+   anyRoomWork = true;
+   const sec = el('div', 'ktm-bp-sec');
+   const head = el('div', 'ktm-bp-sec-head');
+   head.append(el('span', 'ktm-bp-sec-title', bucket.label), el('span', 'ktm-bp-sec-cnt', String(items.length)));
+   sec.append(head);
+   const list = el('div', 'ktm-bp-list');
+   for (const tk of items.slice(0, 12)) {
+    const linked = tree.schedulesByTaskId.get(text(tk.id).trim()) || [];
+    list.append(botPanelRoomTaskCard(tk, linked));
+   }
+   sec.append(list);
+   body.append(sec);
+  }
+  if (tree.unlinkedSchedules.length || !anyRoomWork) {
+   const schedSec = el('div', 'ktm-bp-sec');
+   const schedHead = el('div', 'ktm-bp-sec-head');
+   const schedToggle = el('button', 'ktm-bp-sec-toggle');
+   schedToggle.type = 'button';
+   const schedOpen = botPanelState.schedOpen !== false;
+   schedToggle.setAttribute('aria-expanded', String(schedOpen));
+   schedToggle.setAttribute('aria-controls', 'ktmBpSchedList');
+   schedToggle.append(el('span', 'ktm-bp-caret', schedOpen ? '▾' : '▸'));
+   const schedTitle = anyRoomWork ? t('업무 미연결 방 예약', 'Room schedules without task') : t('예약된 작업', 'Scheduled work');
+   schedToggle.append(el('span', 'ktm-bp-sec-title', schedTitle), el('span', 'ktm-bp-sec-cnt', String(tree.unlinkedSchedules.length)));
+   schedToggle.addEventListener('click', () => {
+    botPanelState.schedOpen = !schedOpen;
+    renderKtmBotPanel();
+   });
+   schedHead.append(schedToggle);
+   schedSec.append(schedHead);
+   const schedList = el('div', 'ktm-bp-list');
+   schedList.id = 'ktmBpSchedList';
+   schedList.hidden = !schedOpen;
+   if (!tree.unlinkedSchedules.length) {
+    schedList.append(el('div', 'ktm-bp-empty', t('이 주제방에 연결된 업무나 예약이 없습니다.', 'No linked tasks or schedules in this topic room.')));
+   } else {
+    for (const scd of tree.unlinkedSchedules.slice(0, 12)) {
+     schedList.append(botPanelNestedScheduleRow(scd));
+    }
+   }
+   schedSec.append(schedList);
+   body.append(schedSec);
+  }
+  const allBtn = el('button', 'ktm-bp-sched-all');
+  allBtn.type = 'button';
+  allBtn.setAttribute('aria-label', t('예약된 작업 모두 보기 (일정표 열기)', 'View all scheduled work (open Schedule view)'));
+  allBtn.append(createKubaiIcon('calendar', { size: 'sm' }), el('span', '', t('예약된 작업 모두 보기', 'View all scheduled work')));
+  allBtn.addEventListener('click', () => openBotPanelScheduleView());
+  body.append(allBtn);
+  return;
  }
  const schedSec = el('div', 'ktm-bp-sec');
  const schedHead = el('div', 'ktm-bp-sec-head');
@@ -31759,12 +32144,12 @@ function renderBotPanelWorkTab(body, model) {
    row.setAttribute('aria-label', t('예약 ' + (scd.title || '#' + scd.id) + ' 일정표에서 보기', 'View schedule ' + (scd.title || '#' + scd.id) + ' on the Schedule view'));
    const main = el('span', 'ktm-bp-row-main');
    main.append(el('span', 'ktm-bp-row-title', clipText(scd.title || ('#' + scd.id), 40)));
-   const stTxt = text(scd.status).trim();
-   main.append(el('span', 'ktm-bp-row-sub', clipText(scd.theme || scd.why || taskRoomStatusLabel(stTxt), 44)));
+   const stMeta = botPanelScheduleRowStatus(scd);
+   main.append(el('span', 'ktm-bp-row-sub', clipText(scd.theme || scd.why || stMeta.label, 44)));
    row.append(main);
-   if (stTxt) row.append(el('span', 'ktm-bp-pill st-' + stTxt, taskRoomStatusLabel(stTxt)));
-   row.append(el('span', 'ktm-bp-row-time', localHourMinute(scd.scheduled_at) || relative(scd.scheduled_at)));
-   row.addEventListener('click', () => openBotPanelScheduleView());
+   row.append(el('span', 'ktm-bp-pill ' + stMeta.cls, stMeta.label));
+   row.append(el('span', 'ktm-bp-row-time', botPanelScheduleTimeLabel(scd)));
+   row.addEventListener('click', () => openBotPanelScheduleItem(scd, row));
    schedList.append(row);
   }
  }
@@ -31776,11 +32161,6 @@ function renderBotPanelWorkTab(body, model) {
  allBtn.addEventListener('click', () => openBotPanelScheduleView());
  schedSec.append(allBtn);
  body.append(schedSec);
- const buckets = [
-  { key: 'today', label: t('오늘', 'Today') },
-  { key: 'yesterday', label: t('어제', 'Yesterday') },
-  { key: 'older', label: t('이전', 'Earlier') },
- ];
  let anyWork = false;
  for (const bucket of buckets) {
   const items = model.tasks[bucket.key] || [];
@@ -36897,6 +37277,7 @@ function renderTaskInspectorIfOpen() {
   }
  }
  if (typeof renderTaskInspectorChecklist === 'function') renderTaskInspectorChecklist(tk);
+ if (typeof renderTaskInspectorLinkage === 'function') renderTaskInspectorLinkage(tk);
 }
 function openTaskInspector(taskId, triggerEl = null) {
  const tid = Number(taskId);
@@ -39360,6 +39741,433 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
    if (pop && !pop.contains(target) && !onTrigger) closeBoardChallengePopover(false);
   }
  });
+}
+
+// --- Issue #470 Phase 2: Task Detail 2-tier linkage (Topic Room + WorkingPlan steps + bot_schedules) ---
+const taskInspectorRoomSchedCache = {
+ byRoomId: new Map(),
+ loadedRooms: new Set(),
+ inFlight: new Set(),
+};
+
+function normalizeWorkingPlanStepStatus(rawStatus) {
+ const st = String(rawStatus == null ? '' : rawStatus).trim().toLowerCase();
+ if (st === 'completed' || st === 'done' || st === 'ok' || st === 'succeeded' || st === 'success') return 'done';
+ if (st === 'in_progress' || st === 'running' || st === 'active' || st === 'working' || st === 'doing') return 'in_progress';
+ if (st === 'waiting' || st === 'blocked' || st === 'review' || st === 'hold' || st === 'paused') return 'waiting';
+ return 'pending';
+}
+
+function workingPlanStepStatusMeta(status) {
+ const norm = normalizeWorkingPlanStepStatus(status);
+ if (norm === 'done') return { status: 'done', icon: '✓', label: t('완료', 'Done'), cls: 'st-done' };
+ if (norm === 'in_progress') return { status: 'in_progress', icon: '●', label: t('진행 중', 'In progress'), cls: 'st-in-progress' };
+ if (norm === 'waiting') return { status: 'waiting', icon: '◷', label: t('대기', 'Waiting'), cls: 'st-waiting' };
+ return { status: 'pending', icon: '○', label: t('예정', 'Pending'), cls: 'st-pending' };
+}
+
+function scheduleLinkageStatusMeta(rawStatus) {
+ const st = String(rawStatus == null ? '' : rawStatus).trim().toLowerCase();
+ if (st === 'done' || st === 'completed') return { label: t('완료', 'Done'), cls: 'st-done' };
+ if (st === 'in_progress' || st === 'running') return { label: t('진행 중', 'In progress'), cls: 'st-running' };
+ if (st === 'hold') return { label: t('보류', 'On hold'), cls: 'st-wait' };
+ if (st === 'deferred') return { label: t('이연', 'Deferred'), cls: 'st-wait' };
+ if (st === 'cancelled' || st === 'canceled') return { label: t('취소', 'Cancelled'), cls: 'st-error' };
+ if (st === 'missed' || st === 'failed' || st === 'error') return { label: t('누락', 'Missed'), cls: 'st-error' };
+ return { label: t('예정', 'Pending'), cls: 'st-pending' };
+}
+
+function formatScheduleKstLocal(iso) {
+ const raw = String(iso == null ? '' : iso).trim();
+ if (!raw) return '';
+ const d = new Date(raw);
+ if (!Number.isFinite(d.getTime())) {
+  if (typeof localHourMinute === 'function') return localHourMinute(raw) || raw;
+  return raw;
+ }
+ let tz = 'Asia/Seoul';
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && st.timezone) tz = String(st.timezone);
+ } catch {}
+ const locale = (typeof lang !== 'undefined' && lang === 'en') ? 'en-US' : 'ko-KR';
+ try {
+  return d.toLocaleString(locale, {
+   timeZone: tz,
+   month: '2-digit',
+   day: '2-digit',
+   hour: '2-digit',
+   minute: '2-digit',
+   hour12: false,
+  });
+ } catch {
+  if (typeof localHourMinute === 'function') return localHourMinute(raw) || raw;
+  return raw;
+ }
+}
+
+function extractNormalizedPlanSteps(rawSteps) {
+ if (!Array.isArray(rawSteps) || !rawSteps.length) return [];
+ const out = [];
+ for (let i = 0; i < rawSteps.length; i += 1) {
+  const item = rawSteps[i];
+  if (!item || typeof item !== 'object') continue;
+  const title = String(
+   item.content != null ? item.content
+    : (item.title != null ? item.title
+    : (item.label != null ? item.label
+    : (item.name != null ? item.name : '')))
+  ).trim();
+  if (!title) continue;
+  const status = normalizeWorkingPlanStepStatus(item.status || item.state);
+  const assignee = String(item.owner_bot_id || item.assignee || item.owner || item.bot_id || '').trim();
+  const detail = String(item.evidence || item.detail || item.summary || '').trim();
+  out.push({
+   number: out.length + 1,
+   title,
+   status,
+   assignee,
+   detail,
+  });
+ }
+ return out;
+}
+
+function collectTaskWorkingPlanSteps(tk, extraSources = null) {
+ const empty = { steps: [], doneCount: 0, totalCount: 0, goal: '', phase: '' };
+ if (!tk || typeof tk !== 'object') return empty;
+ const wrap = (steps, goal = '', phase = '') => {
+  if (!steps.length) return empty;
+  let doneCount = 0;
+  for (const s of steps) {
+   if (s.status === 'done') doneCount += 1;
+  }
+  return {
+   steps,
+   doneCount,
+   totalCount: steps.length,
+   goal: String(goal || '').trim(),
+   phase: String(phase || '').trim(),
+  };
+ };
+
+ // 1. Direct working_plan / workingPlan on task
+ const wp = (tk.working_plan && typeof tk.working_plan === 'object')
+  ? tk.working_plan
+  : ((tk.workingPlan && typeof tk.workingPlan === 'object') ? tk.workingPlan : null);
+ if (wp) {
+  const rawList = Array.isArray(wp) ? wp : (Array.isArray(wp.steps) ? wp.steps : []);
+  const steps = extractNormalizedPlanSteps(rawList);
+  if (steps.length) return wrap(steps, wp.goal, wp.phase);
+ }
+
+ // 2. Explicit steps array on task
+ if (Array.isArray(tk.steps) && tk.steps.length) {
+  const steps = extractNormalizedPlanSteps(tk.steps);
+  if (steps.length) return wrap(steps, tk.title, '');
+ }
+
+ const tid = Number(tk.id);
+ const taskRoom = Number.isInteger(tid) && tid > 0 ? ('task:' + tid) : '';
+ const rid = String(tk.room_id || '').trim();
+ const srcMsgId = Number(tk.source_message_id) || 0;
+ const latestMsgId = Number(tk.latest_message_id) || 0;
+
+ // 3. Matched HubBot job card (explicit linkage only; never unrelated cards)
+ const cards = (extraSources && Array.isArray(extraSources.jobCards))
+  ? extraSources.jobCards
+  : (typeof jobCardState !== 'undefined' && jobCardState && Array.isArray(jobCardState.cards) ? jobCardState.cards : []);
+ for (const card of cards) {
+  if (!card || !Array.isArray(card.steps) || !card.steps.length) continue;
+  const cardTid = Number(card.task_id != null ? card.task_id : card.taskId) || 0;
+  const cardReq = Number(card.requestMessageId != null ? card.requestMessageId : card.request_message_id) || 0;
+  const cardRep = Number(card.replyMessageId != null ? card.replyMessageId : card.reply_message_id) || 0;
+  const cardRoom = String(card.roomId != null ? card.roomId : (card.room_id || '')).trim();
+  const matched = Boolean(
+   (Number.isInteger(tid) && tid > 0 && cardTid === tid)
+   || (srcMsgId > 0 && cardReq === srcMsgId)
+   || (latestMsgId > 0 && cardRep === latestMsgId)
+   || (taskRoom && cardRoom === taskRoom)
+  );
+  if (!matched) continue;
+  const steps = extractNormalizedPlanSteps(card.steps);
+  if (steps.length) return wrap(steps, card.title || tk.title, card.status || '');
+ }
+
+ // 4. Matched server inspector snapshot (if present)
+ const snap = (extraSources && extraSources.inspectorSnapshot)
+  ? extraSources.inspectorSnapshot
+  : (typeof botPanelState !== 'undefined' && botPanelState && botPanelState.serverSnapshot ? botPanelState.serverSnapshot : null);
+ if (snap && typeof snap === 'object') {
+  const snapWp = (snap.working_plan && typeof snap.working_plan === 'object')
+   ? snap.working_plan
+   : ((snap.workingPlan && typeof snap.workingPlan === 'object') ? snap.workingPlan : null);
+  if (snapWp) {
+   const scope = String(snapWp.scope_key || snapWp.room_id || '').trim();
+   if ((taskRoom && scope === taskRoom) || (rid && scope === rid)) {
+    const steps = extractNormalizedPlanSteps(Array.isArray(snapWp.steps) ? snapWp.steps : []);
+    if (steps.length) return wrap(steps, snapWp.goal, snapWp.phase);
+   }
+  }
+  const snapTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+  for (const st of snapTasks) {
+   if (!st || Number(st.id) !== tid) continue;
+   const stWp = st.working_plan || st.workingPlan;
+   const raw = stWp && Array.isArray(stWp.steps) ? stWp.steps : (Array.isArray(st.steps) ? st.steps : []);
+   const steps = extractNormalizedPlanSteps(raw);
+   if (steps.length) return wrap(steps, stWp && stWp.goal, stWp && stWp.phase);
+  }
+ }
+
+ return empty;
+}
+
+function taskLinkageScheduleDedupKey(row) {
+ if (!row || typeof row !== 'object') return '';
+ if (row.id != null && String(row.id).trim() !== '') return 'id:' + String(row.id).trim();
+ if (row.occurrence_key) return 'occ:' + String(row.occurrence_key).trim();
+ return [String(row.series_id || ''), String(row.task_id || ''), String(row.scheduled_at || ''), String(row.bot_id || ''), String(row.title || '')].join('|');
+}
+
+function collectTaskLinkedSchedules(tk, extraRows = null) {
+ if (!tk || typeof tk !== 'object') return [];
+ const tid = Number(tk.id);
+ if (!Number.isInteger(tid) || tid <= 0) return [];
+ const rid = String(tk.room_id || '').trim();
+ const pool = [];
+ try {
+  const byId = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+  if (byId instanceof Map && Array.isArray(byId.get(tid))) pool.push(...byId.get(tid));
+ } catch {}
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && Array.isArray(st.schedules)) pool.push(...st.schedules);
+ } catch {}
+ try {
+  if (typeof botPanelScheduleCache !== 'undefined' && botPanelScheduleCache && Array.isArray(botPanelScheduleCache.rows)) {
+   pool.push(...botPanelScheduleCache.rows);
+  }
+ } catch {}
+ if (rid && taskInspectorRoomSchedCache.byRoomId.has(rid)) {
+  pool.push(...taskInspectorRoomSchedCache.byRoomId.get(rid));
+ }
+ if (Array.isArray(extraRows)) pool.push(...extraRows);
+ const seen = new Set();
+ const out = [];
+ for (const row of pool) {
+  if (!row || typeof row !== 'object') continue;
+  if (Number(row.task_id) !== tid) continue;
+  const key = taskLinkageScheduleDedupKey(row);
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  out.push(row);
+ }
+ out.sort((a, b) => {
+  const ta = Date.parse(a.scheduled_at || '') || 0;
+  const tb = Date.parse(b.scheduled_at || '') || 0;
+  if (ta !== tb) return ta - tb;
+  return (Number(a.id) || 0) - (Number(b.id) || 0);
+ });
+ return out;
+}
+
+async function ensureTaskInspectorRoomSchedules(roomId, taskId) {
+ const rid = String(roomId || '').trim();
+ if (!rid || typeof api !== 'function') return;
+ if (taskInspectorRoomSchedCache.loadedRooms.has(rid) || taskInspectorRoomSchedCache.inFlight.has(rid)) return;
+ taskInspectorRoomSchedCache.inFlight.add(rid);
+ try {
+  const resp = await api('/api/schedules?room_id=' + encodeURIComponent(rid) + '&limit=200');
+  if (resp && resp.ok !== false && Array.isArray(resp.schedules)) {
+   taskInspectorRoomSchedCache.byRoomId.set(rid, resp.schedules);
+   taskInspectorRoomSchedCache.loadedRooms.add(rid);
+   if (typeof inspectorTaskId !== 'undefined' && Number(inspectorTaskId) === Number(taskId) && typeof renderTaskInspectorIfOpen === 'function') {
+    renderTaskInspectorIfOpen();
+   }
+  }
+ } catch {
+  // Fail soft to local state.schedules / taskScheduleIndex.
+ } finally {
+  taskInspectorRoomSchedCache.inFlight.delete(rid);
+ }
+}
+
+function jumpFromTaskInspectorToSchedule(scd, triggerEl = null) {
+ if (!scd || typeof scd !== 'object') return;
+ if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+ if (typeof openTaskScheduleFromChip === 'function') {
+  openTaskScheduleFromChip(scd, triggerEl);
+  return;
+ }
+ if (scd.id != null && typeof openSchedLedgerSchedule === 'function') {
+  void openSchedLedgerSchedule(scd.id, triggerEl);
+  return;
+ }
+ if (typeof setScheduleMode === 'function') setScheduleMode(true);
+ if (typeof openScheduleInspector === 'function') openScheduleInspector(scd, triggerEl);
+}
+
+function jumpFromTaskInspectorToRoom(tk) {
+ const rid = String((tk && tk.room_id) || '').trim();
+ if (!rid) return;
+ if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+ if (typeof openMessengerRoom === 'function') openMessengerRoom(rid, { explicitJump: true });
+}
+
+function resolveTaskRoomDisplayName(roomId) {
+ const rid = String(roomId || '').trim();
+ if (!rid) return '';
+ try {
+  const cfg = typeof roomConfig === 'function' ? roomConfig(rid) : null;
+  if (cfg && String(cfg.name || '').trim()) return String(cfg.name).trim();
+ } catch {}
+ return rid;
+}
+
+function renderTaskInspectorLinkage(tk) {
+ if (!tk || typeof tk !== 'object' || typeof $ !== 'function') return;
+
+ // 1. Owning Topic Room link
+ const roomRow = $('taskInspectorRoomRow');
+ if (roomRow) {
+  const rid = String(tk.room_id || '').trim();
+  roomRow.replaceChildren();
+  if (!rid) {
+   roomRow.hidden = true;
+  } else {
+   roomRow.hidden = false;
+   const roomName = resolveTaskRoomDisplayName(rid);
+   const btn = el('button', 'ti-room-link');
+   btn.type = 'button';
+   btn.id = 'taskInspectorRoomLink';
+   const lblPrefix = t('소속 주제방', 'Topic Room');
+   btn.setAttribute('aria-label', lblPrefix + ': ' + roomName + ' (' + t('이동', 'Open room') + ')');
+   btn.append(
+    el('span', 'ti-room-link-kicker', lblPrefix),
+    el('span', 'ti-room-link-name', roomName)
+   );
+   if (roomName !== rid) {
+    btn.append(el('span', 'ti-room-link-id', rid));
+   }
+   btn.append(el('span', 'ti-room-link-go', t('열기', 'Open') + ' ->'));
+   btn.addEventListener('click', () => jumpFromTaskInspectorToRoom(tk));
+   roomRow.append(btn);
+  }
+ }
+
+ // 2. Linked WorkingPlan steps (hidden cleanly when no plan exists; zero fake steps)
+ const planSec = $('taskInspectorPlanSection');
+ const planLbl = $('taskInspectorPlanLbl');
+ const planBadge = $('taskInspectorPlanBadge');
+ const planTrack = $('taskInspectorPlanTrack');
+ const planFill = $('taskInspectorPlanFill');
+ const planList = $('taskInspectorPlanList');
+ if (planSec && planList) {
+  const plan = collectTaskWorkingPlanSteps(tk);
+  if (!plan.totalCount) {
+   planSec.hidden = true;
+   planList.replaceChildren();
+  } else {
+   planSec.hidden = false;
+   planSec.setAttribute('aria-label', t('실행 계획 단계', 'Working Plan Steps'));
+   if (planLbl) {
+    const lblSpan = planLbl.querySelector('.kub-lbl');
+    if (lblSpan) lblSpan.textContent = t('실행 계획 단계', 'Working Plan Steps');
+    else planLbl.textContent = t('실행 계획 단계', 'Working Plan Steps');
+   }
+   const isComplete = plan.doneCount === plan.totalCount && plan.totalCount > 0;
+   if (planBadge) {
+    planBadge.textContent = t(plan.doneCount + '/' + plan.totalCount + ' 완료', plan.doneCount + '/' + plan.totalCount + ' done');
+    planBadge.classList.toggle('is-complete', isComplete);
+   }
+   if (planTrack && planFill) {
+    planTrack.hidden = false;
+    const ratio = plan.totalCount > 0 ? Math.max(0, Math.min(1, plan.doneCount / plan.totalCount)) : 0;
+    planFill.style.transform = 'scaleX(' + ratio.toFixed(4) + ')';
+    planFill.classList.toggle('is-complete', isComplete);
+   }
+   planList.replaceChildren();
+   for (const step of plan.steps) {
+    const meta = workingPlanStepStatusMeta(step.status);
+    const li = el('li', 'ti-plan-step ' + meta.cls);
+    const numEl = el('span', 'ti-plan-step-num', String(step.number));
+    const icoEl = el('span', 'ti-plan-step-ico ' + meta.cls, meta.icon);
+    icoEl.setAttribute('aria-label', meta.label);
+    icoEl.title = meta.label;
+    const main = el('div', 'ti-plan-step-main');
+    const head = el('div', 'ti-plan-step-head');
+    head.append(el('span', 'ti-plan-step-title', step.title));
+    if (step.assignee) {
+     const botName = typeof displayName === 'function' ? displayName(step.assignee) : step.assignee;
+     head.append(el('span', 'ti-plan-step-assignee', botName));
+    }
+    main.append(head);
+    if (step.detail) {
+     main.append(el('div', 'ti-plan-step-detail', step.detail));
+    }
+    li.append(numEl, icoEl, main);
+    planList.append(li);
+   }
+  }
+ }
+
+ // 3. Linked bot_schedules for this task
+ const schedSec = $('taskInspectorSchedulesSection');
+ const schedLbl = $('taskInspectorSchedulesLbl');
+ const schedBadge = $('taskInspectorSchedulesBadge');
+ const schedList = $('taskInspectorSchedulesList');
+ if (schedSec && schedList) {
+  schedSec.setAttribute('aria-label', t('연결된 예약 일정', 'Linked Schedules'));
+  if (schedLbl) {
+   const lblSpan = schedLbl.querySelector('.kub-lbl');
+   if (lblSpan) lblSpan.textContent = t('연결된 예약 일정', 'Linked Schedules');
+   else schedLbl.textContent = t('연결된 예약 일정', 'Linked Schedules');
+  }
+  const linked = collectTaskLinkedSchedules(tk);
+  if (schedBadge) schedBadge.textContent = String(linked.length);
+  schedList.replaceChildren();
+  if (!linked.length) {
+   const emptyWrap = el('div', 'ti-sched-empty-wrap');
+   emptyWrap.append(el('p', 'form-note ti-sched-empty', t('연결된 예약 일정이 없습니다.', 'No linked schedules yet.')));
+   if (typeof openTaskScheduleCreateFromChip === 'function') {
+    const addBtn = el('button', 'ti-sched-add-btn', t('+ 일정 예약', '+ Schedule'));
+    addBtn.type = 'button';
+    addBtn.setAttribute('aria-label', t('이 업무에 새 예약 일정 추가', 'Add a new schedule for this task'));
+    addBtn.addEventListener('click', () => {
+     if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+     openTaskScheduleCreateFromChip(tk);
+    });
+    emptyWrap.append(addBtn);
+   }
+   schedList.append(emptyWrap);
+  } else {
+   for (const scd of linked) {
+    const stMeta = scheduleLinkageStatusMeta(scd.status);
+    const timeStr = formatScheduleKstLocal(scd.scheduled_at);
+    const botId = String(scd.bot_id || '').trim();
+    const botName = String(scd.bot_alias || '').trim() || (botId && typeof displayName === 'function' ? displayName(botId) : botId);
+    const row = el('button', 'ti-sched-row');
+    row.type = 'button';
+    row.dataset.scheduleId = String(scd.id);
+    const titleTxt = String(scd.title || ('#' + scd.id)).trim();
+    row.setAttribute('aria-label', t('예약 일정 ' + titleTxt + ' 열기', 'Open schedule ' + titleTxt));
+    const pill = el('span', 'ti-sched-pill ' + stMeta.cls, stMeta.label);
+    const main = el('span', 'ti-sched-main');
+    main.append(el('span', 'ti-sched-title', titleTxt));
+    const subParts = [];
+    if (timeStr) subParts.push(timeStr);
+    if (botName) subParts.push(botName);
+    if (subParts.length) main.append(el('span', 'ti-sched-meta', subParts.join(' · ')));
+    row.append(pill, main);
+    row.addEventListener('click', () => jumpFromTaskInspectorToSchedule(scd, row));
+    schedList.append(row);
+   }
+  }
+  const rid = String(tk.room_id || '').trim();
+  if (rid && !taskInspectorRoomSchedCache.loadedRooms.has(rid)) {
+   void ensureTaskInspectorRoomSchedules(rid, tk.id);
+  }
+ }
 }
 // --- A11 Workspace Route Owner: one strict parser, one canonical writer, one dispatcher ---
 var workspaceRouteState = { navGen: 0, applying: false, autoOpenTimers: [] };

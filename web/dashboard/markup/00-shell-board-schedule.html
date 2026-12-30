@@ -415,6 +415,7 @@
   </header>
   <div class="task-inspector-body">
    <button type="button" id="taskInspectorJumpSource" class="task-inspector-jump" hidden><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">원본 메시지로 이동</span></button>
+   <div id="taskInspectorRoomRow" class="ti-room-row" hidden></div>
    <form id="taskInspectorForm" class="form" style="margin:0">
     <input type="hidden" id="taskInspectorId" value="">
     <label><span id="taskInspectorTitleLbl">제목</span><input type="text" id="taskInspectorTitle" maxlength="140" required></label>
@@ -460,6 +461,21 @@
      <input type="text" id="taskInspectorSubtaskInput" maxlength="200" placeholder="+ 하위 할 일 추가…" aria-label="하위 할 일 추가">
      <button type="submit" id="taskInspectorSubtaskAdd" aria-label="하위 할 일 추가">+ 추가</button>
     </form>
+   </section>
+   <section id="taskInspectorPlanSection" class="task-inspector-section ti-plan-section" aria-label="실행 계획 단계" hidden>
+    <div class="ti-plan-head">
+     <h3 id="taskInspectorPlanLbl"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">실행 계획 단계</span></h3>
+     <span id="taskInspectorPlanBadge" class="ti-plan-badge">0/0</span>
+    </div>
+    <div id="taskInspectorPlanTrack" class="ti-plan-track" hidden><span id="taskInspectorPlanFill" class="ti-plan-fill"></span></div>
+    <ol id="taskInspectorPlanList" class="ti-plan-list"></ol>
+   </section>
+   <section id="taskInspectorSchedulesSection" class="task-inspector-section ti-schedules-section" aria-label="연결된 예약 일정">
+    <div class="ti-sched-head">
+     <h3 id="taskInspectorSchedulesLbl"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결된 예약 일정</span></h3>
+     <span id="taskInspectorSchedulesBadge" class="ti-sched-cnt">0</span>
+    </div>
+    <div id="taskInspectorSchedulesList" class="ti-sched-list"></div>
    </section>
    <section class="task-inspector-section">
     <h3 id="taskInspectorFollowupLbl"><span class="kub-ico-slot" data-kub-ico="reply" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">후속 지시 보내기</span></h3>
