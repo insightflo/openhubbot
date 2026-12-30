@@ -2,7 +2,7 @@
 """Which approvals of the last days the new comparison would call the same.
 Real model, database read only, nothing is sent or changed.
 
-  python3 scripts/same_requests_probe.py --prod-db peers.db --since 2026-12-15T00:00:00Z --rounds 2 --out same.json
+  python3 scripts/same_requests_probe.py --prod-db peers.db --since 2026-12-15T00:00:00Z --rounds 2 --only 30,45,52,63 --out same.json
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ def main() -> None:
     p.add_argument("--prod-db", required=True)
     p.add_argument("--since", required=True)
     p.add_argument("--rounds", type=int, default=2)
+    p.add_argument("--only", help="newer approvals to compare, like 30,52")
     p.add_argument("--out", required=True)
     args = p.parse_args()
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -34,6 +35,9 @@ def main() -> None:
     cases = json.loads(subprocess.run(
         ["bun", str(ROOT / "scripts/same_requests_cases.ts"), str(Path(args.prod_db).resolve()), args.since],
         check=True, capture_output=True, text=True).stdout)
+    if args.only:
+        wanted = {int(number) for number in args.only.split(",")}
+        cases = [case for case in cases if case["new"]["id"] in wanted]
     with tempfile.TemporaryDirectory() as tmp:
         source, result = Path(tmp) / "in.json", Path(tmp) / "out.json"
         source.touch(mode=0o600)
