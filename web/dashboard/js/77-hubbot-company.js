@@ -278,6 +278,7 @@ async function loadHubBotCompany() {
   hbcSay(error && error.message ? error.message : t('불러오지 못했습니다.', 'Could not load.'), true);
  }
  renderHubBotCompany();
+ if (typeof renderHomeOverviewIfVisible === 'function') renderHomeOverviewIfVisible();
 }
 function renderHubBotCompany() {
  const list = $('hubbotCompanyList');

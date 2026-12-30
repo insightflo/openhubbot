@@ -1,7 +1,8 @@
 <div class="app" id="app">
 <header class="chrome">
  <div class="topline">
-  <div class="brand"><svg class="brandmark" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9 16 16 26 9M6 23 16 16 26 23M16 3V29" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="16" r="4" fill="var(--bg)" stroke="currentColor"/><circle cx="6" cy="9" r="2" fill="currentColor"/><circle cx="26" cy="23" r="2" fill="currentColor"/></svg><div><b>OpenHubBot</b><small>Live Signal Hub</small></div><span class="dot off" id="sseDot" role="status" aria-label="Stream disconnected"></span></div>
+  <div class="brand"><svg class="brandmark" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9 16 16 26 9M6 23 16 16 26 23M16 3V29" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="16" r="4" fill="var(--bg)" stroke="currentColor"/><circle cx="6" cy="9" r="2" fill="currentColor"/><circle cx="26" cy="23" r="2" fill="currentColor"/></svg><div><b>OpenHubBot</b><small>Live Signal Hub</small></div><button type="button" id="connHealthBtn" class="conn-health-btn" aria-label="허브 연결 상태: 대기 중" title="연결 상태: 대기 중"><span class="dot off" id="sseDot" role="status" aria-label="Stream disconnected"></span><span id="connHealthTip" class="conn-health-tip" role="tooltip">연결 확인 중</span></button></div>
+  <nav class="pills group home-surface-switch" id="homeSurfaceSwitch" aria-label="홈 화면 전환"><button type="button" id="homeViewOverviewBtn" data-home-view="overview" aria-pressed="true" aria-label="홈 개요 보기">홈</button><button type="button" id="homeViewTopologyBtn" data-home-view="topology" aria-pressed="false" aria-label="실시간 토폴로지 보기">토폴로지</button></nav>
   <nav class="pills group" aria-label="Peer visibility" id="viewFilters"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="online" aria-pressed="false">Online</button><button type="button" data-filter="offline" aria-pressed="false">Offline</button><button type="button" data-filter="managed" aria-pressed="false">Managed</button></nav>
   <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="ceoInboxDrawer" aria-label="승인·막힘 인박스 열기" title="승인·막힘 인박스 열기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">승인·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
   <div class="group top-actions">
@@ -68,7 +69,7 @@
  </div>
  <div class="instruments" id="instrumentsBar">
   <div class="instruments-mob-head"><strong id="instrumentsMobTitle"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">실시간 지표 · 표시 설정</span></strong><button type="button" id="mobileInstrumentsClose" class="inspector-close" aria-label="Close metrics">×</button></div>
-  <div class="lights"><span class="light" id="onlineLight" title="온라인 봇 수"><i class="dot off" id="onlineDot"></i> <span id="onlineLightLabel">온라인</span> <strong id="onlineCount">—</strong></span><span class="light" id="workingLight" title="현재 작업중 / 승인대기 중인 봇"><i class="dot off" id="workingDot"></i> <span id="workingLightLabel">작업 중</span> <strong id="workingCount">0</strong></span><span class="light" id="offlineLight" title="오프라인 봇 수"><i class="dot off" id="offlineDot"></i> <span id="offlineLightLabel">오프라인</span> <strong id="offlineCount">—</strong></span><span class="light" id="queueLight" title="아직 전달되지 않은 대기 메시지 수"><i class="dot off" id="queueDot"></i> <span id="queueLightLabel">대기</span> <strong id="queuedCount">—</strong></span></div>
+  <div class="lights"><button type="button" class="light light-toggle" id="onlineLight" aria-pressed="false" aria-label="온라인 봇만 보기" title="온라인 봇 수"><i class="dot off" id="onlineDot" aria-hidden="true"></i> <span id="onlineLightLabel">온라인</span> <strong id="onlineCount">—</strong></button><button type="button" class="light light-toggle" id="workingLight" aria-pressed="false" aria-label="작업 중인 봇만 보기" title="현재 작업중 / 승인대기 중인 봇"><i class="dot off" id="workingDot" aria-hidden="true"></i> <span id="workingLightLabel">작업 중</span> <strong id="workingCount">0</strong></button><button type="button" class="light light-toggle" id="offlineLight" aria-pressed="false" aria-label="오프라인 봇만 보기" title="오프라인 봇 수"><i class="dot off" id="offlineDot" aria-hidden="true"></i> <span id="offlineLightLabel">오프라인</span> <strong id="offlineCount">—</strong></button><button type="button" class="light light-toggle" id="queueLight" aria-haspopup="dialog" aria-expanded="false" aria-controls="queueBreakdownPopover" aria-label="대기 메시지 상세 보기" title="아직 전달되지 않은 대기 메시지 수"><i class="dot off" id="queueDot" aria-hidden="true"></i> <span id="queueLightLabel">대기</span> <strong id="queuedCount">—</strong></button></div>
   <div class="dial"><svg viewBox="0 0 80 60" role="img" aria-label="Message velocity gauge"><path d="M10 48 A32 32 0 1 1 70 48" fill="none" stroke="var(--border)" stroke-width="5" stroke-linecap="round"/><path id="velocityArc" d="M10 48 A32 32 0 1 1 70 48" fill="none" stroke="var(--cyan)" stroke-width="5" stroke-linecap="round" pathLength="100" stroke-dasharray="0 100"/><path id="needle" d="M40 36 L18 44" stroke="var(--text)" stroke-width="1.5"/><circle cx="40" cy="36" r="3" fill="var(--cyan)"/></svg><div><strong id="velocity">—</strong><div class="metric-label"><span id="velocityUnitLabel">분당 메시지</span> <span id="gaugeScale">/ 60</span></div></div></div>
   <div class="delivery"><div class="group"><span class="metric-label" id="deliveryMetricLabel">전달률</span><strong id="deliveryRate">—</strong></div><div class="fuel" role="meter" aria-label="Delivery rate" aria-valuemin="0" aria-valuemax="100" id="deliveryMeter"><span id="deliveryBar"></span></div></div>
   <span class="clients" id="clients">SSE · — clients</span>
@@ -82,17 +83,38 @@
    <button type="button" id="starBannerClose" class="star-close" aria-label="나중에 보기" title="14일간 숨기기">×</button>
   </div>
  </div>
+ <div id="netDiagStrip" class="net-diag-strip" role="region" aria-label="네트워크 및 지연 시간 진단" hidden>
+  <div class="net-diag-meta">
+   <span id="netDiagStatus">연결 상태: 대기 중</span>
+   <span id="netDiagRtt" class="net-diag-rtt">RTT — ms</span>
+   <span id="netDiagLastSync">최근 동기화: —</span>
+  </div>
+  <button type="button" id="netReconnectBtn" class="net-diag-btn" aria-label="허브 수동 재연결"><span class="kub-ico-slot" data-kub-ico="refresh" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">재연결</span></button>
+ </div>
 </header>
 <main class="workspace inspector-collapsed" id="workspace">
+ <section id="homeOverviewSpace" class="home-overview-space" aria-label="홈 개요"></section>
  <section class="canvas" aria-label="Live peer topology">
-  <div class="canvas-head"><div><div class="eyebrow">Network · Topology</div><h1>Every peer. One shared signal.</h1><p id="canvasSubtitle">Waiting for the first broker snapshot.</p></div><div class="canvas-status"><span class="live-label" id="connection">CONNECTING</span><p id="updated">No snapshot yet</p><div class="camera-controls" aria-label="Topology camera controls"><button type="button" id="zoomOut" aria-label="Zoom out">−</button><span id="zoomLevel" aria-live="polite">100%</span><button type="button" id="zoomIn" aria-label="Zoom in">+</button><button type="button" id="fitCamera">Fit</button><button type="button" id="autoLayout">Auto layout</button><div id="topoZoomPresets" class="topo-zoom-presets" role="group" aria-label="토폴로지 줌 프리셋"><button type="button" id="topoZoomFitBtn" class="topo-zoom-btn" aria-label="전체 토폴로지 맞춤">Fit All</button><button type="button" id="topoZoomOnlineBtn" class="topo-zoom-btn" aria-label="온라인 봇에 맞춤">Online</button><button type="button" id="topoZoomResetBtn" class="topo-zoom-btn" aria-label="토폴로지 줌 초기화">Reset</button></div></div></div></div>
-  <div id="netDiagStrip" class="net-diag-strip" role="region" aria-label="네트워크 및 지연 시간 진단">
-   <div class="net-diag-meta">
-    <span id="netDiagStatus">연결 상태: 대기 중</span>
-    <span id="netDiagRtt" class="net-diag-rtt">RTT — ms</span>
-    <span id="netDiagLastSync">최근 동기화: —</span>
+  <div class="canvas-head">
+   <div class="canvas-head-left">
+    <h1 class="canvas-title">토폴로지</h1>
+    <div id="topoStatusPills" class="topo-status-pills" role="group" aria-label="봇 상태 필터">
+     <button type="button" id="topoOnlinePill" class="topo-status-pill" aria-pressed="false" aria-label="온라인 봇 필터 토글"><i class="dot off" id="topoOnlineDot" aria-hidden="true"></i><span id="topoOnlineLabel">온라인</span><strong id="topoOnlineCount">0</strong></button>
+     <button type="button" id="topoWorkingPill" class="topo-status-pill" aria-pressed="false" aria-label="작업 중 봇 필터 토글"><i class="dot off" id="topoWorkingDot" aria-hidden="true"></i><span id="topoWorkingLabel">작업 중</span><strong id="topoWorkingCount">0</strong></button>
+     <button type="button" id="topoOfflinePill" class="topo-status-pill" aria-pressed="false" aria-label="오프라인 봇 필터 토글"><i class="dot off" id="topoOfflineDot" aria-hidden="true"></i><span id="topoOfflineLabel">오프라인</span><strong id="topoOfflineCount">0</strong></button>
+     <button type="button" id="topoQueuedPill" class="topo-status-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="queueBreakdownPopover" aria-label="대기 메시지 상세 보기"><i class="dot off" id="topoQueuedDot" aria-hidden="true"></i><span id="topoQueuedLabel">대기</span><strong id="topoQueuedCount">0</strong></button>
+    </div>
+    <div class="topo-help-wrap">
+     <button type="button" id="topoHelpBtn" class="topo-help-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="topoHelpPopover" aria-label="토폴로지 조작 안내" title="토폴로지 조작 안내">?</button>
+     <div id="topoHelpPopover" class="topo-help-popover kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="topoHelpTitle" hidden>
+      <div class="topo-help-head"><strong id="topoHelpTitle">토폴로지 안내</strong><button type="button" id="topoHelpClose" class="topo-help-close" aria-label="안내 닫기">×</button></div>
+      <p id="topoHelpBody" class="topo-help-body">봇을 클릭하면 대화방이 열리고, 호스트를 클릭하면 하위 봇 목록을 확인할 수 있습니다. 드래그로 이동하고 휠로 확대/축소하며 우클릭으로 빠른 작업을 실행합니다.</p>
+      <p id="topoHelpHubMeta" class="topo-help-meta"></p>
+     </div>
+    </div>
+    <p id="canvasSubtitle" class="sr-only">Waiting for the first broker snapshot.</p>
    </div>
-   <button type="button" id="netReconnectBtn" class="net-diag-btn" aria-label="허브 수동 재연결"><span class="kub-ico-slot" data-kub-ico="refresh" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">재연결</span></button>
+   <div class="canvas-status"><span class="live-label" id="connection">CONNECTING</span><p id="updated">No snapshot yet</p><div class="camera-controls" aria-label="Topology camera controls"><button type="button" id="zoomOut" aria-label="Zoom out">−</button><span id="zoomLevel" aria-live="polite">100%</span><button type="button" id="zoomIn" aria-label="Zoom in">+</button><button type="button" id="fitCamera">Fit</button><button type="button" id="autoLayout">Auto layout</button><div id="topoZoomPresets" class="topo-zoom-presets" role="group" aria-label="토폴로지 줌 프리셋"><button type="button" id="topoZoomFitBtn" class="topo-zoom-btn" aria-label="전체 토폴로지 맞춤">Fit All</button><button type="button" id="topoZoomOnlineBtn" class="topo-zoom-btn" aria-label="온라인 봇에 맞춤">Online</button><button type="button" id="topoZoomResetBtn" class="topo-zoom-btn" aria-label="토폴로지 줌 초기화">Reset</button></div></div></div>
   </div>
   <section id="onboardingChecklistCard" class="onboarding-card" aria-label="시작 체크리스트" hidden>
    <div class="ob-card-head">
@@ -322,31 +344,35 @@
   <div id="boardScheduleQuickSlots" class="board-schedule-quick-slots" role="group" aria-label="빠른 시간 선택"></div>
  </div>
  <div id="boardSavedViewsBar" class="board-saved-views" role="region" aria-label="저장된 뷰"></div>
- <section id="boardAnalyticsStrip" class="board-analytics-strip" aria-label="업무 현황 분석">
+ <section id="boardAnalyticsStrip" class="board-analytics-strip" aria-label="업무 현황 분석" hidden>
   <div class="ba-head">
-   <button type="button" id="boardAnalyticsToggle" class="ba-toggle" aria-expanded="true" aria-controls="boardAnalyticsBody" aria-label="업무 분석 요약 접기 또는 펼치기"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span id="boardAnalyticsToggleLabel" class="kub-lbl">분석 요약</span> <span id="boardAnalyticsChev" aria-hidden="true">▴</span></button>
+   <button type="button" id="boardAnalyticsToggle" class="ba-toggle" aria-expanded="false" aria-controls="boardAnalyticsBody" aria-label="업무 분석 요약 접기 또는 펼치기"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span id="boardAnalyticsToggleLabel" class="kub-lbl">분석 요약</span> <span id="boardAnalyticsChev" aria-hidden="true">▾</span></button>
    <span id="boardAnalyticsHeaderMeta" class="ba-head-meta"></span>
   </div>
-  <div id="boardAnalyticsBody" class="ba-body">
+  <div id="boardAnalyticsBody" class="ba-body" hidden>
    <div id="boardAnalyticsKpis" class="ba-kpis"></div>
    <div id="boardAnalyticsBar" class="ba-stacked-bar" role="img" aria-label="상태별 업무 분포"></div>
    <div id="boardAnalyticsLegend" class="ba-legend"></div>
    <div id="boardAnalyticsWorkload" class="ba-workload" role="group" aria-label="봇별 활성 업무 부하"></div>
   </div>
  </section>
- <div id="boardFilters" class="board-filters" role="group" aria-label="Filter by bot"></div>
- <div id="boardGroupBar" class="board-group-bar" role="region" aria-label="업무 그룹 기준">
-  <div class="board-group-wrap">
-   <span id="boardGroupLabel" class="board-group-lbl">그룹 기준</span>
-   <div id="boardGroupBy" class="board-group-switch kub-tabset" role="group" aria-label="업무 그룹 기준 선택">
-    <button type="button" id="boardGroupStatusBtn" data-group-by="status" aria-pressed="true" aria-label="상태별 보기"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">상태</span></button>
-    <button type="button" id="boardGroupPriorityBtn" data-group-by="priority" aria-pressed="false" aria-label="우선순위별 스윔레인"><span class="kub-ico-slot" data-kub-ico="flame" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">우선순위</span></button>
-    <button type="button" id="boardGroupAssigneeBtn" data-group-by="assignee" aria-pressed="false" aria-label="담당 봇별 스윔레인"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">담당 봇</span></button>
+ <div id="boardCompactToolbar" class="board-compact-toolbar">
+  <div id="boardFilters" class="board-filters" role="group" aria-label="Filter by bot"></div>
+  <div id="boardGroupBar" class="board-group-bar" role="region" aria-label="업무 그룹 기준">
+   <div class="board-group-wrap">
+    <span id="boardGroupLabel" class="board-group-lbl">그룹 기준</span>
+    <div id="boardGroupBy" class="board-group-switch kub-tabset" role="group" aria-label="업무 그룹 기준 선택">
+     <button type="button" id="boardGroupStatusBtn" data-group-by="status" aria-pressed="true" aria-label="상태별 보기"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">상태</span></button>
+     <button type="button" id="boardGroupPriorityBtn" data-group-by="priority" aria-pressed="false" aria-label="우선순위별 스윔레인"><span class="kub-ico-slot" data-kub-ico="flame" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">우선순위</span></button>
+     <button type="button" id="boardGroupAssigneeBtn" data-group-by="assignee" aria-pressed="false" aria-label="담당 봇별 스윔레인"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">담당 봇</span></button>
+    </div>
+    <button type="button" id="boardDensityBtn" class="board-density-btn" aria-pressed="false" aria-label="보드 밀도 전환"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">편안</span></button>
+    <button type="button" id="boardAnalyticsToolbarBtn" class="board-tool-toggle" aria-pressed="false" aria-expanded="false" aria-controls="boardAnalyticsStrip" aria-label="업무 분석 요약 펼치기 또는 접기"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span id="boardAnalyticsToolbarLabel" class="kub-lbl">분석</span></button>
+    <button type="button" id="boardQuickAddToggleBtn" class="board-tool-toggle" aria-pressed="false" aria-expanded="false" aria-controls="boardQuickAddForm" aria-label="빠른 업무 추가 입력창 열기 또는 닫기"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span id="boardQuickAddToggleLabel" class="kub-lbl">빠른 추가</span></button>
    </div>
-   <button type="button" id="boardDensityBtn" class="board-density-btn" aria-pressed="false" aria-label="보드 밀도 전환"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">편안</span></button>
   </div>
  </div>
- <form id="boardQuickAddForm" class="board-quick-add" autocomplete="off">
+ <form id="boardQuickAddForm" class="board-quick-add" autocomplete="off" hidden>
   <input type="text" id="boardQuickAddInput" class="board-quick-add-input" maxlength="140" placeholder="빠른 업무 추가… (제목 입력 후 Enter)" aria-label="빠른 업무 추가">
   <button type="button" id="boardQuickAddPriority" class="board-chip board-quick-prio" aria-pressed="false" aria-label="긴급 우선순위 토글" title="긴급 우선순위 토글"><span class="kub-ico-slot" data-kub-ico="flame" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">긴급</span></button>
   <button type="submit" id="boardQuickAddSubmit" class="primary">+ 추가</button>
@@ -612,5 +638,13 @@
    </div>
   </div>
  </aside>
+</div>
+<div id="queueBreakdownPopover" class="queue-popover kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="queuePopoverTitle" hidden>
+ <header class="qp-head">
+  <div class="qp-head-left"><h3 id="queuePopoverTitle">대기 메시지 상세</h3><span id="queuePopoverTotal" class="ov-count is-warn">0건</span></div>
+  <button type="button" id="queuePopoverClose" class="topo-help-close" aria-label="대기 메시지 상세 닫기">×</button>
+ </header>
+ <p id="queuePopoverSub" class="qp-sub">아직 봇에게 전달되지 않은 미전달 메시지입니다.</p>
+ <div id="queuePopoverList" class="qp-body"></div>
 </div>
 <div id="mobTip" class="mob-tip" role="tooltip" hidden></div>

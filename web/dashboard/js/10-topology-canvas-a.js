@@ -706,7 +706,11 @@ let camera = {x:0,y:0,w:1000,h:650}, atFit = true, layout = loadLayout(), camera
 let peerColors = loadColors();
 const FLOW_LIFETIME = 12000, BUBBLE_LIFETIME = 60000, BUBBLE_FADE = 15000;
 const peers = () => displayed ? displayed.peers : [];
-function filtered() { return orderedPeers().filter(peer => filter === 'all' || (filter === 'online' && online(peer)) || (filter === 'offline' && !online(peer)) || (filter === 'managed' && managed(peer))); }
+function isPeerWorking(peer) {
+ const act = typeof peerActivity === 'function' ? peerActivity(peer).state : '';
+ return act === 'working' || act === 'waiting';
+}
+function filtered() { return orderedPeers().filter(peer => filter === 'all' || (filter === 'online' && online(peer)) || (filter === 'working' && isPeerWorking(peer)) || (filter === 'offline' && !online(peer)) || (filter === 'managed' && managed(peer))); }
 // Dedicated Topology-only composer. `peers()` never grows a synthetic HubBot entry: the
 // managed built-in node exists solely inside the live topology canvas.
 function topologyPeers() {
@@ -714,6 +718,7 @@ function topologyPeers() {
  if (filter === 'offline') return visible;
  const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
  if (!hb) return visible;
+ if (filter === 'working' && hb.activity !== 'working') return visible;
  if (visible.some(peer => isHubBot(peer))) return visible;
  const topologyHubBotPeer = { ...hubBotPeer(hb), managed: true };
  return topologyHubBotPeer ? [...visible, topologyHubBotPeer] : visible;
