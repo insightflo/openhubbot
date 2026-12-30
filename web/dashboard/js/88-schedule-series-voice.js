@@ -794,12 +794,15 @@ function mergeSeriesWindowIntoScheduleDisplay(realRows, firstResp) {
   seenVirtual.add(key);
   merged.push(row);
  }
- for (const key of ['total','all','pending','done','hold','deferred']) {
+ for (const key of ['total','pending','done','hold','deferred']) {
   const base = Number(counts[key]) || 0;
   const extra = Number(sidecar.counts[key]) || 0;
   counts[key] = base + extra;
  }
- if (!Number.isFinite(Number(counts.all))) counts.all = Number(counts.total) || 0;
+ const mergedTotalRaw = counts.total != null && counts.total !== '' ? Number(counts.total) : NaN;
+ counts.all = Number.isFinite(mergedTotalRaw)
+  ? mergedTotalRaw
+  : ((Number(counts.pending) || 0) + (Number(counts.done) || 0) + (Number(counts.hold) || 0) + (Number(counts.deferred) || 0));
  for (const theme of sidecar.themes) themes.add(String(theme));
  merged.sort(compareScheduleDisplayRows);
  return { schedules: merged, counts, themes: Array.from(themes).sort() };
