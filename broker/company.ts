@@ -235,6 +235,11 @@ export function createCompanyModule(deps: CompanyDeps) {
     const first = (from ? earlier.filter((row) => row.read_at <= start).at(-1) : undefined) ?? earlier.find((row) => row.read_at >= start) ?? earlier.at(-1);
     return { value: first ? round(((last.value! - first.value!) / (lastMs - Date.parse(first.read_at))) * 7 * DAY_MS) : null, at: last.read_at };
   }
+  /** At the target the owner agreed to. It is still read, and work starts again when it slips. */
+  function isReached(measure: MeasureRow): boolean {
+    const { value } = standing(measure);
+    return measure.target !== null && measure.target_state === "confirmed" && value !== null && (measure.better === "up" ? value >= measure.target : value <= measure.target);
+  }
   const unitLabel = (measure: MeasureRow): string => `${measure.unit}${measure.window === "total" ? "/주" : ""}`;
   const said = (measure: MeasureRow, value: number | null): string => value === null ? "못 잼" : `${value.toLocaleString("en-US")}${unitLabel(measure)}`;
 
@@ -761,6 +766,12 @@ export function createCompanyModule(deps: CompanyDeps) {
     }
     const draft = one("SELECT MAX(started_at) AS at FROM company_cycles WHERE unit_id = ? AND state = 'draft'", unit.id)?.at;
     if (draft && draft > iso(nowMs - unit.review_days * DAY_MS) && !(deps.mode === "act" && deps.mayAct())) return true;
+    const results = measuresOf(unit.id).filter((item) => item.kind === "result");
+    // Nothing left to move: only read on, as often as each measure wants it.
+    if (results.every(isReached)) {
+      measure(unit, iso(nowMs - Math.min(...results.map((item) => item.read_days)) * DAY_MS));
+      return true;
+    }
     if (!measure(unit, iso(nowMs - FRESH_MS)) || spent() >= deps.settings.tokensPerWeek) return true;
     return await plan(unit);
   }
@@ -817,7 +828,7 @@ export function createCompanyModule(deps: CompanyDeps) {
             const cycle = cycles.find((item) => item.state === "running");
             const { active: _active, ...rest_ } = measure;
             return {
-              ...rest_, unit_label: unitLabel(measure), reader: measure.source === "hub" ? "허브" : who(measure.reader_bot_id), now: standing(measure), before: cycle ? standing(measure, cycle.started_at) : null,
+              ...rest_, unit_label: unitLabel(measure), reached: isReached(measure), reader: measure.source === "hub" ? "허브" : who(measure.reader_bot_id), now: standing(measure), before: cycle ? standing(measure, cycle.started_at) : null,
               // Whoever does the work also reads its result. Worth knowing when the number is judged.
               self_read: Boolean(measure.reader_bot_id) && cycles.slice(0, 1).some((item) => betsOf(item).some((bet) => bet.bot_id === measure.reader_bot_id)),
               readings: known.slice(-30).map(({ value, note, read_at, source_ref }) => ({ value, note, read_at, source_ref })),

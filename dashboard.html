@@ -51438,7 +51438,7 @@ function hbcMeasureLine(measure) {
  if (measure.target !== null && measure.target !== undefined) {
   parts.push(t('목표 ', 'target ') + hbcNumber(measure, measure.target) + (measure.target_by ? ' · ' + measure.target_by : '') + (measure.target_state === 'confirmed' ? '' : t(' (제안)', ' (proposed)')));
  }
- return parts.join(' → ');
+ return parts.join(' → ') + (measure.reached ? t(' · 목표에 닿음', ' · target reached') : '');
 }
 function hbcMeasure(measure) {
  const row = el('div', 'hbc-measure' + (measure.kind === 'activity' ? ' is-activity' : ''));
@@ -51500,6 +51500,7 @@ function hbcUnit(unit, over) {
  }
  if (unit.cycle) card.append(hbcRound(unit.cycle, measures, unit.cycle.no + t('회차 진행 중 · 평가 ', ' · running, review ') + hbcDay(unit.cycle.review_at)));
  else if (unit.draft) card.append(hbcRound(unit.draft, measures, t('허브봇이 세워 본 계획 (아직 시작하지 않음)', 'A plan HubBot tried out (not started)')));
+ else if (measures.some(row => row.kind === 'result') && measures.every(row => row.kind !== 'result' || row.reached)) card.append(el('p', 'hbc-note', t('목표에 닿아 있어 재기만 합니다. 멀어지면 다시 회차를 시작합니다.', 'At its target, so it is only read. A new round starts when it slips.')));
  const past = unit.past || [];
  if (past.length) {
   const more = el('details', 'hbc-more');

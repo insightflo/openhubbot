@@ -235,6 +235,18 @@ class RoundTests(CompanyCase):
         self.assertEqual(_wait_for(lambda: self.cycle(no=1)["bets"][0].get("task_id"), description="the task again"), task_id)
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(1,)])
 
+    def test_a_department_at_its_target_is_only_read(self) -> None:
+        self.alone()
+        self.unit(target=10, target_state="confirmed")
+        self.bets = [self.bet()]
+        self.begin()
+        self.answer("12")
+        _wait_for(lambda: self.company_now()["measures"][0]["reached"] or None, description="the target")
+        self.settle()
+        self.assertEqual((self.engine.steps, self.sqlite_all("SELECT COUNT(*) FROM company_cycles")), ([], [(0,)]))
+        self.save("units", {"id": self.unit_id, "measures": [{"id": self.measure, "target": 30, "target_state": "confirmed"}]})
+        self.cycle(no=1, state="running")
+
     def test_a_card_is_taken_back_when_its_round_ends_unanswered(self) -> None:
         self.alone()
         self.unit(target_state="confirmed")
