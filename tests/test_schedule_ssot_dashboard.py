@@ -111,6 +111,42 @@ class ScheduleSsotDashboardTests(unittest.TestCase):
         transitions = re.findall(r"transition\s*:\s*([^;}]+)", css)
         self.assertTrue(all(re.search(r"(?:transform|opacity)", item) and not re.search(r"(?:^|,)\s*(?:all|background|color|border|height|width|padding|margin)\b", item) for item in transitions))
 
+    def test_schedule_count_prefix_and_filter_label_regressions(self) -> None:
+        # #26: filter labels (봇 / 주제) must stay on one line.
+        css_match = re.search(r"\.sched-field\{([^}]+)\}", HTML)
+        self.assertIsNotNone(css_match)
+        assert css_match is not None
+        self.assertIn("white-space:nowrap", css_match.group(1))
+        self.assertIn("flex-shrink:0", css_match.group(1))
+
+        # #24: backend returns counts.total without counts.all; UI must display total/sum instead of 0.
+        self.assertIn("const allCount = Number.isFinite(totalRaw) ? totalRaw : (Number.isFinite(allRaw) ? allRaw : (pendingCount + doneCount + holdCount + deferredCount));", HTML)
+        self.assertIn("if ($('schedCountAll')) $('schedCountAll').textContent = String(allCount);", HTML)
+        self.assertIn("for (const key of ['total','pending','done','hold','deferred'])", HTML)
+
+        # #25: duplicated theme/prefix text is normalized via formatScheduleDisplayTitle.
+        self.assertIn("function formatScheduleDisplayTitle(titleText, themeText)", HTML)
+        self.assertIn("titleSpan.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';", HTML)
+        self.assertIn("titleEl.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';", HTML)
+        fn_start = HTML.index("function formatScheduleDisplayTitle(")
+        fn_end = HTML.index("\nfunction buildScheduleCardElement(", fn_start)
+        fn_src = HTML[fn_start:fn_end]
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to execute formatScheduleDisplayTitle")
+        assert node is not None
+        script = (
+            fn_src
+            + "\nconst assert = require('node:assert/strict');"
+            + "\nassert.equal(formatScheduleDisplayTitle('마감 하루 전 점검: 마감: T Cloud €250', '마감: T Cloud €250'), '마감 하루 전 점검');"
+            + "\nassert.equal(formatScheduleDisplayTitle('마감: T Cloud €250: 세부 점검', '마감: T Cloud €250'), '세부 점검');"
+            + "\nassert.equal(formatScheduleDisplayTitle('마감: 마감: T Cloud €250', ''), '마감: T Cloud €250');"
+            + "\nassert.equal(formatScheduleDisplayTitle('마감: T Cloud €250', '마감: T Cloud €250'), '마감: T Cloud €250');"
+            + "\nassert.equal(formatScheduleDisplayTitle('https://example.com', ''), 'https://example.com');"
+            + "\nassert.equal(formatScheduleDisplayTitle('일정 확인', '비용'), '일정 확인');"
+        )
+        res = subprocess.run([node, "-e", script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
 
 class ScheduleLiveBrokerCdpTests(unittest.TestCase):
     @classmethod

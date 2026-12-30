@@ -1615,7 +1615,7 @@ class HubBotJob {
   /// `'background' | 'subagent' | 'detached_turn' | 'routine'`.
   final String kind;
 
-  /// `'queued' | 'running' | 'completed' | 'failed' | 'cancelled'`.
+  /// `'queued' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled'`.
   final String status;
   final String title;
   final String prompt;
@@ -1644,7 +1644,9 @@ class HubBotJob {
 
   bool get isRunning => normalizedStatus == 'running';
 
-  bool get isActive => isQueued || isRunning;
+  bool get isWaiting => normalizedStatus == 'waiting';
+
+  bool get isActive => isQueued || isRunning || isWaiting;
 
   bool get isCompleted => normalizedStatus == 'completed';
 
@@ -1660,6 +1662,7 @@ class HubBotJob {
     return switch (normalizedStatus) {
       'queued' => en ? 'Queued' : '대기 중',
       'running' => en ? 'Running' : '진행 중',
+      'waiting' => en ? 'Waiting' : '진행 대기',
       'completed' => en ? 'Completed' : '완료',
       'failed' => en ? 'Failed' : '실패',
       'cancelled' => en ? 'Cancelled' : '취소됨',
@@ -1850,7 +1853,8 @@ class HubBotJobCard {
   final String error;
 
   bool get isQueued => status == 'queued';
-  bool get isActive => isQueued || status == 'running';
+  bool get isWaiting => status == 'waiting';
+  bool get isActive => isQueued || status == 'running' || isWaiting;
   bool get isCompleted => status == 'completed';
   bool get isFailed => status == 'failed';
 

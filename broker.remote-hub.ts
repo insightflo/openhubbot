@@ -59,10 +59,23 @@ import { createMcpOAuthModule, isMcpOAuthPath, type McpOAuthAccessInfo } from ".
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
-import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema, priorityDurationMs } from "./broker/task_status_check";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
+import { CompanyError, createCompanyModule, ensureCompanySchema, type CompanyMode } from "./broker/company";
+import {
+  ensurePeerActivitySpansSchema,
+  reconcileOpenSpansOnBoot,
+  recordPeerStateTransition,
+  rollupOldSpans,
+  type PeerSpanSource,
+  type PeerSpanState,
+  type TransitionOptions,
+} from "./broker/peer_activity_spans";
+import { createMessageQueuesModule } from "./broker/message_queues";
+import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
-import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema } from "./broker/approval_merge";
+import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
+import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema, withReason } from "./broker/approval_merge";
 import { type SettledCards, createSettledCards, ensureSettledCardsSchema } from "./broker/settled_cards";
 import { ORG_REVIEW_MESSAGE_PREFIX, createOrgReviewModule, ensureOrgReviewSchema } from "./broker/org_review";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema, localTime } from "./broker/schedule_followups";
@@ -72,10 +85,12 @@ import { resolveHubTenantContext } from "./tenant_context";
 import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
+import { resultsChatText, type Department, type ResultsReport } from "./broker/results_report";
 import {
   BRIEFING_DEFAULT_LIST_LIMIT,
   HubBotBriefingError,
   ackBriefingItems,
+  BRIEFING_DEFAULT_HUB_ID,
   BRIEFING_QUESTION_PRIORITY,
   dropPendingBriefingItem,
   enqueueBriefingItem,
@@ -131,6 +146,7 @@ import {
   redactSecrets,
   resolveHubBotUserTimeZone,
   saveHubBotConfig,
+  startHubBotModelCatalogRefresher,
   testHubBotConnection,
   testHubBotDecisionConnection,
   validateHubBotUrl,
@@ -900,7 +916,7 @@ function maybeDispatchBriefingFallback(
   if (!posted || !posted.ok || !(Number.isInteger(posted.message_id) && posted.message_id > 0)) {
     return { posted: false, acked: 0 };
   }
-  const ack = ackBriefingItems(db, {
+  const ack = ackBriefing({
     ids: pending.items.map((item) => item.id),
     routineRunId: saved.run.id,
     messageId: posted.message_id,
@@ -908,6 +924,15 @@ function maybeDispatchBriefingFallback(
   });
   const routine = hubBotRoutines.completeBriefingFallback(routineId, finishedAt);
   return { posted: true, message_id: posted.message_id, acked: ack.acked, routine };
+}
+
+/** Marks what a briefing said as said. A question to the person stays open until it is answered (broker/person_questions.ts). */
+function ackBriefing(opts: Parameters<typeof ackBriefingItems>[1]): ReturnType<typeof ackBriefingItems> {
+  const keyOf = db.query("SELECT dedup_key FROM hubbot_briefing_items WHERE id = ? AND processed_at IS NULL");
+  const keys = opts.ids.flatMap((id) => (keyOf.get(id) as { dedup_key: string } | null)?.dedup_key ?? []);
+  const result = ackBriefingItems(db, opts);
+  personQuestions.wasShown(keys, Number(opts.messageId));
+  return result;
 }
 
 function listHubBotPeers(): HubBotPeerView[] {
@@ -4035,6 +4060,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     ask_rules: askRules.list()
       .filter((rule) => rule.enabled)
       .map(({ id, tool, words, bots }) => ({ id, tool, words, bot_ids: bots.map((bot) => bot.id) })),
+    company: company.brief(),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
@@ -4059,7 +4085,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
 }
 
 function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; message_id: number } {
-  const text = typeof body.text === "string" ? body.text.trim() : "";
+  let text = typeof body.text === "string" ? body.text.trim() : "";
   if (!text) throw new RequestValidationError("text must not be empty");
   const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
   const replyToId = normalizeReplyToId(body.reply_to_id);
@@ -4072,11 +4098,15 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const isDailyBriefing = body.daily_briefing === true
     || body.kind === "daily_briefing"
     || body.routine_kind === "daily_briefing";
+  // How many questions still wait is counted by code, never by the model that words the briefing.
+  const questionsNote = isDailyBriefing ? personQuestions.briefingNote() : "";
+  if (questionsNote) text += `\n\n${questionsNote}`;
   const decisionNeeded = body.decision_needed === true || body.kind === "decision";
   const explicitNotify = body.notify === true;
   const incidentMarker = parseIncidentMarker(text);
   const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
+  if (questionsNote) personQuestions.noteWasShown();
   // Issue #213: only outbound hubbot -> human messages stay unread until
   // POST /api/messages/read. A non-human (bot) target has no read-ack client,
   // so it keeps the legacy immediate-delivered behavior.
@@ -4315,6 +4345,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
       pending_approvals_count: countPendingApprovals(),
       hideable_completed_rooms_count: hideableCompletedRooms,
       org_review: orgReview.report(),
+      person_questions: personQuestions.report(),
       rust_health: rustHealth,
     },
     { headers: { "Cache-Control": "no-store" } },
@@ -5031,6 +5062,8 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const limitParam = url.searchParams.get("limit");
     const limit = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : BRIEFING_DEFAULT_LIST_LIMIT;
     const hubId = url.searchParams.get("hub_id");
+    // Only the run that writes the briefing asks for it. Anybody else just looks.
+    if (url.searchParams.get("prepare") === "1" && (hubId ?? BRIEFING_DEFAULT_HUB_ID) === BRIEFING_DEFAULT_HUB_ID) personQuestions.intoBriefing();
     const listed = listPendingBriefingItems(db, { limit, hubId });
     return Response.json(
       { ok: true, items: listed.items, overflow_count: listed.overflow_count, total_pending: listed.total_pending },
@@ -5063,7 +5096,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const routineRunId = body.routine_run_id !== undefined && body.routine_run_id !== null
       ? Number(body.routine_run_id)
       : null;
-    const acked = ackBriefingItems(db, { ids, routineRunId, messageId });
+    const acked = ackBriefing({ ids, routineRunId, messageId });
     return Response.json({ ok: true, acked: acked.acked }, { headers: { "Cache-Control": "no-store" } });
   }
   // Runtime defect ledger: HubBot (or its sidecar) reports system/API/schema
@@ -5657,6 +5690,16 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       throw error;
     }
   }
+  if (/^\/company(?:\/(?:units|readings|rounds))?$/.test(sub)) {
+    try {
+      return await handleHubBotCompanyRoute(req, sub, method);
+    } catch (error) {
+      if (error instanceof CompanyError) {
+        return Response.json({ ok: false, error: error.code, message: error.message }, { status: error.status });
+      }
+      throw error;
+    }
+  }
   if (
     sub === "/skills" ||
     sub === "/skills/custom" ||
@@ -5749,7 +5792,13 @@ const {
   createHubBotReport,
   patchHubBotReport,
   deleteHubBotReport,
-} = createHubBotReportsModule({ db, hubToken: HUB_TOKEN, emitDelta });
+} = createHubBotReportsModule({
+  db,
+  hubToken: HUB_TOKEN,
+  emitDelta,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  departments: () => company.view().units as Department[],
+});
 
 function hubBotMemoryResponse(memory: SharedMemoryCard): Record<string, unknown> {
   return { ok: true, memory: memoryWithPoisonFlag(memory) };
@@ -6172,6 +6221,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
           id: report.id,
           report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: reportHtmlViewOrigin(req, url) }),
           open_marker: `[[report:${report.id}|${safeTitle}]]`,
+          ...(body.results === undefined ? {} : { chat_text: resultsChatText(JSON.parse(report.sections_json)[0] as ResultsReport) }),
         },
         { status: 201 },
       );
@@ -6406,6 +6456,33 @@ async function handleHubBotRulesRoute(req: Request, sub: string, method: string)
     return Response.json({ ok: true });
   }
   return Response.json({ error: "not_found" }, { status: 404 });
+}
+
+/**
+ * A person at the web page: a signed-in browser session. The hub token is no
+ * person, because bots and scripts hold it too, whatever `actor` they name or
+ * chat message they cite. A hub without a token cannot tell anyone apart, so
+ * there only a named bot is turned away.
+ */
+function isPersonWriting(req: Request, body: Record<string, unknown>): boolean {
+  if (isBotActor(botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req)), completionGuardActorRole(body))) return false;
+  const source = requestAuthSources.get(req);
+  return !HUB_TOKEN || source === "cookie" || source === "cf_access";
+}
+
+/** Goals, measures and rounds (broker/company.ts). Read with the hub token or a session; bots' own tokens are not let in. A person writes them. */
+async function handleHubBotCompanyRoute(req: Request, sub: string, method: string): Promise<Response> {
+  if (method === "GET" && sub === "/company") {
+    return Response.json({ ok: true, ...company.view() }, { headers: { "Cache-Control": "no-store" } });
+  }
+  if (method !== "POST") return Response.json({ error: "not_found" }, { status: 404 });
+  const body = await readJsonObject(req, { allowEmpty: true });
+  if (!isPersonWriting(req, body)) throw new CompanyError("Goals and measures are the owner's to set, from the signed-in web page", 403, "human_only");
+  if (sub === "/company/units") return Response.json({ ok: true, unit: company.saveUnit(body) });
+  if (sub === "/company/readings") company.addReading(body, "person");
+  else if (sub === "/company/rounds") company.startByHand(body);
+  else return Response.json({ error: "not_found" }, { status: 404 });
+  return Response.json({ ok: true, ...company.view() }, { status: 201 });
 }
 
 async function handleHubBotSkillsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
@@ -7358,9 +7435,10 @@ function recordSharedState(
         const details = `[공용원장 ${kst} KST · ${status}] ${initialBody}`;
         const insertedTaskId = inputTaskId ?? createLinkedTaskForSchedule({ botId: bot.id, title: topic, why, status: initialStatus, actor: bot.id, autoCreated: true }).id;
         linkedTaskId = insertedTaskId;
-        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, source, created_by, updated_by, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
-          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, bot.id, bot.id, now, now]);
+        const inheritedRoomId = resolveEffectiveScheduleRoomId(null, insertedTaskId);
+        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, room_id, source, created_by, updated_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
+          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, inheritedRoomId, bot.id, bot.id, now, now]);
         scheduleRow = getBotScheduleRow(Number(inserted.lastInsertRowid));
         if (!scheduleRow) throw new Error("failed to create shared-state schedule");
         syncTaskFromLinkedItems(insertedTaskId, now, bot.id, initialStatus === "done");
@@ -7382,8 +7460,10 @@ function recordSharedState(
         actor: botId,
         autoCreated: true,
       }).id;
-      db.run("UPDATE bot_schedules SET task_id = ?, updated_at = ? WHERE id = ?", [attachedTaskId, now, scheduleRow.id]);
+      const inheritedRoomId = resolveEffectiveScheduleRoomId(scheduleRow.room_id, attachedTaskId);
+      db.run("UPDATE bot_schedules SET task_id = ?, room_id = ?, updated_at = ? WHERE id = ?", [attachedTaskId, inheritedRoomId, now, scheduleRow.id]);
       scheduleRow.task_id = attachedTaskId;
+      scheduleRow.room_id = inheritedRoomId;
       scheduleChanged = true;
     }
     if (scheduleRow) linkedTaskId = scheduleRow.task_id;
@@ -8500,20 +8580,83 @@ function patchTopicColor(body: Record<string, unknown>): { key: string; color: T
   return { key, color, topic_colors: prefs };
 }
 
+/**
+ * Normalize a topic-room title for duplicate detection (Issue #470):
+ * strips optional leading task-room markers (`📋`, `📌`, `#<id>`), collapses
+ * internal whitespace, trims, and lowercases.
+ */
+function normalizeTopicRoomNameKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:(?:📋|📌)\s*)+/u, "")
+    .replace(/^#\d+(?=\s|$)/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function findActiveTaskRoomByNormalizedName(rawName: string): ChatRoomRow | null {
+  const target = normalizeTopicRoomNameKey(rawName);
+  if (!target) return null;
+  const rows = db.query(
+    `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+            r.created_by, r.auto_created, r.status, r.completed_at, r.color,
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+       FROM chat_rooms r
+       LEFT JOIN tasks t ON r.id = 'task:' || t.id
+      WHERE r.deleted = 0
+        AND r.id LIKE 'task:%'
+        AND COALESCE(LOWER(r.status), 'active') != 'completed'
+        AND (t.id IS NULL OR LOWER(COALESCE(t.status, 'queued')) != 'done')
+      ORDER BY r.updated_at DESC, r.created_at DESC`,
+  ).all() as ChatRoomRow[];
+  for (const row of rows) {
+    if (normalizeTopicRoomNameKey(row.name) === target) {
+      return row;
+    }
+  }
+  return null;
+}
+
 function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
   const id = normalizeChatRoomId(body.id, true);
   const name = normalizeChatRoomName(body.name);
   const members = normalizeChatRoomMembers(body.members);
   const botRelay = body.bot_relay === true || body.bot_relay === 1 ? 1 : 0;
+  const autoCreated = body.auto_created === true || body.auto_created === 1;
   const now = new Date().toISOString();
-  // Manual creation is always user-owned (auto_created = 0): the dashboard, a
-  // human, or an explicit API caller — never the broker's auto-provisioning.
+  // Manual creation is user-owned (auto_created = 0); callers explicitly
+  // passing auto_created=true opt into bot/auto-provisioned semantics and
+  // Issue #470 active task:* room deduplication.
   const createdBy = normalizeChatRoomCreator(body);
   // Topic color: an explicit palette id wins, `"auto"`/null immediately picks a
   // non-colliding one, and an omitted field auto-colors new `grp:*` topics.
   const requestedColor = hasOwnKey(body, "color") ? parseTopicColorPatch(body.color) : undefined;
   const existing = db.query("SELECT id, created_at, color FROM chat_rooms WHERE id = ?").get(id) as
     { id: string; created_at: string; color?: string | null } | null;
+  if (!existing && autoCreated && id.startsWith("task:") && name) {
+    const reusable = findActiveTaskRoomByNormalizedName(name);
+    if (reusable) {
+      const existingMembers = parseRoomMembersJson(reusable.members_json);
+      const mergedMembers = Array.from(new Set([...existingMembers, ...members])).slice(0, 64);
+      if (mergedMembers.length !== existingMembers.length) {
+        db.run(
+          "UPDATE chat_rooms SET members_json = ?, updated_at = ? WHERE id = ?",
+          [JSON.stringify(mergedMembers), now, reusable.id],
+        );
+        broadcastSnapshot();
+      }
+      const refreshed = db.query(
+        `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+                r.created_by, r.auto_created, r.status, r.completed_at, r.color,
+                t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+           FROM chat_rooms r
+           LEFT JOIN tasks t ON r.id = 'task:' || t.id
+          WHERE r.id = ?`,
+      ).get(reusable.id) as ChatRoomRow;
+      return toChatRoomPublic(refreshed);
+    }
+  }
   const existingColor = normalizeTopicColorId(existing?.color ?? null);
   // Upserts without an explicit color keep an existing color; brand-new
   // `grp:*` rooms get one automatically. `"auto"`/null always re-picks.
@@ -8530,12 +8673,19 @@ function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
     );
   } else {
     db.run(
-      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, color, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 'active', NULL)",
-      [id, name, JSON.stringify(members), botRelay, nextColor, now, now, createdBy],
+      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, color, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'active', NULL)",
+      [id, name, JSON.stringify(members), botRelay, nextColor, now, now, createdBy, autoCreated ? 1 : 0],
     );
   }
   broadcastSnapshot();
-  const row = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at, color FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
+  const row = db.query(
+    `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+            r.created_by, r.auto_created, r.status, r.completed_at, r.color,
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+       FROM chat_rooms r
+       LEFT JOIN tasks t ON r.id = 'task:' || t.id
+      WHERE r.id = ?`,
+  ).get(id) as ChatRoomRow;
   return toChatRoomPublic(row);
 }
 
@@ -8819,7 +8969,16 @@ if (!hasColumn("tasks", "version")) {
 if (!hasColumn("tasks", "dispatch_message_ids_json")) {
   db.run("ALTER TABLE tasks ADD COLUMN dispatch_message_ids_json TEXT NOT NULL DEFAULT '{}'");
 }
+if (!hasColumn("tasks", "org_unit_id")) {
+  db.run("ALTER TABLE tasks ADD COLUMN org_unit_id INTEGER");
+}
+if (!hasColumn("tasks", "business_unit_id")) {
+  db.run("ALTER TABLE tasks ADD COLUMN business_unit_id INTEGER");
+}
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_room_id ON tasks(room_id)");
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_org_unit_id ON tasks(org_unit_id)");
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_business_unit_id ON tasks(business_unit_id)");
 
 // --- Bot Schedules (time-blocked agent timeline) ---
 db.run(`
@@ -8854,6 +9013,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(sched
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_status ON bot_schedules(status)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_task_id ON bot_schedules(task_id, status, scheduled_at)");
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_room_id ON bot_schedules(room_id)");
 // Internal schedule auto-wakeup bookkeeping (never emitted in public exact-key projections).
 if (!hasColumn("bot_schedules", "last_wakeup_at")) {
   db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_at TEXT");
@@ -8942,6 +9102,9 @@ ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
 ensureOrgReviewSchema(db);
 ensureOrgCasesSchema(db);
+ensurePersonQuestionSchema(db);
+ensureCompanySchema(db);
+ensurePeerActivitySpansSchema(db);
 ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
 
@@ -9018,7 +9181,18 @@ function backfillLinkedTasksForScheduleLedger(): void {
   })();
 }
 
+function backfillScheduleRoomIdsFromTasks(): void {
+  db.run(`
+    UPDATE bot_schedules
+    SET room_id = (SELECT TRIM(t.room_id) FROM tasks t WHERE t.id = bot_schedules.task_id)
+    WHERE (room_id IS NULL OR TRIM(room_id) = '')
+      AND task_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = bot_schedules.task_id AND COALESCE(TRIM(t.room_id), '') != '')
+  `);
+}
+
 backfillLinkedTasksForScheduleLedger();
+backfillScheduleRoomIdsFromTasks();
 
 // --- Opt-in bounded voice transcripts and evidence-backed proposals (A10) ---
 db.run(`
@@ -9696,6 +9870,8 @@ interface TaskRow {
   auto_created: number;
   priority: string;
   due_at?: string | null;
+  org_unit_id?: number | null;
+  business_unit_id?: number | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -9730,7 +9906,17 @@ interface TaskPublic {
   priority: TaskPriority;
   /** Normalized ISO-8601 UTC deadline, or null when unset. */
   due_at: string | null;
+  /** Explicit company org unit linkage (`unit_kind='org'`), or null when unlinked. */
+  org_unit_id: number | null;
+  /** Explicit company business unit linkage (`unit_kind='business'`), or null when unlinked. */
+  business_unit_id: number | null;
   next_schedule?: TaskNextSchedule | null;
+  /** Earliest upcoming open schedule timestamp (ISO-8601 UTC) still carrying the task, or null. */
+  effective_next_schedule_at?: string | null;
+  /** True when the task is still open with no upcoming schedule/series and is past its scheduled or due time. */
+  overdue_open?: boolean;
+  /** Most recent past schedule timestamp (ISO-8601 UTC) linked to this task, or null. */
+  last_schedule_at?: string | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -9970,6 +10156,8 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     auto_created: row.auto_created === 1,
     priority: (VALID_TASK_PRIORITIES.has(row.priority as TaskPriority) ? row.priority : "normal") as TaskPriority,
     due_at: typeof row.due_at === "string" && row.due_at.trim() ? row.due_at.trim() : null,
+    org_unit_id: typeof row.org_unit_id === "number" && Number.isInteger(row.org_unit_id) && row.org_unit_id > 0 ? row.org_unit_id : null,
+    business_unit_id: typeof row.business_unit_id === "number" && Number.isInteger(row.business_unit_id) && row.business_unit_id > 0 ? row.business_unit_id : null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     completed_at: row.completed_at,
@@ -9980,7 +10168,7 @@ function toTaskPublic(row: TaskRow): TaskPublic {
   };
 }
 
-type TaskNextScheduleRow = TaskNextSchedule & { task_id: number | null };
+type TaskNextScheduleRow = TaskNextSchedule & { task_id: number | null; last_wakeup_skip_reason?: string | null };
 
 function taskNextScheduleFromRow(row: TaskNextScheduleRow): TaskNextSchedule {
   return {
@@ -9994,45 +10182,82 @@ function taskNextScheduleFromRow(row: TaskNextScheduleRow): TaskNextSchedule {
 }
 
 function attachNextScheduleToTask(task: TaskPublic): TaskPublic {
-  const row = db.query(
-    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title
-     FROM bot_schedules
-     WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')
-     ORDER BY scheduled_at ASC, id ASC
-     LIMIT 1`,
-  ).get(task.id) as TaskNextScheduleRow | null;
-  return { ...task, next_schedule: row ? taskNextScheduleFromRow(row) : null };
+  return attachNextSchedulesToTasks([task])[0]!;
 }
 
 function attachNextSchedulesToTasks(tasks: TaskPublic[]): TaskPublic[] {
   if (tasks.length === 0) return tasks;
+  const nowIso = new Date().toISOString();
   const ids = [...new Set(tasks.map((task) => task.id))];
   const placeholders = ids.map(() => "?").join(", ");
   const rows = db.query(
-    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title
+    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title, last_wakeup_skip_reason
      FROM bot_schedules
-     WHERE task_id IN (${placeholders}) AND status IN ('pending', 'hold', 'deferred')
+     WHERE task_id IN (${placeholders})
      ORDER BY scheduled_at ASC, id ASC`,
   ).all(...ids) as TaskNextScheduleRow[];
-  const nextByTaskId = new Map<number, TaskNextSchedule>();
-  for (const row of rows) {
-    if (typeof row.task_id !== "number" || nextByTaskId.has(row.task_id)) continue;
-    nextByTaskId.set(row.task_id, taskNextScheduleFromRow(row));
+  const seriesRows = db.query(
+    `SELECT DISTINCT task_id FROM bot_schedule_series
+     WHERE task_id IN (${placeholders}) AND active = 1`,
+  ).all(...ids) as Array<{ task_id: number | null }>;
+  const activeSeriesTaskIds = new Set<number>();
+  for (const row of seriesRows) {
+    if (typeof row.task_id === "number") activeSeriesTaskIds.add(row.task_id);
   }
-  return tasks.map((task) => ({ ...task, next_schedule: nextByTaskId.get(task.id) ?? null }));
+  const nextByTaskId = new Map<number, TaskNextSchedule>();
+  const effectiveNextByTaskId = new Map<number, string>();
+  const lastPastScheduleByTaskId = new Map<number, string>();
+  for (const row of rows) {
+    if (typeof row.task_id !== "number") continue;
+    const isOpenSlot = row.status === "pending" || row.status === "hold" || row.status === "deferred";
+    if (isOpenSlot && !nextByTaskId.has(row.task_id)) {
+      nextByTaskId.set(row.task_id, taskNextScheduleFromRow(row));
+    }
+    const isWakeLimited = row.status === "pending" && row.last_wakeup_skip_reason === "max_wakeups_reached";
+    if (isOpenSlot && !isWakeLimited && row.scheduled_at > nowIso && !effectiveNextByTaskId.has(row.task_id)) {
+      effectiveNextByTaskId.set(row.task_id, row.scheduled_at);
+    }
+    if (row.scheduled_at <= nowIso) {
+      // Rows are sorted ASC by scheduled_at, so the last write is the latest past schedule.
+      lastPastScheduleByTaskId.set(row.task_id, row.scheduled_at);
+    }
+  }
+  return tasks.map((task) => {
+    const nextSchedule = nextByTaskId.get(task.id) ?? null;
+    const effectiveNextAt = effectiveNextByTaskId.get(task.id) ?? null;
+    const lastPastAt = lastPastScheduleByTaskId.get(task.id) ?? null;
+    const isOpenTask = task.status === "queued" || task.status === "in_progress";
+    const pastDueAt = Boolean(task.due_at && task.due_at <= nowIso);
+    const overdueOpen = isOpenTask
+      && effectiveNextAt === null
+      && !activeSeriesTaskIds.has(task.id)
+      && (lastPastAt !== null || pastDueAt);
+    return {
+      ...task,
+      next_schedule: nextSchedule,
+      effective_next_schedule_at: effectiveNextAt,
+      overdue_open: overdueOpen,
+      last_schedule_at: lastPastAt,
+    };
+  });
 }
 
 function getTaskById(id: number): TaskRow | null {
   return db.query("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | null;
 }
 
-function listTasks(limit = 150, statusFilter = "", assigneeFilter = "", search: { q?: string; ids?: number[] } = {}): TaskPublic[] {
+function listTasks(limit = 150, statusFilter = "", assigneeFilter = "", search: { q?: string; ids?: number[]; roomId?: string } = {}): TaskPublic[] {
   const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 150;
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (statusFilter && VALID_TASK_STATUSES.has(statusFilter as TaskStatus)) {
     clauses.push("status = ?");
     params.push(statusFilter);
+  }
+  const roomIdNeedle = typeof search.roomId === "string" ? search.roomId.trim() : "";
+  if (roomIdNeedle) {
+    clauses.push("(TRIM(COALESCE(room_id, '')) = ? OR TRIM(COALESCE(parent_room_id, '')) = ?)");
+    params.push(roomIdNeedle, roomIdNeedle);
   }
   // Additive `GET /api/tasks` ledger-search filters: case-insensitive keyword
   // match across title/description/room_id (the tasks table has no `topic`
@@ -11441,19 +11666,25 @@ function createHumanApprovalWithRelay(input: {
   db.run("UPDATE human_approvals SET relay_message_id = ? WHERE id = ?", [msgId, initial.id]);
   const approval = getHumanApproval(initial.id) ?? initial;
   notifyMessage(input.targetHuman.id, msgId);
-  dispatchApprovalEscalationPush(
-    approval,
-    input.title,
-    `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
-    frontedByHubBot,
-  );
-  if (canDispatchNotify(getDecisionAlertMode(input.requester.id), "approval")) {
-    dispatchAndRecordAlertMessage({
-      messageId: msgId,
-      roomId: roomId ?? null,
-      kind: "approval",
-    });
-  }
+  const ring = () => {
+    dispatchApprovalEscalationPush(
+      approval,
+      input.title,
+      `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
+      frontedByHubBot,
+    );
+    if (canDispatchNotify(getDecisionAlertMode(input.requester.id), "approval")) {
+      dispatchAndRecordAlertMessage({
+        messageId: msgId,
+        roomId: roomId ?? null,
+        kind: "approval",
+      });
+    }
+  };
+  // What the person may have answered already does not ring before that is clear.
+  const answering = approvalMerge.answering(approval.id);
+  if (answering) void answering.then(() => { if (getHumanApproval(approval.id)?.status === "pending") ring(); });
+  else ring();
   return { approval, message_id: msgId };
 }
 
@@ -11534,7 +11765,8 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
     ? hubBotVirtualApprovalRequester()
     : resolvePeer(rawRequester);
   if (!requester) throw new PeerNotFoundError(`Peer ${rawRequester} not found`);
-  const { title, summary } = validateApprovalTextFields(body.title, body.summary);
+  const { title, summary: said } = validateApprovalTextFields(body.title, body.summary);
+  const summary = withReason(said, body.repeat_reason, 2000);
   const targetHuman = resolveApprovalTargetHuman(body.target_human_id);
   const rawOptions = body.options !== undefined ? body.options : body.choices;
   const sourceRoomId = normalizeRoomId(body.source_room_id);
@@ -12345,6 +12577,8 @@ function applyHumanApprovalDecision(
   if (!replyRoomId && isHumanVisibleRoom(approval.source_room_id)) {
     replyRoomId = approval.source_room_id;
   }
+  // Nothing to quote: the answer has to say what it answers.
+  if (!approval.relay_message_id && !replyText.includes(approval.title)) replyText += `\n요청: ${approval.title}`;
   const finalReplyRoomId = replyRoomId ?? `direct:${approval.requester_id}`;
   if (isHubBotTargetId(approval.requester_id)) {
     // HubBot is a virtual peer that never polls /poll-messages, so the legacy
@@ -12397,6 +12631,34 @@ function applyHumanApprovalDecision(
   return { ok: true, status: 200, approval, message_id: replyId };
 }
 
+/** Takes back a card HubBot laid down itself, because its question is over. */
+function withdrawHubBotCard(id: number, reason: string): void {
+  const card = getHumanApproval(id);
+  if (card?.status !== "pending") return;
+  const at = new Date().toISOString();
+  const changed = db.transaction(() => {
+    const updated = db.run(
+      "UPDATE human_approvals SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ? WHERE id = ? AND status = 'pending'",
+      [reason, HUBBOT_ID, at, card.revision + 1, id],
+    );
+    if (Number(updated.changes) !== 1) return false;
+    insertActivityEvent({
+      kind: "approval",
+      objectKey: objectThreadKey("approval", id),
+      roomId: objectThreadKey("approval", id),
+      actorId: HUBBOT_ID,
+      revision: card.revision + 1,
+      summary: `승인 취소: ${card.title}`,
+      payload: { action: "cancelled", approval_id: id, reason },
+    });
+    return true;
+  })();
+  if (!changed) return;
+  approvalMerge.settled(id);
+  broadcastCardMessage(card.relay_message_id);
+  broadcastSnapshot();
+}
+
 /** Close a request that came up again. It is neither approved nor declined, and never closes for a card that is closed itself. */
 function closeRepeatedApproval(id: number, keptId: number): boolean {
   const card = getHumanApproval(id);
@@ -12430,6 +12692,22 @@ function closeRepeatedApproval(id: number, keptId: number): boolean {
   return true;
 }
 
+/** For the bot that asked again what the person had answered: the answer, and never a second run. */
+function answeredBeforeNote(card: MergedCard, kept: HumanApprovalPublic): string {
+  const own = kept.requester_id === card.requesterId;
+  const next = kept.status === "rejected"
+    ? "거절하신 일이니 실행하지 마세요."
+    : own
+      ? "이 답은 한 번 실행하는 것에 대한 답입니다. 이미 실행했으면 또 실행하지 말고, 아직이면 이 답대로 한 번만 실행하세요."
+      : `승인된 일의 실행은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 실행하지 말고, 이 답을 기다리던 나머지 일만 이어 가세요.`;
+  return [
+    `📌 [이미 답하신 승인 #${card.id}] ${card.title}`,
+    `같은 요청 #${kept.id} '${kept.title}'에 먼저 답하셨습니다: ${answerOf(kept)}`,
+    `새 카드는 닫았습니다. ${next}`,
+    "그 뒤로 사정이 달라졌거나 새로 해야 하는 일이면 repeat_reason에 까닭을 한 문장 적거나, 내용에 '다시 여쭙는 까닭: …' 줄을 넣어 다시 올려 주세요.",
+  ].join("\n");
+}
+
 /** The bot behind a closed repeat waits for an answer too. The act itself stays with the bot of the card that was kept. */
 function tellMergedAsker(card: MergedCard, keptId: number): void {
   const kept = getHumanApproval(keptId);
@@ -12439,7 +12717,7 @@ function tellMergedAsker(card: MergedCard, keptId: number): void {
   const from = { id: human?.id ?? "dashboard", alias: human ? (human.alias ?? human.id) : "Dashboard" };
   const text = kept.status === "cancelled"
     ? `🚫 [합친 승인 #${card.id}] ${card.title}\n같은 요청이라 #${kept.id}(으)로 합쳤는데, 그 요청이 답 없이 취소됐습니다. 아직 필요하면 다시 올려 주세요.`
-    : [
+    : kept.decided_at !== null && kept.decided_at < card.askedAt ? answeredBeforeNote(card, kept) : [
       `📌 [합친 승인 #${card.id}] ${card.title}`,
       `같은 요청 #${kept.id} '${kept.title}'에 답이 나왔습니다: ${answerOf(kept)}`,
       `승인된 일의 실행은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 실행하거나 다시 여쭙지 말고, 이 답을 기다리던 나머지 일만 이어 가세요.`,
@@ -12627,7 +12905,8 @@ function handleCancelHumanApproval(id: number, body: Record<string, unknown>, re
   return Response.json({ ok: true, approval, already_cancelled: false, cleared_unanswered: clearedUnanswered });
 }
 
-function cancelPendingApprovalsForRequester(requesterId: string, reason = "requester_unregistered"): number {
+/** Every open request of this requester, or only `onlyId`. */
+function cancelPendingApprovalsForRequester(requesterId: string, reason = "requester_unregistered", onlyId = 0): number {
   const trimmedId = requesterId.trim();
   if (!trimmedId) return 0;
   const now = new Date().toISOString();
@@ -12635,14 +12914,14 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
   let pending: Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }> = [];
   const changed = db.transaction(() => {
     pending = db.query(
-      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
-    ).all(trimmedId) as typeof pending;
+      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending' AND ? IN (0, id)",
+    ).all(trimmedId, onlyId) as typeof pending;
     if (!pending.length) return 0;
     const updated = db.run(
       `UPDATE human_approvals
        SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = revision + 1
-       WHERE requester_id = ? AND status = 'pending'`,
-      [note, trimmedId, now, trimmedId],
+       WHERE requester_id = ? AND status = 'pending' AND ? IN (0, id)`,
+      [note, trimmedId, now, trimmedId, onlyId],
     );
     const count = Number(updated.changes) || 0;
     if (count > 0) {
@@ -12738,7 +13017,34 @@ type CreateTaskRecordInput = {
   priority?: TaskPriority;
   /** Normalized ISO-8601 UTC deadline (see `normalizeTaskDueAt`). */
   due_at?: string | null;
+  org_unit_id?: number | null;
+  business_unit_id?: number | null;
 };
+
+function normalizeTaskUnitLink(
+  value: unknown,
+  expectedKind: "org" | "business",
+  fieldName: string,
+): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === "") return null;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new RequestValidationError(`${fieldName} must be a positive integer or null`);
+  }
+  const unit = db.query(
+    "SELECT id, unit_kind, status FROM company_units WHERE id = ? AND hub_id = 'default'",
+  ).get(n) as { id: number; unit_kind: string | null; status: string } | null;
+  if (!unit || unit.status === "closed") {
+    throw new RequestValidationError(`${fieldName}: company unit ${n} not found`);
+  }
+  if ((unit.unit_kind ?? "unit") !== expectedKind) {
+    throw new RequestValidationError(
+      `${fieldName}: company unit ${n} must have unit_kind='${expectedKind}' (got '${unit.unit_kind ?? "unit"}')`,
+    );
+  }
+  return unit.id;
+}
 
 function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
   const title = input.title.trim().slice(0, 140);
@@ -12754,8 +13060,8 @@ function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
     : "[]";
   const parentRoomId = normalizeTaskParentRoomId(input.parent_room_id ?? null);
   const inserted = db.run(
-    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, parent_room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
-     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, parent_room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, org_unit_id, business_unit_id, created_at, updated_at, completed_at)
+     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       title,
       (input.description ?? "").trim().slice(0, 4000),
@@ -12772,6 +13078,8 @@ function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
       input.auto_created ? 1 : 0,
       input.priority ?? "normal",
       input.due_at ?? null,
+      input.org_unit_id ?? null,
+      input.business_unit_id ?? null,
       now,
       now,
       completedAt,
@@ -12837,7 +13145,10 @@ function ensureTaskTopicRoom(task: TaskRow, opts?: { includeHubbot?: boolean }):
     );
   }
   if (task.room_id !== roomId) {
-    db.run("UPDATE tasks SET room_id = ?, updated_at = ?, version = version + 1 WHERE id = ?", [roomId, now, task.id]);
+    db.transaction(() => {
+      db.run("UPDATE tasks SET room_id = ?, updated_at = ?, version = version + 1 WHERE id = ?", [roomId, now, task.id]);
+      propagateTaskRoomIdToSchedules(task.id, roomId, now);
+    })();
   }
   const row = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
@@ -12889,6 +13200,8 @@ function handleCreateTask(
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update : "";
   const createdBy = typeof body.created_by === "string" && body.created_by.trim() ? body.created_by.trim() : defaultCreator;
   const dueAt = normalizeTaskDueAt(body.due_at);
+  const orgUnitId = normalizeTaskUnitLink(body.org_unit_id, "org", "org_unit_id") ?? null;
+  const businessUnitId = normalizeTaskUnitLink(body.business_unit_id, "business", "business_unit_id") ?? null;
   const hasScheduledAt = hasOwnKey(body, "scheduled_at")
     && body.scheduled_at !== undefined
     && body.scheduled_at !== null
@@ -12914,6 +13227,8 @@ function handleCreateTask(
     auto_created: false,
     priority,
     due_at: dueAt ?? null,
+    org_unit_id: orgUnitId,
+    business_unit_id: businessUnitId,
   };
 
   // Insert the task record first so we have the numeric task.id for its dedicated topic room.
@@ -12930,7 +13245,7 @@ function handleCreateTask(
           bot_id, theme, title, why, details, scheduled_at, duration_min, status,
           deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, linkedScheduleStatus, null, "", task.id, null, "unified-task", createdBy, createdBy, now, now],
+        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, linkedScheduleStatus, null, "", task.id, normalizeBotScheduleRoomId(task.room_id), "unified-task", createdBy, createdBy, now, now],
       );
       const scheduleId = Number(insertedSchedule.lastInsertRowid);
       insertActivityEvent({
@@ -12988,6 +13303,7 @@ ${rawDesc}` : (rawDesc || title);
           "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
           [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
         );
+        propagateTaskRoomIdToSchedules(created.id, effectiveRoomId, now);
         joinRoomForDispatch(dispatchRoom, pendingNotify.map((item) => item.targetId), now);
       })();
     }
@@ -13044,6 +13360,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const parentRoomId = "parent_room_id" in body ? normalizeTaskParentRoomId(body.parent_room_id) : (existing.parent_room_id ?? null);
   const dueAtPatch = normalizeTaskDueAt(body.due_at);
   const dueAt = dueAtPatch === undefined ? (existing.due_at ?? null) : dueAtPatch;
+  const orgUnitIdPatch = normalizeTaskUnitLink(body.org_unit_id, "org", "org_unit_id");
+  const orgUnitId = orgUnitIdPatch === undefined ? (existing.org_unit_id ?? null) : orgUnitIdPatch;
+  const businessUnitIdPatch = normalizeTaskUnitLink(body.business_unit_id, "business", "business_unit_id");
+  const businessUnitId = businessUnitIdPatch === undefined ? (existing.business_unit_id ?? null) : businessUnitIdPatch;
   const now = new Date().toISOString();
   const completedAt = status === "done" ? (existing.completed_at ?? now) : null;
   // CEO completion-ownership guard: a bot actor (body actor/updated_by/by/
@@ -13116,18 +13436,20 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
     || roomId !== existing.room_id
     || parentRoomId !== (existing.parent_room_id ?? null)
     || dueAt !== (existing.due_at ?? null)
+    || orgUnitId !== (existing.org_unit_id ?? null)
+    || businessUnitId !== (existing.business_unit_id ?? null)
     || completedAt !== existing.completed_at;
   const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + (meaningfulChange ? 1 : 0);
   const expectedVersion = normalizeExpectedVersion(body);
   const updatedRow = db.transaction(() => {
     const updateSql = expectedVersion === null
-      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, org_unit_id = ?, business_unit_id = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
        WHERE id = ?`
-      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, org_unit_id = ?, business_unit_id = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
        WHERE id = ? AND version = ?`;
     const updateParams = expectedVersion === null
-      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id]
-      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id, expectedVersion];
+      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, orgUnitId, businessUnitId, now, completedAt, nextRevision, id]
+      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, orgUnitId, businessUnitId, now, completedAt, nextRevision, id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
     // 0 is the conflict. Bun before 1.4 also counts the rows a trigger wrote
     // (tasks_status_changed), so a status change that went through reads as 2.
@@ -13140,6 +13462,9 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       const botIds = botActorIdsForCompletionGuard(body, opts?.actorId);
       const byBot = !ceoConfirmation && body.ceo_confirmed !== true && isBotActor(botIds, completionGuardActorRole(body));
       recordTaskStatusActor(id, byBot ? (botIds[0] ?? HUBBOT_ID) : null);
+    }
+    if (roomId !== existing.room_id || ("room_id" in body && roomId !== null)) {
+      propagateTaskRoomIdToSchedules(id, roomId, now);
     }
     // SSOT cascade: close linked bot_schedules on EVERY done PATCH, not just the
     // first transition. A stale pending/hold/deferred row that re-appeared
@@ -13300,6 +13625,9 @@ function handleTaskFollowup(rawId: string | number, body: Record<string, unknown
       `UPDATE tasks SET status = 'in_progress', room_id = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ?, version = version + 1 WHERE id = ?`,
       [roomId, JSON.stringify(remainingResponded), updatesJson, sent[0], `후속 지시: ${snippet}`, now, nextRevision, id],
     );
+    if (roomId !== existing.room_id) {
+      propagateTaskRoomIdToSchedules(id, roomId, now);
+    }
     insertActivityEvent({
       kind: "task",
       objectKey: objectThreadKey("task", id),
@@ -13466,12 +13794,14 @@ function createLinkedTaskForSchedule(input: {
   status: BotScheduleStatus;
   actor: string;
   autoCreated?: boolean;
+  roomId?: string | null;
 }): TaskRow {
   return insertTaskRecord({
     title: input.title,
     description: input.why || "",
     status: mapScheduleStatusToTaskStatus(input.status),
     assignees: [input.botId || DEFAULT_TASK_OWNER_ID],
+    room_id: input.roomId ?? null,
     created_by: input.actor || "hubbot",
     auto_created: input.autoCreated === true,
   });
@@ -13623,6 +13953,27 @@ function normalizeBotScheduleRoomId(value: unknown): string | null {
   if (typeof value !== "string") throw new RequestValidationError("room_id must be a string");
   const trimmed = value.trim();
   return trimmed ? trimmed.slice(0, 160) : null;
+}
+
+function resolveEffectiveScheduleRoomId(
+  roomId: string | null | undefined,
+  taskId: number | null | undefined,
+): string | null {
+  if (typeof roomId === "string" && roomId.trim()) return roomId.trim().slice(0, 160);
+  if (taskId === null || taskId === undefined || !Number.isInteger(taskId) || taskId <= 0) return null;
+  const parent = db.query("SELECT room_id FROM tasks WHERE id = ?").get(taskId) as { room_id: string | null } | null;
+  return typeof parent?.room_id === "string" && parent.room_id.trim() ? parent.room_id.trim().slice(0, 160) : null;
+}
+
+function propagateTaskRoomIdToSchedules(taskId: number, roomId: string | null | undefined, now: string): void {
+  if (!Number.isInteger(taskId) || taskId <= 0) return;
+  const nextRoomId = typeof roomId === "string" && roomId.trim() ? roomId.trim().slice(0, 160) : null;
+  db.run(
+    `UPDATE bot_schedules
+     SET room_id = ?, updated_at = ?, version = version + 1
+     WHERE task_id = ? AND COALESCE(TRIM(room_id), '') != COALESCE(?, '')`,
+    [nextRoomId, now, taskId, nextRoomId],
+  );
 }
 
 function botSchedulePeerViews(): HubBotPeerView[] {
@@ -13805,14 +14156,15 @@ function insertBotSchedule(body: Record<string, unknown>, headerActorId?: string
     if (taskId === null) {
       // Only request claims count: the defaulted createdBy would mark dashboard posts as bot work.
       const creatorBotActor = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by });
-      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy, autoCreated: creatorBotActor !== null }).id;
+      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy, autoCreated: creatorBotActor !== null, roomId }).id;
     }
+    const effectiveRoomId = resolveEffectiveScheduleRoomId(roomId, taskId);
     const result = db.run(
       `INSERT INTO bot_schedules (
         bot_id, theme, title, why, details, scheduled_at, duration_min, status,
         deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
+      [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, effectiveRoomId, source, createdBy, updatedBy, now, now],
     );
     const scheduleId = Number(result.lastInsertRowid);
     syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }), status === "done");
@@ -13861,6 +14213,7 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   if (hasOwnKey(body, "task_id")) taskId = normalizeExistingLinkedTaskId(body.task_id);
   let roomId = existing.room_id;
   if (hasOwnKey(body, "room_id")) roomId = normalizeBotScheduleRoomId(body.room_id);
+  roomId = resolveEffectiveScheduleRoomId(roomId, taskId);
   let updatedBy = existing.updated_by;
   if (hasOwnKey(body, "updated_by")) updatedBy = requiredBotScheduleText(body.updated_by, "updated_by");
 
@@ -13891,8 +14244,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
     let effectiveTaskId = taskId;
     if (effectiveTaskId === null) {
       const attachBotActor = scheduleSyncActor(body, headerActorId);
-      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy, autoCreated: attachBotActor !== null }).id;
+      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy, autoCreated: attachBotActor !== null, roomId }).id;
     }
+    const effectiveRoomId = resolveEffectiveScheduleRoomId(roomId, effectiveTaskId);
     const updateSql = expectedVersion === null
       ? `UPDATE bot_schedules SET
         bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
@@ -13915,9 +14269,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
         last_wakeup_skip_at = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_at END
       WHERE id = ? AND version = ?`;
     const updateParams = expectedVersion === null
-      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, roomId, updatedBy, now, nextRevision,
+      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, effectiveRoomId, updatedBy, now, nextRevision,
         reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id]
-      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, roomId, updatedBy, now, nextRevision,
+      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, effectiveRoomId, updatedBy, now, nextRevision,
         reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
     if (Number(writeResult.changes) !== 1) {
@@ -14644,6 +14998,7 @@ function buildSeriesOccurrencesWindow(input: {
   fromMs: number;
   toMs: number;
   botId: string;
+  roomId?: string;
   status: BotScheduleStatus | "all";
   themeNeedle: string;
   queryNeedle: string;
@@ -14655,7 +15010,18 @@ function buildSeriesOccurrencesWindow(input: {
   }
   const activeCount = (db.query("SELECT COUNT(*) AS n FROM bot_schedule_series WHERE active = 1").get() as { n: number }).n;
   if (activeCount > 200) throw new RequestVolumeError("too many active schedule series in bounded window");
-  const seriesRows = db.query("SELECT * FROM bot_schedule_series WHERE active = 1 ORDER BY id ASC LIMIT 200").all() as BotScheduleSeriesRow[];
+  const roomIdFilter = typeof input.roomId === "string" ? input.roomId.trim() : "";
+  const seriesRows = roomIdFilter
+    ? (db.query(
+        `SELECT s.*
+         FROM bot_schedule_series s
+         LEFT JOIN tasks t ON t.id = s.task_id
+         WHERE s.active = 1
+           AND (TRIM(COALESCE(s.room_id, '')) = ? OR TRIM(COALESCE(t.room_id, '')) = ?)
+         ORDER BY s.id ASC
+         LIMIT 200`,
+      ).all(roomIdFilter, roomIdFilter) as BotScheduleSeriesRow[])
+    : (db.query("SELECT * FROM bot_schedule_series WHERE active = 1 ORDER BY id ASC LIMIT 200").all() as BotScheduleSeriesRow[]);
   const peers = botSchedulePeerViews();
   const expansionFromMs = input.fromMs - 1440 * 60_000;
   const occurrences: Array<Record<string, unknown>> = [];
@@ -14799,6 +15165,7 @@ function queryBotSchedules(input: {
   from?: unknown;
   to?: unknown;
   bot_id?: unknown;
+  room_id?: unknown;
   status?: unknown;
   theme?: unknown;
   q?: unknown;
@@ -14865,6 +15232,12 @@ function queryBotSchedules(input: {
   } else if (input.bot_id !== undefined && input.bot_id !== null && input.bot_id !== "") {
     throw new RequestValidationError("bot_id must be a string");
   }
+  let roomIdFilter = "";
+  if (typeof input.room_id === "string") {
+    roomIdFilter = input.room_id.trim();
+  } else if (input.room_id !== undefined && input.room_id !== null && input.room_id !== "") {
+    throw new RequestValidationError("room_id must be a string");
+  }
   const rawStatus = typeof input.status === "string" ? input.status.trim().toLowerCase() : "";
   const status = !rawStatus || rawStatus === "all" ? "all" : normalizeBotScheduleStatus(rawStatus);
   const themeNeedle = typeof input.theme === "string" ? input.theme.trim().toLowerCase() : "";
@@ -14879,7 +15252,16 @@ function queryBotSchedules(input: {
     limit = Math.min(500, numeric);
   }
 
-  const rows = db.query("SELECT * FROM bot_schedules ORDER BY scheduled_at ASC, id ASC").all() as BotScheduleRow[];
+  const rows = roomIdFilter
+    ? (db.query(
+        `SELECT s.*
+         FROM bot_schedules s
+         LEFT JOIN tasks t ON t.id = s.task_id
+         WHERE TRIM(COALESCE(s.room_id, '')) = ?
+            OR TRIM(COALESCE(t.room_id, '')) = ?
+         ORDER BY s.scheduled_at ASC, s.id ASC`,
+      ).all(roomIdFilter, roomIdFilter) as BotScheduleRow[])
+    : (db.query("SELECT * FROM bot_schedules ORDER BY scheduled_at ASC, id ASC").all() as BotScheduleRow[]);
   const baseRows = rows.filter((row) => {
     if (idFilter.length && !idFilter.includes(row.id)) return false;
     if (botId && row.bot_id !== botId) return false;
@@ -14930,6 +15312,7 @@ function queryBotSchedules(input: {
       fromMs,
       toMs,
       botId,
+      roomId: roomIdFilter,
       status,
       themeNeedle,
       queryNeedle,
@@ -15793,10 +16176,19 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
 
   const lookbackCutoffIso = new Date(nowMs - lookbackMs).toISOString();
   const allDueRows = db.query(
-    `SELECT * FROM bot_schedules
-     WHERE status = 'pending' AND scheduled_at <= ? AND scheduled_at >= ?
-     ORDER BY scheduled_at ASC, id ASC`,
-  ).all(nowIso, lookbackCutoffIso) as BotScheduleRow[];
+    `SELECT s.*, COALESCE(t.priority, 'normal') AS task_priority
+     FROM bot_schedules s
+     LEFT JOIN tasks t ON t.id = s.task_id
+     WHERE s.status = 'pending' AND s.scheduled_at <= ? AND s.scheduled_at >= ?
+     ORDER BY CASE LOWER(COALESCE(t.priority, 'normal'))
+                WHEN 'urgent' THEN 0
+                WHEN 'high' THEN 1
+                WHEN 'normal' THEN 2
+                WHEN 'low' THEN 3
+                ELSE 2
+              END ASC,
+              s.scheduled_at ASC, s.id ASC`,
+  ).all(nowIso, lookbackCutoffIso) as Array<BotScheduleRow & { task_priority?: string | null }>;
   const rows = botFilterId ? allDueRows.filter((row) => row.bot_id === botFilterId) : allDueRows;
 
   const botLastWakeRows = db.query(
@@ -15970,7 +16362,8 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       continue;
     }
 
-    if (!force && cooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < cooldownMs) {
+    const effectiveCooldownMs = priorityDurationMs(row.task_priority, cooldownMs, 5 * 60_000);
+    if (!force && effectiveCooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < effectiveCooldownMs) {
       recordSkip(row, "schedule_cooldown");
       continue;
     }
@@ -16838,10 +17231,13 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     }
 
     const now = new Date().toISOString();
-    db.run(
-      "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-      [topicRoomId, sourceRoomId, briefingMessageId, now, createdTaskId],
-    );
+    db.transaction(() => {
+      db.run(
+        "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+        [topicRoomId, sourceRoomId, briefingMessageId, now, createdTaskId],
+      );
+      propagateTaskRoomIdToSchedules(createdTaskId, topicRoomId, now);
+    })();
 
     // Narrow split back-fill (Issue #239): in-flight HubBot -> bot outreach
     // rows that were sent from this source room but landed in the bot's DM
@@ -17550,6 +17946,7 @@ function cleanStalePeers() {
     if (peer.id === HUBBOT_ID) continue;
     if (peer.status !== "offline" && isActivityStale(peer.activity, peer.activity_updated_at, nowMs)) {
       db.run("UPDATE peers SET activity = 'idle', activity_detail = '' WHERE id = ?", [peer.id]);
+      recordBotSpan(peer.id, "idle", "system", nowMs);
       changed = true;
     }
     if (peer.status === "offline") continue;
@@ -17575,6 +17972,7 @@ function cleanStalePeers() {
     if (peer.managed || peer.kind === "openbot-host") {
       const offlineAt = new Date(nowMs).toISOString();
       db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = ? WHERE id = ?", [offlineAt, peer.id]);
+      recordBotSpan(peer.id, "offline", "system", nowMs);
       if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "offline");
     } else {
       deletePeerCascade(peer.id);
@@ -17612,6 +18010,7 @@ function restoreRecentCloudPeers() {
     const lastSeen = Date.parse(row.last_seen);
     if (Number.isFinite(lastSeen) && now - lastSeen <= CLOUD_PEER_STALE_TIMEOUT_MS) {
       db.run("UPDATE peers SET status = 'online' WHERE id = ?", [row.id]);
+      recordBotSpan(row.id, "idle", "system", now);
       if (row.kind === "openbot-host") setHostChildrenStatus(row.id, "online");
       changed = true;
     }
@@ -17983,15 +18382,16 @@ function sweepWatchedHostOutages(nowMs: number): void {
 
 /**
  * Matches (on `messages m`) the note a decision leaves for the bot after the
- * human decided on a HubBot-fronted card. The human answered HubBot, not that
+ * human decided on a HubBot-fronted card, or on one HubBot laid down without a
+ * message (`personQuestions`). The human answered HubBot, not that
  * bot, so the note does not open a conversation the bot may ring back in.
  */
 const FRONTED_DECISION_NOTE_SQL = `EXISTS (
   SELECT 1 FROM human_approvals fa
-    JOIN messages fr ON fr.id = fa.relay_message_id
+    LEFT JOIN messages fr ON fr.id = fa.relay_message_id
    WHERE fa.requester_id = m.to_id
      AND fa.requester_id != '${HUBBOT_ID}'
-     AND fr.from_id = '${HUBBOT_ID}'
+     AND (fr.from_id = '${HUBBOT_ID}' OR fa.relay_message_id IS NULL)
      AND fa.decided_at = m.unanswered_cleared_at
 )`;
 
@@ -18759,15 +19159,32 @@ function classifyActivityChange(
   return prevDetail !== nextDetail ? "detail_only" : "none";
 }
 
+function recordBotSpan(
+  peerId: string,
+  state: PeerSpanState,
+  source: PeerSpanSource,
+  nowMs: number = Date.now(),
+  opts?: TransitionOptions,
+): void {
+  if (!peerId || peerId === HUBBOT_ID || isHumanPeerId(peerId)) return;
+  try {
+    recordPeerStateTransition(db, peerId, state, source, nowMs, opts);
+  } catch {
+    /* Span bookkeeping must never fail peer traffic. */
+  }
+}
+
 function setPeerActivity(peerId: string, state: ActivityState, detail: string): ActivityChange {
   const current = db.query("SELECT activity, activity_detail FROM peers WHERE id = ?").get(peerId) as
     { activity: string; activity_detail: string } | null;
   if (!current) return "none";
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   const nextDetail = state === "idle" ? "" : detail;
   db.run("UPDATE peers SET activity = ?, activity_detail = ?, activity_updated_at = ? WHERE id = ?", [
     state, nextDetail, now, peerId,
   ]);
+  recordBotSpan(peerId, state, "reported", nowMs);
   return classifyActivityChange(current.activity, current.activity_detail, state, nextDetail);
 }
 
@@ -20113,19 +20530,24 @@ function heartbeatResponseForPeer(peer: PeerWithAlias, body: Record<string, unkn
 }
 
 function setHostChildrenStatus(hostId: string, status: "online" | "offline") {
+  const nowMs = Date.now();
+  const children = db.query("SELECT id FROM peers WHERE host_id = ? AND kind = 'openbot'").all(hostId) as Array<{ id: string }>;
   if (status === "offline") {
-    const offlineAt = new Date().toISOString();
+    const offlineAt = new Date(nowMs).toISOString();
     db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = COALESCE(offline_since, ?) WHERE host_id = ? AND kind = 'openbot' AND (status <> 'offline' OR activity <> 'idle')",
       [offlineAt, hostId]);
     db.run("UPDATE host_agents SET activity = 'idle', activity_detail = '' WHERE host_id = ? AND activity <> 'idle'", [hostId]);
+    for (const child of children) recordBotSpan(child.id, "offline", "system", nowMs);
   } else {
     db.run("UPDATE peers SET status = ?, pid = 0, offline_since = NULL WHERE host_id = ? AND kind = 'openbot' AND status <> ?",
       [status, hostId, status]);
     if (status === "online") {
       // Host children revived with it: their offline auto-held schedules
       // re-arm too (muted children stay held via the isPeerMuted guard).
-      const children = db.query("SELECT id FROM peers WHERE host_id = ? AND kind = 'openbot'").all(hostId) as Array<{ id: string }>;
-      for (const child of children) rearmOfflineHeldSchedulesForBot(child.id);
+      for (const child of children) {
+        recordBotSpan(child.id, "idle", "system", nowMs);
+        rearmOfflineHeldSchedulesForBot(child.id);
+      }
     }
   }
 }
@@ -20432,6 +20854,7 @@ function handleBoundPeerRegister(
   applyClientMeta(own.id, raw);
   applyHostCapabilities(own.id, kind, raw);
   applyBackendHealth(own.id, backendStatus, body.backend_error);
+  recordBotSpan(own.id, "idle", "system");
   broadcastSnapshot();
   return { id: own.id, alias: own.alias };
 }
@@ -20480,6 +20903,7 @@ function resumePeer(body: RegisterWithAliasRequest): (RegisterResponse & { alias
   }
   applyClientMeta(id, body as unknown as Record<string, unknown>);
   applyBackendHealth(id, backendStatus, body.backend_error);
+  recordBotSpan(id, "idle", "system");
   broadcastSnapshot();
   broadcastAlertPeers();
   return { id, alias };
@@ -20542,6 +20966,7 @@ function handleRegister(
       applyClientMeta(peerById.id, body as unknown as Record<string, unknown>);
       applyHostCapabilities(peerById.id, kind, body as unknown as Record<string, unknown>);
       applyBackendHealth(peerById.id, backendStatus, body.backend_error);
+      recordBotSpan(peerById.id, "idle", "system");
       broadcastSnapshot();
       return { id: peerById.id, alias: peerById.alias };
     }
@@ -20563,6 +20988,7 @@ function handleRegister(
       applyClientMeta(childByHostAgent.id, body as unknown as Record<string, unknown>);
       applyHostCapabilities(childByHostAgent.id, kind, body as unknown as Record<string, unknown>);
       applyBackendHealth(childByHostAgent.id, backendStatus, body.backend_error);
+      recordBotSpan(childByHostAgent.id, "idle", "system");
       broadcastSnapshot();
       return { id: childByHostAgent.id, alias: childByHostAgent.alias };
     }
@@ -20599,6 +21025,7 @@ function handleRegister(
     applyClientMeta(namedPeer.id, body as unknown as Record<string, unknown>);
     applyHostCapabilities(namedPeer.id, kind, body as unknown as Record<string, unknown>);
     applyBackendHealth(namedPeer.id, backendStatus, body.backend_error);
+    recordBotSpan(namedPeer.id, "idle", "system");
     broadcastSnapshot();
     return { id: namedPeer.id, alias: namedPeer.alias };
   }
@@ -20651,6 +21078,7 @@ function handleRegister(
   applyClientMeta(id, body as unknown as Record<string, unknown>);
   applyHostCapabilities(id, kind, body as unknown as Record<string, unknown>);
   applyBackendHealth(id, backendStatus, body.backend_error);
+  recordBotSpan(id, "idle", "system");
   broadcastSnapshot();
   broadcastAlertPeers();
   return { id, alias };
@@ -20701,6 +21129,7 @@ function handleHeartbeat(body: HeartbeatRequest & {
     if (isCloudOrMcp) {
       const now = new Date().toISOString();
       db.run("UPDATE peers SET status = 'online', last_seen = ?, offline_since = NULL WHERE id = ?", [now, existing.id]);
+      recordBotSpan(existing.id, "idle", "system");
       if (agents) replaceHostAgents(existing.id, agents);
       if (existing.kind === "openbot-host") setHostChildrenStatus(existing.id, "online");
       applyClientMeta(existing.id, body as unknown as Record<string, unknown>);
@@ -21315,6 +21744,7 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
   const roomId = normalizeRoomId(body.room_id);
   peerInterruptState.set(peer.id, { seq, requested_at: requestedAt, room_id: roomId });
   inferredActivity.answered(peer.id);
+  recordBotSpan(peer.id, "idle", "inferred", Date.now(), { onlyIfCurrentSource: "inferred" });
 
   if (peer.activity === "working" || peer.activity === "waiting") {
     setPeerActivity(peer.id, "idle", "중단 요청됨");
@@ -21878,6 +22308,7 @@ function handleUnregister(body: { id: string; bridge_mode?: string }): void {
   let deleted = false;
   if (peer?.managed || peer?.kind === "openbot-host") {
     db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '' WHERE id = ?", [body.id]);
+    recordBotSpan(body.id, "offline", "system");
     if (peer?.kind === "openbot-host") setHostChildrenStatus(body.id, "offline");
   } else if (peer) {
     deletePeerCascade(body.id);
@@ -23632,6 +24063,7 @@ function broadcastDashboardMessageDeleted(payload: {
 const inferredActivity = createInferredActivity({
   ttlMs: Math.max(100, Number(process.env.PEERS_INFERRED_ACTIVITY_TTL_MS) || 3 * 60_000),
   onChange: () => broadcastSnapshot(),
+  onExpire: (peerId) => recordBotSpan(peerId, "idle", "inferred", Date.now(), { onlyIfCurrentSource: "inferred" }),
 });
 
 /** Called for every stored message: an answer ends work, or a job. */
@@ -23640,8 +24072,12 @@ function noteMessageSent(fromId: string, toId: string): void {
     // A job ends with a message; do not wait for the next look.
     if (hubBotBackgroundWork.jobs().length) setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
   } else if (!isHumanPeerId(fromId)) {
-    if (isHumanPeerId(toId)) inferredActivity.answered(fromId);
-    else inferredActivity.acted(fromId);
+    if (isHumanPeerId(toId)) {
+      inferredActivity.answered(fromId);
+      recordBotSpan(fromId, "idle", "inferred", Date.now(), { onlyIfCurrentSource: "inferred" });
+    } else {
+      inferredActivity.acted(fromId);
+    }
   }
 }
 
@@ -23651,7 +24087,13 @@ function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
     const bot = getPeer(row.to_id);
     if (!bot || bot.activity_updated_at || bot.kind === "openbot-host" || isHumanPeerId(bot.id)) continue;
     const message = selectMessageById.get(row.id) as MessageRow | null;
-    if (message && isHumanPeerId(message.from_id)) inferredActivity.pickedUp(row.to_id);
+    if (message && isHumanPeerId(message.from_id)) {
+      inferredActivity.pickedUp(row.to_id);
+      recordBotSpan(row.to_id, "working", "inferred", Date.now(), {
+        onlyIfCurrentStates: ["idle", "unknown"],
+        allowNoOpen: true,
+      });
+    }
   }
 }
 
@@ -23699,6 +24141,7 @@ function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boo
   }
   if (revive && peer.status !== "online") {
     db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [now, peer.id]);
+    recordBotSpan(peer.id, "idle", "system");
     if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "online");
     // SSE presence revival is an online transition too.
     rearmOfflineHeldSchedulesForBot(peer.id);
@@ -25248,6 +25691,7 @@ const MCP_TOOLS = [
       properties: {
         title: { type: "string", description: "Short approval request title (required, max 200 chars)." },
         summary: { type: "string", description: "Optional context or decision details (max 2000 chars)." },
+        repeat_reason: { type: "string", description: "Only when the operator answered this very question within the last day: one sentence on what changed since, or why it has to be done anew (max 300 chars). Without it the hub closes the repeat and sends you the earlier answer." },
         source_room_id: { type: "string", description: "Optional originating chat room ID." },
         task_id: { type: "integer", minimum: 1, description: "Optional task ID to bind this approval to task:<task_id> room (never a 1:1 DM room)." },
         options: {
@@ -25685,7 +26129,7 @@ async function executeMcpTool(
         requester,
         targetHuman: resolvePrimaryHumanRecipient(),
         title,
-        summary,
+        summary: withReason(summary, args.repeat_reason, 2000),
         options: args.options,
         fields: args.fields,
         multiSelect: args.multi_select,
@@ -25769,8 +26213,9 @@ async function executeMcpTool(
     case "list_tasks": {
       const status = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";
       const assignee = typeof args.assignee === "string" ? args.assignee.trim() : "";
+      const roomId = typeof args.room_id === "string" ? args.room_id.trim() : "";
       const limit = Number.isInteger(args.limit) ? Number(args.limit) : 50;
-      return { tasks: listTasks(limit, status, assignee), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() };
+      return { tasks: listTasks(limit, status, assignee, { roomId }), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() };
     }
     case "create_task": {
       const fromId = resolveSender(args.from_id) || "mcp";
@@ -25813,7 +26258,7 @@ async function executeMcpTool(
     case "list_shared_states":
       return listSharedStates(args);
     case "list_schedules":
-      return queryBotSchedules({ bot_id: args.bot_id, status: args.status, from: args.from, to: args.to, limit: args.limit });
+      return queryBotSchedules({ bot_id: args.bot_id, room_id: args.room_id, status: args.status, from: args.from, to: args.to, limit: args.limit });
     case "list_rooms": {
       return {
         rooms: filterChatRooms(
@@ -26316,6 +26761,9 @@ const taskStatusChecks = createTaskStatusCheckModule({
     // Reports and notes of the same turn land right after the schedule closes.
     settleMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_SETTLE_MS", 60_000),
     replyWaitMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_REPLY_WAIT_MS", 2 * 60 * 60_000),
+    openCooldownMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_OPEN_COOLDOWN_MS", 30 * 60_000),
+    overdueCheckInMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_OVERDUE_MS", 2 * 60 * 60_000),
+    maxFollowups: parseNonNegativeEnvInt("PEERS_TASK_STATUS_CHECK_MAX_FOLLOWUPS", 2),
   },
 });
 
@@ -26359,7 +26807,10 @@ const scheduleFollowups = createScheduleFollowupModule({
       expires_at: item.expiresAt,
     });
   },
-  dropQuestion: (dedupKey) => void dropPendingBriefingItem(db, dedupKey),
+  dropQuestion: (dedupKey) => {
+    dropPendingBriefingItem(db, dedupKey);
+    personQuestions.settle(`queue:${dedupKey}`, "일정에서 정리됨");
+  },
   hubBotId: HUBBOT_ID,
   settings: {
     // `PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS=0` turns the look off.
@@ -26450,17 +26901,20 @@ const settledCards: SettledCards = createSettledCards({
 const approvalMerge: ApprovalMerge = createApprovalMerge({
   db,
   // `PEERS_APPROVAL_MERGE=exact` compares word for word only, without a model.
+  // `PEERS_APPROVAL_MERGE=open` lets a bot ask again what was answered already.
   isReady: () => (process.env.PEERS_APPROVAL_MERGE ?? "").trim() !== "exact"
     && hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
-  askHubBot: async (asked, others) => {
+  keepsAnswers: () => (process.env.PEERS_APPROVAL_MERGE ?? "").trim() !== "open",
+  askHubBot: async (asked, others, waiting) => {
     const result = await callRustHubBot<{ ok?: unknown; same?: unknown }>("POST", "/internal/same-requests", {
       new: asked,
       others,
       config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(45_000) });
+    }, { timeoutMs: hubBotRustTimeoutMs(waiting ? 45_000 : 150_000) });
     if (!result.ok || result.status < 200 || result.status >= 300 || result.data?.ok !== true || !Array.isArray(result.data.same)) return null;
     return result.data.same.map(Number).filter(Number.isInteger);
   },
+  retryMs: parseNonNegativeEnvNumber("PEERS_APPROVAL_MERGE_RETRY_MS", 60_000),
   close: closeRepeatedApproval,
   redraw: (id) => broadcastCardMessage(getHumanApproval(id)?.relay_message_id ?? null),
   tellAsker: tellMergedAsker,
@@ -26588,6 +27042,226 @@ function orgCasesMode(): OrgCasesMode {
   return mode === "record" || mode === "act" ? mode : "off";
 }
 
+/** Null when no judgement came. */
+async function orderMayGoAhead(what: string, text: string): Promise<boolean | null> {
+  const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
+    what, text, config: loadHubBotConfig(hubBotSettingStore),
+  }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
+  return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
+}
+
+function nextBriefingAt(): number | null {
+  return hubBotRoutines.listRoutines({ includeRuns: false })
+    .filter((routine) => routine.enabled && routine.is_daily_briefing && routine.next_run_at > 0)
+    .map((routine) => routine.next_run_at).sort((a, b) => a - b)[0] ?? null;
+}
+
+const personQuestions: PersonQuestions = createPersonQuestions({
+  db,
+  hubId: BRIEFING_DEFAULT_HUB_ID,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  read: async (look) => {
+    const result = await callRustHubBot<{ ok?: unknown; items?: unknown }>("POST", "/internal/person-questions", {
+      look,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
+    return result.ok && result.status === 200 && result.data?.ok === true && Array.isArray(result.data.items) ? result.data.items : null;
+  },
+  peerLabel: orgReviewName,
+  isBot: (id) => {
+    const peer = getPeer(id);
+    return peer !== null && !isHumanPeerId(id) && !isHubBotTargetId(id) && !isPeerMuted(id);
+  },
+  humanIds: () => (db.query("SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human'").all() as Array<{ id: string }>).map((row) => row.id),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  toUtc: resolveZonedWallClockOccurrence,
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  openCard: (card) => correctedOr<number | null>(null, () => insertHumanApprovalRecord({
+    // The bot that waits hears the answer. Without one HubBot does.
+    requester: getPeer(card.botId) ?? hubBotVirtualApprovalRequester(),
+    targetHumanId: resolvePrimaryHumanRecipient().id,
+    title: card.title.slice(0, 200),
+    summary: card.summary.slice(0, 2000),
+    options: card.options,
+    sourceRoomId: card.taskId === null ? null : `task:${card.taskId}`,
+  }).id),
+  cancelCard: withdrawHubBotCard,
+  clearMark: (id, next) => void correctedOr(null, () => patchSharedState(id, {
+    needs_ceo_decision: false, ...(next === undefined ? {} : { next_action: next }),
+  }, { callerIsPeerToken: false })),
+  tellBot: sendAsHubBot,
+  mayLeaveToBots: async (what, text) => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator" ? orderMayGoAhead(what, text) : false,
+  ring: (text) => correctedOr<number | null>(null, () => postHubBotInternalMessage({ text, decision_needed: true }).message_id),
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: "approval_mention",
+      priority: BRIEFING_QUESTION_PRIORITY,
+      bot_id: item.botId,
+      source_room_id: HUBBOT_ROOM_ID,
+      title: item.title,
+      summary: item.summary,
+      dedup_key: item.key,
+      expires_at: item.expiresAt,
+    });
+  },
+  dropBriefing: (key) => void dropPendingBriefingItem(db, key),
+  nextBriefingAt,
+  homeRoomId: HUBBOT_ROOM_ID,
+  settings: {
+    // `PEERS_PERSON_QUESTIONS_TICK_MS=0` turns this off. A tick without news costs no LLM call.
+    tickMs: parseNonNegativeEnvNumber("PEERS_PERSON_QUESTIONS_TICK_MS", 60_000),
+    // A bot often writes its record in several steps.
+    settleMs: parseNonNegativeEnvNumber("PEERS_PERSON_QUESTIONS_SETTLE_MS", 2 * 60_000),
+    // `PEERS_PERSON_QUESTIONS_RING=0`: questions only come with the briefing, however soon they run out.
+    ring: (process.env.PEERS_PERSON_QUESTIONS_RING ?? "").trim() !== "0",
+  },
+});
+
+/** `PEERS_COMPANY`: "off" (default), "record" (rounds are planned and judged, nothing is started) or "act". */
+function companyMode(): CompanyMode {
+  const mode = (process.env.PEERS_COMPANY ?? "").trim().toLowerCase();
+  return mode === "record" || mode === "act" ? mode : "off";
+}
+
+const orgCases = createOrgCases({
+  db,
+  ask: readOrgCase,
+  goalOf: (taskId) => company.goalOf(taskId),
+  listBots: keptBriefly(orgReviewBots),
+  isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
+  peerLabel: orgReviewName,
+  isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  hubBotId: HUBBOT_ID,
+  settings: {
+    mode: orgCasesMode(),
+    casesPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PER_DAY", 30),
+    // The review's own tokens count too. Above this the review goes on alone.
+    tokensPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_TOKENS_PER_DAY", 3_000_000),
+    pickGapMs: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PICK_GAP_MS", 6 * 60 * 60_000),
+  },
+});
+
+const countSince = (sql: string, days: number): number => Number((db.query(sql).get(new Date(Date.now() - days * 86_400_000).toISOString()) as { n: number }).n);
+
+/** Presses on HubBot's own confirmation cards, which are no approval requests. */
+const confirmCardsAnswered = (days: number): number => Number((db.query("SELECT COUNT(*) AS n FROM hubbot_card_states WHERE answered_at_ms > ?").get(Date.now() - days * 86_400_000) as { n: number }).n);
+
+const COMPANY_TOKENS_PER_WEEK = parseNonNegativeEnvNumber("PEERS_COMPANY_TOKENS_PER_WEEK", 2_000_000);
+const company = createCompanyModule({
+  db,
+  mode: companyMode(),
+  hubBotId: HUBBOT_ID,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  mayAct: () => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator",
+  listBots: orgReviewBots,
+  peerLabel: orgReviewName,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  talk: orgCases.talk,
+  botLines: orgCases.botLines,
+  ask: async (step, text) => {
+    const answer = await readOrgCase(step, [{ role: "user", content: text }], hubBotRustTimeoutMs(150_000));
+    return answer?.ok ? { text: answer.text, tokens: answer.input + answer.output } : null;
+  },
+  sendToBot: sendAsHubBot,
+  reconnect: (botId) => correctedOr(false, () => handlePeerReconnectRequest(botId, { mode: "probe" }).status === 200),
+  mayGoAhead: orderMayGoAhead,
+  createTask: (task) => correctedOr(null, () => handleCreateTask({
+    title: task.title, description: task.description, status: "in_progress", assignees: [task.botId], created_by: HUBBOT_ID, from_id: HUBBOT_ID,
+    due_at: task.dueAt, scheduled_at: task.startAt, theme: task.theme, why: task.why, parent_room_id: task.roomId ?? undefined, dispatch: true,
+  }, HUBBOT_ID).task.id),
+  askPerson: ({ title, summary }) => correctedOr(null, () => handleCreateHumanApproval({ requester_id: HUBBOT_ID, title, summary }).approval.id),
+  approval: (id) => {
+    const read = (cardId: number) => db.query("SELECT * FROM human_approvals WHERE id = ?").get(cardId) as { requester_id: string; status: string; decision_note: string | null; replaced_by?: number | null } | null;
+    const card = read(id);
+    // The same request came up again and another card took over: its answer counts for this one.
+    const kept = card?.replaced_by ? read(card.replaced_by) : card;
+    if (!kept) return null;
+    // Whoever asked on that card carries the work out. Then it is not started here a second time.
+    const status = kept.status === "approved" && kept.requester_id !== HUBBOT_ID ? "rejected" : kept.status;
+    return { status, note: kept.decision_note ?? "" };
+  },
+  withdraw: (id) => { cancelPendingApprovalsForRequester(HUBBOT_ID, "회차가 끝나 다음 계획에서 다시 여쭙니다", id); },
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: item.decision ? "approval_mention" : "digest", priority: item.decision ? BRIEFING_QUESTION_PRIORITY + 1 : 5,
+      source_room_id: HUBBOT_ROOM_ID, title: item.title, summary: item.summary, dedup_key: `company:${item.key}`,
+    });
+  },
+  hubCounts: {
+    answered_7d: { label: "최근 7일 동안 사람이 답한 카드", count: () => countSince("SELECT COUNT(*) AS n FROM human_approvals WHERE decided_at > ? AND status IN ('approved', 'rejected', 'revised')", 7) + confirmCardsAnswered(7) },
+    done_7d: { label: "최근 7일 동안 끝난 업무", count: () => countSince("SELECT COUNT(*) AS n FROM tasks WHERE completed_at > ?", 7) },
+    late_now: { label: "기한이 지났는데 열려 있는 업무", count: () => Number((db.query("SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued', 'in_progress') AND due_at IS NOT NULL AND due_at < ?").get(new Date().toISOString()) as { n: number }).n) },
+  },
+  onChange: () => broadcastSnapshot(),
+  settings: {
+    tickMs: parseNonNegativeEnvNumber("PEERS_COMPANY_TICK_MS", 5 * 60_000),
+    // Its own share, so that a busy day of the review never starves a round, or the other way round.
+    tokensPerWeek: COMPANY_TOKENS_PER_WEEK,
+  },
+});
+
+const messageQueues = createMessageQueuesModule({
+  db,
+  hubBotId: HUBBOT_ID,
+  hubBotName: HUBBOT_NAME,
+  getPeer: (id) => getPeer(id),
+  resolvePeer: (address) => resolvePeer(address),
+  isPeerMuted,
+  hasActiveSseSubscriber: (peer) => (
+    (peerSubscribers.get(peer.id)?.size ?? 0) > 0
+    || Boolean(peer.host_id && peer.host_id !== peer.id && (peerSubscribers.get(peer.host_id)?.size ?? 0) > 0)
+  ),
+  nudgePeerSse: (peer) => {
+    const hint = event("wake", { type: "messages", peer_id: peer.id });
+    let nudged = false;
+    for (const controller of peerSubscribers.get(peer.id) ?? []) {
+      if (push(controller, hint)) nudged = true;
+    }
+    if (peer.host_id && peer.host_id !== peer.id) {
+      for (const controller of peerSubscribers.get(peer.host_id) ?? []) {
+        if (push(controller, hint)) nudged = true;
+      }
+    }
+    return nudged;
+  },
+  enqueueServiceDispatch,
+  hasWakeHook: (peer) => resolveWakeHookForPeer(peer as PeerWithAlias) !== null,
+  triggerWakeHookForPeer: (peer) => {
+    const hook = resolveWakeHookForPeer(peer as PeerWithAlias);
+    if (!hook) return { dispatched: false, detail: "No wake hook configured" };
+    void executeWakeHook(hook, { notifyRoomId: `direct:${peer.id}`, replyToHumanId: null, noticeFromPeer: peer as PeerWithAlias });
+    return { dispatched: true, detail: `오프라인 봇(${peer.alias || peer.id})에 wake hook 신호를 전송했습니다.` };
+  },
+  insertActivityEvent,
+  broadcastMessagesDelivered: broadcastDashboardMessagesDelivered,
+  broadcastSnapshot,
+  RequestValidationError,
+  PeerNotFoundError,
+});
+
+const executiveOverview = createExecutiveOverviewModule({
+  db,
+  hubBotId: HUBBOT_ID,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  companyView: () => company.view() as any,
+  companyTokensBudget7d: () => COMPANY_TOKENS_PER_WEEK,
+  dashboardPeers: () => dashboardPeers() as any,
+  getHumanUnreadSummary: () => messageQueues.getHumanUnreadSummary(),
+  getBotDeliverySummary: () => {
+    const d = messageQueues.getBotDelivery();
+    return {
+      total: d.total,
+      online_bot_stuck_total: d.online_bot_stuck_total,
+      offline_bot_queued_total: d.offline_bot_queued_total,
+      orphan_total: d.orphan_total,
+    };
+  },
+  RequestValidationError,
+});
+
 const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -26610,37 +27284,19 @@ const orgReview = createOrgReviewModule({
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   sendToBot: sendAsHubBot,
   corrections: orgCorrections,
-  cases: createOrgCases({
-    db,
-    ask: readOrgCase,
-    listBots: keptBriefly(orgReviewBots),
-    isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
-    peerLabel: orgReviewName,
-    isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
-    redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
-    timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
-    hubBotId: HUBBOT_ID,
-    settings: {
-      mode: orgCasesMode(),
-      casesPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PER_DAY", 30),
-      // The review's own tokens count too. Above this the review goes on alone.
-      tokensPerDay: parseNonNegativeEnvNumber("PEERS_ORG_CASES_TOKENS_PER_DAY", 3_000_000),
-      pickGapMs: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PICK_GAP_MS", 6 * 60 * 60_000),
-    },
-  }),
-  askNow: ({ title, summary }) => {
+  cases: orgCases,
+  asksEveryDecision: () => personQuestions.on,
+  onSettled: (key) => personQuestions.settle(`queue:org-review:case:${key}`, "조직 점검에서 풀린 것을 확인함"),
+  askNow: ({ key, botId, dueAt, title, summary }) => {
+    // It rings from there, unless the same question is open already.
+    if (personQuestions.on) return personQuestions.raise({ key: `queue:org-review:case:${key}`, source: "queue", botId, title, summary, dueAt }) !== null;
     try {
       return postHubBotInternalMessage({ text: `[결정 필요] ${title}\n${summary}`, decision_needed: true }).ok;
     } catch {
       return false;
     }
   },
-  mayGoAhead: async (what, text) => {
-    const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
-      what, text, config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
-    return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
-  },
+  mayGoAhead: orderMayGoAhead,
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {
       kind: item.decision ? "approval_mention" : "digest",
@@ -26656,9 +27312,7 @@ const orgReview = createOrgReviewModule({
   setIncident: (target, detail, open) => {
     postHubBotInternalMessage({ text: `[${open ? "장애" : "장애해소"}] ${target}\n${detail}`, proactive: true });
   },
-  nextBriefingAt: () => hubBotRoutines.listRoutines({ includeRuns: false })
-    .filter((routine) => routine.enabled && routine.is_daily_briefing && routine.next_run_at > 0)
-    .map((routine) => routine.next_run_at).sort((a, b) => a - b)[0] ?? null,
+  nextBriefingAt,
   reportRoomIds: () => hubBotRoutines.listRoutines({ includeRuns: false }).map((routine) => routine.report_room_id).filter(Boolean),
   hubBotId: HUBBOT_ID,
   settings: {
@@ -27025,6 +27679,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && /^\/hubbot\/routines\/\d+$/.test(path)) ||
     (method === "POST" && /^\/hubbot\/routines\/\d+\/run$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/rules") ||
+    (method === "GET" && path === "/hubbot/company") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/rules\/\d+$/.test(path)) ||
     ((method === "GET" || method === "PUT") && path === "/hubbot/skills") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/skills/custom") ||
@@ -27709,11 +28364,12 @@ async function route(req: Request, url: URL): Promise<Response> {
           const requested = Number(url.searchParams.get("limit") ?? "200");
           const statusFilter = (url.searchParams.get("status") ?? "").trim().toLowerCase();
           const assigneeFilter = (url.searchParams.get("assignee") ?? "").trim();
+          const roomIdFilter = (url.searchParams.get("room_id") ?? "").trim();
           // Additive ledger-search filters: keyword match + exact id lookup.
           const searchNeedle = (url.searchParams.get("q") ?? "").trim();
           const searchIds = parseLedgerIdList(url.searchParams.get("ids"));
           return jsonResponse(req, {
-            tasks: listTasks(requested, statusFilter, assigneeFilter, { q: searchNeedle, ids: searchIds }),
+            tasks: listTasks(requested, statusFilter, assigneeFilter, { q: searchNeedle, ids: searchIds, roomId: roomIdFilter }),
             counts: taskCounts(),
             auto_task_enabled: isAutoTaskEnabled(),
             auto_split_task_enabled: isAutoSplitTaskEnabled(),
@@ -27724,6 +28380,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             from: url.searchParams.get("from"),
             to: url.searchParams.get("to"),
             bot_id: url.searchParams.get("bot_id"),
+            room_id: url.searchParams.get("room_id"),
             status: url.searchParams.get("status"),
             theme: url.searchParams.get("theme"),
             q: url.searchParams.get("q"),
@@ -27753,6 +28410,31 @@ async function route(req: Request, url: URL): Promise<Response> {
             url.searchParams.get("viewer_id"),
             url.searchParams.get("focus_approval_id"),
           ), { headers: { "Cache-Control": "no-store" } });
+        case "/api/executive-overview": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          cleanStalePeersIfDue();
+          return Response.json(
+            executiveOverview.buildExecutiveOverview(url.searchParams.get("window")),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+        case "/api/queues/human-unread": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          const caller = requestCaller(req);
+          const humanPeerId = caller?.kind === "peer" && caller.role === "human" ? caller.peerId : null;
+          return Response.json(
+            messageQueues.getHumanUnread(url.searchParams, { humanPeerId }),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+        case "/api/queues/bot-delivery": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          cleanStalePeersIfDue();
+          return Response.json(
+            messageQueues.getBotDelivery(url.searchParams),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");
           const statusFilter = (url.searchParams.get("status") ?? "all").trim().toLowerCase();
@@ -28312,6 +28994,15 @@ async function route(req: Request, url: URL): Promise<Response> {
         if (!updated) throw new RequestValidationError("Expected valid setting");
         return Response.json(result);
       }
+      const botDeliveryRetryRoute = /^\/api\/queues\/bot-delivery\/([^/]+)\/retry$/.exec(path);
+      if (method === "POST" && botDeliveryRetryRoute) {
+        if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+        return Response.json(
+          messageQueues.retryBotDelivery(decodeURIComponent(botDeliveryRetryRoute[1]), body, {
+            actorId: peerActorIdFromRequest(req) ?? "dashboard",
+          }),
+        );
+      }
       if (method === "POST") switch (path) {
         case "/api/peers":
           return Response.json(createManagedPeer(body), { status: 201 });
@@ -28854,19 +29545,78 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/ack-messages":
           bindPeerIdentity(req, body, ["peer_id", "id"], ["peer_id"]);
           return Response.json(handleAckMessages(body));
+        case "/api/queues/human-unread/ack": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          const caller = requestCaller(req);
+          const humanPeerId = caller?.kind === "peer" && caller.role === "human" ? caller.peerId : null;
+          return Response.json(
+            messageQueues.ackHumanUnread(body, {
+              humanPeerId,
+              actorId: humanPeerId ?? peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
         case "/api/messages/read": {
-          if (!Array.isArray(body.ids) || body.ids.length > 100) {
-            throw new RequestValidationError("ids must be an array of up to 100 message IDs");
+          if (!Array.isArray(body.ids) || body.ids.length > 2000) {
+            throw new RequestValidationError("ids must be an array of up to 2000 message IDs");
           }
-          let marked = 0;
+          const cleanIds: number[] = [];
+          const seenIds = new Set<number>();
           for (const rawId of body.ids) {
             if (!Number.isInteger(rawId) || rawId <= 0) {
               throw new RequestValidationError("each message id must be a positive integer");
             }
-            marked += markMessageDelivered(rawId).length;
+            if (!seenIds.has(rawId)) {
+              seenIds.add(rawId);
+              cleanIds.push(rawId);
+            }
           }
-          if (marked) broadcastSnapshot();
-          return Response.json({ ok: true, marked });
+          const caller = requestCaller(req);
+          const authSource = requestAuthSources.get(req);
+          let scopedToIds: string[] | null = null;
+          if (caller?.kind === "peer") {
+            scopedToIds = [caller.peerId];
+          } else if (authSource === "cookie" || authSource === "cf_access" || body.human_only === true) {
+            scopedToIds = messageQueues.getHumanPeers().map((h) => h.id);
+          } else if (typeof body.to_id === "string" && body.to_id.trim()) {
+            scopedToIds = [body.to_id.trim()];
+          }
+          const transitioned: DeliveredTransitionRow[] = [];
+          if (cleanIds.length > 0 && (scopedToIds === null || scopedToIds.length > 0)) {
+            db.transaction(() => {
+              const CHUNK = 100;
+              for (let i = 0; i < cleanIds.length; i += CHUNK) {
+                const chunk = cleanIds.slice(i, i + CHUNK);
+                const idPh = chunk.map(() => "?").join(", ");
+                if (scopedToIds !== null) {
+                  const toPh = scopedToIds.map(() => "?").join(", ");
+                  const matched = db.query(
+                    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND to_id IN (${toPh}) AND id IN (${idPh})`,
+                  ).all(...scopedToIds, ...chunk) as DeliveredTransitionRow[];
+                  if (matched.length > 0) {
+                    db.run(
+                      `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND to_id IN (${toPh}) AND id IN (${idPh})`,
+                      [...scopedToIds, ...chunk],
+                    );
+                    transitioned.push(...matched);
+                  }
+                } else {
+                  const matched = db.query(
+                    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${idPh})`,
+                  ).all(...chunk) as DeliveredTransitionRow[];
+                  if (matched.length > 0) {
+                    db.run(`UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${idPh})`, chunk);
+                    transitioned.push(...matched);
+                  }
+                }
+              }
+            })();
+          }
+          if (transitioned.length > 0) {
+            broadcastDashboardMessagesDelivered(transitioned);
+            broadcastSnapshot();
+          }
+          return Response.json({ ok: true, marked: transitioned.length });
         }
         case "/api/messages/clear-unanswered":
           return handleClearUnanswered(body);
@@ -29137,10 +29887,22 @@ async function route(req: Request, url: URL): Promise<Response> {
   }
 }
 
+try {
+  reconcileOpenSpansOnBoot(db, Date.now(), Number(process.env.PEERS_SPAN_BOOT_GRACE_MS) || 90_000);
+  rollupOldSpans(db, Date.now(), 35);
+} catch {
+  /* Span boot reconciliation must never block broker startup. */
+}
 restoreRecentCloudPeers();
 restorePendingWakeTimers();
 voice.syncVoiceEnvFile(voice.getVoiceSttConfig());
 cleanStalePeers();
+const spanRollupTimer = setInterval(() => {
+  try {
+    rollupOldSpans(db, Date.now(), 35);
+  } catch {}
+}, 6 * 60 * 60_000);
+spanRollupTimer.unref?.();
 // Startup SSOT healing: close stale pending/hold/deferred bot_schedules that
 // are still linked to an already-done task (pre-cascade legacy rows). This is
 // idempotent and must never block broker startup.
@@ -29342,7 +30104,10 @@ watchers.start();
 taskStatusChecks.start();
 scheduleFollowups.start();
 orgReview.start();
+personQuestions.start();
+company.start();
 owedAnswers.start();
+const modelCatalogRefresher = startHubBotModelCatalogRefresher(hubBotSettingStore);
 // HubBot starts beside the hub, so its first look waits a little.
 const approvalMergeResume = setTimeout(() => approvalMerge.resume(), 30_000);
 approvalMergeResume.unref?.();
@@ -29400,6 +30165,7 @@ function shutdownBroker(): void {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(stalePeersTimer);
+  clearInterval(spanRollupTimer);
   clearInterval(gcAttachmentsTimer);
   for (const timer of hubBotEarlyProbes) clearTimeout(timer);
   if (hubBotProbeTimer) clearInterval(hubBotProbeTimer);
@@ -29409,7 +30175,10 @@ function shutdownBroker(): void {
   taskStatusChecks.stop();
   scheduleFollowups.stop();
   orgReview.stop();
+  personQuestions.stop();
+  company.stop();
   owedAnswers.stop();
+  modelCatalogRefresher.stop();
   clearTimeout(approvalMergeResume);
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);

@@ -261,6 +261,7 @@ class LiveBrokerHubBotReasoningConfigTests(unittest.TestCase):
 
     def test_cli_and_custom_providers_remain_unsupported(self) -> None:
         for provider, model, mechanism in (
+            ("chatgpt-sub", "gpt-5-codex", "cli_native"),
             ("claude-sub", "claude-opus-5-6", "cli_native"),
             ("openai-compat", "gpt-5", "none"),
         ):
@@ -276,6 +277,67 @@ class LiveBrokerHubBotReasoningConfigTests(unittest.TestCase):
                 self.assertFalse(caps["supported"])
                 self.assertEqual(caps["levels"], ["auto"])
                 self.assertEqual(caps["mechanism"], mechanism)
+                if mechanism == "cli_native":
+                    note = caps.get("note", "")
+                    self.assertIn("Vendor CLI", note)
+                    self.assertIn("ocx-proxy", note)
+                    self.assertEqual(caps["by_provider"][provider].get("note"), note)
+                    providers_by_id = {p["id"]: p for p in payload.get("providers", [])}
+                    self.assertEqual(providers_by_id[provider].get("reasoning_note"), note)
+                else:
+                    self.assertNotIn("note", caps)
+
+    def test_provider_switch_resets_incompatible_reasoning_effort_and_preserves_compatible(self) -> None:
+        """Issue #459: switching from zai (high) to cli_native resets to auto; compatible provider keeps high."""
+        status, payload, _ = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"provider": "zai", "model": "glm-5.3", "reasoning_effort": "high"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["reasoning_effort"], "high")
+
+        # Switching to chatgpt-sub (cli_native, levels=["auto"]) without explicit
+        # reasoning_effort must reset stale "high" to "auto".
+        status, payload, _ = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"provider": "chatgpt-sub"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["provider"], "chatgpt-sub")
+        self.assertEqual(payload["config"]["reasoning_effort"], "auto")
+        status, after_cli, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after_cli)
+        self.assertEqual(after_cli["config"]["reasoning_effort"], "auto")
+        cli_caps = after_cli["config"]["reasoning_capabilities"]
+        self.assertFalse(cli_caps["supported"])
+        self.assertEqual(cli_caps["levels"], ["auto"])
+        self.assertEqual(cli_caps["mechanism"], "cli_native")
+        self.assertIn("ocx-proxy", cli_caps.get("note", ""))
+
+        # Switching from zai (high) to anthropic (claude-sonnet-4-5, which DOES
+        # support "high") must preserve "high".
+        status, payload, _ = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"provider": "zai", "model": "glm-5.3", "reasoning_effort": "high"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["reasoning_effort"], "high")
+
+        status, payload, _ = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"provider": "anthropic", "model": "claude-sonnet-4-5"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["provider"], "anthropic")
+        self.assertEqual(payload["config"]["reasoning_effort"], "high")
+        status, after_anthropic, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after_anthropic)
+        self.assertEqual(after_anthropic["config"]["reasoning_effort"], "high")
+        self.assertNotIn("note", after_anthropic["config"]["reasoning_capabilities"])
 
     def test_frontier_accepts_all_advertised_reasoning_levels(self) -> None:
         for level in ("auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"):

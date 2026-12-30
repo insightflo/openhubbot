@@ -13,7 +13,7 @@ part 'hub_models/voice_config_models.dart';
 /// `app_update_available`.
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '0.8.87',
+  defaultValue: '0.8.89',
 );
 
 /// Distribution channel injected at build time via `--dart-define=DISTRIBUTION=play`.
@@ -3046,41 +3046,20 @@ class HubBotAuthFlow {
   bool get isPending {
     if (authorized || failed) return false;
     final s = status.trim().toLowerCase();
-    return s.isEmpty ||
-        s == 'pending' ||
-        s == 'waiting' ||
-        s == 'awaiting_code' ||
-        s == 'in_progress';
+    return s.isEmpty || const {'pending', 'waiting', 'awaiting_code', 'in_progress'}.contains(s);
   }
 
-  bool get authorized {
-    final s = status.trim().toLowerCase();
-    return s == 'authorized' ||
-        s == 'success' ||
-        s == 'complete' ||
-        s == 'completed' ||
-        s == 'ok' ||
-        s == 'connected';
-  }
+  bool get authorized => const {
+    'authorized', 'succeeded', 'success', 'complete', 'completed', 'ok', 'connected',
+  }.contains(status.trim().toLowerCase());
 
-  bool get failed {
-    final s = status.trim().toLowerCase();
-    return s == 'error' ||
-        s == 'failed' ||
-        s == 'denied' ||
-        s == 'cancelled' ||
-        s == 'canceled' ||
-        s == 'expired';
-  }
+  bool get failed => const {
+    'error', 'failed', 'denied', 'cancelled', 'canceled', 'expired',
+  }.contains(status.trim().toLowerCase());
 
   bool get needsCodeInput {
     final m = method.trim().toLowerCase();
-    return (m == 'paste_code' ||
-            m == 'manual_code' ||
-            m == 'code' ||
-            m.contains('paste')) &&
-        !authorized &&
-        !failed;
+    return !authorized && !failed && (m.contains('paste') || const {'manual_code', 'code'}.contains(m));
   }
 
   HubBotAuthFlow copyWith({String? status, String? error}) => HubBotAuthFlow(
@@ -3099,18 +3078,21 @@ class HubBotAuthFlow {
     final raw = json['flow'] is Map<String, dynamic>
         ? json['flow'] as Map<String, dynamic>
         : json;
+    final method = _stringOrNull(raw['method']);
     return HubBotAuthFlow(
       flowId: _stringOrNull(raw['flow_id']) ?? _stringOrNull(raw['id']) ?? '',
       provider: _stringOrNull(raw['provider']) ?? '',
-      status: _stringOrNull(raw['status']) ?? '',
-      method: _stringOrNull(raw['method']) ?? '',
+      status: _stringOrNull(raw['phase']) ?? _stringOrNull(raw['status']) ?? '',
+      method: method ?? (raw['accepts_code_paste'] == true ? 'paste_code' : ''),
       verificationUrl:
+          _stringOrNull(raw['authorization_url']) ??
           _stringOrNull(raw['verification_url']) ??
+          _stringOrNull(raw['verification_uri']) ??
           _stringOrNull(raw['url']) ??
           '',
       userCode:
           _stringOrNull(raw['user_code']) ?? _stringOrNull(raw['code']) ?? '',
-      error: _stringOrNull(raw['error']) ?? '',
+      error: _stringOrNull(raw['error']) ?? _stringOrNull(json['error']) ?? '',
       expiresAt: _stringOrNull(raw['expires_at']) ?? '',
       message: _stringOrNull(raw['message']) ?? '',
     );

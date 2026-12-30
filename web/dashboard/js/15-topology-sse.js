@@ -819,10 +819,13 @@ function refreshOpenHostPopover() {
  if (popover && !popover.hidden && hostPopoverState.hostId) renderHostPopoverContent();
 }
 function updateCanvasSubtitle() {
- const elSub = $('canvasSubtitle'); if (!elSub) return;
+ const elSub = $('canvasSubtitle');
+ const helpMeta = $('topoHelpHubMeta');
  if (!displayed) return;
  const hub = displayed.hub || {};
- elSub.textContent = text(hub.remote ? t('원격 허브','Remote hub') : t('로컬 허브','Local hub')) + ' · PORT ' + text(hub.port ?? '—') + (inspectorCollapsed ? t(' · ★ 나/봇 클릭으로 대화 · 호스트 클릭으로 하위 봇 확인', ' · click ★ Me/bot to chat · click host for sub-bots') : t(' · ★ 나 클릭으로 대화 · 호스트 클릭으로 하위 봇 · 봇 클릭으로 상세', ' · click ★ Me to chat · click host for sub-bots · click bot to inspect'));
+ const summary = text(hub.remote ? t('원격 허브','Remote hub') : t('로컬 허브','Local hub')) + ' · PORT ' + text(hub.port ?? '0');
+ if (elSub) elSub.textContent = summary;
+ if (helpMeta) helpMeta.textContent = summary;
 }
 function updateWorkingLight() {
  const activeLabels = [], seenAgentKeys = new Set();
@@ -847,10 +850,16 @@ function updateWorkingLight() {
    }
   }
  }
- $('workingCount').textContent = activeLabels.length;
- $('workingLight').classList.toggle('working', activeLabels.length > 0);
- $('workingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
- $('workingLight').title = activeLabels.length ? (t('활동중 (','Active (') + activeLabels.length + '): ' + activeLabels.join(', ')) : t('현재 작업 중인 에이전트 없음', 'No active agents right now');
+ const activeTitle = activeLabels.length ? (t('활동중 (','Active (') + activeLabels.length + '): ' + activeLabels.join(', ')) : t('현재 작업 중인 에이전트 없음', 'No active agents right now');
+ if ($('workingCount')) $('workingCount').textContent = activeLabels.length;
+ if ($('workingLight')) {
+  $('workingLight').classList.toggle('working', activeLabels.length > 0);
+  $('workingLight').title = activeTitle;
+ }
+ if ($('workingDot')) $('workingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
+ if ($('topoWorkingCount')) $('topoWorkingCount').textContent = activeLabels.length;
+ if ($('topoWorkingDot')) $('topoWorkingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
+ if ($('topoWorkingPill')) $('topoWorkingPill').title = activeTitle;
 }
 function render() {
  const data = displayed; if (!data) return;
@@ -858,16 +867,25 @@ function render() {
  if (selected && !peers().some(p => p.id === selected)) { selected = ''; fillEditor(); $('forceConfirm').hidden = true; syncSelectionControls(); }
  const stats = data.stats || {}, hub = data.hub || {};
  const allBots = botPeers(), onBots = allBots.filter(online), offBots = allBots.filter(p => !online(p));
+ const managedBots = allBots.filter(managed);
  const queued = stats.messages_undelivered == null ? peers().reduce((sum,p) => sum + num(p.undelivered_count),0) : num(stats.messages_undelivered);
- $('onlineCount').textContent = onBots.length;
- $('onlineLight').classList.toggle('online', onBots.length > 0);
- $('onlineDot').className = onBots.length > 0 ? 'dot' : 'dot off';
- $('onlineLight').title = onBots.length ? (t('온라인 (','Online (') + onBots.length + '): ' + onBots.map(peerLabel).join(', ')) : t('온라인 봇 없음', 'No online bots');
- $('offlineCount').textContent = offBots.length;
- $('offlineLight').title = offBots.length ? (t('오프라인 (','Offline (') + offBots.length + '): ' + offBots.map(peerLabel).join(', ')) : t('오프라인 봇 없음', 'No offline bots');
+ const onlineTitle = onBots.length ? (t('온라인 (','Online (') + onBots.length + '): ' + onBots.map(peerLabel).join(', ')) : t('온라인 봇 없음', 'No online bots');
+ const offlineTitle = offBots.length ? (t('오프라인 (','Offline (') + offBots.length + '): ' + offBots.map(peerLabel).join(', ')) : t('오프라인 봇 없음', 'No offline bots');
+ if ($('onlineCount')) $('onlineCount').textContent = onBots.length;
+ if ($('onlineLight')) { $('onlineLight').classList.toggle('online', onBots.length > 0); $('onlineLight').title = onlineTitle; }
+ if ($('onlineDot')) $('onlineDot').className = onBots.length > 0 ? 'dot' : 'dot off';
+ if ($('offlineCount')) $('offlineCount').textContent = offBots.length;
+ if ($('offlineLight')) $('offlineLight').title = offlineTitle;
+ if ($('topoOnlinePill')) $('topoOnlinePill').title = onlineTitle;
+ if ($('topoOfflinePill')) $('topoOfflinePill').title = offlineTitle;
+ if ($('topoAllPill')) $('topoAllPill').title = t('전체 봇 ' + allBots.length + '개 보기', 'Show all ' + allBots.length + ' bots');
+ if ($('topoManagedPill')) $('topoManagedPill').title = t('등록된 봇 ' + managedBots.length + '개 보기', 'Show ' + managedBots.length + ' saved bots');
  $('queuedCount').textContent = queued;
  updateWorkingLight();
  $('queueLight').classList.toggle('warn', queued > 0); $('queueDot').className = queued > 0 ? 'dot warn' : 'dot off';
+ if (typeof syncTopologyStatusCounts === 'function') {
+  syncTopologyStatusCounts(onBots.length, num($('workingCount') && $('workingCount').textContent), offBots.length, queued, allBots.length, managedBots.length);
+ }
  const velocity = num(stats.msg_per_min), scale = Math.max(60, Math.ceil(velocity / 60) * 60), ratio = velocity / scale;
  $('velocity').textContent = velocity.toLocaleString(undefined,{maximumFractionDigits:1}); $('gaugeScale').textContent = '/ ' + scale;
  $('velocityArc').setAttribute('stroke-dasharray', (ratio * 100) + ' 100');
@@ -879,7 +897,7 @@ function render() {
  $('clients').textContent = 'SSE · ' + (num(hub.sse_peer_clients) + num(hub.sse_dashboard_clients)) + ' clients';
  $('peerTotal').textContent = t(peers().length + ' 세션', peers().length + ' sessions'); updateCanvasSubtitle();
  $('updated').textContent = t('갱신 ', 'Updated ') + relative(data.ts);
- renderOptions(); if (registerKind === 'openbot') renderOpenbotRegister(); renderPeers(); renderFlow(); renderSelectedMessages(); renderTopology(); refreshOpenPairPopover(); refreshOpenHostPopover(); updateUnreadBadge(); updateBoardBadge(); renderBoardIfOpen(); if (typeof onScheduleSnapshotUpdate === 'function') onScheduleSnapshotUpdate(displayed); renderMessengerIfOpen(); renderServiceGuideIfOpen(); renderOnboardingIfOpen(); renderInstallWizardIfOpen(); if (selected) refreshEditorLiveStatus(); renderMcpDialogIfOpen(); renderPeerUpdateIfOpen(); renderTelephonyIfOpen(); if (typeof syncHubBotUi === 'function') syncHubBotUi(); checkVoiceCallSnapshotReplies(); if (typeof renderActivityFeedIfOpen === 'function') renderActivityFeedIfOpen(); if (typeof updateActivityFeedBadge === 'function') updateActivityFeedBadge(); if (typeof renderGetStartedIfOpen === 'function') renderGetStartedIfOpen(); if (typeof renderHostCliManagerIfOpen === 'function') renderHostCliManagerIfOpen(); if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
+ renderOptions(); if (registerKind === 'openbot') renderOpenbotRegister(); renderPeers(); renderFlow(); renderSelectedMessages(); renderTopology(); refreshOpenPairPopover(); refreshOpenHostPopover(); updateUnreadBadge(); updateBoardBadge(); renderBoardIfOpen(); if (typeof onScheduleSnapshotUpdate === 'function') onScheduleSnapshotUpdate(displayed); renderMessengerIfOpen(); renderServiceGuideIfOpen(); renderOnboardingIfOpen(); renderInstallWizardIfOpen(); if (selected) refreshEditorLiveStatus(); renderMcpDialogIfOpen(); renderPeerUpdateIfOpen(); renderTelephonyIfOpen(); if (typeof syncHubBotUi === 'function') syncHubBotUi(); checkVoiceCallSnapshotReplies(); if (typeof renderActivityFeedIfOpen === 'function') renderActivityFeedIfOpen(); if (typeof updateActivityFeedBadge === 'function') updateActivityFeedBadge(); if (typeof renderGetStartedIfOpen === 'function') renderGetStartedIfOpen(); if (typeof renderHostCliManagerIfOpen === 'function') renderHostCliManagerIfOpen(); if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard(); if (typeof renderHomeOverviewIfVisible === 'function') renderHomeOverviewIfVisible(); if (typeof refreshQueuePopoverIfOpen === 'function') refreshQueuePopoverIfOpen();
 }
 function renderOptions() {
  const select = $('flowPeer');
@@ -889,6 +907,20 @@ function renderOptions() {
   select.replaceChildren(...options);
  }
  syncSelectionControls();
+}
+function dedupePeerTags(rawTags) {
+ const out = [];
+ const seen = new Set();
+ for (const item of Array.isArray(rawTags) ? rawTags : []) {
+  if (!item) continue;
+  const label = String(item.label || '').trim();
+  if (!label) continue;
+  const key = label.toLowerCase();
+  if (seen.has(key)) continue;
+  seen.add(key);
+  out.push({ className: String(item.className || 'badge'), label });
+ }
+ return out;
 }
 function renderPeers() {
  renderDeletedPeers();
@@ -914,44 +946,71 @@ function renderPeers() {
   const isDegraded = peerDegraded(peer);
   const backendErr = peerBackendError(peer);
   const reconnectBusy = peerReconnectInFlight.has(peer.id);
-  const card = el('article','peer-card' + (child ? ' child' : '') + (online(peer) ? '' : ' offline') + (peer.id === selected ? ' selected' : ''));
-  const label = peerLabel(peer), alias = text(peer.alias || peer.id), shown = (child ? '↳ ' : '') + label + (isAgent(peer) ? ' (' + alias + ')' : ''); const button = el('button','select-peer'); button.type = 'button'; button.setAttribute('aria-label', 'Inspect ' + shown); button.addEventListener('click',() => selectPeer(peer.id));
+  const card = el('article','peer-card peer-card--compact' + (child ? ' child' : '') + (online(peer) ? '' : ' offline') + (peer.id === selected ? ' selected' : ''));
+  const label = peerLabel(peer), alias = text(peer.alias || peer.id), shown = (child ? '↳ ' : '') + label + (isAgent(peer) && alias && alias !== label ? ' (' + alias + ')' : '');
+  const summary = isHost(peer) ? [text(peer.summary).trim(), t(agentCount(peer) + '개 하위 봇', agentCount(peer) + ' sub-bots')].filter(Boolean).join(' · ') : text(peer.summary).trim();
+  const detailTip = [peer.id, summary, text(peer.cwd).trim()].filter(Boolean).join(' · ');
+  const button = el('button','select-peer');
+  button.type = 'button';
+  button.setAttribute('aria-label', 'Inspect ' + shown);
+  if (detailTip) button.title = detailTip;
+  button.addEventListener('click',() => selectPeer(peer.id));
   const head = el('header'), name = el('span','peer-name',shown), dot = el('i', isDegraded ? 'dot warn' : (online(peer) ? 'dot' : 'dot off'));
-  if (isDegraded) dot.title = backendErr || t('API 끊김', 'API Degraded');
+  dot.title = isDegraded ? (backendErr || t('API 끊김', 'API Degraded')) : (online(peer) ? t('온라인', 'Online') : t('오프라인', 'Offline'));
+  const seen = el('span','peer-time',relative(peer.last_seen));
+  seen.title = t('최근 활동', 'Last active') + ': ' + text(peer.last_seen);
   const cardAv = createBotAvatarEl(peer, 'sm');
-  if (cardAv) head.append(cardAv, name, dot);
-  else head.append(name, dot);
-  button.append(head,el('div','peer-id',peer.id)); card.append(button);
-  const badges = el('footer');
-  if (isHost(peer)) badges.append(el('span','badge host','host'));
-  else if (isAgent(peer)) badges.append(el('span','badge openbot','openbot'));
+  if (cardAv) head.append(cardAv, name, dot, seen);
+  else head.append(name, dot, seen);
+  button.append(head);
+  card.append(button);
+  const rawTags = [];
+  if (isHost(peer)) rawTags.push({ className: 'badge host', label: 'host' });
+  else if (isAgent(peer)) rawTags.push({ className: 'badge openbot', label: 'openbot' });
   else if (isService(peer)) {
    const sc = peer.service_config;
-   badges.append(el('span','badge service', sc && sc.adapter === 'web' ? (sc.cloud_connected ? t('자체 연결됨', 'direct') : t('자체 연결', 'direct setup')) : (sc && sc.adapter === 'mcp' ? (sc.provider === 'pickle' ? 'HTTP API' : 'MCP') : ('service · ' + (sc ? sc.adapter : 'api')))));
+   rawTags.push({
+    className: 'badge service',
+    label: sc && sc.adapter === 'web'
+     ? (sc.cloud_connected ? t('자체 연결됨', 'direct') : t('자체 연결', 'direct setup'))
+     : (sc && sc.adapter === 'mcp' ? (sc.provider === 'pickle' ? 'HTTP API' : 'MCP') : ('service · ' + (sc ? sc.adapter : 'api'))),
+   });
   }
-  badges.append(el('span','badge',peer.role || (isHost(peer) ? 'host' : isAgent(peer) ? 'openbot' : 'peer')));
+  const roleLabel = text(peer.role || (isHost(peer) ? 'host' : isAgent(peer) ? 'openbot' : 'peer')).trim();
+  if (roleLabel) rawTags.push({ className: 'badge', label: roleLabel });
+  const uniqueTags = dedupePeerTags(rawTags);
+  const badges = el('footer', 'peer-compact-meta');
+  if (uniqueTags.length) {
+   const primaryTag = uniqueTags[0];
+   badges.append(el('span', primaryTag.className, primaryTag.label));
+   if (uniqueTags.length > 1 && !isDegraded) {
+    badges.append(el('span', uniqueTags[1].className, uniqueTags[1].label));
+   }
+  }
+  const pendingCount = num(peer.undelivered_count);
+  const unansweredBadge = peerUnansweredBadge(peer);
+  let actionNode = null;
   if (isDegraded) {
    const degBadge = el('span','badge degraded-pill');
    degBadge.append(createKubaiIcon('alert', { size: 'sm' }), el('span', 'kub-lbl', t('API 끊김', 'API Degraded')));
    degBadge.title = backendErr || t('로컬 봇 API 연결이 끊겼습니다', 'Local bot API is unreachable');
    degBadge.setAttribute('aria-label', degBadge.textContent + (backendErr ? ': ' + backendErr : ''));
-   badges.append(degBadge);
-  } else {
-   badges.append(el('span',online(peer) ? 'badge ok' : 'badge off',online(peer) ? 'online' : 'offline'));
-  }
-  if (isMuted(peer)) {
+   actionNode = degBadge;
+  } else if (peerUpdateAttention(peer)) {
+   const updBtn = el('button','peer-update-btn',peerUpdateBadgeLabel(peer));
+   updBtn.type = 'button';
+   updBtn.title = peerVersionLabel(peer) + ' · ' + t('클릭해 1클릭 업데이트', 'Click for 1-click update');
+   updBtn.addEventListener('click',event => { event.stopPropagation(); openPeerUpdateDialog(peer); });
+   actionNode = updBtn;
+  } else if (unansweredBadge) {
+   actionNode = unansweredBadge;
+  } else if (pendingCount > 0) {
+   actionNode = el('span','badge warn',t(pendingCount + '건 대기', pendingCount + ' pending'));
+  } else if (isMuted(peer)) {
    const mb = el('span','badge warn');
    mb.append(createKubaiIcon('pause', { size: 'sm' }), el('span', 'kub-lbl', t('일시정지','paused')));
-   badges.append(mb);
-  }
-  if (isNotifyMuted(peer)) {
-   const nb = el('span','badge notify-muted-badge');
-   nb.append(createKubaiIcon('bell-off', { size: 'sm' }));
-   nb.title = t('알림 꺼짐','Alerts muted');
-   nb.setAttribute('aria-label', nb.title);
-   badges.append(nb);
-  }
-  if (!online(peer) && peer.wake_hook && peer.wake_hook.configured) {
+   actionNode = mb;
+  } else if (!online(peer) && peer.wake_hook && peer.wake_hook.configured) {
    const cdMs = peer.wake_hook.cooldown_until ? Date.parse(peer.wake_hook.cooldown_until) : 0;
    const inCd = Number.isFinite(cdMs) && cdMs > Date.now();
    const wakeLbl = inCd
@@ -960,20 +1019,16 @@ function renderPeers() {
    const wb = el('span', inCd ? 'badge warn' : 'badge');
    wb.append(createKubaiIcon(inCd ? 'clock' : 'bolt', { size: 'sm' }), el('span', 'kub-lbl', wakeLbl));
    if (peer.wake_hook.last_detail) wb.title = peer.wake_hook.last_detail;
-   badges.append(wb);
+   actionNode = wb;
+  } else if (isNotifyMuted(peer)) {
+   const nb = el('span','badge notify-muted-badge');
+   nb.append(createKubaiIcon('bell-off', { size: 'sm' }));
+   nb.title = t('알림 꺼짐','Alerts muted');
+   nb.setAttribute('aria-label', nb.title);
+   actionNode = nb;
   }
-  const pendingCount = num(peer.undelivered_count);
-  const unansweredBadge = peerUnansweredBadge(peer);
-  if (unansweredBadge) badges.append(unansweredBadge);
-  if (pendingCount > 0) badges.append(el('span','badge warn',t(pendingCount + '건 대기', pendingCount + ' pending')));
-  if (peerUpdateAttention(peer)) {
-   const updBtn = el('button','peer-update-btn',peerUpdateBadgeLabel(peer));
-   updBtn.type = 'button';
-   updBtn.title = peerVersionLabel(peer) + ' · ' + t('클릭해 1클릭 업데이트', 'Click for 1-click update');
-   updBtn.addEventListener('click',event => { event.stopPropagation(); openPeerUpdateDialog(peer); });
-   badges.append(updBtn);
-  }
-  card.append(badges);
+  if (actionNode) badges.append(actionNode);
+  if (badges.childNodes.length) card.append(badges);
   if (isDegraded && backendErr) {
    const errDetail = el('div', 'peer-degraded-detail', backendErr);
    errDetail.title = backendErr;
@@ -998,9 +1053,7 @@ function renderPeers() {
    recBar.append(probeBtn, restartBtn);
    card.append(recBar);
   }
-  const summary = isHost(peer) ? [text(peer.summary).trim(), t(agentCount(peer) + '개 하위 봇', agentCount(peer) + ' sub-bots')].filter(Boolean).join(' · ') : text(peer.summary).trim();
-  if (summary) card.append(el('p','',summary)); if (peer.cwd) card.append(el('small','',peer.cwd));
-  const seen = el('small','',t('최근 활동','Last active') + ' · ' + relative(peer.last_seen)); seen.title = text(peer.last_seen); card.append(seen); list.append(card);
+  list.append(card);
  }
 }
 function renderDeletedPeers() {
@@ -1125,7 +1178,7 @@ function renderTopology() {
   const label = peerLabel(peer), alias = text(peer.alias || peer.id), host = isAgent(peer) ? peers().find(p => p.id === peer.host_id) : null;
   const isLive = online(peer), statusText = isLive ? 'online' : 'offline', color = isHubBot(peer) ? 'var(--teal)' : paintColor(peer);
   if (!isHost(peer)) {
-   const wireStyle = isLive ? 'fill:none;stroke:' + color + ';stroke-opacity:.75' : 'fill:none;stroke:var(--muted);stroke-opacity:.32';
+   const wireStyle = isLive ? 'fill:none;stroke:' + color + ';stroke-opacity:.88' : 'fill:none;stroke:var(--muted);stroke-opacity:.52';
    const wire = addInteractivePath(wires,{d,class:'wire' + (!isLive ? ' offline' : '') + (isActive ? ' traffic' : ''),'data-peer':peer.id,style:wireStyle},label + ' ↔ Broker Hub · ' + statusText);
    wireNodes.set(peer.id,wire);
    if (isActive) { const signal = svg('path',{d,class:'signal' + (motion === 'pulse' ? ' pulse' : '')}); signalNodes.set(peer.id,signal); flow.append(signal); }

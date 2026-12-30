@@ -1056,9 +1056,15 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         self.assertIn(f"Task {doomed['id']} not found", confirmed_text)
         self.assertIn("2. interval 루틴 '독립 성공 루틴'을(를) 예약합니다", confirmed_text)
         self.assertIn("루틴 '독립 성공 루틴'을(를) 등록했습니다.", confirmed_text)
-        self.assertNotIn("[선택지]", confirmed_text)
+        # Only the failed item is offered again: what went through never runs twice.
+        self.assertTrue(confirmed_text.endswith("[선택지]\n🔁 다시 시도\n❌ 취소"), confirmed_text)
         self.assertNotIn(doomed["id"], self.tasks_by_id())
-        self.assertIn("독립 성공 루틴", {routine["title"] for routine in self.list_routines()})
+        self.assertEqual([routine["title"] for routine in self.list_routines()], ["독립 성공 루틴"])
+
+        retried = self.ask_hubbot(human, "🔁 다시 시도", timeout=15.0)
+        self.assertIn(f"Task {doomed['id']} not found", retried["text"])
+        self.assertNotIn("독립 성공 루틴", retried["text"])
+        self.assertEqual([routine["title"] for routine in self.list_routines()], ["독립 성공 루틴"])
 
     def test_initially_denied_item_is_excluded_from_preview_but_valid_action_still_runs(self) -> None:
         human = self.create_peer("Owner", "human")

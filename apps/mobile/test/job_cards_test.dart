@@ -301,6 +301,80 @@ void main() {
         isEmpty,
       );
     });
+
+    test('waiting status stays active with step progress, never done (Issue #466)', () {
+      final card = HubBotJobCard.tryParse(<String, dynamic>{
+        'id': 466,
+        'kind': 'detached_turn',
+        'status': 'waiting',
+        'title': '5단계 목표 진행',
+        'request': '5단계 작업을 끝까지 챙겨 줘',
+        'room_id': 'direct:hubbot',
+        'created_at': '2026-12-30T10:00:00Z',
+        'started_at': '2026-12-30T10:00:02Z',
+        'finished_at': null,
+        'progress_detail': '2단계 대기 (bot-a): 초안 확인',
+        'steps': const <Map<String, dynamic>>[
+          {'title': '1단계 수집', 'status': 'completed', 'detail': '완료'},
+          {'title': '2단계 초안', 'status': 'in_progress', 'detail': ''},
+          {'title': '3단계 검토', 'status': 'pending', 'detail': ''},
+          {'title': '4단계 수정', 'status': 'pending', 'detail': ''},
+          {'title': '5단계 배포', 'status': 'pending', 'detail': ''},
+        ],
+      })!;
+      const ko = AppStrings.ko();
+      const en = AppStrings.en();
+      expect(card.isWaiting, isTrue);
+      expect(card.isActive, isTrue);
+      expect(card.isCompleted, isFalse);
+      expect(card.finishedAt, 0);
+      expect(card.currentStep, 1);
+      expect(card.statusText(ko), '진행 대기');
+      expect(card.statusText(en), 'Waiting');
+      expect(card.stepCountText(ko), '5단계 중 2단계');
+      expect(card.stepCountText(en), 'Step 2 of 5');
+      expect(card.nowText(ko), '2단계 대기 (bot-a): 초안 확인');
+      expect(card.summaryText(ko), isNot(contains('끝났어요')));
+    });
+  });
+
+  group('waiting job card rendering (Issue #466)', () {
+    testWidgets('renders waiting card expanded as 진행 대기, never 끝났어요', (
+      tester,
+    ) async {
+      final client = _JobsClient();
+      await _openChat(
+        tester,
+        client,
+        cards: (id) => [
+          <String, dynamic>{
+            'id': 466,
+            'kind': 'detached_turn',
+            'status': 'waiting',
+            'title': '5단계 목표 진행',
+            'request': _request,
+            'request_message_id': id,
+            'room_id': 'direct:hubbot',
+            'created_at': '2026-12-30T10:00:00Z',
+            'started_at': '2026-12-30T10:00:02Z',
+            'finished_at': null,
+            'progress_detail': '2단계 대기: 다음 작업',
+            'steps': const <Map<String, dynamic>>[
+              {'title': '1단계', 'status': 'completed', 'detail': '완료'},
+              {'title': '2단계', 'status': 'pending', 'detail': ''},
+              {'title': '3단계', 'status': 'pending', 'detail': ''},
+              {'title': '4단계', 'status': 'pending', 'detail': ''},
+              {'title': '5단계', 'status': 'pending', 'detail': ''},
+            ],
+          },
+        ],
+      );
+      expect(find.byKey(const ValueKey('job-card-466')), findsOneWidget);
+      expect(find.text('진행 대기'), findsOneWidget);
+      expect(find.text('5단계 중 2단계'), findsOneWidget);
+      expect(find.text('2단계 대기: 다음 작업'), findsOneWidget);
+      expect(find.textContaining('끝났어요'), findsNothing);
+    });
   });
 
   group('chat', () {

@@ -539,6 +539,10 @@ function jumpBackToObjectThreadSource(cfg) {
   void openCeoInboxSchedule({ id: parsed.objectId });
   return;
  }
+ if (typeof jumpToOverviewDecisions === 'function') {
+  jumpToOverviewDecisions(document.activeElement);
+  return;
+ }
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
 }
@@ -650,7 +654,7 @@ function taskForRoomId(roomId) {
 }
 function taskStatusLabel(status) {
  if (status === 'in_progress') return t('진행 중','In Progress');
- if (status === 'review') return t('확인 필요','Review');
+ if (status === 'review') return t('확인 필요','Needs review');
  if (status === 'done') return t('완료','Done');
  return t('대기','Queued');
 }
@@ -1568,6 +1572,12 @@ function scheduleCeoInboxRefresh(delay = 220) {
  }, delay);
 }
 function openCeoInboxDrawer() {
+ if (typeof openReviewDecisionModal === 'function' && ceoInboxState.focusApproval) {
+  const focused = ceoInboxState.focusApproval;
+  clearCeoInboxFocusApproval();
+  openReviewDecisionModal({ kind: 'approval', approval: focused }, document.activeElement);
+  return;
+ }
  if (typeof sharedStatesState !== 'undefined' && sharedStatesState.open) closeSharedStatesDrawer(false);
  const drawer = $('ceoInboxDrawer');
  const btn = $('openCeoInboxBtn');
@@ -1635,6 +1645,10 @@ function initCeoInbox() {
  renderCeoInbox();
  const btn = $('openCeoInboxBtn');
  if (btn) btn.addEventListener('click', () => {
+  if (typeof jumpToOverviewDecisions === 'function') {
+   jumpToOverviewDecisions(btn);
+   return;
+  }
   if (ceoInboxState.open) closeCeoInboxDrawer();
   else openCeoInboxDrawer();
  });

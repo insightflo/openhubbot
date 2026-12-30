@@ -868,7 +868,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-filter-chip[data-sched-status-filter="pending"] .sched-count,.sched-filter-chip[data-sched-status-filter="done"] .sched-count,.sched-filter-chip[data-sched-status-filter="hold"] .sched-count,.sched-filter-chip[data-sched-status-filter="deferred"] .sched-count{color:inherit;opacity:.92}
 .sched-filter-chip[aria-pressed="true"] .sched-count{color:inherit;opacity:1}
 .schedule-filter-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.sched-field{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:650;color:var(--sched-muted)}
+.sched-field{display:flex;align-items:center;gap:7px;flex-shrink:0;white-space:nowrap;font-size:12px;font-weight:650;color:var(--sched-muted)}
 .sched-field select,.sched-field input,.sched-edit-field input,.sched-edit-field select,.sched-edit-field textarea,.sched-defer-form input,.sched-defer-form textarea{border:1px solid var(--sched-border);border-radius:9px;background:var(--sched-surface-raised);color:var(--sched-text);font:inherit;font-size:12px;padding:7px 9px}
 #schedSearchInput{width:190px}
 .sched-active-toggle{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;white-space:nowrap;font-variant-numeric:tabular-nums;background:var(--sched-surface-soft);border-color:var(--sched-border);color:var(--sched-text)}

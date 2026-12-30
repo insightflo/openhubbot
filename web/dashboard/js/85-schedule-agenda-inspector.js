@@ -593,11 +593,18 @@ function updateScheduleToolbarUi() {
  if ($('schedViewWeekBtn')) $('schedViewWeekBtn').setAttribute('aria-pressed', String(st.viewMode === 'week'));
  if ($('schedViewAgendaBtn')) $('schedViewAgendaBtn').setAttribute('aria-pressed', String(st.viewMode === 'agenda'));
  const counts = st.counts || {};
- if ($('schedCountAll')) $('schedCountAll').textContent = String(Number(counts.all) || 0);
- if ($('schedCountPending')) $('schedCountPending').textContent = String(Number(counts.pending) || 0);
- if ($('schedCountDone')) $('schedCountDone').textContent = String(Number(counts.done) || 0);
- if ($('schedCountHold')) $('schedCountHold').textContent = String(Number(counts.hold) || 0);
- if ($('schedCountDeferred')) $('schedCountDeferred').textContent = String(Number(counts.deferred) || 0);
+ const pendingCount = Number(counts.pending) || 0;
+ const doneCount = Number(counts.done) || 0;
+ const holdCount = Number(counts.hold) || 0;
+ const deferredCount = Number(counts.deferred) || 0;
+ const totalRaw = counts.total != null && counts.total !== '' ? Number(counts.total) : NaN;
+ const allRaw = counts.all != null && counts.all !== '' ? Number(counts.all) : NaN;
+ const allCount = Number.isFinite(totalRaw) ? totalRaw : (Number.isFinite(allRaw) ? allRaw : (pendingCount + doneCount + holdCount + deferredCount));
+ if ($('schedCountAll')) $('schedCountAll').textContent = String(allCount);
+ if ($('schedCountPending')) $('schedCountPending').textContent = String(pendingCount);
+ if ($('schedCountDone')) $('schedCountDone').textContent = String(doneCount);
+ if ($('schedCountHold')) $('schedCountHold').textContent = String(holdCount);
+ if ($('schedCountDeferred')) $('schedCountDeferred').textContent = String(deferredCount);
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.setAttribute('aria-pressed', String(chip.getAttribute('data-sched-status-filter') === st.statusFilter));
  }
@@ -706,11 +713,16 @@ function openHubBotWithSchedulePrompt(promptText) {
 function closeScheduleInspector(restoreFocus = true) {
  const st = getScheduleState();
  const drawer = $('scheduleInspectorDrawer');
+ const backdrop = $('scheduleInspectorBackdrop');
  st.inspectorOpen = false;
  st.selectedId = null;
  if (drawer) {
   drawer.classList.remove('is-open');
   drawer.hidden = true;
+ }
+ if (backdrop) {
+  backdrop.classList.remove('is-open');
+  backdrop.hidden = true;
  }
  for (const card of document.querySelectorAll('#schedGrid .sched-card.is-selected, #schedAgendaView .sched-agenda-card.is-selected')) {
   card.classList.remove('is-selected');
@@ -892,17 +904,29 @@ function openScheduleInspector(item, triggerEl = null) {
  if (!item) return;
  const st = getScheduleState();
  const drawer = $('scheduleInspectorDrawer');
+ const backdrop = $('scheduleInspectorBackdrop');
  if (!drawer) return;
  st.selectedId = String(item.id);
  st.inspectorOpen = true;
  if (triggerEl) st.returnFocusEl = triggerEl;
+ else if (!st.returnFocusEl && document.activeElement && !drawer.contains(document.activeElement)) st.returnFocusEl = document.activeElement;
  const deferRearmInput = $('schedDeferRearm');
  if (deferRearmInput) {
   deferRearmInput.checked = false;
   if (deferRearmInput.dataset) deferRearmInput.dataset.scheduleId = String(item.id);
  }
  drawer.hidden = false;
- requestAnimationFrame(() => { if (st.inspectorOpen) drawer.classList.add('is-open'); });
+ if (backdrop) backdrop.hidden = false;
+ requestAnimationFrame(() => {
+  if (st.inspectorOpen) {
+   drawer.classList.add('is-open');
+   if (backdrop) backdrop.classList.add('is-open');
+   if (!drawer.contains(document.activeElement)) {
+    const closeBtn = $('schedInspCloseBtn');
+    if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
+   }
+  }
+ });
  renderScheduleInspectorContent(item, st.bots, st.timezone, buildScheduleInspectorCallbacks(false));
  for (const card of document.querySelectorAll('#schedGrid .sched-card, #schedAgendaView .sched-agenda-card')) {
   const match = card.getAttribute('data-schedule-id') === String(item.id);
@@ -1313,7 +1337,7 @@ function topicStatusLabel(status) {
  const map = {
   queued: ['대기', 'Queued'],
   in_progress: ['진행', 'Active'],
-  review: ['검토', 'Review'],
+  review: ['확인 필요', 'Needs review'],
   done: ['완료', 'Done'],
  };
  const pair = map[s] || map.queued;

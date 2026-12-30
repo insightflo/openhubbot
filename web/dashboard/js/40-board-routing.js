@@ -41,7 +41,7 @@ let boardRenderFlushInProgress = false;
 const BOARD_STATUSES = [
  {id:'queued', icon:'⏳', kubIcon:'clock', ko:'대기', en:'Queued', bodyId:'colBodyQueued', cntId:'colCntQueued'},
  {id:'in_progress', icon:'⚡', kubIcon:'bolt', ko:'진행 중', en:'In Progress', bodyId:'colBodyProgress', cntId:'colCntProgress'},
- {id:'review', icon:'👀', kubIcon:'eye', ko:'확인 필요', en:'Review', bodyId:'colBodyReview', cntId:'colCntReview'},
+ {id:'review', icon:'👀', kubIcon:'eye', ko:'확인 필요', en:'Needs review', bodyId:'colBodyReview', cntId:'colCntReview'},
  {id:'done', icon:'✅', kubIcon:'check', ko:'완료', en:'Done', bodyId:'colBodyDone', cntId:'colCntDone'},
 ];
 function boardTasks() {
@@ -55,6 +55,7 @@ function boardActiveControl() {
  if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;
  if (active.id === 'boardSearch' || active.id === 'boardQuickAddInput') return null;
  if (tag === 'INPUT' && typeof active.closest === 'function' && active.closest('.task-followup-form')) return null;
+ if (typeof active.closest === 'function' && active.closest('.board-col-filter-pop, .board-challenge-pop')) return null;
  return active;
 }
 function clearBoardRenderDeferBinding() {
@@ -121,7 +122,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : '', typeof boardTopicColorSig === 'function' ? boardTopicColorSig() : ''
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : '', typeof boardTopicColorSig === 'function' ? boardTopicColorSig() : '', typeof boardListColumnFiltersSig === 'function' ? boardListColumnFiltersSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -247,6 +248,7 @@ function resetBoardFilters() {
   boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
   for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
  }
+ if (typeof clearBoardListColumnFilters === 'function') clearBoardListColumnFilters();
  if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); renderBoard();
 }
 async function moveTaskStatus(taskId, nextStatus, opts = {}) {
@@ -375,12 +377,14 @@ function renderBoardSavedViewsBar() {
 }
 function closeTaskInspector(restoreFocus = true) {
  const drawer = $('taskInspectorDrawer');
+ const backdrop = $('taskInspectorBackdrop');
  const prevFocus = inspectorReturnFocus;
  inspectorTaskId = null;
  ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
  inspectorEditDraft = null;
  if (drawer) { drawer.classList.remove('open'); drawer.hidden = true; }
+ if (backdrop) { backdrop.classList.remove('is-open'); backdrop.hidden = true; }
  if (restoreFocus && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
   requestAnimationFrame(() => { try { prevFocus.focus(); } catch {} });
  }
@@ -396,6 +400,152 @@ function ensureInspectorDraft(serverAssignees) {
   inspectorEditDraft = { task: Number(inspectorTaskId), status: $('taskInspectorStatus') ? $('taskInspectorStatus').value : '', priority: $('taskInspectorPriority') ? $('taskInspectorPriority').value : '', assignees: new Set(Array.isArray(serverAssignees) ? serverAssignees : []), statusDirty: false, prioDirty: false, assigneesDirty: false };
  }
  return inspectorEditDraft;
+}
+function getTaskInspectorSelectedAssignees() {
+ if (inspectorEditDraft && inspectorEditDraft.assigneesDirty && inspectorEditDraft.assignees instanceof Set) {
+  return [...inspectorEditDraft.assignees].filter(Boolean);
+ }
+ const box = $('taskInspectorAssignees');
+ if (!box) return [];
+ return [...box.querySelectorAll('button.ti-assignee-option[aria-pressed="true"], button.ti-assignee-pill[aria-pressed="true"]')]
+  .map(node => node.dataset.botId)
+  .filter(Boolean);
+}
+function renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, botsList) {
+ assigneesBox.replaceChildren();
+ const bots = Array.isArray(botsList) ? botsList : assignableBotsWithHubBot();
+ if (!bots.length) {
+  assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
+  return;
+ }
+ const selectedIds = new Set([...currentSet].map(String));
+ const botMap = new Map(bots.map(b => [String(b.id), b]));
+
+ const bar = el('div', 'ti-assignee-bar');
+ const summaryChips = el('div', 'ti-assignee-selected');
+ summaryChips.id = 'taskInspectorAssigneeSelected';
+ const toggleBtn = el('button', 'ti-assignee-toggle');
+ toggleBtn.type = 'button';
+ toggleBtn.id = 'taskInspectorAssigneeToggleBtn';
+ toggleBtn.setAttribute('aria-expanded', 'false');
+ toggleBtn.setAttribute('aria-controls', 'taskInspectorAssigneePicker');
+ bar.append(summaryChips, toggleBtn);
+
+ const picker = el('div', 'ti-assignee-picker');
+ picker.id = 'taskInspectorAssigneePicker';
+ picker.hidden = true;
+
+ const searchInput = document.createElement('input');
+ searchInput.type = 'search';
+ searchInput.id = 'taskInspectorAssigneeSearch';
+ searchInput.className = 'ti-assignee-search';
+ searchInput.autocomplete = 'off';
+ searchInput.placeholder = t('봇 이름으로 검색…', 'Search bots…');
+ searchInput.setAttribute('aria-label', t('담당 봇 검색', 'Search assignees'));
+
+ const list = el('div', 'ti-assignee-options');
+ list.setAttribute('role', 'group');
+ list.setAttribute('aria-label', t('담당 봇 선택 목록', 'Selectable bots'));
+ const emptyNotice = el('p', 'ti-assignee-empty', t('일치하는 봇이 없습니다.', 'No matching bots.'));
+ emptyNotice.hidden = true;
+
+ const optionBtns = [];
+ const syncSummaryAndToggle = () => {
+  summaryChips.replaceChildren();
+  const ids = [...selectedIds];
+  if (!ids.length) {
+   summaryChips.append(el('span', 'ti-assignee-none', t('미배정 (허브봇 기본)', 'Unassigned (HubBot default)')));
+  } else {
+   for (const id of ids) {
+    const bot = botMap.get(id);
+    const label = bot ? peerLabel(bot) : (typeof boardAssigneeLabel === 'function' ? boardAssigneeLabel(id) : id);
+    const chip = el('span', 'ti-assignee-chip');
+    chip.dataset.botId = id;
+    chip.append(el('span', 'ti-assignee-chip-lbl', label));
+    const rm = el('button', 'ti-assignee-chip-rm', '×');
+    rm.type = 'button';
+    rm.setAttribute('aria-label', label + ' ' + t('담당 해제', 'remove assignee'));
+    rm.addEventListener('click', () => {
+     selectedIds.delete(id);
+     const draft = ensureInspectorDraft(tk.assignees);
+     draft.assignees = new Set(selectedIds);
+     draft.assigneesDirty = true;
+     const optBtn = optionBtns.find(b => b.dataset.botId === id);
+     if (optBtn) optBtn.setAttribute('aria-pressed', 'false');
+     syncSummaryAndToggle();
+    });
+    chip.append(rm);
+    summaryChips.append(chip);
+   }
+  }
+  const open = !picker.hidden;
+  toggleBtn.setAttribute('aria-expanded', String(open));
+  toggleBtn.textContent = open
+   ? t('선택 닫기', 'Done')
+   : (ids.length ? t('+ 담당 봇 변경 (' + ids.length + ')', '+ Change bots (' + ids.length + ')') : t('+ 담당 봇 선택', '+ Select bots'));
+ };
+
+ const applyFilter = () => {
+  const q = String(searchInput.value || '').trim().toLowerCase();
+  let visible = 0;
+  for (const btn of optionBtns) {
+   const hay = btn.dataset.searchText || '';
+   const show = !q || hay.includes(q);
+   btn.hidden = !show;
+   if (show) visible += 1;
+  }
+  emptyNotice.hidden = visible > 0;
+ };
+
+ for (const bot of bots) {
+  const bid = String(bot.id);
+  const lbl = peerLabel(bot);
+  const mutedTag = isMuted(bot) ? t(' (일시정지)', ' (paused)') : '';
+  const opt = el('button', 'ti-assignee-option');
+  opt.type = 'button';
+  opt.dataset.botId = bid;
+  opt.dataset.searchText = (lbl + ' ' + bid + ' ' + text(bot.role)).toLowerCase();
+  opt.setAttribute('aria-pressed', String(selectedIds.has(bid)));
+  opt.append(
+   el('span', 'ti-assignee-check', ''),
+   el('span', 'ti-assignee-opt-name', lbl + mutedTag),
+  );
+  opt.addEventListener('click', () => {
+   const on = selectedIds.has(bid);
+   if (on) selectedIds.delete(bid); else selectedIds.add(bid);
+   opt.setAttribute('aria-pressed', String(!on));
+   const draft = ensureInspectorDraft(tk.assignees);
+   draft.assignees = new Set(selectedIds);
+   draft.assigneesDirty = true;
+   syncSummaryAndToggle();
+  });
+  optionBtns.push(opt);
+  list.append(opt);
+ }
+
+ toggleBtn.addEventListener('click', () => {
+  const willOpen = picker.hidden;
+  picker.hidden = !willOpen;
+  syncSummaryAndToggle();
+  if (willOpen) {
+   applyFilter();
+   requestAnimationFrame(() => { if (typeof searchInput.focus === 'function') searchInput.focus(); });
+  }
+ });
+ searchInput.addEventListener('input', applyFilter);
+ picker.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+   ev.preventDefault();
+   ev.stopPropagation();
+   picker.hidden = true;
+   syncSummaryAndToggle();
+   if (typeof toggleBtn.focus === 'function') toggleBtn.focus();
+  }
+ });
+
+ picker.append(searchInput, list, emptyNotice);
+ assigneesBox.append(bar, picker);
+ syncSummaryAndToggle();
 }
 function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
@@ -421,31 +571,11 @@ function renderTaskInspectorIfOpen() {
  if (jumpBtn) jumpBtn.hidden = !Boolean(tk.source_message_id || tk.room_id);
 
  const assigneesBox = $('taskInspectorAssignees');
- if (assigneesBox && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
-  assigneesBox.replaceChildren();
+ const existingPicker = $('taskInspectorAssigneePicker');
+ const pickerOpen = Boolean(existingPicker && !existingPicker.hidden);
+ if (assigneesBox && !pickerOpen && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
-  const bots = assignableBotsWithHubBot();
-  if (!bots.length) {
-   assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
-  } else {
-   for (const bot of bots) {
-    const pill = el('button', 'ti-assignee-pill');
-    pill.type = 'button';
-    pill.dataset.botId = String(bot.id);
-    pill.setAttribute('aria-pressed', String(currentSet.has(bot.id)));
-    const mutedTag = isMuted(bot) ? t(' (일시정지)', ' (paused)') : '';
-    pill.textContent = peerLabel(bot) + mutedTag;
-    pill.addEventListener('click', () => {
-     const on = pill.getAttribute('aria-pressed') === 'true';
-     pill.setAttribute('aria-pressed', String(!on));
-     const draft = ensureInspectorDraft(tk.assignees);
-     if (!draft.assigneesDirty) draft.assignees = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
-     if (!on) draft.assignees.add(bot.id); else draft.assignees.delete(bot.id);
-     draft.assigneesDirty = true;
-    });
-    assigneesBox.append(pill);
-   }
-  }
+  renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, assignableBotsWithHubBot());
  }
 
  const canFollowup = canSubmitTaskFollowup(tk, id => peerById.get(id));
@@ -481,6 +611,7 @@ function renderTaskInspectorIfOpen() {
   }
  }
  if (typeof renderTaskInspectorChecklist === 'function') renderTaskInspectorChecklist(tk);
+ if (typeof renderTaskInspectorLinkage === 'function') renderTaskInspectorLinkage(tk);
 }
 function openTaskInspector(taskId, triggerEl = null) {
  const tid = Number(taskId);
@@ -488,22 +619,68 @@ function openTaskInspector(taskId, triggerEl = null) {
  if (tk) ceoInboxPinnedTask = tk;
  else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) tk = ceoInboxPinnedTask;
  const drawer = $('taskInspectorDrawer');
+ const backdrop = $('taskInspectorBackdrop');
  if (!tk || !drawer) return;
  inspectorTaskId = tid;
  inspectorEditDraft = null;
  inspectorReturnFocus = triggerEl || document.activeElement;
  drawer.hidden = false;
+ if (backdrop) backdrop.hidden = false;
  renderTaskInspectorIfOpen();
  requestAnimationFrame(() => {
   drawer.classList.add('open');
+  if (backdrop) backdrop.classList.add('is-open');
   if ($('taskInspectorTitle')) $('taskInspectorTitle').focus();
  });
+}
+function resolveBoardListRowState(task, linkedById, nowMs) {
+ const st = String((task && task.status) || 'queued').toLowerCase();
+ if (st === 'done') return 'idle';
+ const prio = String((task && task.priority) || 'normal').toLowerCase();
+ const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+ let isOverdue = false;
+ if (task && task.due_at) {
+  const dueMs = Date.parse(task.due_at);
+  if (Number.isFinite(dueMs) && dueMs < now) isOverdue = true;
+ }
+ if (!isOverdue && task && linkedById instanceof Map) {
+  const linked = linkedById.get(Number(task.id));
+  if (Array.isArray(linked)) {
+   for (const s of linked) {
+    if (!s || s.status === 'done' || s.status === 'cancelled') continue;
+    const schedMs = Date.parse(s.scheduled_at || '');
+    if (Number.isFinite(schedMs) && schedMs < now) { isOverdue = true; break; }
+   }
+  }
+ }
+ if (isOverdue || prio === 'high' || prio === 'urgent') return 'urgent';
+ if (st === 'review') return 'review';
+ if (st === 'in_progress') return 'active';
+ return 'idle';
+}
+function syncBoardListLegendLang() {
+ const leg = $('boardListLegend');
+ if (!leg) return;
+ leg.setAttribute('aria-label', t('행 상태 표시 범례', 'Row status stripe legend'));
+ const labels = {
+  urgent: ['긴급·지연', 'Urgent / Overdue'],
+  review: ['확인 필요', 'Needs review'],
+  active: ['진행 중', 'In progress'],
+  idle: ['대기·완료', 'Queued / Done'],
+ };
+ for (const item of leg.querySelectorAll('.bl-leg-item[data-leg]')) {
+  const pair = labels[item.dataset.leg];
+  const lbl = item.querySelector('.bl-leg-lbl');
+  if (pair && lbl) lbl.textContent = t(pair[0], pair[1]);
+ }
 }
 function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  const table = $('boardListTable');
  if (!table) return;
+ if (typeof syncBoardListLegendLang === 'function') syncBoardListLegendLang();
  table.replaceChildren();
  const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+ const nowMs = Date.now();
  const sorted = sortBoardTasks(visibleTasks, boardListSort.key, boardListSort.dir, linkedById);
  const paged = typeof paginateBoardList === 'function' ? paginateBoardList(sorted) : sorted;
  const thead = document.createElement('thead');
@@ -525,7 +702,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  thCb.append(allCb);
  hr.append(thCb);
 
- const makeSortTh = (key, label) => {
+ const makeSortTh = (key, label, filterKey = null) => {
   const th = document.createElement('th');
   const active = boardListSort.key === key;
   th.setAttribute('aria-sort', active ? (boardListSort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
@@ -537,15 +714,22 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
    persistBoardListSort();
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');   renderBoard();
   });
-  th.append(btn);
+  if (filterKey && typeof createBoardColFilterButton === 'function') {
+   const inner = el('div', 'board-th-inner');
+   inner.append(btn, createBoardColFilterButton(filterKey));
+   th.append(inner);
+  } else {
+   th.append(btn);
+  }
   return th;
  };
  hr.append(
   makeSortTh('title', t('제목', 'Title')),
-  makeSortTh('status', t('상태', 'Status')),
-  makeSortTh('priority', t('우선순위', 'Priority')),
-  el('th', '', t('담당 봇', 'Assignees')),
-  makeSortTh('scheduled', t('일정', 'Schedule')), makeSortTh('updated', t('업데이트', 'Updated'))
+  makeSortTh('status', t('상태', 'Status'), 'status'),
+  makeSortTh('priority', t('우선순위', 'Priority'), 'priority'),
+  typeof createBoardAssigneesHeaderTh === 'function' ? createBoardAssigneesHeaderTh() : el('th', '', t('담당 봇', 'Assignees')),
+  makeSortTh('scheduled', t('일정', 'Schedule')), makeSortTh('updated', t('업데이트', 'Updated')),
+  el('th', 'board-list-act-th', t('실행', 'Action'))
  );
  thead.append(hr);
  table.append(thead);
@@ -555,8 +739,8 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   if (typeof renderBoardListPager === 'function') renderBoardListPager({ totalItems: 0 });
   const tr = document.createElement('tr');
   const td = document.createElement('td');
-  td.colSpan = 7;
-  const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter);
+  td.colSpan = 8;
+  const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter || (typeof hasActiveBoardListColumnFilters === 'function' && hasActiveBoardListColumnFilters()));
   const emptyBox = el('div', 'empty-state');
   emptyBox.append(el('p', 'empty', hasActiveFilter && allTasksLength ? t('필터 조건에 맞는 업무가 없습니다.', 'No tasks match active filters.') : t('등록된 업무가 없습니다.', 'No tasks yet.')));
   if (hasActiveFilter && allTasksLength) {
@@ -572,11 +756,12 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   return;
  }
 
- const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['검토', 'Review'], done: ['완료', 'Done'] };
+ const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['확인 필요', 'Needs review'], done: ['완료', 'Done'] };
  for (const tk of paged) {
   const isSel = selectedTaskIds.has(tk.id);
   const tr = document.createElement('tr');
   tr.dataset.taskId = String(tk.id);
+  tr.dataset.rowState = typeof resolveBoardListRowState === 'function' ? resolveBoardListRowState(tk, linkedById, nowMs) : 'idle';
   tr.classList.add('board-list-row');
   if (isSel) tr.classList.add('is-selected');
   tr.addEventListener('click', ev => {
@@ -643,9 +828,10 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
 
   const tdPrio = document.createElement('td');
   const prio = String(tk.priority || 'normal').toLowerCase();
-  const prioSpan = el('span', 'board-prio-pill' + (prio === 'high' ? ' is-high' : ''));
-  if (prio === 'high') prioSpan.append(createKubaiIcon('flame', { size: 'sm' }));
-  prioSpan.append(el('span', 'kub-lbl', prio === 'high' ? t('높음', 'High') : (prio === 'low' ? t('낮음', 'Low') : t('보통', 'Normal'))));
+  const isHotPrio = prio === 'urgent' || prio === 'high';
+  const prioSpan = el('span', 'board-prio-pill' + (prio === 'urgent' ? ' is-urgent is-high' : (prio === 'high' ? ' is-high' : '')));
+  if (isHotPrio) prioSpan.append(createKubaiIcon('flame', { size: 'sm' }));
+  prioSpan.append(el('span', 'kub-lbl', prio === 'urgent' ? t('긴급', 'Urgent') : (prio === 'high' ? t('높음', 'High') : (prio === 'low' ? t('낮음', 'Low') : t('보통', 'Normal')))));
   tdPrio.append(prioSpan);
 
   const tdAssignees = document.createElement('td');
@@ -669,8 +855,10 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   const tdUpdated = document.createElement('td');
   const updatedStamp = tk.updated_at || tk.created_at;
   tdUpdated.append(el('span', 'board-list-time', typeof relative === 'function' ? relative(updatedStamp) : text(updatedStamp)));
+  const tdAction = typeof createBoardRowChallengeCell === 'function' ? createBoardRowChallengeCell(tk, peerById) : document.createElement('td');
 
   tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdSched, tdUpdated);
+  tr.append(tdAction);
   if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(tr, tk); tbody.append(tr);
  }
  table.append(tbody);
@@ -710,6 +898,7 @@ function focusBoardTask(taskId, pushUrl = true) {
 function setBoardMode(open, pushUrl = true) {
  boardOpen = !!open;
  document.body.classList.toggle('board-mode', boardOpen);
+ if (typeof syncHomeSurfaceNav === 'function') syncHomeSurfaceNav();
  const space = $('boardSpace'), btn = $('toggleBoard');
  if (space) space.hidden = !boardOpen;
  if (btn) {
@@ -738,6 +927,8 @@ function setBoardMode(open, pushUrl = true) {
   renderBoard();
  } else {
   closeTaskInspector(false);
+  if (typeof closeBoardColFilterPopover === 'function') closeBoardColFilterPopover(false);
+  if (typeof closeBoardChallengePopover === 'function') closeBoardChallengePopover(false);
   if (typeof closeBoardExportMenu === 'function') closeBoardExportMenu(false);
   renderBoardBulkBar();
   requestAnimationFrame(() => {
@@ -755,6 +946,11 @@ function handleBoardFilterChipClick(event) {
  const start = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget && rawTarget.parentNode;
  const btn = start && typeof start.closest === 'function' ? start.closest('.board-chip') : null;
  if (!btn || !btn.dataset) return;
+ if (btn.dataset.colFilter) {
+  if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+  if (typeof openBoardColFilterPopover === 'function') openBoardColFilterPopover(btn.dataset.colFilter, btn);
+  return;
+ }
  const quick = btn.dataset.quickFilter || '';
  let handled = true;
  if (quick === 'high') {
@@ -764,6 +960,11 @@ function handleBoardFilterChipClick(event) {
   if (boardUnassignedOnly) boardAssigneeFilter = '';
  } else if (quick === 'hide_done') {
   boardHideDone = !boardHideDone;
+ } else if (quick === 'reset_col_filters') {
+  if (typeof clearBoardListColumnFilters === 'function') clearBoardListColumnFilters();
+  boardAssigneeFilter = '';
+  boardStatusFilter = '';
+  boardUnassignedOnly = false;
  } else if (Object.prototype.hasOwnProperty.call(btn.dataset, 'assigneeId')) {
   boardAssigneeFilter = btn.dataset.assigneeId || '';
   boardUnassignedOnly = false;
@@ -780,28 +981,32 @@ function syncBoardFilterChips(filtersEl, allTasks) {
   filtersEl.dataset.delegatedBound = '1';
   filtersEl.addEventListener('click', handleBoardFilterChipClick);
  }
- const bots = botPeers();
- const activeCountByBot = new Map();
  let highCnt = 0, unassignedCnt = 0;
  for (const tk of allTasks) {
-  const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
-  if (tk.status !== 'done') {
-   for (const aid of assignees) activeCountByBot.set(aid, (activeCountByBot.get(aid) || 0) + 1);
-   if (tk.priority === 'high') highCnt += 1;
+  if (tk && tk.status !== 'done') {
+   const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
+   const pr = String(tk.priority || '').toLowerCase();
+   if (pr === 'high' || pr === 'urgent') highCnt += 1;
    if (!assignees.length) unassignedCnt += 1;
   }
  }
- const openTotal = allTasks.filter(x => x.status !== 'done').length;
+ const assigneeCnt = typeof getBoardColFilterCount === 'function'
+  ? getBoardColFilterCount('assignees')
+  : (boardAssigneeFilter ? 1 : 0);
+ const hasColFilters = Boolean(
+  (typeof hasActiveBoardListColumnFilters === 'function' && hasActiveBoardListColumnFilters()) ||
+  boardAssigneeFilter ||
+  boardStatusFilter
+ );
  const filtersSig = JSON.stringify([
   typeof lang !== 'undefined' ? lang : '',
   boardHighOnly,
   boardUnassignedOnly,
   boardHideDone,
-  boardAssigneeFilter,
   highCnt,
   unassignedCnt,
-  openTotal,
-  bots.map(b => b.id + ':' + peerLabel(b) + ':' + (activeCountByBot.get(b.id) || 0)),
+  assigneeCnt,
+  hasColFilters,
  ]);
  if (filtersEl.dataset.renderSig === filtersSig) return;
  filtersEl.dataset.renderSig = filtersSig;
@@ -817,19 +1022,26 @@ function syncBoardFilterChips(filtersEl, allTasks) {
  addQuickChip('high', t('🔥 긴급', '🔥 High'), boardHighOnly, highCnt);
  addQuickChip('unassigned', t('👤 미배정', '👤 Unassigned'), boardUnassignedOnly, unassignedCnt);
  addQuickChip('hide_done', t('🙈 완료 숨김', '🙈 Hide Done'), boardHideDone, null);
- filtersEl.append(el('span', 'board-filter-sep'));
- const addChip = (id, label, color, cnt) => {
-  const b = el('button','board-chip');
-  b.type = 'button';
-  b.dataset.assigneeId = id;
-  b.setAttribute('aria-pressed', String(boardAssigneeFilter === id && !boardUnassignedOnly));
-  if (color) { const d = el('i'); d.style.background = color; b.append(d); }
-  b.append(document.createTextNode(label + (cnt > 0 ? ' · ' + cnt : '')));
-  filtersEl.append(b);
- };
- addChip('', t('전체','All'), '', openTotal);
- for (const bot of bots) {
-  addChip(bot.id, peerLabel(bot), colorForEndpoint(bot.id), activeCountByBot.get(bot.id) || 0);
+ const botTrigger = el('button', 'board-chip board-toolbar-bot-trigger' + (assigneeCnt > 0 ? ' is-active' : ''));
+ botTrigger.type = 'button';
+ botTrigger.id = 'boardToolbarAssigneeFilterBtn';
+ botTrigger.dataset.colFilter = 'assignees';
+ botTrigger.setAttribute('aria-haspopup', 'dialog');
+ botTrigger.setAttribute('aria-controls', 'boardColFilterPopover');
+ botTrigger.setAttribute('aria-expanded', 'false');
+ botTrigger.setAttribute('aria-pressed', String(assigneeCnt > 0));
+ const botLabel = assigneeCnt > 0
+  ? t('담당 봇 (' + assigneeCnt + ')', 'Assignees (' + assigneeCnt + ')')
+  : t('담당 봇', 'Assignees');
+ botTrigger.setAttribute('aria-label', botLabel + ' ' + t('다중 필터', 'multi-select filter'));
+ botTrigger.append(document.createTextNode(botLabel + ' ▾'));
+ filtersEl.append(botTrigger);
+ if (hasColFilters) {
+  const resetChip = el('button', 'board-chip board-toolbar-reset-chip', t('필터 초기화', 'Reset filters'));
+  resetChip.type = 'button';
+  resetChip.dataset.quickFilter = 'reset_col_filters';
+  resetChip.setAttribute('aria-label', t('활성 필터 초기화', 'Reset active filters'));
+  filtersEl.append(resetChip);
  }
 }
 function renderBoard() {
@@ -868,9 +1080,12 @@ function renderBoard() {
   resolveName: displayName,
  });
  if (typeof syncBoardMultiFilterUi === 'function') syncBoardMultiFilterUi();
- const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
+ const multiVisible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
   ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
   : baseVisible;
+ const visible = typeof applyBoardListColumnFilters === 'function'
+  ? applyBoardListColumnFilters(multiVisible)
+  : multiVisible;
  lastFilteredBoardTasks = visible;
  const isListMode = boardViewMode === 'list';
  const isTimelineMode = boardViewMode === 'timeline';
@@ -941,7 +1156,7 @@ function renderBoard() {
  }
  const createBoardCard = tk => {
   const isSelected = selectedTaskIds.has(tk.id);
-  const card = el('article','task-card' + (tk.priority === 'high' ? ' high' : '') + (isSelected ? ' is-selected' : ''));
+  const card = el('article','task-card task-card--slim' + (tk.priority === 'high' ? ' high' : '') + (isSelected ? ' is-selected' : ''));
   card.dataset.taskId = String(tk.id);
   card.draggable = true;
   card.tabIndex = 0;
@@ -983,8 +1198,8 @@ function renderBoard() {
    }
   });
 
-  const meta = el('div','task-card-meta');
-  const metaLeft = el('span','task-card-meta-left');
+  // Line 1: checkbox + 2-line clamped title + urgent/overdue pill
+  const topRow = el('div', 'task-card-top');
   const selCb = document.createElement('input');
   selCb.type = 'checkbox';
   selCb.className = 'task-select-cb';
@@ -998,9 +1213,26 @@ function renderBoard() {
    card.classList.toggle('is-selected', selCb.checked);
    renderBoardBulkBar();
   });
-  metaLeft.append(selCb, el('span','','#' + tk.id));
-  if (tk.auto_created) metaLeft.append(el('span','task-tag',t('자동','auto')));
-  if (tk.priority === 'high') metaLeft.append(el('span','task-tag high',t('높음','high')));
+  const title = el('h3','task-title',text(tk.title));
+  title.addEventListener('click', ev => {
+   ev.stopPropagation();
+   if (Date.now() - lastDragEndAt < 150) return;
+   openTaskInspector(tk.id, title);
+  });
+  topRow.append(selCb, title);
+  const dueMs = tk.due_at ? Date.parse(tk.due_at) : NaN;
+  const isOverdue = tk.status !== 'done' && Number.isFinite(dueMs) && dueMs < Date.now();
+  if (isOverdue) {
+   topRow.append(el('span', 'task-tag high', t('지연', 'overdue')));
+  } else if (tk.priority === 'high') {
+   topRow.append(el('span', 'task-tag high', t('긴급', 'high')));
+  }
+  card.append(topRow);
+
+  // Line 2: compact topic chip + schedule chip + assignees + updated time
+  const meta = el('div','task-card-meta');
+  const metaLeft = el('span','task-card-meta-left');
+  metaLeft.append(el('span','task-card-id','#' + tk.id));
   const clStats = typeof parseMarkdownChecklist === 'function' ? parseMarkdownChecklist(tk.description) : { total: 0, done: 0 };
   if (clStats.total > 0) {
    const clBadge = el('span', 'task-tag task-cl-badge' + (clStats.done === clStats.total ? ' is-complete' : ''));
@@ -1008,70 +1240,30 @@ function renderBoard() {
    clBadge.title = t('하위 체크리스트 ' + clStats.done + '/' + clStats.total + ' 완료', 'Subtasks ' + clStats.done + '/' + clStats.total + ' completed');
    metaLeft.append(clBadge);
   }
-  const assignees = Array.isArray(tk.assignees) ? tk.assignees : [];
-  const responded = Array.isArray(tk.responded) ? tk.responded : [];
-  if (assignees.length > 1) {
-   metaLeft.append(el('span','task-tag prog', responded.length + '/' + assignees.length + t(' 응답',' replied')));
-  }
-  const updates = Array.isArray(tk.updates) ? tk.updates : [];
-  if (updates.length > 1) {
-   metaLeft.append(el('span','task-tag', updates.length + t('회 업데이트',' updates')));
-  }
   if (typeof createTaskScheduleChipButton === 'function') {
    const schedChip = createTaskScheduleChipButton(tk);
    if (schedChip) metaLeft.append(schedChip);
   }
-  meta.append(metaLeft, el('time','',relative(tk.updated_at || tk.created_at)));
-  card.append(meta);
-
-  const title = el('h3','task-title',text(tk.title));
-  title.addEventListener('click', ev => {
-   ev.stopPropagation();
-   if (Date.now() - lastDragEndAt < 150) return;
-   openTaskInspector(tk.id, title);
-  });
-  card.append(title);
-
+  const assignees = Array.isArray(tk.assignees) ? tk.assignees : [];
+  const responded = Array.isArray(tk.responded) ? tk.responded : [];
   if (assignees.length) {
-   const aWrap = el('div','task-assignees');
-   for (const aid of assignees) {
+   const shownAssignees = assignees.slice(0, 2);
+   for (const aid of shownAssignees) {
     const pObj = peerById.get(aid);
     const act = pObj ? peerActivity(pObj) : {state:'idle'};
     const isResp = responded.includes(aid);
-    const pill = el('span','task-bot-pill' + (act.state === 'working' ? ' working' : (isResp ? ' responded' : '')));
+    const pill = el('span','task-bot-pill task-bot-pill--inline' + (act.state === 'working' ? ' working' : (isResp ? ' responded' : '')));
     const dot = el('i'); dot.style.background = act.state === 'working' ? 'var(--cyan)' : colorForEndpoint(aid);
     pill.append(dot, document.createTextNode(boardAssigneeLabel(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));
-    aWrap.append(pill);
+    metaLeft.append(pill);
    }
-   card.append(aWrap);
-  }
-
-  if (text(tk.latest_update).trim()) {
-   card.append(el('p','task-update',text(tk.latest_update)));
-  } else if (text(tk.description).trim() && text(tk.description).trim() !== text(tk.title).trim()) {
-   card.append(el('p','task-update',text(tk.description)));
-  }
-
-  if (updates.length > 1) {
-   const det = el('details','task-log');
-   if (expandedTaskLogs.has(tk.id)) det.open = true;
-   det.addEventListener('toggle',() => {
-    if (det.open) expandedTaskLogs.add(tk.id);
-    else expandedTaskLogs.delete(tk.id);
-   });
-   det.append(el('summary','',t('📝 진행 기록 (' + updates.length + '건)','📝 Progress log (' + updates.length + ')')));
-   const logList = el('div','task-log-list');
-   for (const u of updates.slice().reverse()) {
-    const itemEl = el('div','task-log-item ' + text(u.kind || 'note'));
-    const head = el('header');
-    const who = u.kind === 'followup' ? t('나 · 후속 지시','Me · Follow-up') : (u.by && u.by !== 'dashboard' ? displayName(u.by) : t('메모','Note'));
-    head.append(el('strong','',who), el('span','',localHourMinute(u.at) || relative(u.at)));
-    itemEl.append(head, el('div','',text(u.text)));
-    logList.append(itemEl);
+   if (assignees.length > 2) {
+    metaLeft.append(el('span', 'task-tag', '+' + (assignees.length - 2)));
    }
-   det.append(logList);
-   card.append(det);
   }
+  const timeEl = el('time','task-card-time',relative(tk.updated_at || tk.created_at));
+  meta.append(metaLeft, timeEl);
+  card.append(meta);
 
   const acts = el('div','task-acts');
   const makeActGroup = (modClass, ariaKo, ariaEn, labelKo, labelEn) => {
@@ -1086,6 +1278,16 @@ function renderBoard() {
    return grp;
   };
   const commBtns = [];
+  if (tk.status === 'review' && typeof openReviewDecisionModal === 'function') {
+   const reviewBtn = el('button', 'task-act-btn primary', t('확인 · 결정', 'Review'));
+   reviewBtn.type = 'button';
+   reviewBtn.title = t('확인 · 결정 창 열기', 'Open review & decision modal');
+   reviewBtn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    openReviewDecisionModal({ kind: 'review_task', taskId: tk.id, task: tk }, ev.currentTarget);
+   });
+   commBtns.push(reviewBtn);
+  }
   if (assignees.length || tk.room_id) {
    const goChat = el('button', 'task-act-btn');
    goChat.type = 'button';
@@ -1282,7 +1484,8 @@ function renderBoard() {
     const addBtn = el('button', 'empty-state-cta', t('+ 새 업무 추가', '+ New task'));
     addBtn.type = 'button';
     addBtn.addEventListener('click', () => {
-     if ($('boardQuickAddInput')) $('boardQuickAddInput').focus();
+     if (typeof openBoardQuickAdd === 'function') openBoardQuickAdd();
+     else if ($('boardQuickAddInput')) $('boardQuickAddInput').focus();
      else openTaskDialog(null);
     });
     emptyBox.append(addBtn);
@@ -1456,6 +1659,24 @@ if ($('boardColumns')) {
  }
 }
 if ($('taskInspectorClose')) $('taskInspectorClose').addEventListener('click', () => closeTaskInspector(true));
+if ($('taskInspectorBackdrop')) $('taskInspectorBackdrop').addEventListener('click', () => closeTaskInspector(true));
+if ($('taskInspectorDrawer')) {
+ $('taskInspectorDrawer').addEventListener('keydown', ev => {
+  if (ev.key !== 'Tab' || $('taskInspectorDrawer').hidden) return;
+  const focusables = [...$('taskInspectorDrawer').querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+   .filter(node => !node.hidden && !(typeof node.closest === 'function' && node.closest('[hidden]')));
+  if (focusables.length < 2) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (ev.shiftKey && document.activeElement === first) {
+   ev.preventDefault();
+   last.focus();
+  } else if (!ev.shiftKey && document.activeElement === last) {
+   ev.preventDefault();
+   first.focus();
+  }
+ });
+}
 for (const segWrap of [$('taskInspectorStatusPills'), $('taskInspectorPriorityPills')]) {
  if (!segWrap) continue;
  segWrap.addEventListener('click', ev => {
@@ -1489,7 +1710,9 @@ if ($('taskInspectorForm')) {
   const saveBtn = $('taskInspectorSaveBtn');
   if (saveBtn) saveBtn.disabled = true;
   try {
-   const assignees = [...$('taskInspectorAssignees').querySelectorAll('button[aria-pressed="true"]')].map(pill => pill.dataset.botId).filter(Boolean);
+   const assignees = typeof getTaskInspectorSelectedAssignees === 'function'
+    ? getTaskInspectorSelectedAssignees()
+    : [...$('taskInspectorAssignees').querySelectorAll('button[aria-pressed="true"]')].map(pill => pill.dataset.botId).filter(Boolean);
    const payload = {
     title: $('taskInspectorTitle').value.trim(),
     description: $('taskInspectorDesc').value.trim(),

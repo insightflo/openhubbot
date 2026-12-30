@@ -82,6 +82,10 @@ extension JobCardText on HubBotJobCard {
 
   String statusText(AppStrings s) => switch (status) {
     'queued' => s.t('곧 시작해요', 'Starting soon'),
+    'waiting' =>
+      blockedReason.isNotEmpty
+          ? s.t('막혔어요', 'Blocked')
+          : s.t('진행 대기', 'Waiting'),
     'completed' => s.t('끝났어요', 'Done'),
     'failed' => s.t('끝내지 못했어요', 'Not finished'),
     'cancelled' => s.t('멈췄어요', 'Stopped'),
@@ -134,9 +138,14 @@ extension JobCardText on HubBotJobCard {
     }
     if (currentStep < steps.length) {
       final step = steps[currentStep];
-      return step.detail.isNotEmpty ? step.detail : step.title;
+      if (step.detail.isNotEmpty) return step.detail;
+      if (isWaiting && progressDetail.isNotEmpty) return progressDetail;
+      return step.title;
     }
     if (progressDetail.isNotEmpty) return progressDetail;
+    if (isWaiting) {
+      return s.t('다음 단계를 기다리고 있어요', 'Waiting for the next step');
+    }
     return switch (activity) {
       'thinking' => s.t('다음 할 일을 정하고 있어요', 'Deciding what to do next'),
       'planning' => s.t('단계를 정리하고 있어요', 'Organizing the steps'),

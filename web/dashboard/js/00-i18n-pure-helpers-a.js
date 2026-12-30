@@ -794,7 +794,7 @@ function filterBoardTasks(tasks, opts = {}) {
   if (!tk || typeof tk !== 'object') return false;
   const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
   if (hideDone && tk.status === 'done') return false;
-  if (highOnly && String(tk.priority || '').toLowerCase() !== 'high') return false;
+  if (highOnly && !['high', 'urgent'].includes(String(tk.priority || '').toLowerCase())) return false;
   if (unassignedOnly && assignees.length > 0) return false;
   if (assigneeFilter && !assignees.includes(assigneeFilter)) return false;
   if (q) {
@@ -1074,6 +1074,7 @@ function sortBoardTasks(tasks, sortKey = 'updated', sortDir = 'desc', linkedSche
  };
  const prioRank = p => {
   const v = String(p || 'normal').toLowerCase();
+  if (v === 'urgent') return 4;
   if (v === 'high') return 3;
   if (v === 'low') return 1;
   return 2;
@@ -1115,7 +1116,7 @@ function filterBoardTasksWithStatus(tasks, opts = {}) {
 const BUILTIN_BOARD_VIEWS = [
  { id: 'builtin:all', builtin: true, labelKo: '전체', labelEn: 'All', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: '' } },
  { id: 'builtin:high', builtin: true, labelKo: '🔥 긴급', labelEn: '🔥 High', filters: { search: '', high: true, unassigned: false, hideDone: false, assignee: '', status: '' } },
- { id: 'builtin:review', builtin: true, labelKo: '👀 검토 대기', labelEn: '👀 Needs Review', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: 'review' } },
+ { id: 'builtin:review', builtin: true, labelKo: '👀 확인 필요', labelEn: '👀 Needs review', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: 'review' } },
  { id: 'builtin:unassigned', builtin: true, labelKo: '미배정', labelEn: 'Unassigned', filters: { search: '', high: false, unassigned: true, hideDone: false, assignee: '', status: '' } },
 ];
 function createSavedViewsStore(storage, storageKey = 'peers_bridge.boardSavedViews') {
@@ -1807,7 +1808,7 @@ function buildGlobalSearchResults(options = {}) {
  else if (filter === 'tasks') items = taskHits.slice(0, limit);
  else if (filter === 'bots') items = botHits.slice(0, limit);
  else items = [...roomHits, ...botHits, ...taskHits, ...msgHits].sort(byScore).slice(0, limit);
- return { counts, items };
+ return { counts, items, groups: { rooms: roomHits, messages: msgHits, tasks: taskHits, bots: botHits } };
 }
 function computeBoardAnalytics(tasks, resolveName) {
  const list = Array.isArray(tasks) ? tasks : [];

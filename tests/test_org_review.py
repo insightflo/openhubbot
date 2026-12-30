@@ -76,12 +76,16 @@ class EngineMock:
 class OrgReviewCase(HubBotOpsTestCase):
     """A hub with a person, two bots and a HubBot whose answers the test sets."""
 
+    # The review by itself. What waits for the person goes on from there (test_person_questions.py).
+    questions_tick = "0"
+
     def setUp(self) -> None:
         self.engine = EngineMock()
         self.addCleanup(self.engine.close)
         self.env_overrides = {
             "HUBBOT_RUST_URL": self.engine.base_url,
             "PEERS_ORG_REVIEW_TICK_MS": "40",
+            "PEERS_PERSON_QUESTIONS_TICK_MS": self.questions_tick,
             "PEERS_ORG_REVIEW_GAP_MS": "0",
             "PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS": "0",
             "PEERS_TASK_STATUS_CHECK_INTERVAL_MS": "0",
@@ -202,6 +206,23 @@ class OrgReviewTests(OrgReviewCase):
         self.assertNotIn("옛 기록", str(rows[:3]))
         self.assertIn("덜 급한 2건은 다음 브리핑", rows[3][2])
         self.assertEqual({row[0] for row in self.sqlite_all("SELECT priority FROM hubbot_briefing_items WHERE kind = 'approval_mention'")}, {11})
+
+    def test_with_questions_looked_after_none_of_them_waits_unseen(self) -> None:
+        self._stop_broker()
+        self.env["PEERS_PERSON_QUESTIONS_TICK_MS"] = "40"
+        self._start_broker()
+        status, payload = self.request("POST", "/api/hubbot/routines", {
+            "title": "아침 브리핑", "prompt": "종합", "schedule_kind": "daily", "time_of_day": "09:00", "notify_policy": "briefing", "is_daily_briefing": True,
+        })
+        self.assertEqual(status, 201, payload)
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ?", (int((time.time() + 30 * 60) * 1000),))
+        for n in range(5):
+            self.approve(f"승인한 일 {n}", ago(hours=2))
+        self.engine.answer = lambda case: problem(case, act="decide", summary="아직 실행되지 않았습니다. 다시 실행할까요?")
+        self.begin()
+        questions = lambda: self.sqlite_all("SELECT title FROM person_questions WHERE state IN ('new', 'open')")
+        _wait_for(lambda: len(questions()) == 5, description="every decision as a question")
+        self.assertEqual([row for row in self.briefing() if row[0] == "approval_mention"], [], "they come out in turns, not from this queue")
 
     def test_what_settled_before_the_briefing_is_not_asked(self) -> None:
         status, payload = self.request("POST", "/api/hubbot/routines", {

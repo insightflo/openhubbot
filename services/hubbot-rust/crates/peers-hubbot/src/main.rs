@@ -9,12 +9,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use hubbot_rig::engine::{
     CancellationToken, OrderCheckRequest, OrgCaseRequest, OrgReviewRequest, OwedAnswersRequest,
-    RoutineRunRequest, RoutineRunResponse, SameRequestsRequest, ScheduleFollowupsRequest,
-    TaskStatusCheckRequest, WatchdogTriageRequest, WatchdogTriageResponse,
+    PersonQuestionsRequest, RoutineRunRequest, RoutineRunResponse, SameRequestsRequest,
+    ScheduleFollowupsRequest, TaskStatusCheckRequest, WatchdogTriageRequest,
+    WatchdogTriageResponse,
 };
 use hubbot_rig::org_case::OrgCaseResponse;
 use hubbot_rig::org_review::OrgReviewResponse;
 use hubbot_rig::owed_answers::OwedAnswersResponse;
+use hubbot_rig::person_questions::PersonQuestionsResponse;
 use hubbot_rig::same_request::SameRequestsResponse;
 use hubbot_rig::schedule_followups::ScheduleFollowupsResponse;
 use hubbot_rig::task_status_check::TaskStatusCheckResponse;
@@ -194,6 +196,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/task-status-check", post(handle_task_status_check))
         .route("/schedule-followups", post(handle_schedule_followups))
+        .route("/person-questions", post(handle_person_questions))
         .route("/same-requests", post(handle_same_requests))
         .route("/org-review", post(handle_org_review))
         .route("/org-case", post(handle_org_case))
@@ -270,6 +273,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         .list_jobs(None, 1_000_000)
         .unwrap_or_default();
     let active = jobs.iter().filter(|job| !job.is_terminal()).count();
+    let waiting = jobs.iter().filter(|job| job.status.is_waiting()).count();
     let chat_session =
         serde_json::to_value(state.engine.pool().chat_session_snapshot("direct:hubbot"))
             .unwrap_or(Value::Null);
@@ -280,6 +284,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "active_jobs": active,
         "queued_jobs": state.engine.pool().queued_len(),
         "running_jobs": state.engine.pool().running_len(),
+        "waiting_jobs": waiting,
         "total_jobs": jobs.len(),
         "chat_session": chat_session,
         "chat_work_split_enabled": state.engine.chat_work_split_enabled(),
@@ -350,6 +355,13 @@ async fn handle_schedule_followups(
     Json(request): Json<ScheduleFollowupsRequest>,
 ) -> Json<ScheduleFollowupsResponse> {
     Json(state.engine.find_schedule_followups(request).await)
+}
+
+async fn handle_person_questions(
+    State(state): State<AppState>,
+    Json(request): Json<PersonQuestionsRequest>,
+) -> Json<PersonQuestionsResponse> {
+    Json(state.engine.read_person_questions(request).await)
 }
 
 async fn handle_org_review(
@@ -526,10 +538,10 @@ async fn message_job(
             "message is required",
         ));
     }
-    state
+    let job = state
         .engine
-        .pool()
-        .steer_job(id, &message)
+        .steer_or_resume_job(id, &message)
+        .await
         .map_err(|error| job_error_response(error, "job_message_failed"))?;
     if request.accept_direction {
         state
@@ -538,7 +550,7 @@ async fn message_job(
             .accept_job_direction(id)
             .map_err(|error| job_error_response(error, "job_message_failed"))?;
     }
-    let job = get_job_or_error(&state, id)?;
+    let job = get_job_or_error(&state, job.id)?;
     Ok(Json(json!({"ok": true, "job": job})))
 }
 

@@ -516,6 +516,13 @@ pub enum HubBotAction {
     },
     ListRoutines,
     ListMemories,
+    /// Results against goals: the hub checks every figure and writes the page.
+    ReportResults {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        results: Value,
+    },
     CreateReport {
         title: String,
         summary: String,
@@ -1043,6 +1050,7 @@ impl HubBotAction {
             Self::ListRoutines => "list_routines",
             Self::ListMemories => "list_memories",
             Self::CreateReport { .. } => "create_report",
+            Self::ReportResults { .. } => "report_results",
             Self::ListReports { .. } => "list_reports",
             Self::GetReport { .. } => "get_report",
             Self::ListPendingApprovals => "list_pending_approvals",
@@ -1127,6 +1135,7 @@ impl HubBotAction {
             | Self::ListRoutines
             | Self::ListMemories
             | Self::CreateReport { .. }
+            | Self::ReportResults { .. }
             | Self::ShareFiles { .. }
             | Self::ListReports { .. }
             | Self::GetReport { .. }
@@ -1299,7 +1308,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (56) are advertised by default on foreground chat and
+/// `Core` tools (57) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1470,6 +1479,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("list_routines", ToolSurface::Core, true),
     inspection("list_memories", ToolSurface::Core, true),
     read_control("create_report", ToolSurface::Core, false, false, false),
+    read_control("report_results", ToolSurface::Core, false, false, false),
     inspection("list_reports", ToolSurface::Core, true),
     inspection("get_report", ToolSurface::Core, true),
     inspection("list_pending_approvals", ToolSurface::Core, true),
@@ -2126,6 +2136,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 &["title", "summary", "body_md"],
             ),
         ),
+        report_results_tool_def(),
         tool_def(
             "list_reports",
             "등록된 보고서 목록을 조회합니다. 과거 보고서를 인용하거나 후속 조치를 확인할 때는 추측하지 말고 이 도구로 실제 보고서를 찾으세요. 키워드(q), 분류(category), 방(room_id), 상태(status)로 좁힐 수 있습니다.",
@@ -2155,7 +2166,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             "백그라운드 작업 목록과 상태를 조회합니다.",
             schema_object(
                 json!({
-                    "status": opt_str_schema("queued, running, completed, failed, cancelled 중 하나"),
+                    "status": opt_str_schema("queued, running, waiting, completed, failed, cancelled 중 하나"),
                     "limit": int_schema("최대 작업 수(기본 20)"),
                 }),
                 &[],
@@ -2270,7 +2281,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_and_assign_task",
-            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다. 단발 지시는 기본 open_room=false로 1:1/부모 방에 전달하고, 다중 봇·다단계 협업만 open_room=true로 task:<id> 주제방을 엽니다.",
+            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다. 단발 업무에는 일회성 task:<id> 주제방을 새로 만들지 말고 기본 open_room=false로 기존 활성 주제방(parent_room_id)이나 1:1 DM에 전달하세요. open_room=true는 대표님이 명시 요청했거나 지속 테마 아래 다중 봇·다단계 협업이 필요할 때만 쓰며, 같은 이름·테마의 활성 주제방이 있으면 자동으로 재사용됩니다.",
             schema_object(
                 json!({
                     "title": str_schema("업무 제목"),
@@ -2280,7 +2291,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 연결된 타임라인 슬롯을 한 번에 생성"),
                     "duration_min": int_schema("연결 일정의 예상 소요 시간(분, 15~1440)"),
                     "theme": opt_str_schema("연결 일정 블록의 메인 주제"),
-                    "open_room": bool_schema("true면 task:<id> 주제방을 즉시 생성(다중 봇·다단계 협업용). 기본 false(단발 지시는 1:1/부모 방)"),
+                    "open_room": bool_schema("true면 task:<id> 주제방을 엽니다(대표님 명시 요청 또는 지속 테마의 다중 봇·다단계 협업 전용; 일치하는 활성 주제방이 있으면 재사용). 기본 false(단발 지시는 1:1/부모 방)"),
                     "parent_room_id": opt_str_schema("업무를 둘 주제방/그룹방의 id 또는 이름. 같은 턴에 create_room으로 만드는 방 이름도 됩니다"),
                 }),
                 &["title"],
@@ -3212,6 +3223,17 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             room_id: opt_string(args, "room_id"),
             task_id: opt_i64(args, "task_id"),
         }),
+        "report_results" => Ok(HubBotAction::ReportResults {
+            title: req_string(args, "title", name)?,
+            room_id: opt_string(args, "room_id"),
+            results: json!({
+                "headline": args.get("headline"),
+                "period": args.get("period"),
+                "areas": args.get("areas"),
+                "decisions": args.get("decisions"),
+                "only_some": args.get("only_some"),
+            }),
+        }),
         "list_reports" => Ok(HubBotAction::ListReports {
             q: opt_string_any(args, &["q", "query"]),
             category: opt_string(args, "category"),
@@ -4086,6 +4108,7 @@ pub(crate) fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::DiagnoseStuckTask { task_id, .. } => task_id.is_none_or(positive_id),
         HubBotAction::PlanMission { goal, .. } => nonblank(goal),
         HubBotAction::SaveSharedMemory { title, rule, .. } => nonblank(title) && nonblank(rule),
+        HubBotAction::ReportResults { title, .. } => nonblank(title),
         HubBotAction::CreateReport {
             title,
             summary,
@@ -4703,19 +4726,124 @@ fn room_row_id(room: &Value) -> &str {
     room.get("id").and_then(Value::as_str).unwrap_or_default()
 }
 
+/// Explicit display title of one broker room row (`name`/`title`/`label`), or
+/// `None` when the row has no human-readable title.
+fn room_row_explicit_title(room: &Value) -> Option<&str> {
+    ["name", "title", "label"].into_iter().find_map(|key| {
+        room.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
 /// User-facing title of one broker room row: `name`/`title`/`label` when set,
 /// falling back to the raw id.
 fn room_row_title(room: &Value) -> String {
-    ["name", "title", "label"]
-        .into_iter()
-        .find_map(|key| {
-            room.get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
+    room_row_explicit_title(room)
         .unwrap_or_else(|| room_row_id(room))
         .to_owned()
+}
+
+fn room_row_is_deleted(room: &Value) -> bool {
+    match room.get("deleted") {
+        Some(Value::Bool(deleted)) => *deleted,
+        Some(Value::Number(num)) => num.as_i64().is_some_and(|value| value != 0),
+        _ => false,
+    }
+}
+
+fn room_row_is_active_topic(room: &Value) -> bool {
+    let id = room_row_id(room);
+    if !(id.starts_with("task:") || id.starts_with("grp:")) {
+        return false;
+    }
+    if room_row_is_deleted(room) {
+        return false;
+    }
+    if room
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("completed"))
+    {
+        return false;
+    }
+    if room
+        .get("task_status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("done"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Normalize a topic room title or theme for duplicate-room matching (Issue #470).
+///
+/// Strips optional leading task-room markers (`📋`, `📌`, `#<id>`), collapses
+/// internal whitespace to a single space, trims, and lowercases.
+pub(crate) fn normalize_topic_room_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s
+        .strip_prefix('📋')
+        .or_else(|| s.strip_prefix('📌'))
+        .map(str::trim_start)
+    {
+        s = rest;
+    }
+    if let Some(after_hash) = s.strip_prefix('#') {
+        let digits_len = after_hash
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len > 0 {
+            let remainder = &after_hash[digits_len..];
+            if remainder.is_empty() || remainder.starts_with(char::is_whitespace) {
+                s = remainder.trim_start();
+            }
+        }
+    }
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Find an existing active topic room (`grp:*` preferred over `task:*`) whose
+/// normalized title matches `title` or `theme` (Issue #470).
+pub(crate) fn find_reusable_active_topic_room<'a>(
+    title: &str,
+    theme: Option<&str>,
+    rooms: &'a [Value],
+) -> Option<&'a str> {
+    let candidates: Vec<String> = [Some(title), theme]
+        .into_iter()
+        .flatten()
+        .map(normalize_topic_room_title)
+        .filter(|normalized| !normalized.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    for needle in &candidates {
+        if let Some(room) = rooms.iter().find(|room| {
+            room_row_is_active_topic(room)
+                && room_row_id(room).starts_with("grp:")
+                && room_row_explicit_title(room)
+                    .is_some_and(|name| normalize_topic_room_title(name) == *needle)
+        }) {
+            return Some(room_row_id(room));
+        }
+        if let Some(room) = rooms.iter().find(|room| {
+            room_row_is_active_topic(room)
+                && room_row_id(room).starts_with("task:")
+                && room_row_explicit_title(room)
+                    .is_some_and(|name| normalize_topic_room_title(name) == *needle)
+        }) {
+            return Some(room_row_id(room));
+        }
+    }
+    None
 }
 
 /// Whether bots answer each other in this room; `None` when the row leaves it out.
@@ -6036,6 +6164,9 @@ fn action_summary_plain(
         }
         HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
         HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
+        HubBotAction::ReportResults { title, .. } => {
+            format!("성과 보고서 '{}'을(를) 작성합니다", clip_chars(title, 60))
+        }
         HubBotAction::CreateReport { title, .. } => {
             format!("보고서 '{}'을(를) 작성합니다", clip_chars(title, 60))
         }
@@ -6816,6 +6947,9 @@ fn action_preview_lines_plain(
         HubBotAction::HandoffPeer { .. } => lines.extend(peer_handoff::preview(action, peers)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             lines.extend(peer_lifecycle_preview(action, peers));
+        }
+        HubBotAction::ReportResults { title, .. } => {
+            lines.push(format!("제목: {}", clip_chars(title, 80)));
         }
         HubBotAction::CreateReport {
             title,
@@ -8139,6 +8273,87 @@ fn current_context_room_id(ctx: &BrokerContext) -> Option<String> {
         .filter(|room| !room.is_empty())
         .map(str::to_owned)
         .next()
+}
+
+/// Results are handed over as facts. What they mean against the goal is counted
+/// by the hub, so that a figure is never made up and a report never becomes a
+/// list of what was done.
+fn report_results_tool_def() -> LlmToolDef {
+    let figure = |what: &str| json!({"type": ["number", "null"], "description": what});
+    let source = |what: &str| {
+        opt_str_schema(&format!(
+            "{what} 읽은 기록. state:번호, message:번호, task:번호, schedule:번호, approval:번호 가운데 하나"
+        ))
+    };
+    let sources = json!({"type": ["array", "null"], "items": {"type": "string"}, "description": "문장 속 숫자가 적힌 기록들(state:번호, message:번호 등). 허브가 센 값과 목표치는 적지 않아도 됨"});
+    let items = |properties: Value, required: &[&str], what: &str| json!({"type": "array", "description": what, "items": schema_object(properties, required)});
+    let measures = items(
+        json!({
+            "name": str_schema("결과 지표 이름. 발행·작성 건수 같은 활동 수는 넣지 않음"),
+            "unit": opt_str_schema("단위(회, 명, 건, 원)"),
+            "window": str_schema("무엇을 센 값인지(누적, 7일, 28일, 하루). 지난 값과 목표치도 같은 기준이어야 함"),
+            "better": {"type": ["string", "null"], "enum": ["up", "down", null], "description": "줄수록 좋으면 down"},
+            "value": figure("가장 최근 값. 못 읽었으면 null"),
+            "source": source("value를"),
+            "previous": figure("견줄 지난 값"),
+            "previous_source": source("previous를"),
+            "target": figure("목표치. 정해진 것이 없으면 null"),
+            "target_source": source("target을"),
+            "target_by": opt_str_schema("목표 기한"),
+            "missing": opt_str_schema("value가 null일 때 못 읽은 까닭"),
+            "how": opt_str_schema("value가 null일 때 누가 언제 어떻게 잴지"),
+        }),
+        &["name", "value", "window"],
+        "목표에 다가갔는지 보여 주는 지표. 가장 중요한 것부터. 회사 목록에 있는 부서면 허브가 채우므로 빈 목록으로 둠",
+    );
+    let next = items(
+        json!({
+            "what": str_schema("지난 결과에서 배운 것을 반영한 다음 수"),
+            "owner": str_schema("담당 봇"),
+            "due": str_schema("날짜"),
+        }),
+        &["what", "owner", "due"],
+        "다음 수",
+    );
+    tool_def(
+        "report_results",
+        "분야별 실적·성과·목표 대비 보고서를 만듭니다. '실적', '성과', '그룹별 보고'를 부탁받으면 글로 길게 쓰거나 create_report를 쓰지 말고 이 도구를 씁니다. 맥락에 [회사의 목표]가 있으면 먼저 areas를 비워 불러 부서마다 지금 값, 진행 중인 회차, 배운 것을 받고, 그다음 부서마다 뜻과 다음 수를 채워 다시 부릅니다. 이때 measures는 허브가 채웁니다. 회사의 목표가 없으면 숫자마다 읽은 기록 번호를 적습니다. 허브는 지표와 문장의 숫자가 기록에 있는지 대조하고, 변화와 목표까지의 거리를 셉니다. 기록에 없는 숫자는 거절되므로, 못 읽은 값은 null로 두고 까닭과 잴 방법을 적습니다.",
+        schema_object(
+            json!({
+                "title": str_schema("보고서 제목"),
+                "headline": str_schema("결론 한 문장. 목표에 다가갔는지와 가장 급한 것. areas를 비워 부를 때는 빈 글"),
+                "period": opt_str_schema("기간"),
+                "areas": items(
+                    json!({
+                        "name": str_schema("부서 이름 그대로. 회사 목록이 없으면 사용자가 나눈 이름"),
+                        "goal": opt_str_schema("사용자가 말한 그 분야의 목표. 회사 목록에 있으면 허브가 채움"),
+                        "measures": measures,
+                        "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것"),
+                        "worked": opt_str_schema("통한 것과 그 근거"),
+                        "failed": opt_str_schema("안 통한 것과 그 근거"),
+                        "activity": opt_str_schema("그동안 한 일 한 줄(맨 끝에 접어 둠)"),
+                        "sources": sources.clone(),
+                        "next": next,
+                    }),
+                    &["name", "measures", "next"],
+                    "회사 목록의 부서 전부(이름 그대로). 회사 목록이 없으면 사용자가 나눈 분야 전부. 기록이 없는 분야도 빼지 않음",
+                ),
+                "decisions": items(
+                    json!({
+                        "question": str_schema("대표가 정할 일"),
+                        "recommend": opt_str_schema("추천과 까닭"),
+                        "by": opt_str_schema("언제까지"),
+                        "sources": sources,
+                    }),
+                    &["question"],
+                    "사용자만 정할 수 있는 일. 없으면 빈 목록",
+                ),
+                "only_some": {"type": ["boolean", "null"], "description": "사용자가 일부 분야만 물었을 때만 true"},
+                "room_id": opt_str_schema("보고서를 올릴 방 ID(생략 시 현재 대화 방)"),
+            }),
+            &["title", "headline", "areas"],
+        ),
+    )
 }
 
 /// `create_report` HTML preflight guard: `format='html'` promises a rendered
@@ -11052,6 +11267,38 @@ pub async fn execute_broker_action_with_jobs(
             ),
             Err(error) => broker_error("메모리 조회", error),
         },
+        HubBotAction::ReportResults {
+            title,
+            room_id,
+            results,
+        } => {
+            let room = room_id
+                .clone()
+                .filter(|room| !room.trim().is_empty())
+                .or_else(|| {
+                    progress_context
+                        .as_ref()
+                        .map(|context| context.room_id().to_owned())
+                })
+                .or_else(|| current_context_room_id(ctx));
+            let payload = json!({"title": title, "room_id": room, "results": results});
+            match broker.create_report(&payload).await {
+                Ok(mut value) => {
+                    ensure_report_chat_contract(&mut value, title);
+                    let part =
+                        |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                    ActionExecutionResult::success(
+                        format!(
+                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요.\n\n{}\n\n{}",
+                            part("chat_text"),
+                            part("open_marker")
+                        ),
+                        json!({"id": value.get("id")}),
+                    )
+                }
+                Err(error) => broker_error("성과 보고서 작성", error),
+            }
+        }
         HubBotAction::CreateReport {
             title,
             summary,
@@ -11542,6 +11789,23 @@ pub async fn execute_broker_action_with_jobs(
             let scheduled = scheduled_at
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty());
+            let explicit_parent = parent_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            // Issue #470: When auto-opening a topic room without an explicit
+            // parent room, reuse any matching active topic room instead of
+            // spawning a duplicate disposable task:* room.
+            let reused_topic_room = if *open_room && explicit_parent.is_none() {
+                find_reusable_active_topic_room(title, theme.as_deref(), &ctx.rooms)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let effective_parent = explicit_parent.or_else(|| reused_topic_room.clone());
+            let should_open_new_room = *open_room && reused_topic_room.is_none();
+
             let mut payload = Map::new();
             payload.insert("title".to_owned(), json!(title));
             put_opt_string(&mut payload, "description", description.as_ref());
@@ -11551,16 +11815,18 @@ pub async fn execute_broker_action_with_jobs(
             put_opt_string(&mut payload, "scheduled_at", scheduled_at.as_ref());
             put_opt_u32(&mut payload, "duration_min", *duration_min);
             put_opt_string(&mut payload, "theme", theme.as_ref());
-            put_opt_string(&mut payload, "parent_room_id", parent_room_id.as_ref());
-            let dispatch = if *open_room {
+            put_opt_string(&mut payload, "parent_room_id", effective_parent.as_ref());
+            let dispatch = if should_open_new_room {
                 payload.insert("open_room".to_owned(), json!(true));
                 !scheduled
+            } else if let Some(ref reused_room) = reused_topic_room {
+                payload.insert("room_id".to_owned(), json!(reused_room));
+                !is_hubbot_owner && !scheduled
             } else if is_hubbot_owner || scheduled {
                 false
             } else {
-                let room_id = parent_room_id
+                let room_id = effective_parent
                     .clone()
-                    .filter(|value| !value.trim().is_empty())
                     .unwrap_or_else(|| format!("direct:{assignee}"));
                 payload.insert("room_id".to_owned(), json!(room_id));
                 true
@@ -11569,10 +11835,17 @@ pub async fn execute_broker_action_with_jobs(
             payload.insert("from_id".to_owned(), json!(HUBBOT_ID));
             match broker.create_task(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
-                    format!(
-                        "업무 '{}'을(를) 생성하고 배정했습니다.",
-                        clip_chars(title, 60)
-                    ),
+                    match reused_topic_room {
+                        Some(reused_room) => format!(
+                            "업무 '{}'을(를) 생성하고 기존 주제방({})에 연결·배정했습니다.",
+                            clip_chars(title, 60),
+                            reused_room
+                        ),
+                        None => format!(
+                            "업무 '{}'을(를) 생성하고 배정했습니다.",
+                            clip_chars(title, 60)
+                        ),
+                    },
                     value,
                 ),
                 Err(error) => broker_error("업무 생성", error),
@@ -13226,6 +13499,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "launch_mission" => json!({"mission_id": 1}),
         "save_shared_memory" => json!({"title": "t", "rule": "r"}),
         "create_report" => json!({"title": "t", "summary": "s", "body_md": "b"}),
+        "report_results" => json!({"title": "t", "headline": "h", "areas": []}),
         "get_report" => json!({"id": 1}),
         "upsert_dossier" => json!({"scope": "s", "title": "t", "summary": "x"}),
         "suppress_false_positive" => json!({"scope": "s", "title": "t", "reason": "x"}),

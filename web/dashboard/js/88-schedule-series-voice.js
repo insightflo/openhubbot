@@ -794,12 +794,15 @@ function mergeSeriesWindowIntoScheduleDisplay(realRows, firstResp) {
   seenVirtual.add(key);
   merged.push(row);
  }
- for (const key of ['total','all','pending','done','hold','deferred']) {
+ for (const key of ['total','pending','done','hold','deferred']) {
   const base = Number(counts[key]) || 0;
   const extra = Number(sidecar.counts[key]) || 0;
   counts[key] = base + extra;
  }
- if (!Number.isFinite(Number(counts.all))) counts.all = Number(counts.total) || 0;
+ const mergedTotalRaw = counts.total != null && counts.total !== '' ? Number(counts.total) : NaN;
+ counts.all = Number.isFinite(mergedTotalRaw)
+  ? mergedTotalRaw
+  : ((Number(counts.pending) || 0) + (Number(counts.done) || 0) + (Number(counts.hold) || 0) + (Number(counts.deferred) || 0));
  for (const theme of sidecar.themes) themes.add(String(theme));
  merged.sort(compareScheduleDisplayRows);
  return { schedules: merged, counts, themes: Array.from(themes).sort() };
@@ -986,6 +989,7 @@ function setScheduleMode(open, pushUrl = true) {
  cancelSchedulePointerGesture();
  if (!scheduleOpen) scheduleRenderDeferred = false;
  document.body.classList.toggle('schedule-mode', scheduleOpen);
+ if (typeof syncHomeSurfaceNav === 'function') syncHomeSurfaceNav();
  const space = $('scheduleSpace');
  if (space) space.classList.toggle('hidden', !scheduleOpen);
  const btn = $('toggleSchedule');
@@ -1214,6 +1218,24 @@ function wireScheduleDashboard() {
  if ($('schedAskHubbotBtn')) $('schedAskHubbotBtn').addEventListener('click', () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt));
  if ($('schedEmptyFillBtn')) $('schedEmptyFillBtn').addEventListener('click', () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt));
  if ($('schedInspCloseBtn')) $('schedInspCloseBtn').addEventListener('click', () => closeScheduleInspector(true));
+ if ($('scheduleInspectorBackdrop')) $('scheduleInspectorBackdrop').addEventListener('click', () => closeScheduleInspector(true));
+ if ($('scheduleInspectorDrawer')) {
+  $('scheduleInspectorDrawer').addEventListener('keydown', ev => {
+   if (ev.key !== 'Tab' || $('scheduleInspectorDrawer').hidden) return;
+   const focusables = [...$('scheduleInspectorDrawer').querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(node => !node.hidden && !(typeof node.closest === 'function' && node.closest('[hidden]')));
+   if (focusables.length < 2) return;
+   const first = focusables[0];
+   const last = focusables[focusables.length - 1];
+   if (ev.shiftKey && document.activeElement === first) {
+    ev.preventDefault();
+    last.focus();
+   } else if (!ev.shiftKey && document.activeElement === last) {
+    ev.preventDefault();
+    first.focus();
+   }
+  });
+ }
  if ($('schedEditCloseBtn')) $('schedEditCloseBtn').addEventListener('click', () => { if ($('scheduleEditDialog') && $('scheduleEditDialog').open) $('scheduleEditDialog').close(); });
  if ($('schedEditCancelBtn')) $('schedEditCancelBtn').addEventListener('click', () => { if ($('scheduleEditDialog') && $('scheduleEditDialog').open) $('scheduleEditDialog').close(); });
  if ($('schedEditStatus')) $('schedEditStatus').addEventListener('change', syncScheduleEditDeferField);

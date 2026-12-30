@@ -163,7 +163,10 @@ function osiCloseInboxTarget(target) {
  else if (target === 'shared') { if (typeof closeSharedStatesDrawer === 'function') closeSharedStatesDrawer(false); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = true; } }
 }
 function osiOpenInboxTarget(target) {
- if (target === 'inbox') { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; } }
+ if (target === 'inbox') {
+  if (typeof jumpToOverviewDecisions === 'function') { jumpToOverviewDecisions(document.activeElement); return; }
+  if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; }
+ }
  else if (target === 'activity') { if (typeof openActivityFeedDialog === 'function') openActivityFeedDialog(null); else { const dlg = $('activityFeedDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
  else if (target === 'today') { if (typeof openTodayOverviewDialog === 'function') openTodayOverviewDialog(); else { const dlg = $('todayOverviewDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
  else if (target === 'shared') { if (typeof openSharedStatesDrawer === 'function') openSharedStatesDrawer(); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = false; } }

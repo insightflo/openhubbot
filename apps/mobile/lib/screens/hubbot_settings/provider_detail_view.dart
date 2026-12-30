@@ -1,6 +1,21 @@
 part of '../hubbot_settings_sheet.dart';
 
 extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
+  /// Builds the `PUT /hubbot/config` payload for a CLI subscription provider.
+  /// Never leaks another provider's stale `model` or `base_url` on switch.
+  Map<String, dynamic> _cliProviderDetailBody(
+    String normalized,
+    Map<String, dynamic> body,
+  ) {
+    final model = _detailModelCtrl.text.trim();
+    final currentPrimary = _normalizeProviderId(
+      _controller.hubBotConfig.provider,
+    );
+    if (normalized == currentPrimary && model.isNotEmpty) {
+      body['model'] = model;
+    }
+    return body;
+  }
 
   /// Loads the active drill-down provider's fields. Guardrail 5: a saved
   /// custom endpoint (`saved_base_url`) wins over the catalog default so
@@ -46,6 +61,7 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
 
   void _openProviderDetail(String id) {
     if (_busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     final normalized = _normalizeProviderId(id);
     _fillProviderDetailControllers(normalized, _controller.hubBotConfig);
     // The local OpenCodex gateway only works with an endpoint + model, so an
@@ -70,6 +86,8 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
         !_busy &&
         _connectionOf(normalized, s).status != 'connected') {
       unawaited(_startAuth(normalized));
+    } else if (flowRunning) {
+      _revealAfterFrame(_providerPanelKey);
     }
   }
 

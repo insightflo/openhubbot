@@ -306,6 +306,7 @@
   if ($('netDiagStatus')) $('netDiagStatus').textContent = t('연결 상태: ' + koState, 'Status: ' + sum.stateLabel);
   if ($('netDiagRtt')) $('netDiagRtt').textContent = sum.rttLabel;
   if ($('netDiagLastSync')) $('netDiagLastSync').textContent = t('최근 동기화: ' + sum.lastSyncLabel, 'Last sync: ' + sum.lastSyncLabel);
+  if (typeof syncConnHealthUi === 'function') syncConnHealthUi(lastNetConnected, sum, koState);
   if ('connected' in patch && prevConn !== lastNetConnected) announceSr(t('연결 상태: ' + koState, 'Connection: ' + sum.stateLabel));
  }
  function recordNetSample(rttMs) {
@@ -2186,8 +2187,8 @@ function syncSimplePendingPill(explicitCount) {
  const shortLbl = $('simplePendingPillShort');
  if (shortLbl) shortLbl.textContent = displayNum;
  const aria = count > 0
-  ? t('승인·막힘 항목 ' + count + '건 열기', 'Open Inbox (' + count + ' approvals or blockers)')
-  : t('승인·막힘 인박스 열기', 'Open Inbox');
+  ? t('지금 결정 필요 ' + count + '건 보기', 'View ' + count + ' approvals or blockers in Overview')
+  : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
  pill.setAttribute('aria-label', aria);
  pill.title = aria;
 }
@@ -2244,7 +2245,11 @@ if ($('uiModeToggleBtn')) {
  });
 }
 if ($('simplePendingPill')) {
- $('simplePendingPill').addEventListener('click', () => {
+ $('simplePendingPill').addEventListener('click', ev => {
+  if (typeof jumpToOverviewDecisions === 'function') {
+   jumpToOverviewDecisions(ev.currentTarget);
+   return;
+  }
   if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer();
   else if ($('openCeoInboxBtn')) $('openCeoInboxBtn').click();
  });

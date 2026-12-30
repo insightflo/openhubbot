@@ -885,6 +885,8 @@ document.addEventListener('keydown',event => {
   if (dispatchLinearKeyboardShortcut(event)) return;
  }
  if (event.key !== 'Escape') return;
+ if ($('boardChallengePopover') && !$('boardChallengePopover').hidden) { event.preventDefault(); event.stopPropagation(); if (typeof closeBoardChallengePopover === 'function') closeBoardChallengePopover(true); return; }
+ if ($('boardColFilterPopover') && !$('boardColFilterPopover').hidden) { event.preventDefault(); event.stopPropagation(); if (typeof closeBoardColFilterPopover === 'function') closeBoardColFilterPopover(true); return; }
  if ($('topoContextMenu') && !$('topoContextMenu').hidden) { event.preventDefault(); event.stopPropagation(); if (typeof closeTopoContextMenu === 'function') closeTopoContextMenu(); return; }
  if ($('boardMultiFilterPopover') && !$('boardMultiFilterPopover').hidden) { event.preventDefault(); event.stopPropagation(); if (typeof closeBoardMultiFilter === 'function') closeBoardMultiFilter(true); return; }
  if ($('todayOverviewDialog') && $('todayOverviewDialog').open) { event.preventDefault(); event.stopPropagation(); if (typeof closeTodayOverviewDialog === 'function') closeTodayOverviewDialog(true); return; }
@@ -932,7 +934,7 @@ document.addEventListener('keydown',event => {
   if (typeof closeBoardExportMenu === 'function') closeBoardExportMenu(true);
   return;
  }
- if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden && boardOpen) {
+ if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden) {
   event.preventDefault();
   if (typeof closeTaskInspector === 'function') closeTaskInspector(true);
   return;

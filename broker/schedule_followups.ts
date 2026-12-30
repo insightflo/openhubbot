@@ -288,11 +288,18 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       "SELECT title, recurrence_kind, time_of_day FROM bot_schedule_series WHERE bot_id = ? AND active = 1 LIMIT 10",
     ).all(bot.id) as Array<{ title: string; recurrence_kind: string; time_of_day: string }>;
     const tasks = db.query(
-      `SELECT id, title, description, latest_update, status, due_at FROM tasks
+      `SELECT id, title, description, latest_update, status, priority, due_at FROM tasks
         WHERE status IN ('queued', 'in_progress', 'review')
           AND EXISTS (SELECT 1 FROM json_each(tasks.assignees_json) a WHERE a.value = ?)
-        ORDER BY updated_at DESC LIMIT 20`,
-    ).all(bot.id) as Array<{ id: number; title: string; description: string; latest_update: string; status: string; due_at: string | null }>;
+        ORDER BY CASE LOWER(COALESCE(priority, 'normal'))
+                   WHEN 'urgent' THEN 0
+                   WHEN 'high' THEN 1
+                   WHEN 'normal' THEN 2
+                   WHEN 'low' THEN 3
+                   ELSE 2
+                 END ASC,
+                 updated_at DESC LIMIT 20`,
+    ).all(bot.id) as Array<{ id: number; title: string; description: string; latest_update: string; status: string; priority: string; due_at: string | null }>;
     const asked = db.query(
       `SELECT bot_id, title, MAX(due_at) AS due_at FROM schedule_followups WHERE outcome = 'asked' AND due_at >= ?
         GROUP BY bot_id, title ORDER BY (bot_id = ?) DESC, MAX(id) DESC LIMIT 30`,
@@ -328,6 +335,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         repeating: repeating.map((row) => ({ title: text(row.title, 120), every: row.recurrence_kind, at: row.time_of_day })),
         tasks: tasks.map((task) => ({
           task_id: task.id, title: text(task.title, 140), about: text(task.description, 200), latest: text(task.latest_update, 200), status: task.status,
+          priority: task.priority || "normal",
           due: task.due_at ? localTime(task.due_at, zone) : null,
         })),
       },

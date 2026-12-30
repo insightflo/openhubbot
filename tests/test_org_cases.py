@@ -66,7 +66,7 @@ class OrgCasesCase(OrgReviewCase):
         self.engine = CaseEngine()
         self.addCleanup(self.engine.close)
         self.env_overrides = {
-            "HUBBOT_RUST_URL": self.engine.base_url, "PEERS_ORG_CASES": self.mode, "PEERS_ORG_REVIEW_TICK_MS": "40", "PEERS_ORG_REVIEW_GAP_MS": "0",
+            "HUBBOT_RUST_URL": self.engine.base_url, "PEERS_ORG_CASES": self.mode, "PEERS_PERSON_QUESTIONS_TICK_MS": self.questions_tick, "PEERS_ORG_REVIEW_TICK_MS": "40", "PEERS_ORG_REVIEW_GAP_MS": "0",
             "PEERS_ORG_CASES_PICK_GAP_MS": "3600000", "PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS": "0", "PEERS_TASK_STATUS_CHECK_INTERVAL_MS": "0", **self.extra,
         }
         super(OrgReviewCase, self).setUp()
@@ -320,6 +320,27 @@ class ActingTests(OrgCasesCase):
         self.settle()
         self.assertEqual(self.briefing(), [])
         self.assertEqual(len(self.sqlite_all("SELECT 1 FROM messages WHERE text LIKE '[결정 필요]%'")), 1)
+
+
+class ActingWithQuestionsTests(OrgCasesCase):
+    questions_tick = "40"
+
+    def test_a_decision_due_before_the_briefing_rings_once_and_has_a_card(self) -> None:
+        hours = (12 - time.gmtime().tm_hour) % 24
+        zone = f"Etc/GMT{-hours:+d}" if hours <= 12 else f"Etc/GMT{24 - hours:+d}"
+        self.daily_briefing(20 * 60)
+        task_id = self.stalled_task("행사 신청")
+        self.sqlite_exec("UPDATE tasks SET due_at = ? WHERE id = ?", (ago(hours=-5), task_id))
+        self.engine.answer = lambda case: problem(case, act="decide", summary="신청할까요?")
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude(
+            "problem", "decide", summary="오늘 마감인 행사에 신청할까요?", evidence=[{"ref": f"task:{task_id}", "quote": "행사 신청"}])
+        status, payload = self.put_config({"provider": "openai-compat", "base_url": f"{self.engine.base_url}/v1", "model": "mock", "api_key": "sk-test", "user_timezone": zone})
+        self.assertEqual(status, 200, payload)
+        rows = _wait_for(lambda: self.sqlite_all("SELECT text FROM messages WHERE text LIKE '[결정 필요]%'") or None, description="the question to the person")
+        self.assertTrue(rows[0][0].startswith("[결정 필요] 행사 신청 (승인 #1)\n오늘 마감인 행사에 신청할까요? 기한: "), rows)
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM messages WHERE text LIKE '[결정 필요]%'"), [(1,)])
+        self.assertEqual(self.sqlite_all("SELECT status FROM human_approvals"), [("pending",)])
 
 
 class RecordingTests(OrgCasesCase):

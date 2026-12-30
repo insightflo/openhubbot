@@ -6,7 +6,11 @@
  * tool since. Its answer ends the state, and so does a while without either.
  */
 
-export function createInferredActivity(options: { ttlMs: number; onChange: () => void }): {
+export function createInferredActivity(options: {
+  ttlMs: number;
+  onChange: () => void;
+  onExpire?: (peerId: string) => void;
+}): {
   /** The bot fetched a message a person sent it. */
   pickedUp: (peerId: string) => void;
   /** The bot did something else on the hub; only extends what is under way. */
@@ -29,9 +33,15 @@ export function createInferredActivity(options: { ttlMs: number; onChange: () =>
     timer.unref?.();
   };
   const expire = (): void => {
-    const before = open.size;
-    for (const [peerId, entry] of open) if (!isFresh(entry)) open.delete(peerId);
-    if (open.size !== before) options.onChange();
+    const expiredIds: string[] = [];
+    for (const [peerId, entry] of open) {
+      if (!isFresh(entry)) {
+        open.delete(peerId);
+        expiredIds.push(peerId);
+      }
+    }
+    for (const peerId of expiredIds) options.onExpire?.(peerId);
+    if (expiredIds.length > 0) options.onChange();
     schedule();
   };
 

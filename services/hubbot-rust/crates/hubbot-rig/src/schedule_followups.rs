@@ -113,7 +113,7 @@ fn read_item(row: &Value) -> Option<ScheduleFollowupItem> {
 
 /// The first JSON object with an `items` list. Models add words around it,
 /// sometimes with braces of their own.
-fn first_items(content: &str) -> Option<Vec<Value>> {
+pub(crate) fn first_items(content: &str) -> Option<Vec<Value>> {
     content.match_indices('{').find_map(|(start, _)| {
         let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>();
         match values.next()?.ok()?.get_mut("items")?.take() {

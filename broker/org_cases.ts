@@ -43,7 +43,8 @@ const SAME_ROW_MS = DAY_MS;
 
 export type OrgCasesMode = "off" | "record" | "act";
 export type CaseSource = "review" | "follow" | "board";
-export type CaseStep = "pick" | "read" | "conclude";
+/** The `company_*` steps belong to `broker/company.ts`, which reads with the same tools. */
+export type CaseStep = "pick" | "read" | "conclude" | "company_measure" | "company_judge_read" | "company_judge" | "company_plan_read" | "company_plan";
 export type ToolCall = { id: string; name: string; arguments: Record<string, unknown> };
 export type Round = { ok: boolean; text: string; toolCalls: ToolCall[]; input: number; cached: number; output: number; error?: string | null };
 export type Message = { role: "user" | "assistant" | "tool"; content: string; tool_calls?: ToolCall[]; tool_results?: Array<{ call_id: string; tool_name: string; content: string; is_error: boolean }> };
@@ -60,6 +61,8 @@ export interface OrgCasesDeps {
   redact: (text: string) => string;
   timeZone: () => string;
   hubBotId: string;
+  /** What this task is for, when it belongs to a goal. "" otherwise. */
+  goalOf?: (taskId: number) => string;
   settings: { mode: OrgCasesMode; casesPerDay: number; tokensPerDay: number; pickGapMs: number };
 }
 
@@ -102,6 +105,19 @@ export interface CaseAsk {
 export interface CaseFinding {
   key: string;
   conclusion: Conclusion | null;
+  /** The bots HubBot really read, by id. */
+  botsRead: Set<string>;
+  rounds: number;
+  input: number;
+  cached: number;
+  output: number;
+  seconds: number;
+  error?: string;
+}
+
+/** How a talk ended. `args` is what it concluded, or null when it did not. */
+export interface TalkResult {
+  args: Record<string, unknown> | null;
   /** The bots HubBot really read, by id. */
   botsRead: Set<string>;
   rounds: number;
@@ -312,7 +328,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     return [
       `task:${id} “${clip(task.title, 140)}” 상태 ${task.status}, 만든 이 ${task.auto_created === 1 ? "허브봇" : "대표님"} ${at(task.created_at)}${task.due_at ? `, 기한 ${at(task.due_at)}` : ""}`,
       `담당: ${owners.map((bot) => `${who(bot)}(${bot}, ${bot === deps.hubBotId || online.get(bot) ? "연결됨" : "끊김"})`).join(", ") || "없음"}`,
-      `내용: ${clip(task.description, 500) || "없음"}`,
+      `내용: ${clip(task.description, 500) || "없음"}`, ...[deps.goalOf?.(id) ?? ""].filter(Boolean).map((goal) => `목표: ${clip(goal, 300)}`),
       "[일정]", ...all("SELECT * FROM bot_schedules WHERE task_id = ? ORDER BY scheduled_at DESC LIMIT 8", id).reverse().map((slot) => stamped(`${slotLine(slot)} (${who(slot.bot_id)}, 바뀐 때 ${at(slot.updated_at)} ${who(slot.updated_by)})${slot.why ? ` 까닭: ${clip(slot.why, 120)}` : ""}${slot.details ? ` 내용: ${ends(slot.details, 100, 140)}` : ""}`, slot.updated_by, slot.updated_at)),
       "[업무 기록]", ...(list(task.updates_json) as Row[]).slice(-7).map((entry) => stamped(`${at(entry.at)} ${who(entry.by)}${entry.kind ? `(${entry.kind})` : ""}: ${ends(entry.text, 220, 200)}`, entry.by, entry.at)),
       "[업무 방의 글]", ...all(`SELECT * FROM messages WHERE room_id = ? AND ${NOT_SYSTEM} ORDER BY id DESC LIMIT 5`, `task:${id}`).reverse().map((row) => messageLine(row)),
@@ -543,12 +559,14 @@ export function createOrgCases(deps: OrgCasesDeps) {
     };
   }
 
-  /** One case, read by HubBot itself. Never throws, and changes nothing. */
-  async function investigate(item: CaseAsk): Promise<CaseFinding> {
+  /**
+   * Reads on with the read-only tools until `finish` is called. Never throws, and
+   * changes nothing. What was read lands in `read`, so that quotes can be checked.
+   */
+  async function talk(ask: { read: CaseStep; last: CaseStep; finish: string; tokensLeft: number; maxMs?: number },
+    open: (reading: (look: () => string | null) => string | null) => string, read: ReadLine[]): Promise<TalkResult> {
     const startMs = Date.now();
-    const known = ["task", "approval", "request", "room", "incident", "routine"].includes(item.key.split(":")[0]!);
-    // HubBot's own guesses and notes are not among these: they prove nothing.
-    const read: ReadLine[] = (item.seen ?? []).map((text) => ({ text: flat(text), at: "" }));
+    const maxMs = ask.maxMs ?? MAX_CASE_MS;
     const reading = (look: () => string | null): string | null => {
       stamps = new Map();
       try {
@@ -559,41 +577,28 @@ export function createOrgCases(deps: OrgCasesDeps) {
         stamps = null;
       }
     };
-    const first = reading(() => [known ? cut(readItem(item.key)) : "", item.records ? cut(deps.redact(item.records)) : ""].filter(Boolean).join("\n"))!;
-    const past = before(item.key);
-    const bots = botLines();
-    read.push(...bots.map((line) => ({ text: flat(line), at: "" })));
     const botsRead = new Set<string>();
-    const messages: Message[] = [{ role: "user", content: [
-      `지금 ${at(startMs)} (${deps.timeZone()})`, `사건 ${item.key}. 확인할 것: ${item.what}`, item.seen?.length ? `[코드가 본 것]\n${item.seen.join("\n")}` : "", past ? `[지난번에 본 결과]\n${past}` : "", `[기록]\n${first}`,
-      `[지금 바로잡을 수 있는 것]\n${item.canFix?.join("\n") || "없음. ask_bot, decide, tell만 고를 수 있음"}`, `[봇]\n${bots.join("\n")}`,
-      item.others?.length ? `[같이 본 사건]\n${item.others.join("\n")}` : "",
-    ].filter(Boolean).join("\n\n") }];
+    const messages: Message[] = [{ role: "user", content: open(reading) }];
     const sum = { input: 0, cached: 0, output: 0 };
-    const already = used(startMs).tokens;
-    const end = (conclusion: Conclusion | null, rounds: number, error?: string): CaseFinding =>
-      ({ key: item.key, conclusion, botsRead, rounds, ...sum, seconds: Math.round((Date.now() - startMs) / 1000), ...(error ? { error: clip(error, 200) } : {}) });
+    const end = (args: Record<string, unknown> | null, rounds: number, error?: string): TalkResult =>
+      ({ args, botsRead, rounds, ...sum, seconds: Math.round((Date.now() - startMs) / 1000), ...(error ? { error: clip(error, 200) } : {}) });
     let retried = false;
     for (let round = 1; round <= MAX_ROUNDS; round += 1) {
-      const spent = already + sum.input + sum.output >= settings.tokensPerDay;
-      const last = round === MAX_ROUNDS || spent || Date.now() - startMs > MAX_CASE_MS;
+      const last = round === MAX_ROUNDS || sum.input + sum.output >= ask.tokensLeft || Date.now() - startMs > maxMs;
       // The conclusion still gets its minute when the time is up.
-      const answer = await deps.ask(last ? "conclude" : "read", messages, Math.max(MINUTE_MS, MAX_CASE_MS - (Date.now() - startMs))).catch(() => null);
+      const answer = await deps.ask(last ? ask.last : ask.read, messages, Math.max(MINUTE_MS, maxMs - (Date.now() - startMs))).catch(() => null);
       if (!answer?.ok) {
         // One hiccup does not throw away what was read so far.
-        if (retried || Date.now() - startMs > MAX_CASE_MS) return end(null, round, answer?.error ?? "no answer");
+        if (retried || Date.now() - startMs > maxMs) return end(null, round, answer?.error ?? "no answer");
         retried = true;
         continue;
       }
       sum.input += answer.input; sum.cached += answer.cached; sum.output += answer.output;
-      const done = answer.toolCalls.find((call) => call.name === "conclude");
-      if (done) {
-        const conclusion = conclusionOf(done.arguments ?? {}, read);
-        return end(conclusion, round, conclusion ? undefined : "unusable conclusion");
-      }
+      const done = answer.toolCalls.find((call) => call.name === ask.finish);
+      if (done) return end(done.arguments ?? {}, round);
       if (last) return end(null, round, "no conclusion");
       if (!answer.toolCalls.length) {
-        messages.push({ role: "assistant", content: answer.text || "(빈 답)" }, { role: "user", content: "결론은 conclude 도구로 적어 주세요." });
+        messages.push({ role: "assistant", content: answer.text || "(빈 답)" }, { role: "user", content: `결론은 ${ask.finish} 도구로 적어 주세요.` });
         continue;
       }
       messages.push({ role: "assistant", content: answer.text, tool_calls: answer.toolCalls });
@@ -603,6 +608,28 @@ export function createOrgCases(deps: OrgCasesDeps) {
       }) });
     }
     return end(null, MAX_ROUNDS, "no conclusion");
+  }
+
+  /** One case, read by HubBot itself. Never throws, and changes nothing. */
+  async function investigate(item: CaseAsk): Promise<CaseFinding> {
+    const startMs = Date.now();
+    const known = ["task", "approval", "request", "room", "incident", "routine"].includes(item.key.split(":")[0]!);
+    // HubBot's own guesses and notes are not among these: they prove nothing.
+    const read: ReadLine[] = (item.seen ?? []).map((text) => ({ text: flat(text), at: "" }));
+    const found = await talk({ read: "read", last: "conclude", finish: "conclude", tokensLeft: settings.tokensPerDay - used(startMs).tokens }, (reading) => {
+      const first = reading(() => [known ? cut(readItem(item.key)) : "", item.records ? cut(deps.redact(item.records)) : ""].filter(Boolean).join("\n"))!;
+      const past = before(item.key);
+      const bots = botLines();
+      read.push(...bots.map((line) => ({ text: flat(line), at: "" })));
+      return [
+        `지금 ${at(startMs)} (${deps.timeZone()})`, `사건 ${item.key}. 확인할 것: ${item.what}`, item.seen?.length ? `[코드가 본 것]\n${item.seen.join("\n")}` : "", past ? `[지난번에 본 결과]\n${past}` : "", `[기록]\n${first}`,
+        `[지금 바로잡을 수 있는 것]\n${item.canFix?.join("\n") || "없음. ask_bot, decide, tell만 고를 수 있음"}`, `[봇]\n${bots.join("\n")}`,
+        item.others?.length ? `[같이 본 사건]\n${item.others.join("\n")}` : "",
+      ].filter(Boolean).join("\n\n");
+    }, read);
+    const { args, ...rest } = found;
+    const conclusion = args ? conclusionOf(args, read) : null;
+    return { key: item.key, ...rest, conclusion, ...(args && !conclusion ? { error: "unusable conclusion" } : {}) };
   }
 
   /** What it costs and how often its conclusion differed, for HubBot's own audit and for people. */
@@ -616,7 +643,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     };
   }
 
-  return { mode: settings.mode, mayRead, pickDue, pick, investigate, write, lastNote, openKeys, newest, askedNow, noteAsked, report };
+  return { mode: settings.mode, mayRead, pickDue, pick, investigate, talk, botLines, write, lastNote, openKeys, newest, askedNow, noteAsked, report };
 }
 
 export type OrgCases = ReturnType<typeof createOrgCases>;
