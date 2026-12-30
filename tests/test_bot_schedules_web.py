@@ -41,6 +41,7 @@ COLUMN_0_FUNCTIONS = (
     "packScheduleLanes",
     "filterScheduleItems",
     "validateScheduleDraft",
+    "formatScheduleDisplayTitle",
     "buildScheduleCardElement",
     "createSchedulePanHandler",
     "renderScheduleInspectorContent",

@@ -3416,7 +3416,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-filter-chip[data-sched-status-filter="pending"] .sched-count,.sched-filter-chip[data-sched-status-filter="done"] .sched-count,.sched-filter-chip[data-sched-status-filter="hold"] .sched-count,.sched-filter-chip[data-sched-status-filter="deferred"] .sched-count{color:inherit;opacity:.92}
 .sched-filter-chip[aria-pressed="true"] .sched-count{color:inherit;opacity:1}
 .schedule-filter-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.sched-field{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:650;color:var(--sched-muted)}
+.sched-field{display:flex;align-items:center;gap:7px;flex-shrink:0;white-space:nowrap;font-size:12px;font-weight:650;color:var(--sched-muted)}
 .sched-field select,.sched-field input,.sched-edit-field input,.sched-edit-field select,.sched-edit-field textarea,.sched-defer-form input,.sched-defer-form textarea{border:1px solid var(--sched-border);border-radius:9px;background:var(--sched-surface-raised);color:var(--sched-text);font:inherit;font-size:12px;padding:7px 9px}
 #schedSearchInput{width:190px}
 .sched-active-toggle{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;white-space:nowrap;font-variant-numeric:tabular-nums;background:var(--sched-surface-soft);border-color:var(--sched-border);color:var(--sched-text)}
@@ -55095,6 +55095,36 @@ function validateScheduleDraft(draft, bots) {
  return { ok: errors.length === 0, errors, fieldErrors, normalized };
 }
 
+function formatScheduleDisplayTitle(titleText, themeText) {
+ let out = String(titleText || '').trim();
+ const theme = String(themeText || '').trim();
+ if (!out) return '';
+ if (theme) {
+  const lowerOut = out.toLowerCase();
+  const lowerTheme = theme.toLowerCase();
+  if (lowerOut.endsWith(lowerTheme) && out.length > theme.length) {
+   const prefix = out.slice(0, out.length - theme.length).replace(/[\s:·—–-]+$/, '').trim();
+   if (prefix) out = prefix;
+  } else if (lowerOut.startsWith(lowerTheme) && out.length > theme.length) {
+   const sep = out.slice(theme.length).match(/^\s*[:·—–-]+\s*(.+)$/);
+   if (sep && sep[1] && sep[1].trim()) out = sep[1].trim();
+  }
+ }
+ // Collapse consecutive duplicate colon-separated prefixes (e.g. "마감: 마감: Foo" -> "마감: Foo").
+ const colonParts = out.split(/:\s+/);
+ if (colonParts.length >= 2) {
+  const deduped = [colonParts[0].trim()];
+  for (let i = 1; i < colonParts.length; i += 1) {
+   const part = colonParts[i].trim();
+   if (part.toLowerCase() !== deduped[deduped.length - 1].toLowerCase()) {
+    deduped.push(part);
+   }
+  }
+  out = deduped.join(': ');
+ }
+ return out || String(titleText || '').trim();
+}
+
 function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  const doc = typeof document !== 'undefined' ? document : null;
  if (!doc || !item) return null;
@@ -55217,7 +55247,7 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  btn.appendChild(head);
  const titleSpan = doc.createElement('span');
  titleSpan.className = 'sched-card-title';
- titleSpan.textContent = titleText || '—';
+ titleSpan.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';
  btn.appendChild(titleSpan);
  if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
  btn.addEventListener('click', event => {
@@ -56696,7 +56726,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   btn.appendChild(topRow);
   const titleEl = doc.createElement('span');
   titleEl.className = 'sched-agenda-title';
-  titleEl.textContent = titleText || '—';
+  titleEl.textContent = (typeof formatScheduleDisplayTitle === 'function' ? formatScheduleDisplayTitle(titleText, themeText) : titleText) || '—';
   btn.appendChild(titleEl);
   if (whyText) {
    const whyEl = doc.createElement('span');
@@ -59202,11 +59232,18 @@ function updateScheduleToolbarUi() {
  if ($('schedViewWeekBtn')) $('schedViewWeekBtn').setAttribute('aria-pressed', String(st.viewMode === 'week'));
  if ($('schedViewAgendaBtn')) $('schedViewAgendaBtn').setAttribute('aria-pressed', String(st.viewMode === 'agenda'));
  const counts = st.counts || {};
- if ($('schedCountAll')) $('schedCountAll').textContent = String(Number(counts.all) || 0);
- if ($('schedCountPending')) $('schedCountPending').textContent = String(Number(counts.pending) || 0);
- if ($('schedCountDone')) $('schedCountDone').textContent = String(Number(counts.done) || 0);
- if ($('schedCountHold')) $('schedCountHold').textContent = String(Number(counts.hold) || 0);
- if ($('schedCountDeferred')) $('schedCountDeferred').textContent = String(Number(counts.deferred) || 0);
+ const pendingCount = Number(counts.pending) || 0;
+ const doneCount = Number(counts.done) || 0;
+ const holdCount = Number(counts.hold) || 0;
+ const deferredCount = Number(counts.deferred) || 0;
+ const totalRaw = counts.total != null && counts.total !== '' ? Number(counts.total) : NaN;
+ const allRaw = counts.all != null && counts.all !== '' ? Number(counts.all) : NaN;
+ const allCount = Number.isFinite(totalRaw) ? totalRaw : (Number.isFinite(allRaw) ? allRaw : (pendingCount + doneCount + holdCount + deferredCount));
+ if ($('schedCountAll')) $('schedCountAll').textContent = String(allCount);
+ if ($('schedCountPending')) $('schedCountPending').textContent = String(pendingCount);
+ if ($('schedCountDone')) $('schedCountDone').textContent = String(doneCount);
+ if ($('schedCountHold')) $('schedCountHold').textContent = String(holdCount);
+ if ($('schedCountDeferred')) $('schedCountDeferred').textContent = String(deferredCount);
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.setAttribute('aria-pressed', String(chip.getAttribute('data-sched-status-filter') === st.statusFilter));
  }
@@ -60977,12 +61014,15 @@ function mergeSeriesWindowIntoScheduleDisplay(realRows, firstResp) {
   seenVirtual.add(key);
   merged.push(row);
  }
- for (const key of ['total','all','pending','done','hold','deferred']) {
+ for (const key of ['total','pending','done','hold','deferred']) {
   const base = Number(counts[key]) || 0;
   const extra = Number(sidecar.counts[key]) || 0;
   counts[key] = base + extra;
  }
- if (!Number.isFinite(Number(counts.all))) counts.all = Number(counts.total) || 0;
+ const mergedTotalRaw = counts.total != null && counts.total !== '' ? Number(counts.total) : NaN;
+ counts.all = Number.isFinite(mergedTotalRaw)
+  ? mergedTotalRaw
+  : ((Number(counts.pending) || 0) + (Number(counts.done) || 0) + (Number(counts.hold) || 0) + (Number(counts.deferred) || 0));
  for (const theme of sidecar.themes) themes.add(String(theme));
  merged.sort(compareScheduleDisplayRows);
  return { schedules: merged, counts, themes: Array.from(themes).sort() };
