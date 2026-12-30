@@ -562,11 +562,11 @@ function hbrRenderHtmlBody(container, report) {
  frame.setAttribute('sandbox', '');
  frame.setAttribute('referrerpolicy', 'no-referrer');
  frame.setAttribute('title', text(report.title) || t('보고서 HTML 본문', 'Report HTML body'));
- frame.srcdoc = text(report.body_html);
+ frame.srcdoc = text(report.view_html || report.body_html);
  container.append(frame);
 }
 function hbrDownloadHtml(report) {
- const html = text(report && report.body_html);
+ const html = text(report && (report.view_html || report.body_html));
  if (!html) return;
  try {
   const blob = new Blob([html], { type: 'text/html' });

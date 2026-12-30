@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::company;
 use crate::llm::{LlmMessage, LlmToolCall, LlmToolDef};
 
 const PICK_PROMPT: &str = r#"당신은 HubBot, 봇으로 이루어진 조직의 비서실장입니다. board는 지금 열려 있는데 다른 점검이 보지 않는 일을 한 줄씩 적은 것입니다. 코드가 거르지 않았으니, 멀쩡한 것이 더 많습니다.
@@ -55,6 +56,13 @@ pub enum OrgCaseStep {
     Read,
     /// The reading is over: conclude.
     Conclude,
+    /// The steps of a department's round (see [`crate::company`]). The first
+    /// has no tools, the `Read` ones read with the same tools as a case.
+    CompanyMeasure,
+    CompanyJudgeRead,
+    CompanyJudge,
+    CompanyPlanRead,
+    CompanyPlan,
 }
 
 impl OrgCaseStep {
@@ -62,18 +70,26 @@ impl OrgCaseStep {
         match self {
             Self::Pick => PICK_PROMPT,
             Self::Read | Self::Conclude => CASE_PROMPT,
+            Self::CompanyMeasure => company::MEASURE_PROMPT,
+            Self::CompanyJudgeRead | Self::CompanyJudge => company::JUDGE_PROMPT,
+            Self::CompanyPlanRead | Self::CompanyPlan => company::PLAN_PROMPT,
         }
     }
 
     pub(crate) fn tools(self) -> Vec<LlmToolDef> {
+        let reading = |last: LlmToolDef| {
+            let mut tools = read_tools();
+            tools.push(last);
+            tools
+        };
         match self {
-            Self::Pick => Vec::new(),
-            Self::Read => {
-                let mut tools = read_tools();
-                tools.push(conclude());
-                tools
-            }
+            Self::Pick | Self::CompanyMeasure => Vec::new(),
+            Self::Read => reading(conclude()),
             Self::Conclude => vec![conclude()],
+            Self::CompanyJudgeRead => reading(company::judge()),
+            Self::CompanyJudge => vec![company::judge()],
+            Self::CompanyPlanRead => reading(company::plan()),
+            Self::CompanyPlan => vec![company::plan()],
         }
     }
 }
@@ -110,7 +126,7 @@ pub(crate) fn case_messages(step: OrgCaseStep, talk: Vec<LlmMessage>) -> Vec<Llm
     messages
 }
 
-fn tool(name: &str, description: &str, parameters: Value) -> LlmToolDef {
+pub(crate) fn tool(name: &str, description: &str, parameters: Value) -> LlmToolDef {
     LlmToolDef {
         name: name.to_owned(),
         description: description.to_owned(),
@@ -193,6 +209,16 @@ mod tests {
             ]
         );
         assert_eq!(names(OrgCaseStep::Conclude), ["conclude"]);
+        assert!(OrgCaseStep::CompanyMeasure.tools().is_empty());
+        assert_eq!(names(OrgCaseStep::CompanyJudge), ["judge"]);
+        assert_eq!(names(OrgCaseStep::CompanyPlan), ["plan"]);
+        for (step, last) in [
+            (OrgCaseStep::CompanyJudgeRead, "judge"),
+            (OrgCaseStep::CompanyPlanRead, "plan"),
+        ] {
+            assert_eq!(names(step)[..4], names(OrgCaseStep::Read)[..4]);
+            assert_eq!(names(step)[4..], [last]);
+        }
     }
 
     #[test]
