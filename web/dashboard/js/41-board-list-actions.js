@@ -701,3 +701,430 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   }
  });
 }
+
+// --- Issue #470 Phase 2: Task Detail 2-tier linkage (Topic Room + WorkingPlan steps + bot_schedules) ---
+const taskInspectorRoomSchedCache = {
+ byRoomId: new Map(),
+ loadedRooms: new Set(),
+ inFlight: new Set(),
+};
+
+function normalizeWorkingPlanStepStatus(rawStatus) {
+ const st = String(rawStatus == null ? '' : rawStatus).trim().toLowerCase();
+ if (st === 'completed' || st === 'done' || st === 'ok' || st === 'succeeded' || st === 'success') return 'done';
+ if (st === 'in_progress' || st === 'running' || st === 'active' || st === 'working' || st === 'doing') return 'in_progress';
+ if (st === 'waiting' || st === 'blocked' || st === 'review' || st === 'hold' || st === 'paused') return 'waiting';
+ return 'pending';
+}
+
+function workingPlanStepStatusMeta(status) {
+ const norm = normalizeWorkingPlanStepStatus(status);
+ if (norm === 'done') return { status: 'done', icon: '✓', label: t('완료', 'Done'), cls: 'st-done' };
+ if (norm === 'in_progress') return { status: 'in_progress', icon: '●', label: t('진행 중', 'In progress'), cls: 'st-in-progress' };
+ if (norm === 'waiting') return { status: 'waiting', icon: '◷', label: t('대기', 'Waiting'), cls: 'st-waiting' };
+ return { status: 'pending', icon: '○', label: t('예정', 'Pending'), cls: 'st-pending' };
+}
+
+function scheduleLinkageStatusMeta(rawStatus) {
+ const st = String(rawStatus == null ? '' : rawStatus).trim().toLowerCase();
+ if (st === 'done' || st === 'completed') return { label: t('완료', 'Done'), cls: 'st-done' };
+ if (st === 'in_progress' || st === 'running') return { label: t('진행 중', 'In progress'), cls: 'st-running' };
+ if (st === 'hold') return { label: t('보류', 'On hold'), cls: 'st-wait' };
+ if (st === 'deferred') return { label: t('이연', 'Deferred'), cls: 'st-wait' };
+ if (st === 'cancelled' || st === 'canceled') return { label: t('취소', 'Cancelled'), cls: 'st-error' };
+ if (st === 'missed' || st === 'failed' || st === 'error') return { label: t('누락', 'Missed'), cls: 'st-error' };
+ return { label: t('예정', 'Pending'), cls: 'st-pending' };
+}
+
+function formatScheduleKstLocal(iso) {
+ const raw = String(iso == null ? '' : iso).trim();
+ if (!raw) return '';
+ const d = new Date(raw);
+ if (!Number.isFinite(d.getTime())) {
+  if (typeof localHourMinute === 'function') return localHourMinute(raw) || raw;
+  return raw;
+ }
+ let tz = 'Asia/Seoul';
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && st.timezone) tz = String(st.timezone);
+ } catch {}
+ const locale = (typeof lang !== 'undefined' && lang === 'en') ? 'en-US' : 'ko-KR';
+ try {
+  return d.toLocaleString(locale, {
+   timeZone: tz,
+   month: '2-digit',
+   day: '2-digit',
+   hour: '2-digit',
+   minute: '2-digit',
+   hour12: false,
+  });
+ } catch {
+  if (typeof localHourMinute === 'function') return localHourMinute(raw) || raw;
+  return raw;
+ }
+}
+
+function extractNormalizedPlanSteps(rawSteps) {
+ if (!Array.isArray(rawSteps) || !rawSteps.length) return [];
+ const out = [];
+ for (let i = 0; i < rawSteps.length; i += 1) {
+  const item = rawSteps[i];
+  if (!item || typeof item !== 'object') continue;
+  const title = String(
+   item.content != null ? item.content
+    : (item.title != null ? item.title
+    : (item.label != null ? item.label
+    : (item.name != null ? item.name : '')))
+  ).trim();
+  if (!title) continue;
+  const status = normalizeWorkingPlanStepStatus(item.status || item.state);
+  const assignee = String(item.owner_bot_id || item.assignee || item.owner || item.bot_id || '').trim();
+  const detail = String(item.evidence || item.detail || item.summary || '').trim();
+  out.push({
+   number: out.length + 1,
+   title,
+   status,
+   assignee,
+   detail,
+  });
+ }
+ return out;
+}
+
+function collectTaskWorkingPlanSteps(tk, extraSources = null) {
+ const empty = { steps: [], doneCount: 0, totalCount: 0, goal: '', phase: '' };
+ if (!tk || typeof tk !== 'object') return empty;
+ const wrap = (steps, goal = '', phase = '') => {
+  if (!steps.length) return empty;
+  let doneCount = 0;
+  for (const s of steps) {
+   if (s.status === 'done') doneCount += 1;
+  }
+  return {
+   steps,
+   doneCount,
+   totalCount: steps.length,
+   goal: String(goal || '').trim(),
+   phase: String(phase || '').trim(),
+  };
+ };
+
+ // 1. Direct working_plan / workingPlan on task
+ const wp = (tk.working_plan && typeof tk.working_plan === 'object')
+  ? tk.working_plan
+  : ((tk.workingPlan && typeof tk.workingPlan === 'object') ? tk.workingPlan : null);
+ if (wp) {
+  const rawList = Array.isArray(wp) ? wp : (Array.isArray(wp.steps) ? wp.steps : []);
+  const steps = extractNormalizedPlanSteps(rawList);
+  if (steps.length) return wrap(steps, wp.goal, wp.phase);
+ }
+
+ // 2. Explicit steps array on task
+ if (Array.isArray(tk.steps) && tk.steps.length) {
+  const steps = extractNormalizedPlanSteps(tk.steps);
+  if (steps.length) return wrap(steps, tk.title, '');
+ }
+
+ const tid = Number(tk.id);
+ const taskRoom = Number.isInteger(tid) && tid > 0 ? ('task:' + tid) : '';
+ const rid = String(tk.room_id || '').trim();
+ const srcMsgId = Number(tk.source_message_id) || 0;
+ const latestMsgId = Number(tk.latest_message_id) || 0;
+
+ // 3. Matched HubBot job card (explicit linkage only; never unrelated cards)
+ const cards = (extraSources && Array.isArray(extraSources.jobCards))
+  ? extraSources.jobCards
+  : (typeof jobCardState !== 'undefined' && jobCardState && Array.isArray(jobCardState.cards) ? jobCardState.cards : []);
+ for (const card of cards) {
+  if (!card || !Array.isArray(card.steps) || !card.steps.length) continue;
+  const cardTid = Number(card.task_id != null ? card.task_id : card.taskId) || 0;
+  const cardReq = Number(card.requestMessageId != null ? card.requestMessageId : card.request_message_id) || 0;
+  const cardRep = Number(card.replyMessageId != null ? card.replyMessageId : card.reply_message_id) || 0;
+  const cardRoom = String(card.roomId != null ? card.roomId : (card.room_id || '')).trim();
+  const matched = Boolean(
+   (Number.isInteger(tid) && tid > 0 && cardTid === tid)
+   || (srcMsgId > 0 && cardReq === srcMsgId)
+   || (latestMsgId > 0 && cardRep === latestMsgId)
+   || (taskRoom && cardRoom === taskRoom)
+  );
+  if (!matched) continue;
+  const steps = extractNormalizedPlanSteps(card.steps);
+  if (steps.length) return wrap(steps, card.title || tk.title, card.status || '');
+ }
+
+ // 4. Matched server inspector snapshot (if present)
+ const snap = (extraSources && extraSources.inspectorSnapshot)
+  ? extraSources.inspectorSnapshot
+  : (typeof botPanelState !== 'undefined' && botPanelState && botPanelState.serverSnapshot ? botPanelState.serverSnapshot : null);
+ if (snap && typeof snap === 'object') {
+  const snapWp = (snap.working_plan && typeof snap.working_plan === 'object')
+   ? snap.working_plan
+   : ((snap.workingPlan && typeof snap.workingPlan === 'object') ? snap.workingPlan : null);
+  if (snapWp) {
+   const scope = String(snapWp.scope_key || snapWp.room_id || '').trim();
+   if ((taskRoom && scope === taskRoom) || (rid && scope === rid)) {
+    const steps = extractNormalizedPlanSteps(Array.isArray(snapWp.steps) ? snapWp.steps : []);
+    if (steps.length) return wrap(steps, snapWp.goal, snapWp.phase);
+   }
+  }
+  const snapTasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+  for (const st of snapTasks) {
+   if (!st || Number(st.id) !== tid) continue;
+   const stWp = st.working_plan || st.workingPlan;
+   const raw = stWp && Array.isArray(stWp.steps) ? stWp.steps : (Array.isArray(st.steps) ? st.steps : []);
+   const steps = extractNormalizedPlanSteps(raw);
+   if (steps.length) return wrap(steps, stWp && stWp.goal, stWp && stWp.phase);
+  }
+ }
+
+ return empty;
+}
+
+function taskLinkageScheduleDedupKey(row) {
+ if (!row || typeof row !== 'object') return '';
+ if (row.id != null && String(row.id).trim() !== '') return 'id:' + String(row.id).trim();
+ if (row.occurrence_key) return 'occ:' + String(row.occurrence_key).trim();
+ return [String(row.series_id || ''), String(row.task_id || ''), String(row.scheduled_at || ''), String(row.bot_id || ''), String(row.title || '')].join('|');
+}
+
+function collectTaskLinkedSchedules(tk, extraRows = null) {
+ if (!tk || typeof tk !== 'object') return [];
+ const tid = Number(tk.id);
+ if (!Number.isInteger(tid) || tid <= 0) return [];
+ const rid = String(tk.room_id || '').trim();
+ const pool = [];
+ try {
+  const byId = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+  if (byId instanceof Map && Array.isArray(byId.get(tid))) pool.push(...byId.get(tid));
+ } catch {}
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && Array.isArray(st.schedules)) pool.push(...st.schedules);
+ } catch {}
+ try {
+  if (typeof botPanelScheduleCache !== 'undefined' && botPanelScheduleCache && Array.isArray(botPanelScheduleCache.rows)) {
+   pool.push(...botPanelScheduleCache.rows);
+  }
+ } catch {}
+ if (rid && taskInspectorRoomSchedCache.byRoomId.has(rid)) {
+  pool.push(...taskInspectorRoomSchedCache.byRoomId.get(rid));
+ }
+ if (Array.isArray(extraRows)) pool.push(...extraRows);
+ const seen = new Set();
+ const out = [];
+ for (const row of pool) {
+  if (!row || typeof row !== 'object') continue;
+  if (Number(row.task_id) !== tid) continue;
+  const key = taskLinkageScheduleDedupKey(row);
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  out.push(row);
+ }
+ out.sort((a, b) => {
+  const ta = Date.parse(a.scheduled_at || '') || 0;
+  const tb = Date.parse(b.scheduled_at || '') || 0;
+  if (ta !== tb) return ta - tb;
+  return (Number(a.id) || 0) - (Number(b.id) || 0);
+ });
+ return out;
+}
+
+async function ensureTaskInspectorRoomSchedules(roomId, taskId) {
+ const rid = String(roomId || '').trim();
+ if (!rid || typeof api !== 'function') return;
+ if (taskInspectorRoomSchedCache.loadedRooms.has(rid) || taskInspectorRoomSchedCache.inFlight.has(rid)) return;
+ taskInspectorRoomSchedCache.inFlight.add(rid);
+ try {
+  const resp = await api('/api/schedules?room_id=' + encodeURIComponent(rid) + '&limit=200');
+  if (resp && resp.ok !== false && Array.isArray(resp.schedules)) {
+   taskInspectorRoomSchedCache.byRoomId.set(rid, resp.schedules);
+   taskInspectorRoomSchedCache.loadedRooms.add(rid);
+   if (typeof inspectorTaskId !== 'undefined' && Number(inspectorTaskId) === Number(taskId) && typeof renderTaskInspectorIfOpen === 'function') {
+    renderTaskInspectorIfOpen();
+   }
+  }
+ } catch {
+  // Fail soft to local state.schedules / taskScheduleIndex.
+ } finally {
+  taskInspectorRoomSchedCache.inFlight.delete(rid);
+ }
+}
+
+function jumpFromTaskInspectorToSchedule(scd, triggerEl = null) {
+ if (!scd || typeof scd !== 'object') return;
+ if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+ if (typeof openTaskScheduleFromChip === 'function') {
+  openTaskScheduleFromChip(scd, triggerEl);
+  return;
+ }
+ if (scd.id != null && typeof openSchedLedgerSchedule === 'function') {
+  void openSchedLedgerSchedule(scd.id, triggerEl);
+  return;
+ }
+ if (typeof setScheduleMode === 'function') setScheduleMode(true);
+ if (typeof openScheduleInspector === 'function') openScheduleInspector(scd, triggerEl);
+}
+
+function jumpFromTaskInspectorToRoom(tk) {
+ const rid = String((tk && tk.room_id) || '').trim();
+ if (!rid) return;
+ if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+ if (typeof openMessengerRoom === 'function') openMessengerRoom(rid, { explicitJump: true });
+}
+
+function resolveTaskRoomDisplayName(roomId) {
+ const rid = String(roomId || '').trim();
+ if (!rid) return '';
+ try {
+  const cfg = typeof roomConfig === 'function' ? roomConfig(rid) : null;
+  if (cfg && String(cfg.name || '').trim()) return String(cfg.name).trim();
+ } catch {}
+ return rid;
+}
+
+function renderTaskInspectorLinkage(tk) {
+ if (!tk || typeof tk !== 'object' || typeof $ !== 'function') return;
+
+ // 1. Owning Topic Room link
+ const roomRow = $('taskInspectorRoomRow');
+ if (roomRow) {
+  const rid = String(tk.room_id || '').trim();
+  roomRow.replaceChildren();
+  if (!rid) {
+   roomRow.hidden = true;
+  } else {
+   roomRow.hidden = false;
+   const roomName = resolveTaskRoomDisplayName(rid);
+   const btn = el('button', 'ti-room-link');
+   btn.type = 'button';
+   btn.id = 'taskInspectorRoomLink';
+   const lblPrefix = t('소속 주제방', 'Topic Room');
+   btn.setAttribute('aria-label', lblPrefix + ': ' + roomName + ' (' + t('이동', 'Open room') + ')');
+   btn.append(
+    el('span', 'ti-room-link-kicker', lblPrefix),
+    el('span', 'ti-room-link-name', roomName)
+   );
+   if (roomName !== rid) {
+    btn.append(el('span', 'ti-room-link-id', rid));
+   }
+   btn.append(el('span', 'ti-room-link-go', t('열기', 'Open') + ' ->'));
+   btn.addEventListener('click', () => jumpFromTaskInspectorToRoom(tk));
+   roomRow.append(btn);
+  }
+ }
+
+ // 2. Linked WorkingPlan steps (hidden cleanly when no plan exists; zero fake steps)
+ const planSec = $('taskInspectorPlanSection');
+ const planLbl = $('taskInspectorPlanLbl');
+ const planBadge = $('taskInspectorPlanBadge');
+ const planTrack = $('taskInspectorPlanTrack');
+ const planFill = $('taskInspectorPlanFill');
+ const planList = $('taskInspectorPlanList');
+ if (planSec && planList) {
+  const plan = collectTaskWorkingPlanSteps(tk);
+  if (!plan.totalCount) {
+   planSec.hidden = true;
+   planList.replaceChildren();
+  } else {
+   planSec.hidden = false;
+   planSec.setAttribute('aria-label', t('실행 계획 단계', 'Working Plan Steps'));
+   if (planLbl) {
+    const lblSpan = planLbl.querySelector('.kub-lbl');
+    if (lblSpan) lblSpan.textContent = t('실행 계획 단계', 'Working Plan Steps');
+    else planLbl.textContent = t('실행 계획 단계', 'Working Plan Steps');
+   }
+   const isComplete = plan.doneCount === plan.totalCount && plan.totalCount > 0;
+   if (planBadge) {
+    planBadge.textContent = t(plan.doneCount + '/' + plan.totalCount + ' 완료', plan.doneCount + '/' + plan.totalCount + ' done');
+    planBadge.classList.toggle('is-complete', isComplete);
+   }
+   if (planTrack && planFill) {
+    planTrack.hidden = false;
+    const ratio = plan.totalCount > 0 ? Math.max(0, Math.min(1, plan.doneCount / plan.totalCount)) : 0;
+    planFill.style.transform = 'scaleX(' + ratio.toFixed(4) + ')';
+    planFill.classList.toggle('is-complete', isComplete);
+   }
+   planList.replaceChildren();
+   for (const step of plan.steps) {
+    const meta = workingPlanStepStatusMeta(step.status);
+    const li = el('li', 'ti-plan-step ' + meta.cls);
+    const numEl = el('span', 'ti-plan-step-num', String(step.number));
+    const icoEl = el('span', 'ti-plan-step-ico ' + meta.cls, meta.icon);
+    icoEl.setAttribute('aria-label', meta.label);
+    icoEl.title = meta.label;
+    const main = el('div', 'ti-plan-step-main');
+    const head = el('div', 'ti-plan-step-head');
+    head.append(el('span', 'ti-plan-step-title', step.title));
+    if (step.assignee) {
+     const botName = typeof displayName === 'function' ? displayName(step.assignee) : step.assignee;
+     head.append(el('span', 'ti-plan-step-assignee', botName));
+    }
+    main.append(head);
+    if (step.detail) {
+     main.append(el('div', 'ti-plan-step-detail', step.detail));
+    }
+    li.append(numEl, icoEl, main);
+    planList.append(li);
+   }
+  }
+ }
+
+ // 3. Linked bot_schedules for this task
+ const schedSec = $('taskInspectorSchedulesSection');
+ const schedLbl = $('taskInspectorSchedulesLbl');
+ const schedBadge = $('taskInspectorSchedulesBadge');
+ const schedList = $('taskInspectorSchedulesList');
+ if (schedSec && schedList) {
+  schedSec.setAttribute('aria-label', t('연결된 예약 일정', 'Linked Schedules'));
+  if (schedLbl) {
+   const lblSpan = schedLbl.querySelector('.kub-lbl');
+   if (lblSpan) lblSpan.textContent = t('연결된 예약 일정', 'Linked Schedules');
+   else schedLbl.textContent = t('연결된 예약 일정', 'Linked Schedules');
+  }
+  const linked = collectTaskLinkedSchedules(tk);
+  if (schedBadge) schedBadge.textContent = String(linked.length);
+  schedList.replaceChildren();
+  if (!linked.length) {
+   const emptyWrap = el('div', 'ti-sched-empty-wrap');
+   emptyWrap.append(el('p', 'form-note ti-sched-empty', t('연결된 예약 일정이 없습니다.', 'No linked schedules yet.')));
+   if (typeof openTaskScheduleCreateFromChip === 'function') {
+    const addBtn = el('button', 'ti-sched-add-btn', t('+ 일정 예약', '+ Schedule'));
+    addBtn.type = 'button';
+    addBtn.setAttribute('aria-label', t('이 업무에 새 예약 일정 추가', 'Add a new schedule for this task'));
+    addBtn.addEventListener('click', () => {
+     if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+     openTaskScheduleCreateFromChip(tk);
+    });
+    emptyWrap.append(addBtn);
+   }
+   schedList.append(emptyWrap);
+  } else {
+   for (const scd of linked) {
+    const stMeta = scheduleLinkageStatusMeta(scd.status);
+    const timeStr = formatScheduleKstLocal(scd.scheduled_at);
+    const botId = String(scd.bot_id || '').trim();
+    const botName = String(scd.bot_alias || '').trim() || (botId && typeof displayName === 'function' ? displayName(botId) : botId);
+    const row = el('button', 'ti-sched-row');
+    row.type = 'button';
+    row.dataset.scheduleId = String(scd.id);
+    const titleTxt = String(scd.title || ('#' + scd.id)).trim();
+    row.setAttribute('aria-label', t('예약 일정 ' + titleTxt + ' 열기', 'Open schedule ' + titleTxt));
+    const pill = el('span', 'ti-sched-pill ' + stMeta.cls, stMeta.label);
+    const main = el('span', 'ti-sched-main');
+    main.append(el('span', 'ti-sched-title', titleTxt));
+    const subParts = [];
+    if (timeStr) subParts.push(timeStr);
+    if (botName) subParts.push(botName);
+    if (subParts.length) main.append(el('span', 'ti-sched-meta', subParts.join(' · ')));
+    row.append(pill, main);
+    row.addEventListener('click', () => jumpFromTaskInspectorToSchedule(scd, row));
+    schedList.append(row);
+   }
+  }
+  const rid = String(tk.room_id || '').trim();
+  if (rid && !taskInspectorRoomSchedCache.loadedRooms.has(rid)) {
+   void ensureTaskInspectorRoomSchedules(rid, tk.id);
+  }
+ }
+}

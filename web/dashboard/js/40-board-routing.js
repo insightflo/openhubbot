@@ -611,6 +611,7 @@ function renderTaskInspectorIfOpen() {
   }
  }
  if (typeof renderTaskInspectorChecklist === 'function') renderTaskInspectorChecklist(tk);
+ if (typeof renderTaskInspectorLinkage === 'function') renderTaskInspectorLinkage(tk);
 }
 function openTaskInspector(taskId, triggerEl = null) {
  const tid = Number(taskId);

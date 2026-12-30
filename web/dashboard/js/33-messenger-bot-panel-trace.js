@@ -19,6 +19,7 @@ const botPanelState = {
  returnFocus: null,
 };
 const botPanelScheduleCache = { rows: [], loaded: false, promise: null };
+const botPanelRoomCache = { schedulesByRoom: new Map(), tasksByRoom: new Map(), promises: new Map() };
 const ktmWorkStepState = {
  taskId: 0,
  title: '',
@@ -519,16 +520,35 @@ function collectRoomPanelTasks(roomId) {
  const isTaskRoom = rid.startsWith('task:');
  const parsedTaskId = typeof taskIdFromRoomId === 'function' ? taskIdFromRoomId(rid) : num(rid.slice(5));
  const taskId = isTaskRoom && parsedTaskId ? String(parsedTaskId) : '';
- const rows = (typeof boardTasks === 'function' ? boardTasks() : []).filter(tk => tk && (tk.room_id === roomId || (isTaskRoom && String(tk.id) === taskId)));
- return sortBotPanelWorkTasks(rows);
+ const pool = [];
+ const boardList = typeof boardTasks === 'function' ? boardTasks() : [];
+ if (Array.isArray(boardList)) pool.push(...boardList);
+ const cached = rid && botPanelRoomCache.tasksByRoom.has(rid) ? botPanelRoomCache.tasksByRoom.get(rid) : [];
+ if (Array.isArray(cached)) pool.push(...cached);
+ const matched = pool.filter(tk => tk && (tk.room_id === roomId || (isTaskRoom && String(tk.id) === taskId)));
+ const seen = new Set();
+ const deduped = [];
+ for (const tk of matched) {
+  const key = text(tk && tk.id).trim();
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  deduped.push(tk);
+ }
+ return sortBotPanelWorkTasks(deduped);
 }
 function botPanelScheduleRowKey(row) {
- const direct = text(row && (row.occurrence_key || row.id)).trim();
- if (direct) return direct;
+ const idKey = row && row.id != null ? text(row.id).trim() : '';
+ if (idKey) return 'id:' + idKey;
+ const occKey = text(row && row.occurrence_key).trim();
+ if (occKey) return 'occ:' + occKey;
  return [text(row && row.series_id), text(row && row.task_id), text(row && row.scheduled_at), text(row && row.bot_id), text(row && row.title)].join('|');
 }
 function collectRoomPanelSchedules(roomId, linkedTaskIds = new Set()) {
+ const rid = text(roomId).trim();
  const rows = [];
+ if (rid && botPanelRoomCache.schedulesByRoom.has(rid)) {
+  rows.push(...botPanelRoomCache.schedulesByRoom.get(rid));
+ }
  try {
   const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
   if (st && Array.isArray(st.schedules)) rows.push(...st.schedules);
@@ -707,7 +727,36 @@ function botPanelSeriesAsScheduleRows(rows) {
   });
  });
 }
+async function fetchRoomPanelScopedData(roomId) {
+ const rid = text(roomId).trim();
+ if (!rid || typeof api !== 'function') return false;
+ if (botPanelRoomCache.promises.has(rid)) return botPanelRoomCache.promises.get(rid);
+ const p = (async () => {
+  let ok = false;
+  const [schedRes, taskRes] = await Promise.all([
+   api('/api/schedules?room_id=' + encodeURIComponent(rid) + '&limit=200').catch(() => null),
+   api('/api/tasks?room_id=' + encodeURIComponent(rid) + '&limit=100').catch(() => null),
+  ]);
+  if (schedRes && schedRes.ok !== false && Array.isArray(schedRes.schedules)) {
+   botPanelRoomCache.schedulesByRoom.set(rid, schedRes.schedules);
+   mergeBotPanelScheduleRows(schedRes.schedules);
+   ok = true;
+  }
+  if (taskRes && taskRes.ok !== false && Array.isArray(taskRes.tasks)) {
+   botPanelRoomCache.tasksByRoom.set(rid, taskRes.tasks);
+   ok = true;
+  }
+  return ok;
+ })().catch(() => false).finally(() => { botPanelRoomCache.promises.delete(rid); });
+ botPanelRoomCache.promises.set(rid, p);
+ return p;
+}
 async function ensureRoomPanelSchedulesLoaded() {
+ const rid = text(botPanelState.roomId || activeRoomId).trim();
+ if (rid && (rid.startsWith('task:') || rid.startsWith('grp:'))) {
+  const scopedOk = await fetchRoomPanelScopedData(rid);
+  if (scopedOk) return true;
+ }
  if (botPanelScheduleCache.loaded) return true;
  if (botPanelScheduleCache.promise) return botPanelScheduleCache.promise;
  botPanelScheduleCache.promise = (async () => {
@@ -882,6 +931,158 @@ function renderKtmBotPanel() {
  else if (botPanelState.activeTab === 'approvals') renderBotPanelApprovalsTab(body, model);
  else renderBotPanelLedgerTab(body, model);
 }
+function botPanelPlanProgressForTask(tk) {
+ if (typeof collectTaskWorkingPlanSteps === 'function') return collectTaskWorkingPlanSteps(tk);
+ const wp = tk && ((tk.working_plan && typeof tk.working_plan === 'object') ? tk.working_plan : (tk.workingPlan && typeof tk.workingPlan === 'object' ? tk.workingPlan : null));
+ const raw = wp ? (Array.isArray(wp) ? wp : (Array.isArray(wp.steps) ? wp.steps : [])) : (tk && Array.isArray(tk.steps) ? tk.steps : []);
+ if (!raw.length) return { steps: [], doneCount: 0, totalCount: 0, goal: '', phase: '' };
+ const steps = [];
+ let doneCount = 0;
+ for (const item of raw) {
+  if (!item || typeof item !== 'object') continue;
+  const title = text(item.content != null ? item.content : (item.title != null ? item.title : (item.label != null ? item.label : item.name))).trim();
+  if (!title) continue;
+  const stRaw = text(item.status || item.state).trim().toLowerCase();
+  const status = (stRaw === 'completed' || stRaw === 'done' || stRaw === 'ok' || stRaw === 'succeeded' || stRaw === 'success') ? 'done'
+   : ((stRaw === 'in_progress' || stRaw === 'running' || stRaw === 'active' || stRaw === 'working' || stRaw === 'doing') ? 'in_progress'
+   : ((stRaw === 'waiting' || stRaw === 'blocked' || stRaw === 'review' || stRaw === 'hold' || stRaw === 'paused') ? 'waiting' : 'pending'));
+  if (status === 'done') doneCount += 1;
+  steps.push({ number: steps.length + 1, title, status, assignee: text(item.owner_bot_id || item.assignee || item.owner).trim(), detail: text(item.evidence || item.detail || item.summary).trim() });
+ }
+ return { steps, doneCount, totalCount: steps.length, goal: text(wp && wp.goal).trim(), phase: text(wp && wp.phase).trim() };
+}
+function buildRoomUnifiedTaskTree(roomTasks, roomSchedules) {
+ const tasks = Array.isArray(roomTasks) ? roomTasks.filter(Boolean) : [];
+ const schedules = Array.isArray(roomSchedules) ? roomSchedules.filter(Boolean) : [];
+ const taskIdSet = new Set(tasks.map(tk => text(tk.id).trim()).filter(Boolean));
+ const schedulesByTaskId = new Map();
+ const unlinkedSchedules = [];
+ const seenSched = new Set();
+ for (const scd of schedules) {
+  const key = botPanelScheduleRowKey(scd);
+  if (key && seenSched.has(key)) continue;
+  if (key) seenSched.add(key);
+  const tidKey = scd.task_id != null && text(scd.task_id).trim() !== '' ? text(scd.task_id).trim() : '';
+  if (tidKey && taskIdSet.has(tidKey)) {
+   if (!schedulesByTaskId.has(tidKey)) schedulesByTaskId.set(tidKey, []);
+   schedulesByTaskId.get(tidKey).push(scd);
+  } else {
+   unlinkedSchedules.push(scd);
+  }
+ }
+ return { schedulesByTaskId, unlinkedSchedules };
+}
+function openBotPanelTaskDetail(tk, triggerEl = null) {
+ if (!tk || typeof tk !== 'object') return;
+ const tid = Number(tk.id);
+ if (Number.isInteger(tid) && tid > 0 && typeof openTaskInspector === 'function') {
+  if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+  if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+  if (typeof ceoInboxPinnedTask !== 'undefined') ceoInboxPinnedTask = tk;
+  if (typeof focusBoardTask === 'function') focusBoardTask(tid);
+  else if (typeof setBoardMode === 'function') setBoardMode(true);
+  requestAnimationFrame(() => openTaskInspector(tid, null));
+  return;
+ }
+ openKtmWorkStepDialog(tk, triggerEl);
+}
+function openBotPanelScheduleItem(scd, triggerEl = null) {
+ if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+ if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+ if (scd && typeof openTaskScheduleFromChip === 'function') {
+  openTaskScheduleFromChip(scd, triggerEl);
+  return;
+ }
+ if (scd && scd.id != null && typeof openSchedLedgerSchedule === 'function') {
+  void openSchedLedgerSchedule(scd.id, triggerEl);
+  return;
+ }
+ if (typeof setScheduleMode === 'function') setScheduleMode(true);
+ if (scd && typeof openScheduleInspector === 'function') {
+  requestAnimationFrame(() => openScheduleInspector(scd, triggerEl));
+ }
+}
+function botPanelScheduleRowStatus(scd) {
+ if (typeof scheduleLinkageStatusMeta === 'function') return scheduleLinkageStatusMeta(scd && scd.status);
+ const st = text(scd && scd.status).trim().toLowerCase();
+ if (st === 'done' || st === 'completed') return { label: t('완료', 'Done'), cls: 'st-done' };
+ if (st === 'in_progress' || st === 'running') return { label: t('진행 중', 'In progress'), cls: 'st-running' };
+ if (st === 'hold') return { label: t('보류', 'On hold'), cls: 'st-wait' };
+ if (st === 'deferred') return { label: t('이연', 'Deferred'), cls: 'st-wait' };
+ if (st === 'cancelled' || st === 'canceled' || st === 'missed' || st === 'failed') return { label: t('취소', 'Cancelled'), cls: 'st-error' };
+ return { label: t('예정', 'Pending'), cls: 'st-pending' };
+}
+function botPanelScheduleTimeLabel(scd) {
+ if (typeof formatScheduleKstLocal === 'function') return formatScheduleKstLocal(scd && scd.scheduled_at);
+ return localHourMinute(scd && scd.scheduled_at) || relative(scd && scd.scheduled_at);
+}
+function botPanelNestedScheduleRow(scd) {
+ const btn = el('button', 'ktm-bp-nested-sched');
+ btn.type = 'button';
+ btn.dataset.scheduleId = text(scd.id);
+ const titleTxt = text(scd.title || ('#' + scd.id)).trim();
+ btn.setAttribute('aria-label', t('예약 ' + titleTxt + ' 열기', 'Open schedule ' + titleTxt));
+ const stMeta = botPanelScheduleRowStatus(scd);
+ btn.append(el('span', 'ktm-bp-pill ' + stMeta.cls, stMeta.label));
+ const main = el('span', 'ktm-bp-nested-sched-main');
+ main.append(el('span', 'ktm-bp-nested-sched-title', clipText(titleTxt, 36)));
+ const metaBits = [];
+ const timeTxt = botPanelScheduleTimeLabel(scd);
+ if (timeTxt) metaBits.push(timeTxt);
+ const botId = text(scd.bot_id).trim();
+ const botTxt = text(scd.bot_alias).trim() || (botId && typeof displayName === 'function' ? displayName(botId) : botId);
+ if (botTxt) metaBits.push(botTxt);
+ if (metaBits.length) main.append(el('span', 'ktm-bp-nested-sched-meta', metaBits.join(' · ')));
+ btn.append(main);
+ btn.addEventListener('click', () => openBotPanelScheduleItem(scd, btn));
+ return btn;
+}
+function botPanelRoomTaskCard(tk, linkedSchedules) {
+ const card = el('div', 'ktm-bp-task-card');
+ card.dataset.taskId = text(tk.id);
+ const plan = botPanelPlanProgressForTask(tk);
+ const row = el('button', 'ktm-bp-row ktm-bp-task-btn');
+ row.type = 'button';
+ const st = text(tk.status).trim();
+ row.setAttribute('aria-label', t('업무 #' + tk.id + ' ' + tk.title + ' 상세 열기', 'Open task #' + tk.id + ' ' + tk.title + ' details'));
+ const main = el('span', 'ktm-bp-row-main');
+ main.append(el('span', 'ktm-bp-row-title', '#' + tk.id + ' ' + clipText(tk.title, 38)));
+ main.append(el('span', 'ktm-bp-row-sub', clipText(tk.latest_update || tk.description || taskRoomStatusLabel(st), 42)));
+ row.append(main);
+ if (plan.totalCount > 0) {
+  const isAllDone = plan.doneCount === plan.totalCount;
+  const planBadge = el(
+   'span',
+   'ktm-bp-plan-badge' + (isAllDone ? ' is-complete' : ''),
+   t(plan.doneCount + '/' + plan.totalCount + ' 완료', plan.doneCount + '/' + plan.totalCount + ' done')
+  );
+  row.append(planBadge);
+ }
+ row.append(el('span', 'ktm-bp-pill st-' + st, taskRoomStatusLabel(st)));
+ row.append(el('span', 'ktm-bp-row-time', relative(tk.updated_at || tk.created_at)));
+ row.addEventListener('click', () => openBotPanelTaskDetail(tk, row));
+ card.append(row);
+ if (plan.totalCount > 0) {
+  const activeStep = plan.steps.find(s => s.status === 'in_progress' || s.status === 'waiting')
+   || plan.steps.find(s => s.status !== 'done')
+   || plan.steps[plan.steps.length - 1];
+  if (activeStep) {
+   const mini = el('div', 'ktm-bp-plan-mini');
+   mini.append(
+    el('span', '', t('단계 ' + activeStep.number + '/' + plan.totalCount, 'Step ' + activeStep.number + '/' + plan.totalCount)),
+    el('span', 'ktm-bp-plan-mini-step', clipText(activeStep.title, 38))
+   );
+   card.append(mini);
+  }
+ }
+ if (Array.isArray(linkedSchedules) && linkedSchedules.length) {
+  const nested = el('div', 'ktm-bp-nested-scheds');
+  nested.setAttribute('aria-label', t('연결된 예약 일정', 'Linked schedules'));
+  for (const scd of linkedSchedules.slice(0, 6)) nested.append(botPanelNestedScheduleRow(scd));
+  card.append(nested);
+ }
+ return card;
+}
 function botPanelTaskRow(tk) {
  const row = el('button', 'ktm-bp-row');
  row.type = 'button';
@@ -891,6 +1092,15 @@ function botPanelTaskRow(tk) {
  main.append(el('span', 'ktm-bp-row-title', '#' + tk.id + ' ' + clipText(tk.title, 40)));
  main.append(el('span', 'ktm-bp-row-sub', clipText(tk.latest_update || tk.description || taskRoomStatusLabel(st), 44)));
  row.append(main);
+ const plan = botPanelPlanProgressForTask(tk);
+ if (plan.totalCount > 0) {
+  const isAllDone = plan.doneCount === plan.totalCount;
+  row.append(el(
+   'span',
+   'ktm-bp-plan-badge' + (isAllDone ? ' is-complete' : ''),
+   t(plan.doneCount + '/' + plan.totalCount + ' 완료', plan.doneCount + '/' + plan.totalCount + ' done')
+  ));
+ }
  const pill = el('span', 'ktm-bp-pill st-' + st, taskRoomStatusLabel(st));
  row.append(pill);
  row.append(el('span', 'ktm-bp-row-time', relative(tk.updated_at || tk.created_at)));
@@ -905,6 +1115,75 @@ function renderBotPanelWorkTab(body, model) {
   const line = el('div', 'ktm-bp-status-line');
   line.append(el('span', '', activity.state === 'working' ? t('작업 중', 'Working') : (activity.state === 'waiting' ? t('승인 대기', 'Waiting') : t('상태', 'Status'))), el('span', '', clipText(activity.detail, 60)));
   body.append(line);
+ }
+ const buckets = [
+  { key: 'today', label: t('오늘', 'Today') },
+  { key: 'yesterday', label: t('어제', 'Yesterday') },
+  { key: 'older', label: t('이전', 'Earlier') },
+ ];
+ if (model.mode === 'room') {
+  const allRoomTasks = [...(model.tasks.today || []), ...(model.tasks.yesterday || []), ...(model.tasks.older || [])];
+  const tree = buildRoomUnifiedTaskTree(allRoomTasks, model.schedules || []);
+  const summary = el('div', 'ktm-bp-room-summary');
+  summary.append(
+   el('strong', '', t('주제방 -> 업무·일정', 'Topic Room -> Tasks & Schedules')),
+   el('span', 'ktm-bp-room-summary-counts', t('업무 ' + allRoomTasks.length + ' · 예약 ' + model.scheduledCount, allRoomTasks.length + ' tasks · ' + model.scheduledCount + ' schedules'))
+  );
+  body.append(summary);
+  let anyRoomWork = false;
+  for (const bucket of buckets) {
+   const items = model.tasks[bucket.key] || [];
+   if (!items.length) continue;
+   anyRoomWork = true;
+   const sec = el('div', 'ktm-bp-sec');
+   const head = el('div', 'ktm-bp-sec-head');
+   head.append(el('span', 'ktm-bp-sec-title', bucket.label), el('span', 'ktm-bp-sec-cnt', String(items.length)));
+   sec.append(head);
+   const list = el('div', 'ktm-bp-list');
+   for (const tk of items.slice(0, 12)) {
+    const linked = tree.schedulesByTaskId.get(text(tk.id).trim()) || [];
+    list.append(botPanelRoomTaskCard(tk, linked));
+   }
+   sec.append(list);
+   body.append(sec);
+  }
+  if (tree.unlinkedSchedules.length || !anyRoomWork) {
+   const schedSec = el('div', 'ktm-bp-sec');
+   const schedHead = el('div', 'ktm-bp-sec-head');
+   const schedToggle = el('button', 'ktm-bp-sec-toggle');
+   schedToggle.type = 'button';
+   const schedOpen = botPanelState.schedOpen !== false;
+   schedToggle.setAttribute('aria-expanded', String(schedOpen));
+   schedToggle.setAttribute('aria-controls', 'ktmBpSchedList');
+   schedToggle.append(el('span', 'ktm-bp-caret', schedOpen ? '▾' : '▸'));
+   const schedTitle = anyRoomWork ? t('업무 미연결 방 예약', 'Room schedules without task') : t('예약된 작업', 'Scheduled work');
+   schedToggle.append(el('span', 'ktm-bp-sec-title', schedTitle), el('span', 'ktm-bp-sec-cnt', String(tree.unlinkedSchedules.length)));
+   schedToggle.addEventListener('click', () => {
+    botPanelState.schedOpen = !schedOpen;
+    renderKtmBotPanel();
+   });
+   schedHead.append(schedToggle);
+   schedSec.append(schedHead);
+   const schedList = el('div', 'ktm-bp-list');
+   schedList.id = 'ktmBpSchedList';
+   schedList.hidden = !schedOpen;
+   if (!tree.unlinkedSchedules.length) {
+    schedList.append(el('div', 'ktm-bp-empty', t('이 주제방에 연결된 업무나 예약이 없습니다.', 'No linked tasks or schedules in this topic room.')));
+   } else {
+    for (const scd of tree.unlinkedSchedules.slice(0, 12)) {
+     schedList.append(botPanelNestedScheduleRow(scd));
+    }
+   }
+   schedSec.append(schedList);
+   body.append(schedSec);
+  }
+  const allBtn = el('button', 'ktm-bp-sched-all');
+  allBtn.type = 'button';
+  allBtn.setAttribute('aria-label', t('예약된 작업 모두 보기 (일정표 열기)', 'View all scheduled work (open Schedule view)'));
+  allBtn.append(createKubaiIcon('calendar', { size: 'sm' }), el('span', '', t('예약된 작업 모두 보기', 'View all scheduled work')));
+  allBtn.addEventListener('click', () => openBotPanelScheduleView());
+  body.append(allBtn);
+  return;
  }
  const schedSec = el('div', 'ktm-bp-sec');
  const schedHead = el('div', 'ktm-bp-sec-head');
@@ -933,12 +1212,12 @@ function renderBotPanelWorkTab(body, model) {
    row.setAttribute('aria-label', t('예약 ' + (scd.title || '#' + scd.id) + ' 일정표에서 보기', 'View schedule ' + (scd.title || '#' + scd.id) + ' on the Schedule view'));
    const main = el('span', 'ktm-bp-row-main');
    main.append(el('span', 'ktm-bp-row-title', clipText(scd.title || ('#' + scd.id), 40)));
-   const stTxt = text(scd.status).trim();
-   main.append(el('span', 'ktm-bp-row-sub', clipText(scd.theme || scd.why || taskRoomStatusLabel(stTxt), 44)));
+   const stMeta = botPanelScheduleRowStatus(scd);
+   main.append(el('span', 'ktm-bp-row-sub', clipText(scd.theme || scd.why || stMeta.label, 44)));
    row.append(main);
-   if (stTxt) row.append(el('span', 'ktm-bp-pill st-' + stTxt, taskRoomStatusLabel(stTxt)));
-   row.append(el('span', 'ktm-bp-row-time', localHourMinute(scd.scheduled_at) || relative(scd.scheduled_at)));
-   row.addEventListener('click', () => openBotPanelScheduleView());
+   row.append(el('span', 'ktm-bp-pill ' + stMeta.cls, stMeta.label));
+   row.append(el('span', 'ktm-bp-row-time', botPanelScheduleTimeLabel(scd)));
+   row.addEventListener('click', () => openBotPanelScheduleItem(scd, row));
    schedList.append(row);
   }
  }
@@ -950,11 +1229,6 @@ function renderBotPanelWorkTab(body, model) {
  allBtn.addEventListener('click', () => openBotPanelScheduleView());
  schedSec.append(allBtn);
  body.append(schedSec);
- const buckets = [
-  { key: 'today', label: t('오늘', 'Today') },
-  { key: 'yesterday', label: t('어제', 'Yesterday') },
-  { key: 'older', label: t('이전', 'Earlier') },
- ];
  let anyWork = false;
  for (const bucket of buckets) {
   const items = model.tasks[bucket.key] || [];
