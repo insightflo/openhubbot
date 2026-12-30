@@ -142,15 +142,22 @@ class RoundTests(CompanyCase):
 
     def test_words_of_a_bot_give_a_number_only_when_it_stands_there(self) -> None:
         self.unit()
-        self.engine.step = lambda kind, _talk: {"text": json.dumps({"readings": [{"id": self.measure, "value": 12, "message": self.said, "quote": "다시 온 손님은 11명"}]})} if kind == "company_measure" else plan()
+
+        def step(kind: str, talk: list[dict[str, Any]]) -> dict[str, Any]:
+            if kind != "company_measure":
+                return plan()
+            answer = json.loads(talk[0]["content"])["answers"][-1]
+            value = 12 if "장부를 봤습니다" in answer["text"] else 11
+            return {"text": json.dumps({"readings": [{"id": self.measure, "value": value, "message": answer["message"], "quote": "다시 온 손님은 11명"}]})}
+
+        self.engine.step = step
         self.begin()
         asked, _ = self.asked()
-        self.said = self.say(self.other, "hubbot", "장부를 봤습니다. 다시 온 손님은 11명입니다.", ago(minutes=10), f"direct:{self.other}", asked)
-        _wait_for(lambda: any(step == "company_measure" for step, _ in self.engine.steps) or None, description="the look at the words")
+        self.say(self.other, "hubbot", "장부를 봤습니다. 다시 온 손님은 11명입니다.", ago(minutes=10), f"direct:{self.other}", asked)
+        _wait_for(lambda: any(kind == "company_measure" for kind, _ in self.engine.steps) or None, description="the look at the words")
         self.settle()
         self.assertEqual(self.sqlite_all("SELECT value FROM company_readings WHERE value IS NOT NULL AND measure_id = ?", (self.measure,)), [])
-        self.said = self.say(self.other, "hubbot", "다시 봐도 다시 온 손님은 11명이 맞아요.", ago(minutes=9), f"direct:{self.other}")
-        self.engine.step = lambda kind, _talk: {"text": json.dumps({"readings": [{"id": self.measure, "value": 11, "message": self.said, "quote": "다시 온 손님은 11명"}]})} if kind == "company_measure" else plan()
+        self.say(self.other, "hubbot", "다시 봐도 다시 온 손님은 11명이 맞아요.", ago(minutes=9), f"direct:{self.other}")
         _wait_for(lambda: self.sqlite_all("SELECT 1 FROM company_readings WHERE value = 11") or None, description="the number")
 
     def test_a_silent_reader_leaves_a_gap_and_twice_is_a_question(self) -> None:
