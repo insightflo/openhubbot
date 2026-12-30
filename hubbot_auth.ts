@@ -1328,6 +1328,8 @@ export interface HubBotReasoningCapability {
   levels: string[];
   /** Wire mechanism the engine uses ("none"/"cli_native" = not applicable). */
   mechanism: string;
+  /** Optional guidance note (emitted for `cli_native` providers). */
+  note?: string;
   /** Per-model preset levels for this provider entry (always arrays). */
   by_model?: Record<string, string[]>;
 }
@@ -1344,6 +1346,8 @@ const HUBBOT_REASONING_MECHANISM_OPENAI = "openai_reasoning_effort";
 const HUBBOT_REASONING_MECHANISM_GEMINI = "gemini_thinking_budget";
 const HUBBOT_REASONING_MECHANISM_NONE = "none";
 const HUBBOT_REASONING_MECHANISM_CLI = "cli_native";
+const HUBBOT_REASONING_CLI_NATIVE_NOTE =
+  "Vendor CLI manages reasoning natively (explicit reasoning_effort is not forwarded over CLI; use ocx-proxy for wire-level reasoning_effort control).";
 
 /** Canonical normalized levels per provider family (engine wire mappings match these). */
 const HUBBOT_REASONING_FAMILY_LEVELS: Record<string, readonly string[]> = {
@@ -1351,7 +1355,7 @@ const HUBBOT_REASONING_FAMILY_LEVELS: Record<string, readonly string[]> = {
   anthropic: ["auto", "off", "low", "medium", "high", "max"],
   // OpenAI chat-completions `reasoning_effort`.
   openai: ["auto", "off", "low", "medium", "high", "xhigh"],
-  // Codex-style gateways (ocx-proxy / chatgpt-sub) speak the same OpenAI wire.
+  // Codex-style HTTP gateways (ocx-proxy) speak the same OpenAI wire; CLI subscriptions use cli_native.
   codex: ["auto", "off", "low", "medium", "high", "xhigh"],
   // OpenCode Zen is OpenAI-compatible chat completions too.
   opencode: ["auto", "off", "low", "medium", "high", "xhigh"],
@@ -1700,10 +1704,12 @@ export function hubBotReasoningCapability(
       existing.by_model = by_model;
     } else {
       const preset = resolveHubBotModelReasoningPreset(id, spec.default_model);
+      const mechanism = reasoningMechanismForProvider(id);
       by_provider[id] = {
         supported: preset.supported,
         levels: [...preset.levels],
-        mechanism: reasoningMechanismForProvider(id),
+        mechanism,
+        ...(mechanism === HUBBOT_REASONING_MECHANISM_CLI ? { note: HUBBOT_REASONING_CLI_NATIVE_NOTE } : {}),
         by_model,
       };
     }
@@ -1721,13 +1727,15 @@ export function hubBotReasoningCapability(
   }
   const preset = resolveHubBotModelReasoningPreset(provider, model);
   const normalizedProvider = normalizeHubBotProviderId(provider);
+  const mechanism = reasoningMechanismForProvider(provider);
   const by_model = hubBotReasoningByModelFor(normalizedProvider, extra);
   const trimmedModel = asTrimmedString(model);
   if (trimmedModel) by_model[trimmedModel] = [...preset.levels];
   return {
     supported: preset.supported,
     levels: [...preset.levels],
-    mechanism: reasoningMechanismForProvider(provider),
+    mechanism,
+    ...(mechanism === HUBBOT_REASONING_MECHANISM_CLI ? { note: HUBBOT_REASONING_CLI_NATIVE_NOTE } : {}),
     by_model,
     by_provider,
   };
@@ -1985,7 +1993,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     || storedRaw.stall_threshold_minutes !== undefined;
   const persistUserTimezone = typeof patch.user_timezone === "string"
     || storedRaw.user_timezone !== undefined;
-  const persistReasoningEffort = typeof patch.reasoning_effort === "string"
+  let persistReasoningEffort = typeof patch.reasoning_effort === "string"
     || asTrimmedString(storedRaw.reasoning_effort) !== "";
   const vault = normalizeStoredProviderCredentials(storedRaw.provider_credentials);
   // First-save migration: seed the legacy single-provider key into the vault
@@ -2347,11 +2355,16 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   let primaryEndpointChanged = false;
   let explicitPrimaryKey = "";
   if (!spec || next.provider === "none") {
+    const primaryProviderChanged = current.provider !== "none";
     next.provider = "none";
     next.auth_type = "none";
     next.model = "";
     next.base_url = "";
     next.api_key = "";
+    if (primaryProviderChanged && patch.reasoning_effort === undefined && next.reasoning_effort !== "auto") {
+      next.reasoning_effort = "auto";
+      persistReasoningEffort = true;
+    }
   } else {
     explicitPrimaryKey = typeof patch.api_key === "string" ? patch.api_key.trim() : "";
     const explicitPrimaryBaseUrl = typeof patch.base_url === "string" ? normalizeHubBotBaseUrl(patch.base_url) : "";
@@ -2368,6 +2381,16 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.auth_type = spec.auth_type;
     if (next.auth_type !== "api_key") next.api_key = "";
     if (!next.model) next.model = spec.default_model;
+    // Issue #459: never leave a stale reasoning_effort persisted across a
+    // primary provider switch when the new provider+model does not support it
+    // (for example zai `high` -> chatgpt-sub `cli_native` which only allows `auto`).
+    if (primaryProviderChanged && patch.reasoning_effort === undefined) {
+      const nextPreset = resolveHubBotModelReasoningPreset(next.provider, next.model);
+      if (!nextPreset.levels.includes(next.reasoning_effort)) {
+        next.reasoning_effort = "auto";
+        persistReasoningEffort = true;
+      }
+    }
     // Endpoint resolution on BOTH sides with one precedence
     // (explicit -> catalog default). The vault endpoint is applied only when a
     // `모델 설정` provider switch omits `base_url`, restoring the custom
@@ -2747,6 +2770,7 @@ export function publicHubBotProviders(context: {
       ...(p.auth_url ? { auth_url: p.auth_url } : {}),
       ...(p.free_tier ? { free_tier: true } : {}),
       ...(p.api_key_optional_for_free ? { api_key_optional_for_free: true } : {}),
+      ...(p.api_style === "cli" ? { reasoning_note: HUBBOT_REASONING_CLI_NATIVE_NOTE } : {}),
       ...(savedModel ? { saved_model: savedModel } : {}),
       ...(savedBaseUrl ? { saved_base_url: savedBaseUrl } : {}),
       ...hubBotProviderConnection(p, context.config, context.subscription_clis, saved),
