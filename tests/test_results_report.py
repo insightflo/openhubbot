@@ -42,7 +42,7 @@ class ResultsReportTests(HubBotReportsBrokerBase):
                 "activity": "글 3편을 올렸습니다.", "sources": ["state:2"],
                 "next": [{"what": "제목을 더 고치기", "owner": "작성 봇", "due": "1/15"}],
             }],
-            "decisions": [{"question": "광고를 멈출까요?", "recommend": "멈추기", "by": "1/13"}],
+            "decisions": [{"question": "광고를 멈출까요?", "recommend": "추천: 멈추기", "by": "1/13"}],
             **over,
         }
 
@@ -60,6 +60,7 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         self.assertIn("지금 속도면 약 10일 뒤 목표", md)
         for earlier, later in [("## 지금 어디인가", "## 정하실 일 1건"), ("## 정하실 일 1건", "## 안내 페이지"), ("## 안내 페이지", "## 그동안 한 일")]:
             self.assertLess(md.index(earlier), md.index(later))
+        self.assertNotIn("추천: 추천", md)
         html = report["body_html"]
         self.assertIn("75% · ", html)
         self.assertNotIn("<script", html)

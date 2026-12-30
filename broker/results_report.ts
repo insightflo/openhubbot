@@ -448,10 +448,10 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
     if (!next.length) errors.push(`${where}: 다음 수(next)가 하나는 필요합니다.`);
     for (const step of next) if (!step.owner || !step.due) errors.push(`${where}: 다음 수 "${step.what.slice(0, 30)}"에 담당(owner)과 날짜(due)가 필요합니다.`);
     const said = {
-      meaning: told(row.meaning, 160, `${where}(meaning)`, errors),
-      worked: told(row.worked, 160, `${where}(worked)`, errors),
-      failed: told(row.failed, 160, `${where}(failed)`, errors),
-      activity: told(row.activity, 160, `${where}(activity)`, errors),
+      meaning: told(row.meaning, 120, `${where}(meaning)`, errors),
+      worked: told(row.worked, 120, `${where}(worked)`, errors),
+      failed: told(row.failed, 120, `${where}(failed)`, errors),
+      activity: told(row.activity, 120, `${where}(activity)`, errors),
     };
     const records = [unit ? roundText(unit) : "", sourceText(db, row.sources, where, errors)].join("\n");
     sources.push(records);
@@ -474,7 +474,7 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   const decisions = rows(body.decisions, MAX_DECISIONS, "decisions", errors).map((row) => {
     const question = sentence(row.question, 120, "decisions(question)", errors);
     if (question && !question.endsWith("?")) errors.push(`decisions: "${question.slice(0, 30)}"을(를) 예나 아니요로 답할 수 있는 질문으로 쓰세요.`);
-    const recommend = sentence(row.recommend, 200, "decisions(recommend)", errors);
+    const recommend = sentence(row.recommend, 160, "decisions(recommend)", errors).replace(/^추천\s*[:：]\s*/, "");
     backed(`${question} ${recommend}`, "decisions", counted, sourceText(db, row.sources, "decisions", errors), errors, names);
     return { question, recommend, by: due(row.by) };
   }).filter((row) => row.question);
@@ -482,7 +482,7 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   if (left.length) {
     // The first call comes empty to ask how the departments stand; nothing else is wrong with it.
     if (!areas.length) errors.length = 0;
-    errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(db, unit, timeZone)).join("\n")}\n여기 적힌 상황과 진행만 사실로 쓰세요. 더 필요한 것은 조회해서 확인하고, 시작했는지 모르는 일을 "진행 중"이라고 쓰지 마세요.`);
+    errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(db, unit, timeZone)).join("\n")}\n여기 적힌 상황과 진행만 사실로 쓰세요. 더 필요한 것은 조회해서 확인하고, 시작했는지 모르는 일을 "진행 중"이라고 쓰거나, 어느 부서 일인지 기록에 없는 일을 그 부서의 성과로 쓰지 마세요.`);
   }
   if (errors.length) throw new RequestValidationError(`results를 고쳐 다시 부르세요.\n- ${errors.slice(0, 20).join("\n- ")}`);
   return { headline, period: line(body.period, 60), areas, decisions };

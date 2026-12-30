@@ -8321,15 +8321,15 @@ fn report_results_tool_def() -> LlmToolDef {
         schema_object(
             json!({
                 "title": str_schema("보고서 제목"),
-                "headline": str_schema("결론 한 문장, 90자 안. 목표에 다가갔는지와 가장 급한 것 하나. areas를 비워 부를 때는 빈 글"),
+                "headline": str_schema("결론 한 문장, 90자 안. 끝낸 일이 아니라 목표에 다가갔는지와 가장 급한 것 하나. areas를 비워 부를 때는 빈 글"),
                 "period": opt_str_schema("기간"),
                 "areas": items(
                     json!({
                         "name": str_schema("부서 이름 그대로. 회사 목록이 없으면 사용자가 나눈 이름"),
                         "goal": opt_str_schema("사용자가 말한 그 분야의 목표. 회사 목록에 있으면 허브가 채움"),
                         "measures": measures,
-                        "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것. 한 문장, 160자 안"),
-                        "worked": opt_str_schema("통한 것과 그 근거. 한 문장"),
+                        "meaning": opt_str_schema("왜 이런지와 그래서 무엇이 먼저인지. 짧은 한 문장, 120자 안. 화면에 이미 나오는 지표 값과 목표는 되풀이하지 않음"),
+                        "worked": opt_str_schema("지표를 실제로 움직인 것. 한 문장. 측정했다, 원인을 찾았다, 끝냈다는 여기에 쓰지 않으며, 없으면 비움"),
                         "failed": opt_str_schema("지금 막고 있는 문제나 안 통한 것. 한 문장"),
                         "activity": opt_str_schema("그동안 한 일 한 문장(접어 둠)"),
                         "sources": sources.clone(),
@@ -8340,8 +8340,8 @@ fn report_results_tool_def() -> LlmToolDef {
                 ),
                 "decisions": items(
                     json!({
-                        "question": str_schema("대표가 정할 일. '~할까요?'로 끝나는 질문"),
-                        "recommend": opt_str_schema("추천과 까닭"),
+                        "question": str_schema("대표가 정할 일 하나. 예나 아니요로 답할 수 있게 '~할까요?'로 끝나는 질문"),
+                        "recommend": opt_str_schema("추천하는 답과 까닭 하나. 앞에 '추천:'을 붙이지 않음"),
                         "by": opt_str_schema("언제까지"),
                         "sources": sources,
                     }),
