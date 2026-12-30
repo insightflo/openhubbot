@@ -8566,20 +8566,83 @@ function patchTopicColor(body: Record<string, unknown>): { key: string; color: T
   return { key, color, topic_colors: prefs };
 }
 
+/**
+ * Normalize a topic-room title for duplicate detection (Issue #470):
+ * strips optional leading task-room markers (`📋`, `📌`, `#<id>`), collapses
+ * internal whitespace, trims, and lowercases.
+ */
+function normalizeTopicRoomNameKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:(?:📋|📌)\s*)+/u, "")
+    .replace(/^#\d+(?=\s|$)/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function findActiveTaskRoomByNormalizedName(rawName: string): ChatRoomRow | null {
+  const target = normalizeTopicRoomNameKey(rawName);
+  if (!target) return null;
+  const rows = db.query(
+    `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+            r.created_by, r.auto_created, r.status, r.completed_at, r.color,
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+       FROM chat_rooms r
+       LEFT JOIN tasks t ON r.id = 'task:' || t.id
+      WHERE r.deleted = 0
+        AND r.id LIKE 'task:%'
+        AND COALESCE(LOWER(r.status), 'active') != 'completed'
+        AND (t.id IS NULL OR LOWER(COALESCE(t.status, 'queued')) != 'done')
+      ORDER BY r.updated_at DESC, r.created_at DESC`,
+  ).all() as ChatRoomRow[];
+  for (const row of rows) {
+    if (normalizeTopicRoomNameKey(row.name) === target) {
+      return row;
+    }
+  }
+  return null;
+}
+
 function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
   const id = normalizeChatRoomId(body.id, true);
   const name = normalizeChatRoomName(body.name);
   const members = normalizeChatRoomMembers(body.members);
   const botRelay = body.bot_relay === true || body.bot_relay === 1 ? 1 : 0;
+  const autoCreated = body.auto_created === true || body.auto_created === 1;
   const now = new Date().toISOString();
-  // Manual creation is always user-owned (auto_created = 0): the dashboard, a
-  // human, or an explicit API caller — never the broker's auto-provisioning.
+  // Manual creation is user-owned (auto_created = 0); callers explicitly
+  // passing auto_created=true opt into bot/auto-provisioned semantics and
+  // Issue #470 active task:* room deduplication.
   const createdBy = normalizeChatRoomCreator(body);
   // Topic color: an explicit palette id wins, `"auto"`/null immediately picks a
   // non-colliding one, and an omitted field auto-colors new `grp:*` topics.
   const requestedColor = hasOwnKey(body, "color") ? parseTopicColorPatch(body.color) : undefined;
   const existing = db.query("SELECT id, created_at, color FROM chat_rooms WHERE id = ?").get(id) as
     { id: string; created_at: string; color?: string | null } | null;
+  if (!existing && autoCreated && id.startsWith("task:") && name) {
+    const reusable = findActiveTaskRoomByNormalizedName(name);
+    if (reusable) {
+      const existingMembers = parseRoomMembersJson(reusable.members_json);
+      const mergedMembers = Array.from(new Set([...existingMembers, ...members])).slice(0, 64);
+      if (mergedMembers.length !== existingMembers.length) {
+        db.run(
+          "UPDATE chat_rooms SET members_json = ?, updated_at = ? WHERE id = ?",
+          [JSON.stringify(mergedMembers), now, reusable.id],
+        );
+        broadcastSnapshot();
+      }
+      const refreshed = db.query(
+        `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+                r.created_by, r.auto_created, r.status, r.completed_at, r.color,
+                t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+           FROM chat_rooms r
+           LEFT JOIN tasks t ON r.id = 'task:' || t.id
+          WHERE r.id = ?`,
+      ).get(reusable.id) as ChatRoomRow;
+      return toChatRoomPublic(refreshed);
+    }
+  }
   const existingColor = normalizeTopicColorId(existing?.color ?? null);
   // Upserts without an explicit color keep an existing color; brand-new
   // `grp:*` rooms get one automatically. `"auto"`/null always re-picks.
@@ -8596,12 +8659,19 @@ function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
     );
   } else {
     db.run(
-      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, color, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 'active', NULL)",
-      [id, name, JSON.stringify(members), botRelay, nextColor, now, now, createdBy],
+      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, color, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'active', NULL)",
+      [id, name, JSON.stringify(members), botRelay, nextColor, now, now, createdBy, autoCreated ? 1 : 0],
     );
   }
   broadcastSnapshot();
-  const row = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at, color FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
+  const row = db.query(
+    `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+            r.created_by, r.auto_created, r.status, r.completed_at, r.color,
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+       FROM chat_rooms r
+       LEFT JOIN tasks t ON r.id = 'task:' || t.id
+      WHERE r.id = ?`,
+  ).get(id) as ChatRoomRow;
   return toChatRoomPublic(row);
 }
 

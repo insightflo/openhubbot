@@ -2371,6 +2371,106 @@ async fn create_and_assign_task_open_room_dispatch_policy() {
     assert!(body.get("room_id").is_none());
 }
 
+#[tokio::test]
+async fn create_and_assign_task_reuses_matching_active_topic_room_instead_of_duplicate() {
+    // 1. Existing active task:* topic room matches normalized title (stripping `📋 #N` & case/whitespace)
+    //    -> reuses `task:42` and suppresses `open_room: true`.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 91}}))).await;
+    let mut ctx = context();
+    ctx.rooms = vec![
+        json!({
+            "id": "task:41",
+            "name": "📋 #41   Shipmas   Launch ",
+            "status": "completed",
+            "task_status": "done",
+            "deleted": 0,
+        }),
+        json!({
+            "id": "task:42",
+            "name": "📋 #42 Shipmas Launch",
+            "status": "active",
+            "task_status": "in_progress",
+            "deleted": 0,
+        }),
+        json!({
+            "id": "task:43",
+            "name": "📋 #43 Deleted Launch",
+            "status": "active",
+            "deleted": 1,
+        }),
+    ];
+    let dup_action = HubBotAction::CreateAndAssignTask {
+        title: "  shipmas   LAUNCH  ".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
+        open_room: true,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&dup_action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("task:42"), "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["room_id"], json!("task:42"));
+    assert_eq!(body["parent_room_id"], json!("task:42"));
+    assert!(
+        body.get("open_room").is_none(),
+        "must not request a duplicate task:* room when active room matches"
+    );
+    assert_eq!(body["dispatch"], json!(true));
+
+    // 2. Active grp:* theme room matches `theme` -> reuses `grp:shipmas` over creating a disposable task:* room.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 92}}))).await;
+    ctx.rooms.push(json!({
+        "id": "grp:shipmas",
+        "name": "Merry Shipmas 2026",
+        "status": "active",
+        "deleted": 0,
+    }));
+    let theme_action = HubBotAction::CreateAndAssignTask {
+        title: "데모 리허설 체크".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: Some("  merry   shipmas 2026 ".to_owned()),
+        open_room: true,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&theme_action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["room_id"], json!("grp:shipmas"));
+    assert_eq!(body["parent_room_id"], json!("grp:shipmas"));
+    assert!(body.get("open_room").is_none());
+
+    // 3. Completed or deleted rooms are never reused -> distinct/reopened topic opens cleanly.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 93}}))).await;
+    let deleted_match_action = HubBotAction::CreateAndAssignTask {
+        title: "Deleted Launch".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
+        open_room: true,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&deleted_match_action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["open_room"], json!(true));
+    assert!(body.get("room_id").is_none());
+}
+
 #[test]
 fn create_and_assign_task_schema_makes_bot_id_optional_and_documents_schedule_link() {
     let definition = hubbot_tool_definitions()

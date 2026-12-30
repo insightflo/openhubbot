@@ -2281,7 +2281,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_and_assign_task",
-            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다. 단발 지시는 기본 open_room=false로 1:1/부모 방에 전달하고, 다중 봇·다단계 협업만 open_room=true로 task:<id> 주제방을 엽니다.",
+            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다. 단발 업무에는 일회성 task:<id> 주제방을 새로 만들지 말고 기본 open_room=false로 기존 활성 주제방(parent_room_id)이나 1:1 DM에 전달하세요. open_room=true는 대표님이 명시 요청했거나 지속 테마 아래 다중 봇·다단계 협업이 필요할 때만 쓰며, 같은 이름·테마의 활성 주제방이 있으면 자동으로 재사용됩니다.",
             schema_object(
                 json!({
                     "title": str_schema("업무 제목"),
@@ -2291,7 +2291,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 연결된 타임라인 슬롯을 한 번에 생성"),
                     "duration_min": int_schema("연결 일정의 예상 소요 시간(분, 15~1440)"),
                     "theme": opt_str_schema("연결 일정 블록의 메인 주제"),
-                    "open_room": bool_schema("true면 task:<id> 주제방을 즉시 생성(다중 봇·다단계 협업용). 기본 false(단발 지시는 1:1/부모 방)"),
+                    "open_room": bool_schema("true면 task:<id> 주제방을 엽니다(대표님 명시 요청 또는 지속 테마의 다중 봇·다단계 협업 전용; 일치하는 활성 주제방이 있으면 재사용). 기본 false(단발 지시는 1:1/부모 방)"),
                     "parent_room_id": opt_str_schema("업무를 둘 주제방/그룹방의 id 또는 이름. 같은 턴에 create_room으로 만드는 방 이름도 됩니다"),
                 }),
                 &["title"],
@@ -4726,19 +4726,124 @@ fn room_row_id(room: &Value) -> &str {
     room.get("id").and_then(Value::as_str).unwrap_or_default()
 }
 
+/// Explicit display title of one broker room row (`name`/`title`/`label`), or
+/// `None` when the row has no human-readable title.
+fn room_row_explicit_title(room: &Value) -> Option<&str> {
+    ["name", "title", "label"].into_iter().find_map(|key| {
+        room.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
 /// User-facing title of one broker room row: `name`/`title`/`label` when set,
 /// falling back to the raw id.
 fn room_row_title(room: &Value) -> String {
-    ["name", "title", "label"]
-        .into_iter()
-        .find_map(|key| {
-            room.get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
+    room_row_explicit_title(room)
         .unwrap_or_else(|| room_row_id(room))
         .to_owned()
+}
+
+fn room_row_is_deleted(room: &Value) -> bool {
+    match room.get("deleted") {
+        Some(Value::Bool(deleted)) => *deleted,
+        Some(Value::Number(num)) => num.as_i64().is_some_and(|value| value != 0),
+        _ => false,
+    }
+}
+
+fn room_row_is_active_topic(room: &Value) -> bool {
+    let id = room_row_id(room);
+    if !(id.starts_with("task:") || id.starts_with("grp:")) {
+        return false;
+    }
+    if room_row_is_deleted(room) {
+        return false;
+    }
+    if room
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("completed"))
+    {
+        return false;
+    }
+    if room
+        .get("task_status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("done"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Normalize a topic room title or theme for duplicate-room matching (Issue #470).
+///
+/// Strips optional leading task-room markers (`📋`, `📌`, `#<id>`), collapses
+/// internal whitespace to a single space, trims, and lowercases.
+pub(crate) fn normalize_topic_room_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s
+        .strip_prefix('📋')
+        .or_else(|| s.strip_prefix('📌'))
+        .map(str::trim_start)
+    {
+        s = rest;
+    }
+    if let Some(after_hash) = s.strip_prefix('#') {
+        let digits_len = after_hash
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len > 0 {
+            let remainder = &after_hash[digits_len..];
+            if remainder.is_empty() || remainder.starts_with(char::is_whitespace) {
+                s = remainder.trim_start();
+            }
+        }
+    }
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Find an existing active topic room (`grp:*` preferred over `task:*`) whose
+/// normalized title matches `title` or `theme` (Issue #470).
+pub(crate) fn find_reusable_active_topic_room<'a>(
+    title: &str,
+    theme: Option<&str>,
+    rooms: &'a [Value],
+) -> Option<&'a str> {
+    let candidates: Vec<String> = [Some(title), theme]
+        .into_iter()
+        .flatten()
+        .map(normalize_topic_room_title)
+        .filter(|normalized| !normalized.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    for needle in &candidates {
+        if let Some(room) = rooms.iter().find(|room| {
+            room_row_is_active_topic(room)
+                && room_row_id(room).starts_with("grp:")
+                && room_row_explicit_title(room)
+                    .is_some_and(|name| normalize_topic_room_title(name) == *needle)
+        }) {
+            return Some(room_row_id(room));
+        }
+        if let Some(room) = rooms.iter().find(|room| {
+            room_row_is_active_topic(room)
+                && room_row_id(room).starts_with("task:")
+                && room_row_explicit_title(room)
+                    .is_some_and(|name| normalize_topic_room_title(name) == *needle)
+        }) {
+            return Some(room_row_id(room));
+        }
+    }
+    None
 }
 
 /// Whether bots answer each other in this room; `None` when the row leaves it out.
@@ -11684,6 +11789,23 @@ pub async fn execute_broker_action_with_jobs(
             let scheduled = scheduled_at
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty());
+            let explicit_parent = parent_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            // Issue #470: When auto-opening a topic room without an explicit
+            // parent room, reuse any matching active topic room instead of
+            // spawning a duplicate disposable task:* room.
+            let reused_topic_room = if *open_room && explicit_parent.is_none() {
+                find_reusable_active_topic_room(title, theme.as_deref(), &ctx.rooms)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let effective_parent = explicit_parent.or_else(|| reused_topic_room.clone());
+            let should_open_new_room = *open_room && reused_topic_room.is_none();
+
             let mut payload = Map::new();
             payload.insert("title".to_owned(), json!(title));
             put_opt_string(&mut payload, "description", description.as_ref());
@@ -11693,16 +11815,18 @@ pub async fn execute_broker_action_with_jobs(
             put_opt_string(&mut payload, "scheduled_at", scheduled_at.as_ref());
             put_opt_u32(&mut payload, "duration_min", *duration_min);
             put_opt_string(&mut payload, "theme", theme.as_ref());
-            put_opt_string(&mut payload, "parent_room_id", parent_room_id.as_ref());
-            let dispatch = if *open_room {
+            put_opt_string(&mut payload, "parent_room_id", effective_parent.as_ref());
+            let dispatch = if should_open_new_room {
                 payload.insert("open_room".to_owned(), json!(true));
                 !scheduled
+            } else if let Some(ref reused_room) = reused_topic_room {
+                payload.insert("room_id".to_owned(), json!(reused_room));
+                !is_hubbot_owner && !scheduled
             } else if is_hubbot_owner || scheduled {
                 false
             } else {
-                let room_id = parent_room_id
+                let room_id = effective_parent
                     .clone()
-                    .filter(|value| !value.trim().is_empty())
                     .unwrap_or_else(|| format!("direct:{assignee}"));
                 payload.insert("room_id".to_owned(), json!(room_id));
                 true
@@ -11711,10 +11835,17 @@ pub async fn execute_broker_action_with_jobs(
             payload.insert("from_id".to_owned(), json!(HUBBOT_ID));
             match broker.create_task(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
-                    format!(
-                        "업무 '{}'을(를) 생성하고 배정했습니다.",
-                        clip_chars(title, 60)
-                    ),
+                    match reused_topic_room {
+                        Some(reused_room) => format!(
+                            "업무 '{}'을(를) 생성하고 기존 주제방({})에 연결·배정했습니다.",
+                            clip_chars(title, 60),
+                            reused_room
+                        ),
+                        None => format!(
+                            "업무 '{}'을(를) 생성하고 배정했습니다.",
+                            clip_chars(title, 60)
+                        ),
+                    },
                     value,
                 ),
                 Err(error) => broker_error("업무 생성", error),
