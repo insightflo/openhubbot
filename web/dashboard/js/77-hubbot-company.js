@@ -48,7 +48,7 @@ function hbcBet(bet, measures) {
  item.append(head);
  if (measure) {
   const moved = bet.before === undefined ? '' : ' (' + hbcNumber(measure, bet.before) + ' → ' + hbcNumber(measure, bet.after) + ')';
-  item.append(el('p', 'hbc-note', text(bet.bot) + ' · ' + measure.name + ' ' + (bet.expect > 0 ? '+' : '') + bet.expect + text(measure.unit_label) + t(' 기대', ' expected') + moved));
+  item.append(el('p', 'hbc-note', text(bet.bot) + ' · ' + measure.name + (bet.shows_by ? t(' 결과는 ', ' result shows ') + bet.shows_by : ' ' + (bet.expect > 0 ? '+' : '') + bet.expect + text(measure.unit_label) + t(' 기대', ' expected')) + moved));
  }
  return item;
 }
