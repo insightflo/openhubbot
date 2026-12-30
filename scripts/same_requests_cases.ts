@@ -11,6 +11,9 @@ const cases = rows.flatMap((row) => {
   const from = new Date(Date.parse(row.created_at) - 24 * 3_600_000).toISOString();
   const before = rows.filter((other) => other.id < row.id && other.created_at > from).slice(-8).reverse();
   const others = before.filter((other) => comparable(row, other));
-  return others.length ? [{ new: factsOf(row, redact), others: others.map((other) => factsOf(other, redact)), kept_apart: before.length - others.length }] : [];
+  // An answer that came after the newer request was raised is not known yet then.
+  const asOf = (other: Row): Row => ["approved", "rejected"].includes(other.status) && other.decided_at && other.decided_at < row.created_at
+    ? other : { ...other, status: "pending", decided_at: null };
+  return others.length ? [{ new: factsOf(asOf(row), redact), others: others.map((other) => factsOf(asOf(other), redact)), kept_apart: before.length - others.length }] : [];
 });
 console.log(JSON.stringify(cases));
