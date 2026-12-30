@@ -169,9 +169,11 @@ const reg = (id, tag = 'div', hidden = false) => { const e = new El(tag, id); e.
 for (const id of [
  'homeOverviewSpace', 'homeSurfaceSwitch', 'homeViewOverviewBtn', 'homeViewTopologyBtn',
  'onlineLight', 'workingLight', 'offlineLight', 'queueLight',
- 'topoOnlinePill', 'topoWorkingPill', 'topoOfflinePill', 'topoQueuedPill',
- 'topoOnlineCount', 'topoWorkingCount', 'topoOfflineCount', 'topoQueuedCount',
- 'topoOnlineDot', 'topoWorkingDot', 'topoOfflineDot', 'topoQueuedDot',
+ 'topoAllPill', 'topoOnlinePill', 'topoWorkingPill', 'topoOfflinePill', 'topoManagedPill',
+ 'topoAllCount', 'topoOnlineCount', 'topoWorkingCount', 'topoOfflineCount', 'topoManagedCount',
+ 'topoAllLabel', 'topoOnlineLabel', 'topoWorkingLabel', 'topoOfflineLabel', 'topoManagedLabel',
+ 'topoOnlineDot', 'topoWorkingDot', 'topoOfflineDot',
+ 'queueLightLabel', 'topoZoomOnlineBtn',
  'topoHelpBtn', 'topoHelpPopover', 'topoHelpClose', 'topoHelpTitle', 'topoHelpBody', 'topoHelpHubMeta',
  'queueBreakdownPopover', 'queuePopoverTitle', 'queuePopoverTotal', 'queuePopoverSub', 'queuePopoverList', 'queuePopoverClose',
  'connHealthBtn', 'connHealthTip', 'netDiagStrip',
@@ -238,8 +240,8 @@ const afterFirstClick = { filter, pressed: els.topoOnlinePill.getAttribute('aria
 els.topoOnlinePill.click();
 const afterSecondClick = { filter, pressed: els.topoOnlinePill.getAttribute('aria-pressed') };
 
-// Queue popover opens with per-bot breakdown
-els.topoQueuedPill.click();
+// Queue popover opens with per-bot breakdown via single #queueLight trigger
+els.queueLight.click();
 const queueOpen = !els.queueBreakdownPopover.hidden;
 const queueTotal = els.queuePopoverTotal.textContent;
 const queueRows = els.queuePopoverList.children[0] ? els.queuePopoverList.children[0].children.length : 0;

@@ -4948,22 +4948,31 @@ body:not(.overview-mode) #homeOverviewSpace{display:none!important}
 .ov-bot-name{flex:1 1 auto;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ov-bot-state{font-size:11px;color:var(--soft);white-space:nowrap}
 
-/* 4. Status pill direct toggles & slim Topology canvas header (#2, #4) */
+/* 4. Status pill direct toggles, dedicated queue metric & slim Topology canvas header (#2, #4) */
+.lights button[hidden],#topoZoomFitBtn[hidden],#topoZoomResetBtn[hidden]{display:none!important}
 button.light-toggle{cursor:pointer;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:4px 8px;color:var(--soft);font:600 11px/1.2 var(--font-sans)}
 button.light-toggle strong{font-variant-numeric:tabular-nums}
 button.light-toggle[aria-pressed="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
 button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
+button.queue-metric-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font:600 11.5px/1.2 var(--font-sans);letter-spacing:0;white-space:nowrap}
+button.queue-metric-pill strong{margin-left:2px;font:700 12.5px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--text)}
+button.queue-metric-pill.warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
+button.queue-metric-pill.warn strong{color:var(--notice-text)}
+button.queue-metric-pill:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .canvas-head{padding:8px 16px;align-items:center;gap:10px;border-bottom:1px solid var(--border-subtle);background:var(--panel)}
-.canvas-head-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.canvas-head-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .canvas-title{margin:0;font-size:14.5px;font-weight:700;color:var(--text);white-space:nowrap}
-.topo-status-pills{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
-.topo-status-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-size:11.5px;font-weight:600;white-space:nowrap}
-.topo-status-pill strong{font:700 12px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--text)}
+.topo-status-pills{display:inline-flex;align-items:center;gap:3px;padding:2px;border-radius:10px;border:1px solid var(--border);background:var(--pills-bg);flex-wrap:wrap}
+.topo-status-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--soft);font-size:11.5px;font-weight:600;white-space:nowrap}
+.topo-status-pill strong{font:700 11.5px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--text)}
 .topo-status-pill[aria-pressed="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
 .topo-status-pill[aria-pressed="true"] strong{color:var(--btn-active-text)}
-.topo-status-pill.is-warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
-.topo-status-pill.is-warn strong{color:var(--notice-text)}
-.topo-status-pill:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.topo-status-pill:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.camera-controls button{white-space:nowrap}
+.camera-controls .topo-zoom-presets{display:inline-flex;align-items:center;gap:4px;margin-left:0}
+.camera-controls .topo-zoom-btn,:root[data-theme="light"] .camera-controls .topo-zoom-btn{padding:4px 8px;font-size:11px;font-weight:500;border-radius:var(--r-sm,8px);border:1px solid var(--border);background:var(--btn-bg);color:var(--soft);white-space:nowrap;transition:opacity 140ms ease-out,transform 140ms ease-out}
+.camera-controls .topo-zoom-btn:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.canvas-foot .legend .legend-edge-hint{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .topo-help-wrap{position:relative;display:inline-flex}
 .topo-help-btn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:999px;border:1px solid var(--border);background:var(--panel-2);color:var(--soft);font-size:12px;font-weight:700}
 .topo-help-btn[aria-expanded="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
@@ -5037,7 +5046,20 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  .home-overview-space{padding:12px 12px 24px}
  .ov-card{padding:13px 14px}
  .ov-bot-list{grid-template-columns:1fr}
- .canvas-head{padding:7px 10px}
+ .canvas-head{flex-direction:column;align-items:stretch;gap:6px;padding:7px 10px}
+ .canvas-head>div.canvas-head-left:first-child{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+ .canvas-head .canvas-title{display:none}
+ .canvas-head .topo-help-wrap{order:2}
+ .canvas-head .topo-help-btn{width:22px;height:22px;font-size:11px}
+ .topo-status-pills{flex:1 1 auto;gap:2px;padding:2px}
+ .topo-status-pill{padding:3px 6px;font-size:10.5px;gap:3px}
+ .topo-status-pill strong{font-size:10.5px}
+ .canvas-status{justify-content:space-between;gap:6px}
+ .camera-controls{gap:3px;flex-wrap:nowrap}
+ .camera-controls button,.camera-controls .topo-zoom-btn,:root[data-theme="light"] .camera-controls .topo-zoom-btn{padding:3px 6px;font-size:10.5px;white-space:nowrap}
+ .camera-controls span{min-width:34px;font-size:10px}
+ .canvas-foot .legend span:last-child{display:inline-flex}
+ .canvas-foot .legend .legend-edge-hint{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  .board-head{padding:6px 10px}
 }
 @media (prefers-reduced-motion: reduce){
@@ -5326,7 +5348,6 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  <div class="topline">
   <div class="brand"><svg class="brandmark" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9 16 16 26 9M6 23 16 16 26 23M16 3V29" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="16" r="4" fill="var(--bg)" stroke="currentColor"/><circle cx="6" cy="9" r="2" fill="currentColor"/><circle cx="26" cy="23" r="2" fill="currentColor"/></svg><div><b>OpenHubBot</b><small>Live Signal Hub</small></div><button type="button" id="connHealthBtn" class="conn-health-btn" aria-label="허브 연결 상태: 대기 중" title="연결 상태: 대기 중"><span class="dot off" id="sseDot" role="status" aria-label="Stream disconnected"></span><span id="connHealthTip" class="conn-health-tip" role="tooltip">연결 확인 중</span></button></div>
   <nav class="pills group home-surface-switch" id="homeSurfaceSwitch" aria-label="홈 화면 전환"><button type="button" id="homeViewOverviewBtn" data-home-view="overview" aria-pressed="true" aria-label="홈 개요 보기">홈</button><button type="button" id="homeViewTopologyBtn" data-home-view="topology" aria-pressed="false" aria-label="실시간 토폴로지 보기">토폴로지</button></nav>
-  <nav class="pills group" aria-label="Peer visibility" id="viewFilters"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="online" aria-pressed="false">Online</button><button type="button" data-filter="offline" aria-pressed="false">Offline</button><button type="button" data-filter="managed" aria-pressed="false">Managed</button></nav>
   <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="homeOverviewSpace" aria-label="지금 결정 필요 보기" title="지금 결정 필요 보기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">승인·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
   <div class="group top-actions">
    <button type="button" id="openMessenger" class="chat-launch mob-primary" aria-label="대화방 열기" data-tip-ko="대화방" data-tip-en="Chat"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="kub-ico-spark"><path class="ktm-ico-duo" d="M21 12a8.5 8.5 0 0 1-12.5 7.5L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12z" fill="currentColor" fill-opacity="0.14"/><path d="M9 11.5h6M9 14.5h3.8"/></g></svg><span id="openMessengerLabel" class="btn-lbl kub-lbl">대화방</span><span id="messengerUnread" class="unread-dot" hidden>0</span></button>
@@ -5392,7 +5413,7 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  </div>
  <div class="instruments" id="instrumentsBar">
   <div class="instruments-mob-head"><strong id="instrumentsMobTitle"><span class="kub-ico-slot" data-kub-ico="chart" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">실시간 지표 · 표시 설정</span></strong><button type="button" id="mobileInstrumentsClose" class="inspector-close" aria-label="Close metrics">×</button></div>
-  <div class="lights"><button type="button" class="light light-toggle" id="onlineLight" aria-pressed="false" aria-label="온라인 봇만 보기" title="온라인 봇 수"><i class="dot off" id="onlineDot" aria-hidden="true"></i> <span id="onlineLightLabel">온라인</span> <strong id="onlineCount">—</strong></button><button type="button" class="light light-toggle" id="workingLight" aria-pressed="false" aria-label="작업 중인 봇만 보기" title="현재 작업중 / 승인대기 중인 봇"><i class="dot off" id="workingDot" aria-hidden="true"></i> <span id="workingLightLabel">작업 중</span> <strong id="workingCount">0</strong></button><button type="button" class="light light-toggle" id="offlineLight" aria-pressed="false" aria-label="오프라인 봇만 보기" title="오프라인 봇 수"><i class="dot off" id="offlineDot" aria-hidden="true"></i> <span id="offlineLightLabel">오프라인</span> <strong id="offlineCount">—</strong></button><button type="button" class="light light-toggle" id="queueLight" aria-haspopup="dialog" aria-expanded="false" aria-controls="queueBreakdownPopover" aria-label="대기 메시지 상세 보기" title="아직 전달되지 않은 대기 메시지 수"><i class="dot off" id="queueDot" aria-hidden="true"></i> <span id="queueLightLabel">대기</span> <strong id="queuedCount">—</strong></button></div>
+  <div class="lights"><button type="button" class="light light-toggle" id="onlineLight" aria-pressed="false" aria-label="온라인 봇만 보기" title="온라인 봇 수" hidden><i class="dot off" id="onlineDot" aria-hidden="true"></i> <span id="onlineLightLabel">온라인</span> <strong id="onlineCount">—</strong></button><button type="button" class="light light-toggle" id="workingLight" aria-pressed="false" aria-label="작업 중인 봇만 보기" title="현재 작업중 / 승인대기 중인 봇" hidden><i class="dot off" id="workingDot" aria-hidden="true"></i> <span id="workingLightLabel">작업 중</span> <strong id="workingCount">0</strong></button><button type="button" class="light light-toggle" id="offlineLight" aria-pressed="false" aria-label="오프라인 봇만 보기" title="오프라인 봇 수" hidden><i class="dot off" id="offlineDot" aria-hidden="true"></i> <span id="offlineLightLabel">오프라인</span> <strong id="offlineCount">—</strong></button><button type="button" class="light light-toggle queue-metric-pill" id="queueLight" aria-haspopup="dialog" aria-expanded="false" aria-controls="queueBreakdownPopover" aria-label="미전달 메시지 상세 보기" title="아직 봇에게 전달되지 않은 미전달 메시지 수 (클릭해 상세 보기)"><i class="dot off" id="queueDot" aria-hidden="true"></i><span id="queueLightLabel">미전달 메시지</span><strong id="queuedCount">—</strong></button></div>
   <div class="dial"><svg viewBox="0 0 80 60" role="img" aria-label="Message velocity gauge"><path d="M10 48 A32 32 0 1 1 70 48" fill="none" stroke="var(--border)" stroke-width="5" stroke-linecap="round"/><path id="velocityArc" d="M10 48 A32 32 0 1 1 70 48" fill="none" stroke="var(--cyan)" stroke-width="5" stroke-linecap="round" pathLength="100" stroke-dasharray="0 100"/><path id="needle" d="M40 36 L18 44" stroke="var(--text)" stroke-width="1.5"/><circle cx="40" cy="36" r="3" fill="var(--cyan)"/></svg><div><strong id="velocity">—</strong><div class="metric-label"><span id="velocityUnitLabel">분당 메시지</span> <span id="gaugeScale">/ 60</span></div></div></div>
   <div class="delivery"><div class="group"><span class="metric-label" id="deliveryMetricLabel">전달률</span><strong id="deliveryRate">—</strong></div><div class="fuel" role="meter" aria-label="Delivery rate" aria-valuemin="0" aria-valuemax="100" id="deliveryMeter"><span id="deliveryBar"></span></div></div>
   <span class="clients" id="clients">SSE · — clients</span>
@@ -5421,12 +5442,6 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
   <div class="canvas-head">
    <div class="canvas-head-left">
     <h1 class="canvas-title">토폴로지</h1>
-    <div id="topoStatusPills" class="topo-status-pills" role="group" aria-label="봇 상태 필터">
-     <button type="button" id="topoOnlinePill" class="topo-status-pill" aria-pressed="false" aria-label="온라인 봇 필터 토글"><i class="dot off" id="topoOnlineDot" aria-hidden="true"></i><span id="topoOnlineLabel">온라인</span><strong id="topoOnlineCount">0</strong></button>
-     <button type="button" id="topoWorkingPill" class="topo-status-pill" aria-pressed="false" aria-label="작업 중 봇 필터 토글"><i class="dot off" id="topoWorkingDot" aria-hidden="true"></i><span id="topoWorkingLabel">작업 중</span><strong id="topoWorkingCount">0</strong></button>
-     <button type="button" id="topoOfflinePill" class="topo-status-pill" aria-pressed="false" aria-label="오프라인 봇 필터 토글"><i class="dot off" id="topoOfflineDot" aria-hidden="true"></i><span id="topoOfflineLabel">오프라인</span><strong id="topoOfflineCount">0</strong></button>
-     <button type="button" id="topoQueuedPill" class="topo-status-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="queueBreakdownPopover" aria-label="대기 메시지 상세 보기"><i class="dot off" id="topoQueuedDot" aria-hidden="true"></i><span id="topoQueuedLabel">대기</span><strong id="topoQueuedCount">0</strong></button>
-    </div>
     <div class="topo-help-wrap">
      <button type="button" id="topoHelpBtn" class="topo-help-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="topoHelpPopover" aria-label="토폴로지 조작 안내" title="토폴로지 조작 안내">?</button>
      <div id="topoHelpPopover" class="topo-help-popover kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="topoHelpTitle" hidden>
@@ -5435,9 +5450,16 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
       <p id="topoHelpHubMeta" class="topo-help-meta"></p>
      </div>
     </div>
+    <nav id="viewFilters" class="topo-status-pills" aria-label="봇 상태 필터">
+     <button type="button" id="topoAllPill" class="topo-status-pill" data-filter="all" aria-pressed="true" aria-label="전체 봇 보기"><span id="topoAllLabel" class="topo-pill-lbl">전체</span><strong id="topoAllCount">0</strong></button>
+     <button type="button" id="topoOnlinePill" class="topo-status-pill" data-filter="online" aria-pressed="false" aria-label="온라인 봇 필터 토글"><i class="dot off" id="topoOnlineDot" aria-hidden="true"></i><span id="topoOnlineLabel" class="topo-pill-lbl">온라인</span><strong id="topoOnlineCount">0</strong></button>
+     <button type="button" id="topoWorkingPill" class="topo-status-pill" data-filter="working" aria-pressed="false" aria-label="작업 중 봇 필터 토글"><i class="dot off" id="topoWorkingDot" aria-hidden="true"></i><span id="topoWorkingLabel" class="topo-pill-lbl">작업 중</span><strong id="topoWorkingCount">0</strong></button>
+     <button type="button" id="topoOfflinePill" class="topo-status-pill" data-filter="offline" aria-pressed="false" aria-label="오프라인 봇 필터 토글"><i class="dot off" id="topoOfflineDot" aria-hidden="true"></i><span id="topoOfflineLabel" class="topo-pill-lbl">오프라인</span><strong id="topoOfflineCount">0</strong></button>
+     <button type="button" id="topoManagedPill" class="topo-status-pill" data-filter="managed" aria-pressed="false" aria-label="등록됨 봇 필터 토글"><span id="topoManagedLabel" class="topo-pill-lbl">등록됨</span><strong id="topoManagedCount">0</strong></button>
+    </nav>
     <p id="canvasSubtitle" class="sr-only">Waiting for the first broker snapshot.</p>
    </div>
-   <div class="canvas-status"><span class="live-label" id="connection">CONNECTING</span><p id="updated">No snapshot yet</p><div class="camera-controls" aria-label="Topology camera controls"><button type="button" id="zoomOut" aria-label="Zoom out">−</button><span id="zoomLevel" aria-live="polite">100%</span><button type="button" id="zoomIn" aria-label="Zoom in">+</button><button type="button" id="fitCamera">Fit</button><button type="button" id="autoLayout">Auto layout</button><div id="topoZoomPresets" class="topo-zoom-presets" role="group" aria-label="토폴로지 줌 프리셋"><button type="button" id="topoZoomFitBtn" class="topo-zoom-btn" aria-label="전체 토폴로지 맞춤">Fit All</button><button type="button" id="topoZoomOnlineBtn" class="topo-zoom-btn" aria-label="온라인 봇에 맞춤">Online</button><button type="button" id="topoZoomResetBtn" class="topo-zoom-btn" aria-label="토폴로지 줌 초기화">Reset</button></div></div></div>
+   <div class="canvas-status"><span class="live-label" id="connection">CONNECTING</span><p id="updated">No snapshot yet</p><div class="camera-controls" aria-label="Topology camera controls"><button type="button" id="zoomOut" aria-label="Zoom out">−</button><span id="zoomLevel" aria-live="polite">100%</span><button type="button" id="zoomIn" aria-label="Zoom in">+</button><button type="button" id="fitCamera">Fit</button><button type="button" id="autoLayout">Auto layout</button><div id="topoZoomPresets" class="topo-zoom-presets" role="group" aria-label="토폴로지 줌 프리셋"><button type="button" id="topoZoomFitBtn" class="topo-zoom-btn" aria-label="전체 토폴로지 맞춤" hidden>Fit All</button><button type="button" id="topoZoomOnlineBtn" class="topo-zoom-btn" aria-label="온라인 봇 영역으로 카메라 줌 맞춤" title="온라인 봇 영역으로 카메라 줌 맞춤">온라인 맞춤</button><button type="button" id="topoZoomResetBtn" class="topo-zoom-btn" aria-label="토폴로지 줌 초기화" hidden>Reset</button></div></div></div>
   </div>
   <section id="onboardingChecklistCard" class="onboarding-card" aria-label="시작 체크리스트" hidden>
    <div class="ob-card-head">
@@ -5481,7 +5503,7 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
    <button type="button" id="topoCtxMuteBtn" class="topo-ctx-item" role="menuitem" aria-label="봇 송수신 일시정지 전환"><span class="kub-ico-slot" data-kub-ico="pause" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일시정지 전환</span></button>
   </div>
   <div class="live-flows" id="liveFlows" hidden><div class="live-flows-title">Live flows</div><ol id="liveFlowList"></ol></div>
-  <div class="canvas-foot"><div class="legend"><span><i class="dot"></i> <span id="legendOnlineText">온라인</span></span><span><i class="dot working"></i> <span id="legendWorkingText">작업 중</span></span><span><i class="dot off"></i> <span id="legendOfflineText">오프라인</span></span><span><i class="dot warn"></i> <span id="legendQueuedText">대기</span></span><span><i class="grad"></i> <span id="legendGradientText">선 끝 색 = 상대 봇 색 (화살표 = 보낸 쪽)</span></span></div><span id="visibleCount">0 peers visible</span></div>
+  <div class="canvas-foot"><div class="legend"><span class="legend-edge-hint"><i class="grad" aria-hidden="true"></i> <span id="legendGradientText">선 끝 색 = 상대 봇 색 (화살표 = 보낸 쪽)</span></span></div><span id="visibleCount">0 peers visible</span></div>
    <div id="pairPopover" class="popover kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="pairPopoverTitle" hidden><header class="popover-head"><div class="popover-head-info"><h3 id="pairPopoverTitle" class="kt-head-peers"></h3><small id="pairPopoverMeta"></small></div><div class="kt-head-actions"><button type="button" id="pairPopoverSwap" title="Swap left / right sides" aria-label="Swap left and right sides"><span class="kub-ico-slot" data-kub-ico="swap" data-kub-size="sm" aria-hidden="true"></span></button><button type="button" id="pairPopoverClose" aria-label="Close">×</button></div></header><div id="pairPopoverList" class="popover-body kt-chat"></div><footer class="popover-foot"><span class="kt-foot-hint">말풍선을 누르면 연결선에서 다시 재생됩니다</span><button type="button" id="pairPopoverFlow">Show in Live Flow</button></footer></div>
    <div id="hostPopover" class="popover host-popover kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="hostPopoverTitle" hidden><header class="popover-head"><div class="popover-head-info"><h3 id="hostPopoverTitle" class="kt-head-peers"></h3><small id="hostPopoverMeta"></small></div><div class="kt-head-actions"><button type="button" id="hostPopoverClose" aria-label="Close">×</button></div></header><div id="hostPopoverStatus" class="inline-status" role="status" style="margin:8px 10px 0" hidden></div><div id="hostPopoverList" class="host-agent-list"></div><footer class="popover-foot"><span id="hostPopoverFoot" class="kt-foot-hint"></span><div class="group"><button type="button" id="hostPopoverCliBtn" class="hcli-launch-btn" aria-label="CLI 데몬 관리 열기" aria-haspopup="dialog" aria-controls="hostCliManagerDialog">CLI 데몬 관리</button><button type="button" id="hostPopoverInspect" aria-label="봇 관리에서 보기">봇 관리에서 보기</button></div></footer></div>
  </section>
@@ -13814,7 +13836,7 @@ function renderHomeOverviewIfVisible() {
  }
 }
 
-// --- #2: Status pills as direct View On/Off toggles ---
+// --- #2: Unified Topology status filter & authoritative counts ---
 function syncStatusFilterPills() {
  const cur = typeof filter !== 'undefined' ? String(filter || 'all') : 'all';
  const viewFilters = $('viewFilters');
@@ -13827,9 +13849,11 @@ function syncStatusFilterPills() {
   ['onlineLight', 'online'],
   ['workingLight', 'working'],
   ['offlineLight', 'offline'],
+  ['topoAllPill', 'all'],
   ['topoOnlinePill', 'online'],
   ['topoWorkingPill', 'working'],
   ['topoOfflinePill', 'offline'],
+  ['topoManagedPill', 'managed'],
  ];
  for (const [id, statusKey] of pairs) {
   const node = $(id);
@@ -13839,7 +13863,7 @@ function syncStatusFilterPills() {
 
 function togglePeerStatusFilter(statusKey) {
  if (typeof filter === 'undefined') return;
- filter = (filter === statusKey) ? 'all' : statusKey;
+ filter = (statusKey === 'all' || filter === statusKey) ? 'all' : statusKey;
  syncStatusFilterPills();
  if (typeof renderPeers === 'function') renderPeers();
  if (typeof renderTopology === 'function') renderTopology();
@@ -13852,19 +13876,19 @@ function jumpTopologyWithFilter(statusKey) {
  if (typeof renderPeers === 'function') renderPeers();
 }
 
-function syncTopologyStatusCounts(onCount, workCount, offCount, queuedCount) {
+function syncTopologyStatusCounts(onCount, workCount, offCount, queuedCount, allCount, managedCount) {
  const setTxt = (id, val) => { const n = $(id); if (n && n.textContent !== String(val)) n.textContent = String(val); };
+ const authAll = allCount != null ? allCount : (typeof botPeers === 'function' ? botPeers().length : null);
+ const authManaged = managedCount != null ? managedCount : (typeof botPeers === 'function' && typeof managed === 'function' ? botPeers().filter(managed).length : null);
+ if (authAll != null) setTxt('topoAllCount', authAll);
  setTxt('topoOnlineCount', onCount);
  setTxt('topoWorkingCount', workCount);
  setTxt('topoOfflineCount', offCount);
- setTxt('topoQueuedCount', queuedCount);
+ if (authManaged != null) setTxt('topoManagedCount', authManaged);
  const setDot = (id, cls) => { const n = $(id); if (n && n.className !== cls) n.className = cls; };
  setDot('topoOnlineDot', onCount > 0 ? 'dot' : 'dot off');
  setDot('topoWorkingDot', workCount > 0 ? 'dot working' : 'dot off');
  setDot('topoOfflineDot', 'dot off');
- setDot('topoQueuedDot', queuedCount > 0 ? 'dot warn' : 'dot off');
- const qPill = $('topoQueuedPill');
- if (qPill) qPill.classList.toggle('is-warn', queuedCount > 0);
  syncStatusFilterPills();
 }
 
@@ -13892,7 +13916,7 @@ function positionAnchoredPopover(popover, anchor) {
 }
 
 function syncQueueTriggerExpanded(expanded) {
- for (const id of ['queueLight', 'topoQueuedPill', 'ovStatQueued']) {
+ for (const id of ['queueLight', 'ovStatQueued']) {
   const btn = $(id);
   if (btn) btn.setAttribute('aria-expanded', String(Boolean(expanded)));
  }
@@ -14115,10 +14139,26 @@ function syncHomeOverviewLang() {
   topoBtn.setAttribute('aria-label', ovT('실시간 토폴로지 보기', 'View live topology'));
  }
  const setLbl = (id, ko, en) => { const n = $(id); if (n) n.textContent = ovT(ko, en); };
+ setLbl('topoAllLabel', '전체', 'All');
  setLbl('topoOnlineLabel', '온라인', 'Online');
  setLbl('topoWorkingLabel', '작업 중', 'Working');
  setLbl('topoOfflineLabel', '오프라인', 'Offline');
- setLbl('topoQueuedLabel', '대기', 'Queued');
+ setLbl('topoManagedLabel', '등록됨', 'Saved');
+ setLbl('queueLightLabel', '미전달 메시지', 'Queued msgs');
+ const qLight = $('queueLight');
+ if (qLight) {
+  qLight.setAttribute('aria-label', ovT('미전달 메시지 상세 보기', 'View queued messages breakdown'));
+  qLight.title = ovT('아직 봇에게 전달되지 않은 미전달 메시지 수 (클릭해 상세 보기)', 'Undelivered messages waiting in queue (click for breakdown)');
+ }
+ const zOn = $('topoZoomOnlineBtn');
+ if (zOn) {
+  zOn.textContent = ovT('온라인 맞춤', 'Fit Online');
+  const zLbl = ovT('온라인 봇 영역으로 카메라 줌 맞춤', 'Zoom camera to fit online bots');
+  zOn.setAttribute('aria-label', zLbl);
+  zOn.title = zLbl;
+ }
+ const vf = $('viewFilters');
+ if (vf) vf.setAttribute('aria-label', ovT('봇 상태 필터', 'Bot status filter'));
  setLbl('topoHelpTitle', '토폴로지 안내', 'Topology Guide');
  setLbl('topoHelpBody', '봇을 클릭하면 대화방이 열리고, 호스트를 클릭하면 하위 봇 목록을 확인할 수 있습니다. 드래그로 이동하고 휠로 확대/축소하며 우클릭으로 빠른 작업을 실행합니다.', 'Click a bot to open chat, or click a host to view sub-bots. Drag to pan, scroll to zoom, and right-click a node for quick actions.');
  const helpBtn = $('topoHelpBtn');
@@ -14156,21 +14196,33 @@ function initHomeOverviewModule() {
   $('homeViewTopologyBtn').addEventListener('click', () => setHomeSurface('topology'));
  }
 
- // #2 Status pill direct view toggles (both Instruments bar & Topology header bar)
- const bindStatusToggle = (id, statusKey) => {
-  const btn = $(id);
-  if (btn) btn.addEventListener('click', () => togglePeerStatusFilter(statusKey));
+ // #2 Unified Topology status filter toggles (single click binding per button)
+ const bindStatusToggle = (btn, statusKey) => {
+  if (!btn || (btn.dataset && btn.dataset.topoFilterBound === '1')) return;
+  if (btn.dataset) btn.dataset.topoFilterBound = '1';
+  btn.addEventListener('click', () => togglePeerStatusFilter(statusKey));
  };
- bindStatusToggle('onlineLight', 'online');
- bindStatusToggle('workingLight', 'working');
- bindStatusToggle('offlineLight', 'offline');
- bindStatusToggle('topoOnlinePill', 'online');
- bindStatusToggle('topoWorkingPill', 'working');
- bindStatusToggle('topoOfflinePill', 'offline');
+ const vfNav = $('viewFilters');
+ if (vfNav) {
+  for (const btn of vfNav.querySelectorAll('button[data-filter]')) {
+   bindStatusToggle(btn, btn.dataset.filter || 'all');
+  }
+ }
+ for (const [id, statusKey] of [
+  ['onlineLight', 'online'],
+  ['workingLight', 'working'],
+  ['offlineLight', 'offline'],
+  ['topoAllPill', 'all'],
+  ['topoOnlinePill', 'online'],
+  ['topoWorkingPill', 'working'],
+  ['topoOfflinePill', 'offline'],
+  ['topoManagedPill', 'managed'],
+ ]) {
+  bindStatusToggle($(id), statusKey);
+ }
 
- // #3 Queue breakdown popover triggers
+ // #3 Single Queue breakdown popover trigger
  if ($('queueLight')) $('queueLight').addEventListener('click', ev => toggleQueuePopover(ev.currentTarget));
- if ($('topoQueuedPill')) $('topoQueuedPill').addEventListener('click', ev => toggleQueuePopover(ev.currentTarget));
  if ($('queuePopoverClose')) $('queuePopoverClose').addEventListener('click', () => closeQueuePopover(true));
 
  // #4 Topology help popover trigger
@@ -14226,7 +14278,7 @@ function initHomeOverviewModule() {
   const tgt = ev.target;
   const qPop = $('queueBreakdownPopover');
   if (qPop && !qPop.hidden && !qPop.contains(tgt)) {
-   const isTrigger = tgt && tgt.closest && tgt.closest('#queueLight,#topoQueuedPill,#ovStatQueued');
+   const isTrigger = tgt && tgt.closest && tgt.closest('#queueLight,#ovStatQueued');
    if (!isTrigger) closeQueuePopover(false);
   }
   const hPop = $('topoHelpPopover');
@@ -19140,10 +19192,16 @@ function updateWorkingLight() {
    }
   }
  }
- $('workingCount').textContent = activeLabels.length;
- $('workingLight').classList.toggle('working', activeLabels.length > 0);
- $('workingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
- $('workingLight').title = activeLabels.length ? (t('활동중 (','Active (') + activeLabels.length + '): ' + activeLabels.join(', ')) : t('현재 작업 중인 에이전트 없음', 'No active agents right now');
+ const activeTitle = activeLabels.length ? (t('활동중 (','Active (') + activeLabels.length + '): ' + activeLabels.join(', ')) : t('현재 작업 중인 에이전트 없음', 'No active agents right now');
+ if ($('workingCount')) $('workingCount').textContent = activeLabels.length;
+ if ($('workingLight')) {
+  $('workingLight').classList.toggle('working', activeLabels.length > 0);
+  $('workingLight').title = activeTitle;
+ }
+ if ($('workingDot')) $('workingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
+ if ($('topoWorkingCount')) $('topoWorkingCount').textContent = activeLabels.length;
+ if ($('topoWorkingDot')) $('topoWorkingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
+ if ($('topoWorkingPill')) $('topoWorkingPill').title = activeTitle;
 }
 function render() {
  const data = displayed; if (!data) return;
@@ -19151,18 +19209,24 @@ function render() {
  if (selected && !peers().some(p => p.id === selected)) { selected = ''; fillEditor(); $('forceConfirm').hidden = true; syncSelectionControls(); }
  const stats = data.stats || {}, hub = data.hub || {};
  const allBots = botPeers(), onBots = allBots.filter(online), offBots = allBots.filter(p => !online(p));
+ const managedBots = allBots.filter(managed);
  const queued = stats.messages_undelivered == null ? peers().reduce((sum,p) => sum + num(p.undelivered_count),0) : num(stats.messages_undelivered);
- $('onlineCount').textContent = onBots.length;
- $('onlineLight').classList.toggle('online', onBots.length > 0);
- $('onlineDot').className = onBots.length > 0 ? 'dot' : 'dot off';
- $('onlineLight').title = onBots.length ? (t('온라인 (','Online (') + onBots.length + '): ' + onBots.map(peerLabel).join(', ')) : t('온라인 봇 없음', 'No online bots');
- $('offlineCount').textContent = offBots.length;
- $('offlineLight').title = offBots.length ? (t('오프라인 (','Offline (') + offBots.length + '): ' + offBots.map(peerLabel).join(', ')) : t('오프라인 봇 없음', 'No offline bots');
+ const onlineTitle = onBots.length ? (t('온라인 (','Online (') + onBots.length + '): ' + onBots.map(peerLabel).join(', ')) : t('온라인 봇 없음', 'No online bots');
+ const offlineTitle = offBots.length ? (t('오프라인 (','Offline (') + offBots.length + '): ' + offBots.map(peerLabel).join(', ')) : t('오프라인 봇 없음', 'No offline bots');
+ if ($('onlineCount')) $('onlineCount').textContent = onBots.length;
+ if ($('onlineLight')) { $('onlineLight').classList.toggle('online', onBots.length > 0); $('onlineLight').title = onlineTitle; }
+ if ($('onlineDot')) $('onlineDot').className = onBots.length > 0 ? 'dot' : 'dot off';
+ if ($('offlineCount')) $('offlineCount').textContent = offBots.length;
+ if ($('offlineLight')) $('offlineLight').title = offlineTitle;
+ if ($('topoOnlinePill')) $('topoOnlinePill').title = onlineTitle;
+ if ($('topoOfflinePill')) $('topoOfflinePill').title = offlineTitle;
+ if ($('topoAllPill')) $('topoAllPill').title = t('전체 봇 ' + allBots.length + '개 보기', 'Show all ' + allBots.length + ' bots');
+ if ($('topoManagedPill')) $('topoManagedPill').title = t('등록된 봇 ' + managedBots.length + '개 보기', 'Show ' + managedBots.length + ' saved bots');
  $('queuedCount').textContent = queued;
  updateWorkingLight();
  $('queueLight').classList.toggle('warn', queued > 0); $('queueDot').className = queued > 0 ? 'dot warn' : 'dot off';
  if (typeof syncTopologyStatusCounts === 'function') {
-  syncTopologyStatusCounts(onBots.length, num($('workingCount') && $('workingCount').textContent), offBots.length, queued);
+  syncTopologyStatusCounts(onBots.length, num($('workingCount') && $('workingCount').textContent), offBots.length, queued, allBots.length, managedBots.length);
  }
  const velocity = num(stats.msg_per_min), scale = Math.max(60, Math.ceil(velocity / 60) * 60), ratio = velocity / scale;
  $('velocity').textContent = velocity.toLocaleString(undefined,{maximumFractionDigits:1}); $('gaugeScale').textContent = '/ ' + scale;
@@ -21266,7 +21330,7 @@ $('inspectorAddPeer').addEventListener('click',() => openRegisterModal('service'
 $('clearSelection').addEventListener('click',() => { selectPeer('',{switchTab:false}); $('panel-peers').scrollTop = 0; });
 $('pause').addEventListener('click',() => { paused = !paused; setKubSlotIcon($('pause'), paused ? 'play' : 'pause'); setKubBtnLabel('pause', paused ? t('재개','Resume') : t('일시정지','Pause')); $('pause').setAttribute('aria-pressed',String(paused)); $('pause').setAttribute('aria-label', paused ? t('화면 자동 새로고침 재개','Resume live view') : t('화면 자동 새로고침 일시정지','Pause live view')); $('app').classList.toggle('paused',paused); $('pauseNotice').hidden = !paused; const root = $('topology'); if (paused && root.pauseAnimations) root.pauseAnimations(); if (!paused) { if (root.unpauseAnimations) root.unpauseAnimations(); if (latest) { displayed = latest; render(); } replayDeferredLiveEffects(); } });
 for (const button of document.querySelectorAll('[data-tab]')) { button.addEventListener('click',() => { const next = button.dataset.tab; if (next === 'peers' && selected) selectPeer('',{switchTab:false}); setTab(next); if (next === 'peers') $('panel-peers').scrollTop = 0; }); button.addEventListener('keydown',event => { const tabs = ['peers','flow']; if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return; event.preventDefault(); const index = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : (tabs.indexOf(tab)+1)%2; setTab(tabs[index]); $('tab-'+tabs[index]).focus(); }); }
-for (const button of $('viewFilters').querySelectorAll('button')) button.addEventListener('click',() => { filter = button.dataset.filter; for (const candidate of $('viewFilters').querySelectorAll('button')) candidate.setAttribute('aria-pressed',String(candidate === button)); if (typeof syncStatusFilterPills === 'function') syncStatusFilterPills(); renderPeers(); renderTopology(); });
+for (const button of $('viewFilters').querySelectorAll('button')) { if (button.dataset && button.dataset.topoFilterBound === '1') continue; if (button.dataset) button.dataset.topoFilterBound = '1'; button.addEventListener('click',() => { const key = button.dataset.filter || 'all'; if (typeof togglePeerStatusFilter === 'function') { togglePeerStatusFilter(key); return; } filter = (key === 'all' || filter === key) ? 'all' : key; for (const candidate of $('viewFilters').querySelectorAll('button')) candidate.setAttribute('aria-pressed',String(candidate.dataset.filter === filter)); if (typeof syncStatusFilterPills === 'function') syncStatusFilterPills(); renderPeers(); renderTopology(); }); }
 function syncPills(id, value) { for (const candidate of $(id).querySelectorAll('button')) candidate.setAttribute('aria-pressed',String(candidate.dataset.value === value)); }
 for (const id of ['routing','motion','pairLinks','messageBubbles']) for (const button of $(id).querySelectorAll('button')) button.addEventListener('click',() => { const value = button.dataset.value; if (id === 'routing') routing = value; else if (id === 'motion') motion = value; else if (id === 'pairLinks') { pairLinks = value === 'off' ? 'off' : 'on'; savePreference('peers_bridge.pairLinks',pairLinks); } else { messageBubbles = value === 'off' ? 'off' : 'on'; savePreference('peers_bridge.bubbles',messageBubbles); if (messageBubbles === 'on' && !bubbles.length && displayed && Array.isArray(displayed.recent_messages)) { for (const msg of displayed.recent_messages.slice(0,3).reverse()) recordBubble({...msg,id:text(msg.id || 'preview') + ':preview'}); } } syncPills(id,value); renderTopology(); });
 syncPills('pairLinks',pairLinks); syncPills('messageBubbles',messageBubbles);
@@ -24034,12 +24098,12 @@ function applyStaticLang() {
  const pushOn = $('pushToggle') && $('pushToggle').getAttribute('aria-pressed') === 'true';
  setTxt('#pushToggleLabel', pushOn ? '알림 켜짐' : '알림', pushOn ? 'Alerts On' : 'Alerts');
  setTxt('#tokenButton .kub-lbl', '연결 설정', 'Hub Access');
- const filterLabels = {all:['전체','All'],online:['온라인','Online'],offline:['오프라인','Offline'],managed:['등록됨','Saved']};
- for (const b of $('viewFilters').querySelectorAll('button')) { const pair = filterLabels[b.dataset.filter]; if (pair) b.textContent = t(pair[0], pair[1]); }
+ const filterLabels = {all:['전체','All'],online:['온라인','Online'],working:['작업 중','Working'],offline:['오프라인','Offline'],managed:['등록됨','Saved']};
+ for (const b of $('viewFilters').querySelectorAll('button')) { const pair = filterLabels[b.dataset.filter]; if (!pair) continue; const lbl = b.querySelector('.topo-pill-lbl'); if (lbl) lbl.textContent = t(pair[0], pair[1]); else b.textContent = t(pair[0], pair[1]); }
  setTxt('#onlineLightLabel', '온라인', 'ONLINE');
  setTxt('#workingLightLabel', '작업 중', 'WORKING');
  setTxt('#offlineLightLabel', '오프라인', 'OFFLINE');
- setTxt('#queueLightLabel', '대기', 'QUEUED');
+ setTxt('#queueLightLabel', '미전달 메시지', 'Queued msgs');
  setTxt('#velocityUnitLabel', '분당 메시지', 'msg/min');
  setTxt('#deliveryMetricLabel', '전달률', 'Delivery');
  setTxt('#switchRoutingLabel', '연결선', 'Wire routing');
@@ -24056,13 +24120,10 @@ function applyStaticLang() {
  setTxt('#messageBubbles button[data-value="off"]', '꺼짐', 'Off');
  setTxt('#fitCamera', '맞춤', 'Fit');
  setTxt('#autoLayout', '자동 정렬', 'Auto layout');
+ setTxt('#topoZoomOnlineBtn', '온라인 맞춤', 'Fit Online');
  setTxt('#pauseNotice', '화면이 일시정지되었습니다. 스트림은 유지되며 재개 시 최신 상태를 표시합니다.', 'View paused. The stream stays connected; resume to see the latest state.');
  setTxt('.canvas-head h1', '토폴로지', 'Topology');
  if (typeof syncHomeOverviewLang === 'function') syncHomeOverviewLang();
- setTxt('#legendOnlineText', '온라인', 'Online');
- setTxt('#legendWorkingText', '작업 중', 'Working');
- setTxt('#legendOfflineText', '오프라인', 'Offline');
- setTxt('#legendQueuedText', '대기', 'Queued');
  setTxt('#legendGradientText', '선 끝 색 = 상대 봇 색 (화살표 = 보낸 쪽)', 'Line end = the other bot\'s colour (arrow = sender)');
  setTxt('#pairPopoverFlow', '전달 로그에서 보기', 'Show in Delivery Log');
  setTxt('.popover-foot .kt-foot-hint', '말풍선을 누르면 연결선에서 다시 재생됩니다', 'Click a bubble to replay on the topology');

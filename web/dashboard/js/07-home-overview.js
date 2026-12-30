@@ -720,7 +720,7 @@ function renderHomeOverviewIfVisible() {
  }
 }
 
-// --- #2: Status pills as direct View On/Off toggles ---
+// --- #2: Unified Topology status filter & authoritative counts ---
 function syncStatusFilterPills() {
  const cur = typeof filter !== 'undefined' ? String(filter || 'all') : 'all';
  const viewFilters = $('viewFilters');
@@ -733,9 +733,11 @@ function syncStatusFilterPills() {
   ['onlineLight', 'online'],
   ['workingLight', 'working'],
   ['offlineLight', 'offline'],
+  ['topoAllPill', 'all'],
   ['topoOnlinePill', 'online'],
   ['topoWorkingPill', 'working'],
   ['topoOfflinePill', 'offline'],
+  ['topoManagedPill', 'managed'],
  ];
  for (const [id, statusKey] of pairs) {
   const node = $(id);
@@ -745,7 +747,7 @@ function syncStatusFilterPills() {
 
 function togglePeerStatusFilter(statusKey) {
  if (typeof filter === 'undefined') return;
- filter = (filter === statusKey) ? 'all' : statusKey;
+ filter = (statusKey === 'all' || filter === statusKey) ? 'all' : statusKey;
  syncStatusFilterPills();
  if (typeof renderPeers === 'function') renderPeers();
  if (typeof renderTopology === 'function') renderTopology();
@@ -758,19 +760,19 @@ function jumpTopologyWithFilter(statusKey) {
  if (typeof renderPeers === 'function') renderPeers();
 }
 
-function syncTopologyStatusCounts(onCount, workCount, offCount, queuedCount) {
+function syncTopologyStatusCounts(onCount, workCount, offCount, queuedCount, allCount, managedCount) {
  const setTxt = (id, val) => { const n = $(id); if (n && n.textContent !== String(val)) n.textContent = String(val); };
+ const authAll = allCount != null ? allCount : (typeof botPeers === 'function' ? botPeers().length : null);
+ const authManaged = managedCount != null ? managedCount : (typeof botPeers === 'function' && typeof managed === 'function' ? botPeers().filter(managed).length : null);
+ if (authAll != null) setTxt('topoAllCount', authAll);
  setTxt('topoOnlineCount', onCount);
  setTxt('topoWorkingCount', workCount);
  setTxt('topoOfflineCount', offCount);
- setTxt('topoQueuedCount', queuedCount);
+ if (authManaged != null) setTxt('topoManagedCount', authManaged);
  const setDot = (id, cls) => { const n = $(id); if (n && n.className !== cls) n.className = cls; };
  setDot('topoOnlineDot', onCount > 0 ? 'dot' : 'dot off');
  setDot('topoWorkingDot', workCount > 0 ? 'dot working' : 'dot off');
  setDot('topoOfflineDot', 'dot off');
- setDot('topoQueuedDot', queuedCount > 0 ? 'dot warn' : 'dot off');
- const qPill = $('topoQueuedPill');
- if (qPill) qPill.classList.toggle('is-warn', queuedCount > 0);
  syncStatusFilterPills();
 }
 
@@ -798,7 +800,7 @@ function positionAnchoredPopover(popover, anchor) {
 }
 
 function syncQueueTriggerExpanded(expanded) {
- for (const id of ['queueLight', 'topoQueuedPill', 'ovStatQueued']) {
+ for (const id of ['queueLight', 'ovStatQueued']) {
   const btn = $(id);
   if (btn) btn.setAttribute('aria-expanded', String(Boolean(expanded)));
  }
@@ -1021,10 +1023,26 @@ function syncHomeOverviewLang() {
   topoBtn.setAttribute('aria-label', ovT('실시간 토폴로지 보기', 'View live topology'));
  }
  const setLbl = (id, ko, en) => { const n = $(id); if (n) n.textContent = ovT(ko, en); };
+ setLbl('topoAllLabel', '전체', 'All');
  setLbl('topoOnlineLabel', '온라인', 'Online');
  setLbl('topoWorkingLabel', '작업 중', 'Working');
  setLbl('topoOfflineLabel', '오프라인', 'Offline');
- setLbl('topoQueuedLabel', '대기', 'Queued');
+ setLbl('topoManagedLabel', '등록됨', 'Saved');
+ setLbl('queueLightLabel', '미전달 메시지', 'Queued msgs');
+ const qLight = $('queueLight');
+ if (qLight) {
+  qLight.setAttribute('aria-label', ovT('미전달 메시지 상세 보기', 'View queued messages breakdown'));
+  qLight.title = ovT('아직 봇에게 전달되지 않은 미전달 메시지 수 (클릭해 상세 보기)', 'Undelivered messages waiting in queue (click for breakdown)');
+ }
+ const zOn = $('topoZoomOnlineBtn');
+ if (zOn) {
+  zOn.textContent = ovT('온라인 맞춤', 'Fit Online');
+  const zLbl = ovT('온라인 봇 영역으로 카메라 줌 맞춤', 'Zoom camera to fit online bots');
+  zOn.setAttribute('aria-label', zLbl);
+  zOn.title = zLbl;
+ }
+ const vf = $('viewFilters');
+ if (vf) vf.setAttribute('aria-label', ovT('봇 상태 필터', 'Bot status filter'));
  setLbl('topoHelpTitle', '토폴로지 안내', 'Topology Guide');
  setLbl('topoHelpBody', '봇을 클릭하면 대화방이 열리고, 호스트를 클릭하면 하위 봇 목록을 확인할 수 있습니다. 드래그로 이동하고 휠로 확대/축소하며 우클릭으로 빠른 작업을 실행합니다.', 'Click a bot to open chat, or click a host to view sub-bots. Drag to pan, scroll to zoom, and right-click a node for quick actions.');
  const helpBtn = $('topoHelpBtn');
@@ -1062,21 +1080,33 @@ function initHomeOverviewModule() {
   $('homeViewTopologyBtn').addEventListener('click', () => setHomeSurface('topology'));
  }
 
- // #2 Status pill direct view toggles (both Instruments bar & Topology header bar)
- const bindStatusToggle = (id, statusKey) => {
-  const btn = $(id);
-  if (btn) btn.addEventListener('click', () => togglePeerStatusFilter(statusKey));
+ // #2 Unified Topology status filter toggles (single click binding per button)
+ const bindStatusToggle = (btn, statusKey) => {
+  if (!btn || (btn.dataset && btn.dataset.topoFilterBound === '1')) return;
+  if (btn.dataset) btn.dataset.topoFilterBound = '1';
+  btn.addEventListener('click', () => togglePeerStatusFilter(statusKey));
  };
- bindStatusToggle('onlineLight', 'online');
- bindStatusToggle('workingLight', 'working');
- bindStatusToggle('offlineLight', 'offline');
- bindStatusToggle('topoOnlinePill', 'online');
- bindStatusToggle('topoWorkingPill', 'working');
- bindStatusToggle('topoOfflinePill', 'offline');
+ const vfNav = $('viewFilters');
+ if (vfNav) {
+  for (const btn of vfNav.querySelectorAll('button[data-filter]')) {
+   bindStatusToggle(btn, btn.dataset.filter || 'all');
+  }
+ }
+ for (const [id, statusKey] of [
+  ['onlineLight', 'online'],
+  ['workingLight', 'working'],
+  ['offlineLight', 'offline'],
+  ['topoAllPill', 'all'],
+  ['topoOnlinePill', 'online'],
+  ['topoWorkingPill', 'working'],
+  ['topoOfflinePill', 'offline'],
+  ['topoManagedPill', 'managed'],
+ ]) {
+  bindStatusToggle($(id), statusKey);
+ }
 
- // #3 Queue breakdown popover triggers
+ // #3 Single Queue breakdown popover trigger
  if ($('queueLight')) $('queueLight').addEventListener('click', ev => toggleQueuePopover(ev.currentTarget));
- if ($('topoQueuedPill')) $('topoQueuedPill').addEventListener('click', ev => toggleQueuePopover(ev.currentTarget));
  if ($('queuePopoverClose')) $('queuePopoverClose').addEventListener('click', () => closeQueuePopover(true));
 
  // #4 Topology help popover trigger
@@ -1132,7 +1162,7 @@ function initHomeOverviewModule() {
   const tgt = ev.target;
   const qPop = $('queueBreakdownPopover');
   if (qPop && !qPop.hidden && !qPop.contains(tgt)) {
-   const isTrigger = tgt && tgt.closest && tgt.closest('#queueLight,#topoQueuedPill,#ovStatQueued');
+   const isTrigger = tgt && tgt.closest && tgt.closest('#queueLight,#ovStatQueued');
    if (!isTrigger) closeQueuePopover(false);
   }
   const hPop = $('topoHelpPopover');
