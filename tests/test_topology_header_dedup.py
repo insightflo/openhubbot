@@ -201,6 +201,9 @@ class TopologyHeaderDedupStaticTests(unittest.TestCase):
             self.assertIsNotNone(m)
             self.assertIn(" hidden", m.group(0))
         self.assertIn('<span id="queueLightLabel">미전달 메시지</span>', shell)
+        self.assertNotIn("아직 봇에게 전달되지 않은", shell)
+        self.assertIn("사람 미확인·봇 전달 대기 합산", shell)
+        self.assertIn("사람 미확인·봇 미전달 합산 건수입니다", shell)
 
         # Duplicate camera Fit All & Reset hidden; Online zoom clarified
         for dup_id in ("topoZoomFitBtn", "topoZoomResetBtn"):
@@ -390,9 +393,15 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
           };
 
           // 5. Clicking #queueLight opens #queueBreakdownPopover; close button closes it
-          document.getElementById('queueLight').click();
+          const qLightEl = document.getElementById('queueLight');
+          const queueLightKoCopy = {
+            title: qLightEl.title,
+            ariaLabel: qLightEl.getAttribute('aria-label') || '',
+          };
+          qLightEl.click();
           const queuePopoverOpen = !document.getElementById('queueBreakdownPopover').hidden;
           const queuePopoverTotal = document.getElementById('queuePopoverTotal').textContent;
+          const queuePopoverSubKo = document.getElementById('queuePopoverSub').textContent;
           document.getElementById('queuePopoverClose').click();
           const queuePopoverClosed = document.getElementById('queueBreakdownPopover').hidden;
 
@@ -414,6 +423,9 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
 
           // 8. EN language switch via real #langToggle button preserves counts & updates labels cleanly
           document.getElementById('langToggle').click();
+          qLightEl.click();
+          const queuePopoverSubEn = document.getElementById('queuePopoverSub').textContent;
+          document.getElementById('queuePopoverClose').click();
           const enLabels = {
             all: document.getElementById('topoAllLabel').textContent,
             allCount: document.getElementById('topoAllCount').textContent,
@@ -422,6 +434,9 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
             offline: document.getElementById('topoOfflineLabel').textContent,
             managed: document.getElementById('topoManagedLabel').textContent,
             queued: document.getElementById('queueLightLabel').textContent,
+            queuedTitle: qLightEl.title,
+            queuedAria: qLightEl.getAttribute('aria-label') || '',
+            queuedSubEn: queuePopoverSubEn,
             fitOnline: document.getElementById('topoZoomOnlineBtn').textContent,
           };
 
@@ -436,8 +451,10 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
             authCounts,
             clicks,
             allAfterClick,
+            queueLightKoCopy,
             queuePopoverOpen,
             queuePopoverTotal,
+            queuePopoverSubKo,
             queuePopoverClosed,
             visCamBtns,
             vbBefore,
@@ -482,6 +499,13 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
         self.assertTrue(out["queuePopoverOpen"])
         self.assertEqual(out["queuePopoverTotal"], "14건")
         self.assertTrue(out["queuePopoverClosed"])
+        # Honest combined-scope copy (human unconfirmed + bot undelivered), zero bot-only wording
+        self.assertIn("사람 미확인", out["queueLightKoCopy"]["title"])
+        self.assertIn("사람 미확인", out["queueLightKoCopy"]["ariaLabel"])
+        self.assertNotIn("아직 봇에게 전달되지 않은", out["queueLightKoCopy"]["title"])
+        self.assertNotIn("아직 봇에게 전달되지 않은", out["queueLightKoCopy"]["ariaLabel"])
+        self.assertIn("사람 미확인·봇 미전달 합산", out["queuePopoverSubKo"])
+        self.assertNotIn("아직 봇에게 전달되지 않은", out["queuePopoverSubKo"])
 
         self.assertEqual(
             out["visCamBtns"],
@@ -500,7 +524,7 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
         self.assertTrue(out["visibleCountText"])
 
         self.assertEqual(
-            out["enLabels"],
+            {k: out["enLabels"][k] for k in ("all", "allCount", "online", "working", "offline", "managed", "queued", "fitOnline")},
             {
                 "all": "All",
                 "allCount": "5",
@@ -512,6 +536,12 @@ class TopologyHeaderDedupChromeTests(unittest.TestCase):
                 "fitOnline": "Fit Online",
             },
         )
+        self.assertIn("human unconfirmed", out["enLabels"]["queuedTitle"].lower())
+        self.assertIn("human unconfirmed", out["enLabels"]["queuedAria"].lower())
+        self.assertNotIn("not yet delivered to a bot", out["enLabels"]["queuedTitle"].lower())
+        self.assertIn("unconfirmed human messages", out["enLabels"]["queuedSubEn"].lower())
+        self.assertIn("undelivered bot messages", out["enLabels"]["queuedSubEn"].lower())
+        self.assertNotIn("not yet delivered to", out["enLabels"]["queuedSubEn"].lower())
         self.assertEqual(out["clipped"], [])
 
     def test_mobile_360x640_layout_shows_unified_filters_and_zero_clipped_controls(self) -> None:

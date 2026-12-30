@@ -825,9 +825,9 @@ function renderQueuePopover(force) {
  if (!force && sig === queuePopoverLastSig) return;
  queuePopoverLastSig = sig;
 
- if (titleEl) titleEl.textContent = ovT('대기 메시지 상세', 'Queued Messages');
+ if (titleEl) titleEl.textContent = ovT('미전달 메시지 상세', 'Undelivered Messages');
  if (totalEl) totalEl.textContent = ovT(q.queued + '건', String(q.queued));
- if (subEl) subEl.textContent = ovT('아직 봇에게 전달되지 않은 미전달 메시지입니다.', 'Messages waiting in queue, not yet delivered to a bot.');
+ if (subEl) subEl.textContent = ovT('사람 미확인·봇 미전달 합산 건수입니다 (확인/수신 전 메시지 전체).', 'Combined server total of unconfirmed human messages and undelivered bot messages.');
 
  list.replaceChildren();
  if (q.queued === 0) {
@@ -876,7 +876,7 @@ function renderQueuePopover(force) {
  if (q.brokerExtraQueued > 0) {
   const li = ovEl('li', 'qp-row is-extra');
   const meta = ovEl('div', 'qp-meta');
-  meta.append(ovEl('span', 'qp-name', ovT('기타 시스템 · 미할당 대기', 'Other broker queue')));
+  meta.append(ovEl('span', 'qp-name', ovT('사람 미확인 · 기타 미전달', 'Human unconfirmed · other undelivered')));
   const right = ovEl('div', 'qp-right');
   right.append(ovEl('span', 'qp-cnt', ovT(q.brokerExtraQueued + '건', String(q.brokerExtraQueued))));
   li.append(meta, right);
@@ -1031,8 +1031,9 @@ function syncHomeOverviewLang() {
  setLbl('queueLightLabel', '미전달 메시지', 'Queued msgs');
  const qLight = $('queueLight');
  if (qLight) {
-  qLight.setAttribute('aria-label', ovT('미전달 메시지 상세 보기', 'View queued messages breakdown'));
-  qLight.title = ovT('아직 봇에게 전달되지 않은 미전달 메시지 수 (클릭해 상세 보기)', 'Undelivered messages waiting in queue (click for breakdown)');
+  const qTip = ovT('미전달 메시지 상세 보기 (사람 미확인·봇 전달 대기 합산)', 'View undelivered messages (includes human unconfirmed and bot queue)');
+  qLight.setAttribute('aria-label', qTip);
+  qLight.title = qTip;
  }
  const zOn = $('topoZoomOnlineBtn');
  if (zOn) {
