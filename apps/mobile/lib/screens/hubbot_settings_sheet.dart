@@ -1811,16 +1811,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       'auth_type': _isApiKeyProvider(normalized) ? 'api_key' : 'subscription',
     };
     if (_isCliSubscription(normalized)) {
-      // Never leak another provider's stale model or base_url when switching
-      // to a CLI subscription provider; let the server pick its default model.
-      final model = _detailModelCtrl.text.trim();
-      final currentPrimary = _normalizeProviderId(
-        _controller.hubBotConfig.provider,
-      );
-      if (normalized == currentPrimary && model.isNotEmpty) {
-        body['model'] = model;
-      }
-      return body;
+      return _cliProviderDetailBody(normalized, body);
     }
     body['model'] = _detailModelCtrl.text.trim();
     if (wire == 'ocx-proxy') {
