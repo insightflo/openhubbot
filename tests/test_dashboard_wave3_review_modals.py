@@ -490,7 +490,7 @@ const afterRevOpen = {
             _extract_balanced_js(board_src, "function closeTaskInspector(restoreFocus = true)"),
             _extract_balanced_js(board_src, "function ensureInspectorDraft(serverAssignees)"),
             _extract_balanced_js(board_src, "function getTaskInspectorSelectedAssignees()"),
-            _extract_balanced_js(board_src, "function renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet)"),
+            _extract_balanced_js(board_src, "function renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, botsList)"),
             _extract_balanced_js(board_src, "function openTaskInspector(taskId, triggerEl = null)"),
             _extract_balanced_js(sched_src, "function closeScheduleInspector(restoreFocus = true)"),
             _extract_balanced_js(sched_src, "function openScheduleInspector(item, triggerEl = null)"),
