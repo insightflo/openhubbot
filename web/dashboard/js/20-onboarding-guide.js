@@ -1164,12 +1164,12 @@ function applyStaticLang() {
  const pushOn = $('pushToggle') && $('pushToggle').getAttribute('aria-pressed') === 'true';
  setTxt('#pushToggleLabel', pushOn ? '알림 켜짐' : '알림', pushOn ? 'Alerts On' : 'Alerts');
  setTxt('#tokenButton .kub-lbl', '연결 설정', 'Hub Access');
- const filterLabels = {all:['전체','All'],online:['온라인','Online'],offline:['오프라인','Offline'],managed:['등록됨','Saved']};
- for (const b of $('viewFilters').querySelectorAll('button')) { const pair = filterLabels[b.dataset.filter]; if (pair) b.textContent = t(pair[0], pair[1]); }
+ const filterLabels = {all:['전체','All'],online:['온라인','Online'],working:['작업 중','Working'],offline:['오프라인','Offline'],managed:['등록됨','Saved']};
+ for (const b of $('viewFilters').querySelectorAll('button')) { const pair = filterLabels[b.dataset.filter]; if (!pair) continue; const lbl = b.querySelector('.topo-pill-lbl'); if (lbl) lbl.textContent = t(pair[0], pair[1]); else b.textContent = t(pair[0], pair[1]); }
  setTxt('#onlineLightLabel', '온라인', 'ONLINE');
  setTxt('#workingLightLabel', '작업 중', 'WORKING');
  setTxt('#offlineLightLabel', '오프라인', 'OFFLINE');
- setTxt('#queueLightLabel', '대기', 'QUEUED');
+ setTxt('#queueLightLabel', '미전달 메시지', 'Queued msgs');
  setTxt('#velocityUnitLabel', '분당 메시지', 'msg/min');
  setTxt('#deliveryMetricLabel', '전달률', 'Delivery');
  setTxt('#switchRoutingLabel', '연결선', 'Wire routing');
@@ -1186,13 +1186,10 @@ function applyStaticLang() {
  setTxt('#messageBubbles button[data-value="off"]', '꺼짐', 'Off');
  setTxt('#fitCamera', '맞춤', 'Fit');
  setTxt('#autoLayout', '자동 정렬', 'Auto layout');
+ setTxt('#topoZoomOnlineBtn', '온라인 맞춤', 'Fit Online');
  setTxt('#pauseNotice', '화면이 일시정지되었습니다. 스트림은 유지되며 재개 시 최신 상태를 표시합니다.', 'View paused. The stream stays connected; resume to see the latest state.');
  setTxt('.canvas-head h1', '토폴로지', 'Topology');
  if (typeof syncHomeOverviewLang === 'function') syncHomeOverviewLang();
- setTxt('#legendOnlineText', '온라인', 'Online');
- setTxt('#legendWorkingText', '작업 중', 'Working');
- setTxt('#legendOfflineText', '오프라인', 'Offline');
- setTxt('#legendQueuedText', '대기', 'Queued');
  setTxt('#legendGradientText', '선 끝 색 = 상대 봇 색 (화살표 = 보낸 쪽)', 'Line end = the other bot\'s colour (arrow = sender)');
  setTxt('#pairPopoverFlow', '전달 로그에서 보기', 'Show in Delivery Log');
  setTxt('.popover-foot .kt-foot-hint', '말풍선을 누르면 연결선에서 다시 재생됩니다', 'Click a bubble to replay on the topology');

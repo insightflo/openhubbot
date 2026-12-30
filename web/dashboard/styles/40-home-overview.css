@@ -102,22 +102,31 @@ body:not(.overview-mode) #homeOverviewSpace{display:none!important}
 .ov-bot-name{flex:1 1 auto;min-width:0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ov-bot-state{font-size:11px;color:var(--soft);white-space:nowrap}
 
-/* 4. Status pill direct toggles & slim Topology canvas header (#2, #4) */
+/* 4. Status pill direct toggles, dedicated queue metric & slim Topology canvas header (#2, #4) */
+.lights button[hidden],#topoZoomFitBtn[hidden],#topoZoomResetBtn[hidden]{display:none!important}
 button.light-toggle{cursor:pointer;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:4px 8px;color:var(--soft);font:600 11px/1.2 var(--font-sans)}
 button.light-toggle strong{font-variant-numeric:tabular-nums}
 button.light-toggle[aria-pressed="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
 button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
+button.queue-metric-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font:600 11.5px/1.2 var(--font-sans);letter-spacing:0;white-space:nowrap}
+button.queue-metric-pill strong{margin-left:2px;font:700 12.5px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--text)}
+button.queue-metric-pill.warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
+button.queue-metric-pill.warn strong{color:var(--notice-text)}
+button.queue-metric-pill:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .canvas-head{padding:8px 16px;align-items:center;gap:10px;border-bottom:1px solid var(--border-subtle);background:var(--panel)}
-.canvas-head-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.canvas-head-left{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .canvas-title{margin:0;font-size:14.5px;font-weight:700;color:var(--text);white-space:nowrap}
-.topo-status-pills{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
-.topo-status-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-size:11.5px;font-weight:600;white-space:nowrap}
-.topo-status-pill strong{font:700 12px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--text)}
+.topo-status-pills{display:inline-flex;align-items:center;gap:3px;padding:2px;border-radius:10px;border:1px solid var(--border);background:var(--pills-bg);flex-wrap:wrap}
+.topo-status-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--soft);font-size:11.5px;font-weight:600;white-space:nowrap}
+.topo-status-pill strong{font:700 11.5px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--text)}
 .topo-status-pill[aria-pressed="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
 .topo-status-pill[aria-pressed="true"] strong{color:var(--btn-active-text)}
-.topo-status-pill.is-warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
-.topo-status-pill.is-warn strong{color:var(--notice-text)}
-.topo-status-pill:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.topo-status-pill:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.camera-controls button{white-space:nowrap}
+.camera-controls .topo-zoom-presets{display:inline-flex;align-items:center;gap:4px;margin-left:0}
+.camera-controls .topo-zoom-btn,:root[data-theme="light"] .camera-controls .topo-zoom-btn{padding:4px 8px;font-size:11px;font-weight:500;border-radius:var(--r-sm,8px);border:1px solid var(--border);background:var(--btn-bg);color:var(--soft);white-space:nowrap;transition:opacity 140ms ease-out,transform 140ms ease-out}
+.camera-controls .topo-zoom-btn:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.canvas-foot .legend .legend-edge-hint{display:inline-flex;align-items:center;gap:6px;min-width:0}
 .topo-help-wrap{position:relative;display:inline-flex}
 .topo-help-btn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:999px;border:1px solid var(--border);background:var(--panel-2);color:var(--soft);font-size:12px;font-weight:700}
 .topo-help-btn[aria-expanded="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
@@ -191,7 +200,20 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  .home-overview-space{padding:12px 12px 24px}
  .ov-card{padding:13px 14px}
  .ov-bot-list{grid-template-columns:1fr}
- .canvas-head{padding:7px 10px}
+ .canvas-head{flex-direction:column;align-items:stretch;gap:6px;padding:7px 10px}
+ .canvas-head>div.canvas-head-left:first-child{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+ .canvas-head .canvas-title{display:none}
+ .canvas-head .topo-help-wrap{order:2}
+ .canvas-head .topo-help-btn{width:22px;height:22px;font-size:11px}
+ .topo-status-pills{flex:1 1 auto;gap:2px;padding:2px}
+ .topo-status-pill{padding:3px 6px;font-size:10.5px;gap:3px}
+ .topo-status-pill strong{font-size:10.5px}
+ .canvas-status{justify-content:space-between;gap:6px}
+ .camera-controls{gap:3px;flex-wrap:nowrap}
+ .camera-controls button,.camera-controls .topo-zoom-btn,:root[data-theme="light"] .camera-controls .topo-zoom-btn{padding:3px 6px;font-size:10.5px;white-space:nowrap}
+ .camera-controls span{min-width:34px;font-size:10px}
+ .canvas-foot .legend span:last-child{display:inline-flex}
+ .canvas-foot .legend .legend-edge-hint{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  .board-head{padding:6px 10px}
 }
 @media (prefers-reduced-motion: reduce){

@@ -850,10 +850,16 @@ function updateWorkingLight() {
    }
   }
  }
- $('workingCount').textContent = activeLabels.length;
- $('workingLight').classList.toggle('working', activeLabels.length > 0);
- $('workingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
- $('workingLight').title = activeLabels.length ? (t('활동중 (','Active (') + activeLabels.length + '): ' + activeLabels.join(', ')) : t('현재 작업 중인 에이전트 없음', 'No active agents right now');
+ const activeTitle = activeLabels.length ? (t('활동중 (','Active (') + activeLabels.length + '): ' + activeLabels.join(', ')) : t('현재 작업 중인 에이전트 없음', 'No active agents right now');
+ if ($('workingCount')) $('workingCount').textContent = activeLabels.length;
+ if ($('workingLight')) {
+  $('workingLight').classList.toggle('working', activeLabels.length > 0);
+  $('workingLight').title = activeTitle;
+ }
+ if ($('workingDot')) $('workingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
+ if ($('topoWorkingCount')) $('topoWorkingCount').textContent = activeLabels.length;
+ if ($('topoWorkingDot')) $('topoWorkingDot').className = activeLabels.length > 0 ? 'dot working' : 'dot off';
+ if ($('topoWorkingPill')) $('topoWorkingPill').title = activeTitle;
 }
 function render() {
  const data = displayed; if (!data) return;
@@ -861,18 +867,24 @@ function render() {
  if (selected && !peers().some(p => p.id === selected)) { selected = ''; fillEditor(); $('forceConfirm').hidden = true; syncSelectionControls(); }
  const stats = data.stats || {}, hub = data.hub || {};
  const allBots = botPeers(), onBots = allBots.filter(online), offBots = allBots.filter(p => !online(p));
+ const managedBots = allBots.filter(managed);
  const queued = stats.messages_undelivered == null ? peers().reduce((sum,p) => sum + num(p.undelivered_count),0) : num(stats.messages_undelivered);
- $('onlineCount').textContent = onBots.length;
- $('onlineLight').classList.toggle('online', onBots.length > 0);
- $('onlineDot').className = onBots.length > 0 ? 'dot' : 'dot off';
- $('onlineLight').title = onBots.length ? (t('온라인 (','Online (') + onBots.length + '): ' + onBots.map(peerLabel).join(', ')) : t('온라인 봇 없음', 'No online bots');
- $('offlineCount').textContent = offBots.length;
- $('offlineLight').title = offBots.length ? (t('오프라인 (','Offline (') + offBots.length + '): ' + offBots.map(peerLabel).join(', ')) : t('오프라인 봇 없음', 'No offline bots');
+ const onlineTitle = onBots.length ? (t('온라인 (','Online (') + onBots.length + '): ' + onBots.map(peerLabel).join(', ')) : t('온라인 봇 없음', 'No online bots');
+ const offlineTitle = offBots.length ? (t('오프라인 (','Offline (') + offBots.length + '): ' + offBots.map(peerLabel).join(', ')) : t('오프라인 봇 없음', 'No offline bots');
+ if ($('onlineCount')) $('onlineCount').textContent = onBots.length;
+ if ($('onlineLight')) { $('onlineLight').classList.toggle('online', onBots.length > 0); $('onlineLight').title = onlineTitle; }
+ if ($('onlineDot')) $('onlineDot').className = onBots.length > 0 ? 'dot' : 'dot off';
+ if ($('offlineCount')) $('offlineCount').textContent = offBots.length;
+ if ($('offlineLight')) $('offlineLight').title = offlineTitle;
+ if ($('topoOnlinePill')) $('topoOnlinePill').title = onlineTitle;
+ if ($('topoOfflinePill')) $('topoOfflinePill').title = offlineTitle;
+ if ($('topoAllPill')) $('topoAllPill').title = t('전체 봇 ' + allBots.length + '개 보기', 'Show all ' + allBots.length + ' bots');
+ if ($('topoManagedPill')) $('topoManagedPill').title = t('등록된 봇 ' + managedBots.length + '개 보기', 'Show ' + managedBots.length + ' saved bots');
  $('queuedCount').textContent = queued;
  updateWorkingLight();
  $('queueLight').classList.toggle('warn', queued > 0); $('queueDot').className = queued > 0 ? 'dot warn' : 'dot off';
  if (typeof syncTopologyStatusCounts === 'function') {
-  syncTopologyStatusCounts(onBots.length, num($('workingCount') && $('workingCount').textContent), offBots.length, queued);
+  syncTopologyStatusCounts(onBots.length, num($('workingCount') && $('workingCount').textContent), offBots.length, queued, allBots.length, managedBots.length);
  }
  const velocity = num(stats.msg_per_min), scale = Math.max(60, Math.ceil(velocity / 60) * 60), ratio = velocity / scale;
  $('velocity').textContent = velocity.toLocaleString(undefined,{maximumFractionDigits:1}); $('gaugeScale').textContent = '/ ' + scale;
