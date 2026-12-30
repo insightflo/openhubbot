@@ -16,6 +16,7 @@
  */
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import http from "node:http";
 import https from "node:https";
@@ -247,6 +248,7 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
     api_style: "cli",
     default_base_url: "",
     default_model: "claude-sonnet-4-5",
+    models: ["claude-sonnet-4-5", "claude-opus-4-6", "claude-haiku-5-5"],
     requires_api_key: false,
     cli: "claude",
     cli_args: ["auth", "login"],
@@ -260,6 +262,7 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
     api_style: "cli",
     default_base_url: "",
     default_model: "grok-4",
+    models: ["grok-4"],
     requires_api_key: false,
     cli: "grok",
     cli_args: ["login", "--device-auth"],
@@ -272,6 +275,7 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
     api_style: "cli",
     default_base_url: "",
     default_model: "gemini-2.5-flash",
+    models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash", "gemini-3-pro"],
     requires_api_key: false,
     cli: "gemini",
     allow_hosts: ["accounts.google.com", "oauth2.googleapis.com"],
@@ -4708,6 +4712,208 @@ function curatedHubBotModels(spec: HubBotProviderSpec): HubBotModelOption[] {
   return Array.from(ids).map(modelIdLabel);
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractCodexReasoningLevels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const levels = new Set<string>(["auto"]);
+  for (const item of raw) {
+    const level = typeof item === "string"
+      ? asTrimmedString(item).toLowerCase()
+      : isPlainRecord(item)
+        ? asTrimmedString(item.effort).toLowerCase()
+        : "";
+    if (level) levels.add(level);
+  }
+  return levels.size > 1 ? Array.from(levels) : undefined;
+}
+
+function readLocalCodexModels(): HubBotModelOption[] {
+  const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const cachePath = join(codexHome, "models_cache.json");
+  let parsed: unknown;
+  try {
+    if (!existsSync(cachePath)) return [];
+    parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+  } catch {
+    return [];
+  }
+  const models = isPlainRecord(parsed) && Array.isArray(parsed.models) ? parsed.models : [];
+  const hasVisibility = models.some(
+    (entry) => isPlainRecord(entry) && typeof entry.visibility === "string" && entry.visibility.trim() !== "",
+  );
+  const out: HubBotModelOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of models) {
+    if (!isPlainRecord(entry)) continue;
+    const id = asTrimmedString(entry.slug) || asTrimmedString(entry.id);
+    if (!id || id.includes("/") || seen.has(id)) continue;
+    const visibility = asTrimmedString(entry.visibility).toLowerCase();
+    if (hasVisibility ? visibility !== "list" : visibility === "hide") continue;
+    seen.add(id);
+    const label = asTrimmedString(entry.display_name) || id;
+    const reasoning_levels = extractCodexReasoningLevels(entry.supported_reasoning_levels);
+    out.push({
+      id,
+      label,
+      ...(reasoning_levels ? { reasoning_levels } : {}),
+    });
+  }
+  return out;
+}
+
+export const HUBBOT_MODEL_CATALOG_CACHE_KEY = "hubbot_model_catalog_cache";
+const HUBBOT_MODEL_CATALOG_REFRESH_DEFAULT_MS = 6 * 60 * 60 * 1000;
+const HUBBOT_MODEL_CATALOG_REFRESH_MIN_MS = 60 * 1000;
+
+export interface HubBotModelCatalogCacheEntry {
+  updated_at: string;
+  source: "cli_cache" | "catalog";
+  models: HubBotModelOption[];
+}
+
+function isCliSubscriptionProvider(spec: HubBotProviderSpec): boolean {
+  return spec.api_style === "cli" || (spec.auth_type === "subscription" && spec.api_style !== "openai");
+}
+
+function normalizeCachedModelOptions(raw: unknown): HubBotModelOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HubBotModelOption[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const id = asTrimmedString(item.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = asTrimmedString(item.label) || id;
+    const rawLevels = Array.isArray(item.reasoning_levels)
+      ? item.reasoning_levels.map((level) => asTrimmedString(level)).filter(Boolean)
+      : [];
+    out.push({
+      id,
+      label,
+      ...(rawLevels.length > 0 ? { reasoning_levels: rawLevels } : {}),
+    });
+  }
+  return out;
+}
+
+function readHubBotModelCatalogCache(host: HubBotSettingStore): Record<string, HubBotModelCatalogCacheEntry> {
+  const raw = host.getSetting(HUBBOT_MODEL_CATALOG_CACHE_KEY);
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!isPlainRecord(parsed)) return {};
+  const out: Record<string, HubBotModelCatalogCacheEntry> = {};
+  for (const [providerId, entry] of Object.entries(parsed)) {
+    if (!isPlainRecord(entry)) continue;
+    const models = normalizeCachedModelOptions(entry.models);
+    if (models.length === 0) continue;
+    const source = entry.source === "cli_cache" ? "cli_cache" : "catalog";
+    const updated_at = asTrimmedString(entry.updated_at);
+    out[providerId] = { updated_at, source, models };
+  }
+  return out;
+}
+
+function writeHubBotModelCatalogCache(
+  host: HubBotSettingStore,
+  cache: Record<string, HubBotModelCatalogCacheEntry>,
+): void {
+  host.setSetting(HUBBOT_MODEL_CATALOG_CACHE_KEY, JSON.stringify(cache));
+}
+
+export function refreshSubscriptionModelCatalogs(
+  host: HubBotSettingStore,
+): Record<string, { updated_at: string; count: number }> {
+  const cache = readHubBotModelCatalogCache(host);
+  const now = new Date().toISOString();
+  const summary: Record<string, { updated_at: string; count: number }> = {};
+
+  // Never make external HTTP calls or transmit OAuth tokens here.
+  for (const spec of HUBBOT_PROVIDERS) {
+    if (!isCliSubscriptionProvider(spec)) continue;
+    if (spec.id === "chatgpt-sub") {
+      const localCodexModels = readLocalCodexModels();
+      if (localCodexModels.length > 0) {
+        cache[spec.id] = {
+          updated_at: now,
+          source: "cli_cache",
+          models: localCodexModels,
+        };
+      } else if (!cache[spec.id] || cache[spec.id].models.length === 0) {
+        cache[spec.id] = {
+          updated_at: now,
+          source: "catalog",
+          models: curatedHubBotModels(spec),
+        };
+      }
+    } else {
+      cache[spec.id] = {
+        updated_at: now,
+        source: "catalog",
+        models: curatedHubBotModels(spec),
+      };
+    }
+    summary[spec.id] = {
+      updated_at: cache[spec.id].updated_at,
+      count: cache[spec.id].models.length,
+    };
+  }
+
+  writeHubBotModelCatalogCache(host, cache);
+  return summary;
+}
+
+export function startHubBotModelCatalogRefresher(
+  host: HubBotSettingStore,
+  opts: { intervalMs?: number } = {},
+): {
+  stop(): void;
+  refreshNow(): Record<string, { updated_at: string; count: number }>;
+} {
+  const envRaw = Number(process.env.CLAUDE_PEERS_MODEL_CATALOG_REFRESH_MS);
+  const requested = Number.isFinite(opts.intervalMs) && (opts.intervalMs as number) > 0
+    ? Number(opts.intervalMs)
+    : (Number.isFinite(envRaw) && envRaw > 0 ? envRaw : HUBBOT_MODEL_CATALOG_REFRESH_DEFAULT_MS);
+  const intervalMs = Math.max(HUBBOT_MODEL_CATALOG_REFRESH_MIN_MS, Math.floor(requested));
+
+  const refreshNow = (): Record<string, { updated_at: string; count: number }> => {
+    try {
+      return refreshSubscriptionModelCatalogs(host);
+    } catch {
+      return {};
+    }
+  };
+
+  let stopped = false;
+  const initialTimer = setTimeout(() => {
+    if (!stopped) refreshNow();
+  }, 0);
+  initialTimer.unref?.();
+
+  const intervalTimer = setInterval(() => {
+    if (!stopped) refreshNow();
+  }, intervalMs);
+  intervalTimer.unref?.();
+
+  return {
+    stop(): void {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(initialTimer);
+      clearInterval(intervalTimer);
+    },
+    refreshNow,
+  };
+}
+
 function mergeHubBotModels(
   provider: string,
   saved: readonly string[],
@@ -4715,15 +4921,30 @@ function mergeHubBotModels(
   live: readonly HubBotModelOption[],
 ): HubBotModelOption[] {
   const out: HubBotModelOption[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
   const add = (item: HubBotModelOption) => {
     const id = asTrimmedString(item.id);
-    if (!id || seen.has(id) || out.length >= HUBBOT_MODELS_MAX_ITEMS) return;
-    seen.add(id);
+    if (!id) return;
+    const existingIdx = seen.get(id);
+    if (existingIdx !== undefined) {
+      const existing = out[existingIdx];
+      const nextLabel = asTrimmedString(item.label);
+      if (existing.label === id && nextLabel && nextLabel !== id) {
+        existing.label = nextLabel;
+      }
+      if (item.reasoning_levels?.length && (!existing.reasoning_levels || existing.reasoning_levels.length <= 1)) {
+        existing.reasoning_levels = [...item.reasoning_levels];
+      }
+      return;
+    }
+    if (out.length >= HUBBOT_MODELS_MAX_ITEMS) return;
+    seen.set(id, out.length);
     out.push({
       id,
       label: asTrimmedString(item.label) || id,
-      reasoning_levels: [...resolveHubBotModelReasoningPreset(provider, id).levels],
+      reasoning_levels: item.reasoning_levels?.length
+        ? [...item.reasoning_levels]
+        : [...resolveHubBotModelReasoningPreset(provider, id).levels],
     });
   };
   for (const id of saved) if (asTrimmedString(id)) add(modelIdLabel(asTrimmedString(id)));
@@ -5086,12 +5307,46 @@ export async function listHubBotProviderModels(
   }
 
   // CLI/subscription OAuth providers never ship their token to external URLs.
-  if (spec.api_style === "cli" || spec.auth_type === "subscription" && spec.api_style !== "openai") {
+  if (isCliSubscriptionProvider(spec)) {
+    const persisted = readHubBotModelCatalogCache(host);
+    const cachedModels = persisted[provider]?.models ?? [];
+    let discovered: HubBotModelOption[] = cachedModels;
+
+    if (provider === "chatgpt-sub") {
+      const localCodexModels = readLocalCodexModels();
+      if (localCodexModels.length > 0) {
+        discovered = localCodexModels;
+        if (opts.refresh) {
+          try {
+            persisted[provider] = {
+              updated_at: new Date().toISOString(),
+              source: "cli_cache",
+              models: localCodexModels,
+            };
+            writeHubBotModelCatalogCache(host, persisted);
+          } catch {
+            // Read-only / transient store errors must not break model listing.
+          }
+        }
+      }
+    } else if (opts.refresh) {
+      try {
+        persisted[provider] = {
+          updated_at: new Date().toISOString(),
+          source: "catalog",
+          models: defaults,
+        };
+        writeHubBotModelCatalogCache(host, persisted);
+      } catch {
+        // Read-only / transient store errors must not break model listing.
+      }
+    }
+
     return {
       ok: true,
       provider,
       source: "catalog",
-      models: mergeHubBotModels(provider, savedModels, defaults, []),
+      models: mergeHubBotModels(provider, savedModels, defaults, discovered),
     };
   }
   if (provider === "oauth-bearer") {

@@ -4537,5 +4537,260 @@ class HubBotAuthCredentialIsolationTests(unittest.TestCase):
         self.assertEqual(r["after"]["api_key"], "")
 
 
+_CHATGPT_SUB_MODELS_SCRIPT = r"""
+import { listHubBotProviderModels } from __AUTH_IMPORT__;
+
+function makeHost() {
+  const settings = new Map<string, string>();
+  return {
+    getSetting(key: string) { return settings.get(key) ?? null; },
+    setSetting(key: string, value: string) { settings.set(key, value); },
+    deleteSetting(key: string) { settings.delete(key); },
+  };
+}
+
+const host = makeHost();
+const result = await listHubBotProviderModels(host, "chatgpt-sub");
+console.log(JSON.stringify(result));
+"""
+
+
+class HubBotChatGptSubLocalModelsTests(unittest.TestCase):
+    def _run_with_codex_home(self, codex_home: Path) -> dict:
+        bun = shutil.which("bun")
+        if bun is None:
+            raise AssertionError("bun is required for chatgpt-sub local model cache tests")
+        script = _CHATGPT_SUB_MODELS_SCRIPT.replace("__AUTH_IMPORT__", json.dumps(str(AUTH_TS)))
+        with tempfile.TemporaryDirectory(prefix="hubbot_codex_models_script_") as tmp:
+            script_path = Path(tmp) / "codex_models.ts"
+            script_path.write_text(script, encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HUBBOT_")}
+            env["CODEX_HOME"] = str(codex_home)
+            proc = subprocess.run(
+                [bun, str(script_path)],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"chatgpt-sub local model cache script failed (rc={proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
+        return json.loads(lines[-1])
+
+    def test_reads_visible_native_models_from_codex_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="codex_home_valid_") as tmp:
+            codex_home = Path(tmp)
+            cache = {
+                "models": [
+                    {
+                        "slug": "gpt-5.6-luna",
+                        "display_name": "GPT-5.6-Luna",
+                        "visibility": "list",
+                        "supported_reasoning_levels": [
+                            {"effort": "low", "description": "Fast"},
+                            {"effort": "high", "description": "Deep"},
+                        ],
+                    },
+                    {
+                        "slug": "gpt-reserve",
+                        "display_name": "GPT-Reserve",
+                        "visibility": "hide",
+                    },
+                    {
+                        "slug": "glm-zcode/glm-5.3",
+                        "display_name": "GLM-5.3",
+                        "visibility": "list",
+                    },
+                ]
+            }
+            (codex_home / "models_cache.json").write_text(json.dumps(cache), encoding="utf-8")
+            res = self._run_with_codex_home(codex_home)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["provider"], "chatgpt-sub")
+        self.assertEqual(res["source"], "catalog")
+        by_id = {m["id"]: m for m in res["models"]}
+        self.assertIn("gpt-5-codex", by_id)
+        self.assertIn("gpt-5.6-luna", by_id)
+        self.assertEqual(by_id["gpt-5.6-luna"]["label"], "GPT-5.6-Luna")
+        self.assertEqual(by_id["gpt-5.6-luna"]["reasoning_levels"], ["auto", "low", "high"])
+        self.assertNotIn("gpt-reserve", by_id)
+        self.assertNotIn("glm-zcode/glm-5.3", by_id)
+
+    def test_missing_or_corrupt_codex_cache_falls_back_to_catalog(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="codex_home_missing_") as tmp:
+            res_missing = self._run_with_codex_home(Path(tmp))
+        self.assertTrue(res_missing["ok"])
+        self.assertEqual(res_missing["provider"], "chatgpt-sub")
+        self.assertEqual(res_missing["source"], "catalog")
+        self.assertEqual([m["id"] for m in res_missing["models"]], ["gpt-5-codex"])
+
+        with tempfile.TemporaryDirectory(prefix="codex_home_corrupt_") as tmp:
+            codex_home = Path(tmp)
+            (codex_home / "models_cache.json").write_text("{not valid json", encoding="utf-8")
+            res_corrupt = self._run_with_codex_home(codex_home)
+        self.assertTrue(res_corrupt["ok"])
+        self.assertEqual(res_corrupt["provider"], "chatgpt-sub")
+        self.assertEqual(res_corrupt["source"], "catalog")
+        self.assertEqual([m["id"] for m in res_corrupt["models"]], ["gpt-5-codex"])
+
+
+_SUBSCRIPTION_CATALOG_REFRESH_SCRIPT = r"""
+import {
+  HUBBOT_MODEL_CATALOG_CACHE_KEY,
+  listHubBotProviderModels,
+  refreshSubscriptionModelCatalogs,
+  startHubBotModelCatalogRefresher,
+} from __AUTH_IMPORT__;
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+function makeHost() {
+  const settings = new Map<string, string>();
+  return {
+    settings,
+    getSetting(key: string) { return settings.get(key) ?? null; },
+    setSetting(key: string, value: string) { settings.set(key, value); },
+    deleteSetting(key: string) { settings.delete(key); },
+  };
+}
+
+const codexHome = process.env.CODEX_HOME || "";
+const cachePath = join(codexHome, "models_cache.json");
+const host = makeHost();
+
+// 1. Refresh persists chatgpt-sub from local Codex cache + curated catalogs for others
+const firstSummary = refreshSubscriptionModelCatalogs(host);
+const firstCacheRaw = host.getSetting(HUBBOT_MODEL_CATALOG_CACHE_KEY);
+const firstCache = firstCacheRaw ? JSON.parse(firstCacheRaw) : null;
+
+// 2. Remove cache file and verify refresh preserves previous chatgpt-sub entry
+rmSync(cachePath, { force: true });
+const missingSummary = refreshSubscriptionModelCatalogs(host);
+const missingCache = JSON.parse(host.getSetting(HUBBOT_MODEL_CATALOG_CACHE_KEY) || "{}");
+const afterMissingList = await listHubBotProviderModels(host, "chatgpt-sub");
+
+// 3. Corrupt cache file and verify listHubBotProviderModels still falls back to persisted cache
+writeFileSync(cachePath, "{corrupt json", "utf8");
+const corruptSummary = refreshSubscriptionModelCatalogs(host);
+const afterCorruptList = await listHubBotProviderModels(host, "chatgpt-sub");
+
+// 4. Refresh=true writes updated local cache back to hub_settings
+writeFileSync(cachePath, JSON.stringify({
+  models: [
+    { slug: "gpt-5.7-nova", display_name: "GPT-5.7-Nova", visibility: "list" },
+  ],
+}), "utf8");
+const afterRefreshList = await listHubBotProviderModels(host, "chatgpt-sub", { refresh: true });
+const refreshedCache = JSON.parse(host.getSetting(HUBBOT_MODEL_CATALOG_CACHE_KEY) || "{}");
+
+// 5. Curated fallback models for claude-sub, grok-sub, gemini-sub
+const claudeList = await listHubBotProviderModels(host, "claude-sub");
+const grokList = await listHubBotProviderModels(host, "grok-sub");
+const geminiList = await listHubBotProviderModels(host, "gemini-sub");
+
+// 6. Refresher starts and stops cleanly without blocking exit
+const refresher = startHubBotModelCatalogRefresher(host, { intervalMs: 120_000 });
+refresher.stop();
+
+console.log(JSON.stringify({
+  firstSummary,
+  firstCache,
+  missingSummary,
+  missingCache,
+  afterMissingList,
+  corruptSummary,
+  afterCorruptList,
+  afterRefreshList,
+  refreshedCache,
+  claudeList,
+  grokList,
+  geminiList,
+}));
+"""
+
+
+class HubBotSubscriptionModelCatalogRefreshTests(unittest.TestCase):
+    def test_refresh_persists_codex_cache_and_preserves_on_missing_or_corrupt(self) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            raise AssertionError("bun is required for subscription model catalog refresh tests")
+        script = _SUBSCRIPTION_CATALOG_REFRESH_SCRIPT.replace("__AUTH_IMPORT__", json.dumps(str(AUTH_TS)))
+        with tempfile.TemporaryDirectory(prefix="hubbot_catalog_refresh_") as tmp:
+            codex_home = Path(tmp) / "codex_home"
+            codex_home.mkdir()
+            (codex_home / "models_cache.json").write_text(
+                json.dumps({
+                    "models": [
+                        {
+                            "slug": "gpt-5.6-luna",
+                            "display_name": "GPT-5.6-Luna",
+                            "visibility": "list",
+                            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            script_path = Path(tmp) / "catalog_refresh.ts"
+            script_path.write_text(script, encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HUBBOT_")}
+            env["CODEX_HOME"] = str(codex_home)
+            proc = subprocess.run(
+                [bun, str(script_path)],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"catalog refresh script failed (rc={proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        payload = json.loads([line for line in proc.stdout.strip().splitlines() if line.strip()][-1])
+
+        # 1. Initial refresh persisted chatgpt-sub from local Codex cache
+        self.assertEqual(payload["firstSummary"]["chatgpt-sub"]["count"], 1)
+        self.assertEqual(payload["firstCache"]["chatgpt-sub"]["source"], "cli_cache")
+        self.assertEqual(payload["firstCache"]["chatgpt-sub"]["models"][0]["id"], "gpt-5.6-luna")
+        self.assertEqual(payload["firstCache"]["claude-sub"]["source"], "catalog")
+        self.assertEqual(payload["firstCache"]["gemini-sub"]["source"], "catalog")
+        self.assertEqual(payload["firstCache"]["grok-sub"]["source"], "catalog")
+
+        # 2. Missing cache file preserves previously persisted chatgpt-sub entry
+        self.assertEqual(payload["missingSummary"]["chatgpt-sub"]["count"], 1)
+        self.assertEqual(payload["missingCache"]["chatgpt-sub"]["source"], "cli_cache")
+        self.assertEqual(payload["missingCache"]["chatgpt-sub"]["models"][0]["id"], "gpt-5.6-luna")
+        self.assertIn("gpt-5.6-luna", [m["id"] for m in payload["afterMissingList"]["models"]])
+
+        # 3. Corrupt cache file still falls back to persisted chatgpt-sub entry
+        self.assertEqual(payload["corruptSummary"]["chatgpt-sub"]["count"], 1)
+        self.assertIn("gpt-5.6-luna", [m["id"] for m in payload["afterCorruptList"]["models"]])
+
+        # 4. opts.refresh: true writes new local cache back into hub_settings
+        self.assertIn("gpt-5.7-nova", [m["id"] for m in payload["afterRefreshList"]["models"]])
+        self.assertEqual(payload["refreshedCache"]["chatgpt-sub"]["models"][0]["id"], "gpt-5.7-nova")
+
+        # 5. Curated fallback models for claude-sub, grok-sub, gemini-sub
+        self.assertEqual(
+            [m["id"] for m in payload["claudeList"]["models"]],
+            ["claude-sonnet-4-5", "claude-opus-4-6", "claude-haiku-5-5"],
+        )
+        self.assertEqual([m["id"] for m in payload["grokList"]["models"]], ["grok-4"])
+        self.assertEqual(
+            [m["id"] for m in payload["geminiList"]["models"]],
+            ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-flash", "gemini-3-pro"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
