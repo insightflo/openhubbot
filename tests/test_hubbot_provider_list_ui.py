@@ -4403,6 +4403,31 @@ try {
     const probe = await testHubBotConnection(host, {});
     results.directOllamaProbe = { probe, requests: seen.slice() };
   }
+
+  // 2e. Issue #455: switching zai (glm-5.3, api.z.ai) -> chatgpt-sub with
+  // omitted model and explicit stale base_url resets model to gpt-5-codex and
+  // clears base_url.
+  {
+    const host = makeHost();
+    saveHubBotConfig(host, {
+      provider: "zai",
+      auth_type: "api_key",
+      base_url: "https://api.z.ai/api/coding/paas/v4",
+      model: "glm-5.3",
+      api_key: "zai-key-canary-5555",
+    });
+    const afterZai = loadHubBotConfig(host);
+    saveHubBotConfig(host, {
+      provider: "chatgpt-sub",
+      auth_type: "subscription",
+      base_url: "https://api.z.ai/api/coding/paas/v4",
+    });
+    const afterChatgptSub = loadHubBotConfig(host);
+    results.switchZaiToChatgptSub = {
+      before: { provider: afterZai.provider, model: afterZai.model, base_url: afterZai.base_url },
+      after: { provider: afterChatgptSub.provider, model: afterChatgptSub.model, base_url: afterChatgptSub.base_url, api_key: afterChatgptSub.api_key },
+    };
+  }
 } finally {
   server.stop(true);
   for (const dir of dirs) {
@@ -4500,6 +4525,16 @@ class HubBotAuthCredentialIsolationTests(unittest.TestCase):
     def test_direct_ollama_probe_reaches_mock_without_credentials(self) -> None:
         payload = self.results["directOllamaProbe"]
         self._assert_probe_isolated(payload, ("sk-leak-canary-api-key-2222", "oauth-leak-canary-token-3333"), "direct_ollama_probe")
+
+    def test_switch_zai_to_chatgpt_sub_resets_model_and_clears_base_url(self) -> None:
+        r = self.results["switchZaiToChatgptSub"]
+        self.assertEqual(r["before"]["provider"], "zai")
+        self.assertEqual(r["before"]["model"], "glm-5.3")
+        self.assertEqual(r["before"]["base_url"], "https://api.z.ai/api/coding/paas/v4")
+        self.assertEqual(r["after"]["provider"], "chatgpt-sub")
+        self.assertEqual(r["after"]["model"], "gpt-5-codex")
+        self.assertEqual(r["after"]["base_url"], "")
+        self.assertEqual(r["after"]["api_key"], "")
 
 
 if __name__ == "__main__":

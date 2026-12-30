@@ -1809,9 +1809,11 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       'mode': 'autonomous',
       'provider': wire,
       'auth_type': _isApiKeyProvider(normalized) ? 'api_key' : 'subscription',
-      'model': _detailModelCtrl.text.trim(),
     };
-    if (_isCliSubscription(normalized)) return body;
+    if (_isCliSubscription(normalized)) {
+      return _cliProviderDetailBody(normalized, body);
+    }
+    body['model'] = _detailModelCtrl.text.trim();
     if (wire == 'ocx-proxy') {
       final base = _baseUrlCtrl.text.trim();
       body['base_url'] = base.isEmpty ? _kOcxProxyDefaultBaseUrl : base;
