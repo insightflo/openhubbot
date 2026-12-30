@@ -32,6 +32,12 @@ const DONE_COOLDOWN_MS = 3 * 60 * 60_000;
 const RETRY_BASE_MS = 5 * 60_000;
 const MAX_ATTEMPTS = 3;
 const OPEN_COOLDOWN_MS = 30 * 60_000;
+const OVERDUE_CHECKIN_MS = 2 * 60 * 60_000;
+const MAX_PROACTIVE_FOLLOWUPS = 2;
+const HIGH_PRIORITY_MIN_SETTLE_MS = 10_000;
+const HIGH_PRIORITY_MIN_COOLDOWN_MS = 5 * 60_000;
+const HIGH_PRIORITY_MIN_REPLY_WAIT_MS = 15 * 60_000;
+const HIGH_PRIORITY_MIN_OVERDUE_MS = 15 * 60_000;
 const REASON_MAX = 160;
 const QUESTION_MAX = 400;
 const MAX_PARTNERS_ASKED = 2;
@@ -42,6 +48,33 @@ const ROUTINE_MIN_OTHER_ROUNDS = 2;
 const ROUTINE_TITLE_MIN = 4;
 const ROUTINE_LOOKBACK_MS = 60 * DAY_MS;
 
+export function taskPriorityRank(priority: string | null | undefined): number {
+  switch (String(priority ?? "").trim().toLowerCase()) {
+    case "urgent": return 0;
+    case "high": return 1;
+    case "normal": return 2;
+    case "low": return 3;
+    default: return 2;
+  }
+}
+
+export function isHighPriorityTask(priority: string | null | undefined): boolean {
+  const norm = String(priority ?? "").trim().toLowerCase();
+  return norm === "urgent" || norm === "high";
+}
+
+/**
+ * Scales a base interval down by half for high/urgent tasks while enforcing a
+ * production floor so check-ins never spam, yet preserving proportionality for
+ * small test-configured intervals.
+ */
+export function priorityDurationMs(priority: string | null | undefined, baseMs: number, prodFloorMs: number): number {
+  if (baseMs <= 0) return 0;
+  if (!isHighPriorityTask(priority)) return baseMs;
+  const half = Math.floor(baseMs / 2);
+  return baseMs >= prodFloorMs ? Math.max(prodFloorMs, half) : Math.max(1, half);
+}
+
 export type TaskStatusVerdict = "working" | "finished" | "unclear";
 
 export interface TaskStatusCheckTaskRow {
@@ -49,6 +82,8 @@ export interface TaskStatusCheckTaskRow {
   title: string;
   description: string;
   status: string;
+  priority?: string | null;
+  due_at?: string | null;
   created_by?: string | null;
   assignees_json: string;
   updates_json?: string;
@@ -77,7 +112,7 @@ type UpdateEntry = { at: string; by: string; kind: string; text: string };
 
 interface CheckRow {
   task_id: number;
-  /** `due`: schedules just ended. `waiting`: answered, look again on a new report. */
+  /** `due`: schedules just ended or overdue adoption needs a look. `waiting`: answered, look again on a new report or bounded follow-up. */
   state: "due" | "waiting" | "idle";
   next_at: string;
   deadline_at: string | null;
@@ -86,6 +121,12 @@ interface CheckRow {
   asked_for: string;
   /** Partners asked since the last clear answer. Kept when a person decides, so a late answer still counts. */
   asked_json: string;
+  /** Bounded count of automated proactive follow-ups since the last real report. */
+  followup_count: number;
+  last_followup_at: string;
+  checked_at: string;
+  /** Overdue anchor ISO timestamp already escalated once to CEO briefing. */
+  escalated_for: string;
 }
 
 export interface TaskStatusCheckDeps {
@@ -108,17 +149,32 @@ export interface TaskStatusCheckDeps {
   queueBriefing: (item: { taskId: number; botId: string | null; title: string; summary: string; dedupKey: string }) => void;
   scheduleSyncActor: string;
   hubBotId: string;
-  settings: { intervalMs: number; settleMs: number; replyWaitMs: number };
+  settings: {
+    intervalMs: number;
+    settleMs: number;
+    replyWaitMs: number;
+    openCooldownMs?: number;
+    overdueCheckInMs?: number;
+    maxFollowups?: number;
+  };
 }
+
+type OverdueInfo = {
+  anchorAt: string | null;
+  wakeLimited: boolean;
+  lastWakeupAt: string | null;
+};
 
 type Candidate = {
   task: TaskStatusCheckTaskRow;
-  why: "schedule_ended" | "review" | "done";
+  why: "schedule_ended" | "overdue_open" | "priority_checkin" | "review" | "done";
   check: CheckRow | null;
   /** Newest report this look covers. */
   newest: string;
   asked: Asked[];
   partners: TaskStatusCheckPartner[];
+  proactive: boolean;
+  overdue: OverdueInfo;
 };
 
 type LinkedRow = {
@@ -184,8 +240,17 @@ export function ensureTaskStatusCheckSchema(db: Database): void {
     attempts INTEGER NOT NULL DEFAULT 0,
     seen_at TEXT NOT NULL DEFAULT '',
     asked_for TEXT NOT NULL DEFAULT '',
-    asked_json TEXT NOT NULL DEFAULT '[]'
+    asked_json TEXT NOT NULL DEFAULT '[]',
+    followup_count INTEGER NOT NULL DEFAULT 0,
+    last_followup_at TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL DEFAULT '',
+    escalated_for TEXT NOT NULL DEFAULT ''
   )`);
+  const checkColumns = new Set((db.query("PRAGMA table_info(task_status_checks)").all() as Array<{ name: string }>).map((c) => c.name));
+  if (!checkColumns.has("followup_count")) db.run("ALTER TABLE task_status_checks ADD COLUMN followup_count INTEGER NOT NULL DEFAULT 0");
+  if (!checkColumns.has("last_followup_at")) db.run("ALTER TABLE task_status_checks ADD COLUMN last_followup_at TEXT NOT NULL DEFAULT ''");
+  if (!checkColumns.has("checked_at")) db.run("ALTER TABLE task_status_checks ADD COLUMN checked_at TEXT NOT NULL DEFAULT ''");
+  if (!checkColumns.has("escalated_for")) db.run("ALTER TABLE task_status_checks ADD COLUMN escalated_for TEXT NOT NULL DEFAULT ''");
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_task ON bot_schedule_series(task_id, active)");
 }
@@ -211,26 +276,36 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
   function saveCheck(id: number, patch: Partial<Omit<CheckRow, "task_id">>): void {
     const next = {
       state: "idle", next_at: "", deadline_at: null, attempts: 0, seen_at: "", asked_for: "", asked_json: "[]",
+      followup_count: 0, last_followup_at: "", checked_at: "", escalated_for: "",
       ...(getCheck(id) ?? {}), ...patch,
     } as CheckRow;
     db.run(
-      `INSERT INTO task_status_checks (task_id, state, next_at, deadline_at, attempts, seen_at, asked_for, asked_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO task_status_checks (task_id, state, next_at, deadline_at, attempts, seen_at, asked_for, asked_json, followup_count, last_followup_at, checked_at, escalated_for)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(task_id) DO UPDATE SET state = excluded.state, next_at = excluded.next_at,
          deadline_at = excluded.deadline_at, attempts = excluded.attempts,
-         seen_at = excluded.seen_at, asked_for = excluded.asked_for, asked_json = excluded.asked_json`,
-      [id, next.state, next.next_at, next.deadline_at, next.attempts, next.seen_at, next.asked_for, next.asked_json],
+         seen_at = excluded.seen_at, asked_for = excluded.asked_for, asked_json = excluded.asked_json,
+         followup_count = excluded.followup_count, last_followup_at = excluded.last_followup_at,
+         checked_at = excluded.checked_at, escalated_for = excluded.escalated_for`,
+      [
+        id, next.state, next.next_at, next.deadline_at, next.attempts, next.seen_at, next.asked_for, next.asked_json,
+        next.followup_count, next.last_followup_at, next.checked_at, next.escalated_for,
+      ],
     );
   }
 
   /** Called by the schedule sync, inside its transaction, when a bot closed the last schedule. */
   function request(taskId: number, nowIso: string): void {
+    const task = getTask(taskId);
+    const settle = priorityDurationMs(task?.priority, settings.settleMs, HIGH_PRIORITY_MIN_SETTLE_MS);
     saveCheck(taskId, {
       state: "due",
-      next_at: iso(Date.parse(nowIso) + settings.settleMs),
+      next_at: iso(Date.parse(nowIso) + settle),
       deadline_at: null,
       attempts: 0,
       asked_json: "[]",
+      followup_count: 0,
+      last_followup_at: "",
     });
   }
 
@@ -239,6 +314,70 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       `SELECT (SELECT COUNT(*) FROM bot_schedules WHERE task_id = ?1 AND status IN ('pending', 'hold', 'deferred'))
             + (SELECT COUNT(*) FROM bot_schedule_series WHERE task_id = ?1 AND active = 1) AS cnt`,
     ).get(taskId) as { cnt: number }).cnt);
+  }
+
+  /**
+   * Open schedules still actively carrying the task forward. Excludes past-due
+   * pending schedules that hit `max_wakeups_reached`, because the wakeup loop
+   * will never wake them again.
+   */
+  function carryingScheduleCount(taskId: number, nowIso: string): number {
+    return Number((db.query(
+      `SELECT (SELECT COUNT(*) FROM bot_schedules
+                WHERE task_id = ?1
+                  AND status IN ('pending', 'hold', 'deferred')
+                  AND NOT (status = 'pending' AND scheduled_at <= ?2 AND COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached'))
+            + (SELECT COUNT(*) FROM bot_schedule_series WHERE task_id = ?1 AND active = 1) AS cnt`,
+    ).get(taskId, nowIso) as { cnt: number }).cnt);
+  }
+
+  function overdueInfo(task: TaskStatusCheckTaskRow, nowIso: string): OverdueInfo {
+    if (task.status !== "queued" && task.status !== "in_progress") {
+      return { anchorAt: null, wakeLimited: false, lastWakeupAt: null };
+    }
+    if (carryingScheduleCount(task.id, nowIso) > 0) {
+      return { anchorAt: null, wakeLimited: false, lastWakeupAt: null };
+    }
+    const wakeLimitedRow = db.query(
+      `SELECT scheduled_at, last_wakeup_at FROM bot_schedules
+        WHERE task_id = ?1 AND status = 'pending' AND scheduled_at <= ?2
+          AND COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached'
+        ORDER BY scheduled_at DESC, id DESC LIMIT 1`,
+    ).get(task.id, nowIso) as { scheduled_at: string; last_wakeup_at: string | null } | null;
+    if (wakeLimitedRow) {
+      return {
+        anchorAt: wakeLimitedRow.scheduled_at,
+        wakeLimited: true,
+        lastWakeupAt: wakeLimitedRow.last_wakeup_at ?? null,
+      };
+    }
+    const pastDoneRow = db.query(
+      `SELECT MAX(scheduled_at) AS at FROM bot_schedules
+        WHERE task_id = ?1 AND status = 'done' AND scheduled_at <= ?2`,
+    ).get(task.id, nowIso) as { at: string | null } | null;
+    if (pastDoneRow?.at) {
+      return { anchorAt: pastDoneRow.at, wakeLimited: false, lastWakeupAt: null };
+    }
+    if (task.due_at && task.due_at <= nowIso) {
+      return { anchorAt: task.due_at, wakeLimited: false, lastWakeupAt: null };
+    }
+    return { anchorAt: null, wakeLimited: false, lastWakeupAt: null };
+  }
+
+  function openCooldownFor(priority: string | null | undefined): number {
+    return priorityDurationMs(priority, settings.openCooldownMs ?? OPEN_COOLDOWN_MS, HIGH_PRIORITY_MIN_COOLDOWN_MS);
+  }
+
+  function overdueCadenceFor(priority: string | null | undefined): number {
+    return priorityDurationMs(priority, settings.overdueCheckInMs ?? OVERDUE_CHECKIN_MS, HIGH_PRIORITY_MIN_OVERDUE_MS);
+  }
+
+  function replyWaitFor(priority: string | null | undefined): number {
+    return priorityDurationMs(priority, settings.replyWaitMs, HIGH_PRIORITY_MIN_REPLY_WAIT_MS);
+  }
+
+  function maxFollowupsCap(): number {
+    return Math.max(0, settings.maxFollowups ?? MAX_PROACTIVE_FOLLOWUPS);
   }
 
   type StateRow = { topic: string; status: string; summary: string; next_action: string; task_id: number | null; updated_at: string };
@@ -335,18 +474,48 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     const open = db.query(
       "SELECT * FROM task_status_checks WHERE state IN ('due', 'waiting') ORDER BY next_at ASC, task_id ASC",
     ).all() as CheckRow[];
+    const maxFollowups = maxFollowupsCap();
     for (const check of open) {
       const task = getTask(check.task_id);
-      // Somebody settled it, or a new schedule carries the work on.
-      if (!task || (task.status !== "queued" && task.status !== "in_progress") || openScheduleCount(task.id) > 0) {
-        saveCheck(check.task_id, { state: "idle", deadline_at: null, attempts: 0 });
+      // Somebody settled it, or an active schedule still carries the work on.
+      if (!task || (task.status !== "queued" && task.status !== "in_progress") || carryingScheduleCount(task.id, now) > 0) {
+        saveCheck(check.task_id, { state: "idle", deadline_at: null, attempts: 0, followup_count: 0, last_followup_at: "" });
         continue;
       }
       if (check.next_at > now) continue;
       const asked = parseAsked(check);
       const newest = [newestReportAt(task, check.seen_at, false), newestAnswerAt(asked, check.seen_at)].sort().at(-1) ?? "";
       const expired = check.deadline_at !== null && check.deadline_at <= now;
-      if (check.state === "waiting" && !newest && !expired) continue;
+      const overdue = overdueInfo(task, now);
+      let proactive = false;
+      let why: Candidate["why"] = "schedule_ended";
+      if (check.state === "due") {
+        // Wake-limited or past-due adopted tasks run as `overdue_open`; freshly closed schedules stay `schedule_ended`.
+        if (overdue.wakeLimited || (overdue.anchorAt !== null && check.seen_at === "" && check.checked_at === "")) {
+          why = "overdue_open";
+          proactive = true;
+        }
+      } else if (check.state === "waiting" && !newest && !expired) {
+        const cooldownMs = openCooldownFor(task.priority);
+        const cadenceMs = overdueCadenceFor(task.priority);
+        const lastFollowupMs = Date.parse(check.last_followup_at || "");
+        const withinCooldown = Number.isFinite(lastFollowupMs) && (nowMs - lastFollowupMs) < cooldownMs;
+        const lastActivityMs = Math.max(
+          Number.isFinite(lastFollowupMs) ? lastFollowupMs : 0,
+          Date.parse(check.checked_at || "") || 0,
+          Date.parse(check.seen_at || "") || 0,
+        );
+        const staleEnough = (overdue.wakeLimited && check.followup_count === 0)
+          || (nowMs - lastActivityMs >= cadenceMs);
+        const eligible = maxFollowups > 0
+          && check.followup_count < maxFollowups
+          && !withinCooldown
+          && staleEnough
+          && (overdue.anchorAt !== null || isHighPriorityTask(task.priority));
+        if (!eligible) continue;
+        proactive = true;
+        why = overdue.anchorAt !== null ? "overdue_open" : "priority_checkin";
+      }
       const tried = new Set(asked.map((item) => item.bot_id));
       partners ??= deps.listPartners();
       // One question at a time: the next partner waits until this one replied or ran out of time.
@@ -354,8 +523,10 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       const mayAsk = asked.length < MAX_PARTNERS_ASKED
         && (!last || !partnerHasTime(check, nowMs) || partnerAnswer(last)?.quoted === true);
       out.push({
-        task, why: "schedule_ended", check, newest: newest || check.seen_at, asked,
+        task, why, check, newest: newest || check.seen_at, asked,
         partners: mayAsk ? rankPartners(task, partners.filter((bot) => !tried.has(bot.id))) : [],
+        proactive,
+        overdue,
       });
     }
 
@@ -375,8 +546,20 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       const since = check && check.seen_at > changedAt ? check.seen_at : changedAt;
       const asked = isReview ? parseAsked(check) : [];
       const newest = [newestReportAt(task, since, true), newestAnswerAt(asked, since)].sort().at(-1) ?? "";
-      if (newest) out.push({ task, why: isReview ? "review" : "done", check, newest, asked, partners: [] });
+      if (newest) {
+        out.push({
+          task, why: isReview ? "review" : "done", check, newest, asked, partners: [],
+          proactive: false, overdue: { anchorAt: null, wakeLimited: false, lastWakeupAt: null },
+        });
+      }
     }
+    const isSettled = (why: Candidate["why"]) => why === "review" || why === "done";
+    out.sort((a, b) =>
+      (taskPriorityRank(a.task.priority) - taskPriorityRank(b.task.priority))
+      || ((isSettled(a.why) ? 1 : 0) - (isSettled(b.why) ? 1 : 0))
+      || (a.check?.next_at ?? "").localeCompare(b.check?.next_at ?? "")
+      || (a.task.id - b.task.id),
+    );
     return out.slice(0, TASK_STATUS_CHECK_BATCH);
   }
 
@@ -391,9 +574,10 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
         { from_id: string; text: string; sent_at: string } | null
       : null;
     const closed = db.query(
-      `SELECT title, details, defer_reason, updated_at FROM bot_schedules
-        WHERE task_id = ? AND status = 'done' ORDER BY updated_at DESC, id DESC LIMIT 3`,
-    ).all(task.id) as Array<{ title: string; details: string; defer_reason: string; updated_at: string }>;
+      `SELECT title, details, defer_reason, last_wakeup_skip_reason, updated_at FROM bot_schedules
+        WHERE task_id = ? AND (status = 'done' OR COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached')
+        ORDER BY updated_at DESC, id DESC LIMIT 3`,
+    ).all(task.id) as Array<{ title: string; details: string; defer_reason: string; last_wakeup_skip_reason: string | null; updated_at: string }>;
     const upcoming = bots.length ? db.query(
       `SELECT title, task_id, scheduled_at FROM bot_schedules
         WHERE bot_id IN (${bots.map(() => "?").join(", ")}) AND status = 'pending' AND task_id IS NOT ?
@@ -402,6 +586,12 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     return {
       task_id: task.id,
       why: candidate.why,
+      priority: task.priority ?? "normal",
+      due_at: task.due_at ?? null,
+      overdue_open: candidate.overdue.anchorAt !== null,
+      overdue_anchor_at: candidate.overdue.anchorAt,
+      wake_limited: candidate.overdue.wakeLimited,
+      followup_count: candidate.check?.followup_count ?? 0,
       title: text(task.title, 140),
       description: text(task.description, 600),
       status: task.status,
@@ -419,7 +609,8 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
         linked_to_this_task: row.task_id === task.id,
       })),
       ended_schedules: closed.map((row) => ({
-        at: row.updated_at, title: text(row.title, 140), note: deps.redact(tail(`${row.defer_reason} ${row.details}`, 500)),
+        at: row.updated_at, title: text(row.title, 140),
+        note: deps.redact(tail(`${row.last_wakeup_skip_reason === "max_wakeups_reached" ? "[max_wakeups_reached] " : ""}${row.defer_reason} ${row.details}`, 500)),
       })),
       asked_partners: candidate.asked.map((item) => ({
         name: deps.peerLabel(item.bot_id), asked_at: item.at, question: item.question,
@@ -585,39 +776,111 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     const asked: Asked[] = [...candidate.asked, { bot_id: partner.id, message_id: messageId, at: iso(nowMs), question: ask.question }];
     saveCheck(task.id, {
       state: "waiting", attempts: 0, seen_at: candidate.newest || iso(nowMs), next_at: iso(nowMs),
-      deadline_at: iso(nowMs + settings.replyWaitMs), asked_json: JSON.stringify(asked),
+      deadline_at: iso(nowMs + replyWaitFor(task.priority)), asked_json: JSON.stringify(asked),
+      checked_at: iso(nowMs),
+      ...(candidate.proactive ? { followup_count: (candidate.check?.followup_count ?? 0) + 1, last_followup_at: iso(nowMs) } : {}),
     });
     return true;
+  }
+
+  function escalateOverdueOnce(candidate: Candidate, reason: string): string {
+    const { task, overdue } = candidate;
+    const anchor = overdue.anchorAt ?? "";
+    if (!anchor || candidate.check?.escalated_for === anchor) return candidate.check?.escalated_for ?? "";
+    const bot = idList(task.assignees_json)[0] ?? null;
+    const detail = overdue.wakeLimited
+      ? `${clip(task.title, 80)}: 예정 일정 깨우기 한도에 도달했지만 업무가 아직 열려 있습니다.${reason ? ` (${reason})` : ""}`
+      : `${clip(task.title, 80)}: 예정 일정이 지났지만 업무가 아직 미완료 상태입니다.${reason ? ` (${reason})` : ""}`;
+    deps.queueBriefing({
+      taskId: task.id,
+      botId: bot,
+      title: overdue.wakeLimited ? `일정 응답 한도 도달 · 업무 #${task.id} 미완료` : `기한 지난 미완료 업무 #${task.id} 확인 필요`,
+      summary: detail,
+      dedupKey: `overdue-open:${task.id}:${anchor}`,
+    });
+    return anchor;
   }
 
   function apply(candidate: Candidate, answer: Answer, nowMs: number): void {
     const { task, why, newest } = candidate;
     const { verdict, reason } = answer;
-    const seen = { seen_at: newest || iso(nowMs), attempts: 0, asked_json: "[]" };
-    if (why === "schedule_ended") {
+    const nowIso = iso(nowMs);
+    const cooldownMs = openCooldownFor(task.priority);
+    const maxFollowups = maxFollowupsCap();
+    const seen = { seen_at: newest || nowIso, checked_at: nowIso, attempts: 0, asked_json: "[]" };
+    if (why === "schedule_ended" || why === "overdue_open" || why === "priority_checkin") {
       if (verdict === "finished") {
         const report = answer.clean && deps.mayFinishRoutines() ? routineReport(candidate, nowMs) : null;
-        if (report ? toDone(task, report, reason) : toReview(task, reason)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null });
+        if (report ? toDone(task, report, reason) : toReview(task, reason)) {
+          saveCheck(task.id, { ...seen, state: "idle", deadline_at: null, followup_count: 0, last_followup_at: "" });
+        }
         return;
       }
       if (verdict === "working") {
-        // Open work without a schedule: look again when the bot reports.
-        if (toInProgress(task, reason)) saveCheck(task.id, { ...seen, state: "waiting", next_at: iso(nowMs + OPEN_COOLDOWN_MS), deadline_at: null });
+        // Open work without an active schedule: look again on a new report or bounded cadence.
+        const nextFollowups = candidate.proactive ? (candidate.check?.followup_count ?? 0) + 1 : 0;
+        const lastFollowupAt = candidate.proactive ? nowIso : "";
+        let escalatedFor = candidate.check?.escalated_for ?? "";
+        if (candidate.proactive && nextFollowups >= maxFollowups && candidate.overdue.anchorAt) {
+          escalatedFor = escalateOverdueOnce(candidate, reason);
+        }
+        if (toInProgress(task, reason)) {
+          saveCheck(task.id, {
+            ...seen,
+            state: "waiting",
+            next_at: iso(nowMs + cooldownMs),
+            deadline_at: null,
+            followup_count: nextFollowups,
+            last_followup_at: lastFollowupAt,
+            escalated_for: escalatedFor,
+          });
+        }
         return;
       }
       if (askPartner(candidate, answer.ask, nowMs)) return;
       if (partnerHasTime(candidate.check, nowMs)) {
         // Something else arrived meanwhile. The partner keeps its time to answer.
-        saveCheck(task.id, { attempts: 0, seen_at: seen.seen_at });
+        saveCheck(task.id, { attempts: 0, seen_at: seen.seen_at, checked_at: nowIso });
         return;
       }
-      if (toReview(task, null)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null, asked_json: JSON.stringify(candidate.asked) });
+      if (why === "priority_checkin") {
+        // Proactive check-in on an unscheduled high/urgent task stays open and bounded rather than prematurely closing to review.
+        saveCheck(task.id, {
+          ...seen,
+          state: "waiting",
+          next_at: iso(nowMs + cooldownMs),
+          deadline_at: null,
+          followup_count: (candidate.check?.followup_count ?? 0) + 1,
+          last_followup_at: nowIso,
+          asked_json: JSON.stringify(candidate.asked),
+        });
+        return;
+      }
+      const escalatedFor = candidate.overdue.wakeLimited
+        ? escalateOverdueOnce(candidate, reason)
+        : (candidate.overdue.anchorAt ?? candidate.check?.escalated_for ?? "");
+      const reviewNote = candidate.overdue.wakeLimited
+        ? (reason || "일정 깨우기 한도 도달 후 미완료 상태")
+        : null;
+      if (toReview(task, reviewNote)) {
+        saveCheck(task.id, {
+          ...seen,
+          state: "idle",
+          deadline_at: null,
+          asked_json: JSON.stringify(candidate.asked),
+          followup_count: maxFollowups,
+          last_followup_at: nowIso,
+          escalated_for: escalatedFor,
+        });
+      }
       return;
     }
     const isReview = why === "review";
     const byPerson = !isReview && setByPerson(task);
+    const reviewCooldown = priorityDurationMs(task.priority, REVIEW_COOLDOWN_MS, HIGH_PRIORITY_MIN_COOLDOWN_MS);
     const patch: Partial<CheckRow> = {
-      ...seen, state: "idle", next_at: iso(nowMs + (isReview ? REVIEW_COOLDOWN_MS : DONE_COOLDOWN_MS)),
+      ...seen, state: "idle", next_at: iso(nowMs + (isReview ? reviewCooldown : DONE_COOLDOWN_MS)),
+      followup_count: 0, last_followup_at: "",
     };
     if (verdict === "working" && byPerson) {
       // A person closed it. Their word stands; mention it once per closing.
@@ -634,9 +897,9 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       if (!toInProgress(task, reason)) return;
       // From here on it is open work without a schedule, like any other.
       // A bot closes its own ledger tasks (`auto_created`), so those need no watch.
-      if (task.auto_created === 0 && openScheduleCount(task.id) === 0) {
+      if (task.auto_created === 0 && carryingScheduleCount(task.id, nowIso) === 0) {
         patch.state = "waiting";
-        patch.next_at = iso(nowMs + OPEN_COOLDOWN_MS);
+        patch.next_at = iso(nowMs + cooldownMs);
         patch.deadline_at = null;
       }
     }
@@ -645,19 +908,33 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
 
   function noAnswer(candidate: Candidate, nowMs: number): void {
     const attempts = (candidate.check?.attempts ?? 0) + 1;
+    const isOpenCheck = candidate.why === "schedule_ended" || candidate.why === "overdue_open" || candidate.why === "priority_checkin";
     if (attempts < MAX_ATTEMPTS) {
       const wait = Math.min(RETRY_BASE_MS, Math.max(settings.intervalMs, 1)) * 2 ** (attempts - 1);
       saveCheck(candidate.task.id, {
         attempts, next_at: iso(nowMs + wait),
-        ...(candidate.why === "schedule_ended" ? {} : { seen_at: candidate.check?.seen_at ?? "" }),
+        ...(isOpenCheck ? {} : { seen_at: candidate.check?.seen_at ?? "" }),
       });
       return;
     }
-    if (candidate.why === "schedule_ended") {
-      toReview(candidate.task, null);
-      saveCheck(candidate.task.id, { state: "idle", attempts: 0, deadline_at: null });
+    if (candidate.why === "schedule_ended" || candidate.why === "overdue_open") {
+      const escalatedFor = candidate.overdue.wakeLimited
+        ? escalateOverdueOnce(candidate, "")
+        : (candidate.overdue.anchorAt ?? candidate.check?.escalated_for ?? "");
+      toReview(candidate.task, candidate.overdue.wakeLimited ? "일정 깨우기 한도 도달 후 미완료 상태" : null);
+      saveCheck(candidate.task.id, {
+        state: "idle", attempts: 0, deadline_at: null, checked_at: iso(nowMs),
+        followup_count: maxFollowupsCap(), last_followup_at: iso(nowMs), escalated_for: escalatedFor,
+      });
+    } else if (candidate.why === "priority_checkin") {
+      saveCheck(candidate.task.id, {
+        state: "waiting", attempts: 0, deadline_at: null, checked_at: iso(nowMs),
+        followup_count: (candidate.check?.followup_count ?? 0) + 1,
+        last_followup_at: iso(nowMs),
+        next_at: iso(nowMs + openCooldownFor(candidate.task.priority)),
+      });
     } else {
-      saveCheck(candidate.task.id, { attempts: 0, seen_at: candidate.newest });
+      saveCheck(candidate.task.id, { attempts: 0, seen_at: candidate.newest, checked_at: iso(nowMs) });
     }
   }
 
@@ -687,31 +964,76 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
   /** The LLM was disconnected before it could answer: do what a hub without one does. */
   function releaseWithoutHubBot(): void {
     // Work already judged as going on (`waiting` without a deadline) stays watched until the LLM is back.
+    const nowIso = iso(Date.now());
     const due = db.query(
       "SELECT task_id FROM task_status_checks WHERE state = 'due' OR (state = 'waiting' AND deadline_at IS NOT NULL)",
     ).all() as Array<{ task_id: number }>;
     for (const { task_id: id } of due) {
       const task = getTask(id);
-      const open = task !== null && (task.status === "queued" || task.status === "in_progress") && openScheduleCount(id) === 0;
+      const open = task !== null && (task.status === "queued" || task.status === "in_progress") && carryingScheduleCount(id, nowIso) === 0;
       if (!open || toReview(task, null)) saveCheck(id, { state: "idle", deadline_at: null, attempts: 0 });
     }
   }
 
   /**
-   * Open tasks whose schedules all ended, and that nobody is watching (reopened
-   * by a person, or from before this check existed). Wait for the next report.
+   * Open tasks with no carrying schedules left that nobody is watching:
+   *  1) Past-due `done` or wake-limited (`max_wakeups_reached`) schedules that
+   *     haven't been checked/escalated yet become `due` for bounded follow-up.
+   *  2) Early-closed schedules, high/urgent active tasks, or past `due_at`
+   *     tasks enter `waiting` so new reports or bounded cadence checks catch them.
    */
   function adoptUnwatched(now: string): void {
     db.run(
-      `INSERT INTO task_status_checks (task_id, state, next_at, seen_at)
-       SELECT t.id, 'waiting', ?1, ?1 FROM tasks t
+      `INSERT INTO task_status_checks (task_id, state, next_at, seen_at, checked_at, followup_count, last_followup_at)
+       SELECT t.id, 'due', ?1, '', '', 0, '' FROM tasks t
          LEFT JOIN task_status_checks c ON c.task_id = t.id
         WHERE t.status IN ('queued', 'in_progress') AND t.auto_created = 0 AND (c.task_id IS NULL OR c.state = 'idle')
-          AND EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id)
-          AND NOT EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id AND s.status != 'done')
+          AND NOT EXISTS (
+            SELECT 1 FROM bot_schedules s
+             WHERE s.task_id = t.id
+               AND s.status IN ('pending', 'hold', 'deferred')
+               AND NOT (s.status = 'pending' AND s.scheduled_at <= ?1 AND COALESCE(s.last_wakeup_skip_reason, '') = 'max_wakeups_reached')
+          )
           AND NOT EXISTS (SELECT 1 FROM bot_schedule_series r WHERE r.task_id = t.id AND r.active = 1)
+          AND (
+            EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id AND s.status = 'done' AND s.scheduled_at <= ?1)
+            OR EXISTS (
+              SELECT 1 FROM bot_schedules s
+               WHERE s.task_id = t.id AND s.status = 'pending' AND s.scheduled_at <= ?1
+                 AND COALESCE(s.last_wakeup_skip_reason, '') = 'max_wakeups_reached'
+            )
+          )
+          AND COALESCE(c.escalated_for, '') != COALESCE(
+            (SELECT MAX(s.scheduled_at) FROM bot_schedules s
+              WHERE s.task_id = t.id AND s.scheduled_at <= ?1
+                AND (s.status = 'done' OR (s.status = 'pending' AND COALESCE(s.last_wakeup_skip_reason, '') = 'max_wakeups_reached'))),
+            ''
+          )
+       ON CONFLICT(task_id) DO UPDATE SET state = 'due', next_at = excluded.next_at,
+         deadline_at = NULL, attempts = 0, asked_json = '[]', followup_count = 0, last_followup_at = ''`,
+      [now],
+    );
+    db.run(
+      `INSERT INTO task_status_checks (task_id, state, next_at, seen_at, checked_at)
+       SELECT t.id, 'waiting', ?1, ?1, COALESCE(t.updated_at, t.created_at, ?1) FROM tasks t
+         LEFT JOIN task_status_checks c ON c.task_id = t.id
+        WHERE t.status IN ('queued', 'in_progress') AND t.auto_created = 0 AND (c.task_id IS NULL OR c.state = 'idle')
+          AND NOT EXISTS (
+            SELECT 1 FROM bot_schedules s
+             WHERE s.task_id = t.id
+               AND s.status IN ('pending', 'hold', 'deferred')
+               AND NOT (s.status = 'pending' AND s.scheduled_at <= ?1 AND COALESCE(s.last_wakeup_skip_reason, '') = 'max_wakeups_reached')
+          )
+          AND NOT EXISTS (SELECT 1 FROM bot_schedule_series r WHERE r.task_id = t.id AND r.active = 1)
+          AND (
+            EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id)
+            OR LOWER(COALESCE(t.priority, 'normal')) IN ('high', 'urgent')
+            OR (t.due_at IS NOT NULL AND t.due_at <= ?1)
+          )
        ON CONFLICT(task_id) DO UPDATE SET state = 'waiting', next_at = excluded.next_at,
-         seen_at = MAX(task_status_checks.seen_at, excluded.seen_at), deadline_at = NULL, attempts = 0, asked_json = '[]'`,
+         seen_at = MAX(task_status_checks.seen_at, excluded.seen_at),
+         checked_at = CASE WHEN task_status_checks.checked_at = '' THEN excluded.checked_at ELSE task_status_checks.checked_at END,
+         deadline_at = NULL, attempts = 0, asked_json = '[]'`,
       [now],
     );
   }

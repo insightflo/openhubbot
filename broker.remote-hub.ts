@@ -59,7 +59,7 @@ import { createMcpOAuthModule, isMcpOAuthPath, type McpOAuthAccessInfo } from ".
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
-import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema, priorityDurationMs } from "./broker/task_status_check";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
 import { CompanyError, createCompanyModule, ensureCompanySchema, type CompanyMode } from "./broker/company";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
@@ -9799,6 +9799,12 @@ interface TaskPublic {
   /** Normalized ISO-8601 UTC deadline, or null when unset. */
   due_at: string | null;
   next_schedule?: TaskNextSchedule | null;
+  /** Earliest upcoming open schedule timestamp (ISO-8601 UTC) still carrying the task, or null. */
+  effective_next_schedule_at?: string | null;
+  /** True when the task is still open with no upcoming schedule/series and is past its scheduled or due time. */
+  overdue_open?: boolean;
+  /** Most recent past schedule timestamp (ISO-8601 UTC) linked to this task, or null. */
+  last_schedule_at?: string | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -10048,7 +10054,7 @@ function toTaskPublic(row: TaskRow): TaskPublic {
   };
 }
 
-type TaskNextScheduleRow = TaskNextSchedule & { task_id: number | null };
+type TaskNextScheduleRow = TaskNextSchedule & { task_id: number | null; last_wakeup_skip_reason?: string | null };
 
 function taskNextScheduleFromRow(row: TaskNextScheduleRow): TaskNextSchedule {
   return {
@@ -10062,32 +10068,64 @@ function taskNextScheduleFromRow(row: TaskNextScheduleRow): TaskNextSchedule {
 }
 
 function attachNextScheduleToTask(task: TaskPublic): TaskPublic {
-  const row = db.query(
-    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title
-     FROM bot_schedules
-     WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')
-     ORDER BY scheduled_at ASC, id ASC
-     LIMIT 1`,
-  ).get(task.id) as TaskNextScheduleRow | null;
-  return { ...task, next_schedule: row ? taskNextScheduleFromRow(row) : null };
+  return attachNextSchedulesToTasks([task])[0]!;
 }
 
 function attachNextSchedulesToTasks(tasks: TaskPublic[]): TaskPublic[] {
   if (tasks.length === 0) return tasks;
+  const nowIso = new Date().toISOString();
   const ids = [...new Set(tasks.map((task) => task.id))];
   const placeholders = ids.map(() => "?").join(", ");
   const rows = db.query(
-    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title
+    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title, last_wakeup_skip_reason
      FROM bot_schedules
-     WHERE task_id IN (${placeholders}) AND status IN ('pending', 'hold', 'deferred')
+     WHERE task_id IN (${placeholders})
      ORDER BY scheduled_at ASC, id ASC`,
   ).all(...ids) as TaskNextScheduleRow[];
-  const nextByTaskId = new Map<number, TaskNextSchedule>();
-  for (const row of rows) {
-    if (typeof row.task_id !== "number" || nextByTaskId.has(row.task_id)) continue;
-    nextByTaskId.set(row.task_id, taskNextScheduleFromRow(row));
+  const seriesRows = db.query(
+    `SELECT DISTINCT task_id FROM bot_schedule_series
+     WHERE task_id IN (${placeholders}) AND active = 1`,
+  ).all(...ids) as Array<{ task_id: number | null }>;
+  const activeSeriesTaskIds = new Set<number>();
+  for (const row of seriesRows) {
+    if (typeof row.task_id === "number") activeSeriesTaskIds.add(row.task_id);
   }
-  return tasks.map((task) => ({ ...task, next_schedule: nextByTaskId.get(task.id) ?? null }));
+  const nextByTaskId = new Map<number, TaskNextSchedule>();
+  const effectiveNextByTaskId = new Map<number, string>();
+  const lastPastScheduleByTaskId = new Map<number, string>();
+  for (const row of rows) {
+    if (typeof row.task_id !== "number") continue;
+    const isOpenSlot = row.status === "pending" || row.status === "hold" || row.status === "deferred";
+    if (isOpenSlot && !nextByTaskId.has(row.task_id)) {
+      nextByTaskId.set(row.task_id, taskNextScheduleFromRow(row));
+    }
+    const isWakeLimited = row.status === "pending" && row.last_wakeup_skip_reason === "max_wakeups_reached";
+    if (isOpenSlot && !isWakeLimited && row.scheduled_at > nowIso && !effectiveNextByTaskId.has(row.task_id)) {
+      effectiveNextByTaskId.set(row.task_id, row.scheduled_at);
+    }
+    if (row.scheduled_at <= nowIso) {
+      // Rows are sorted ASC by scheduled_at, so the last write is the latest past schedule.
+      lastPastScheduleByTaskId.set(row.task_id, row.scheduled_at);
+    }
+  }
+  return tasks.map((task) => {
+    const nextSchedule = nextByTaskId.get(task.id) ?? null;
+    const effectiveNextAt = effectiveNextByTaskId.get(task.id) ?? null;
+    const lastPastAt = lastPastScheduleByTaskId.get(task.id) ?? null;
+    const isOpenTask = task.status === "queued" || task.status === "in_progress";
+    const pastDueAt = Boolean(task.due_at && task.due_at <= nowIso);
+    const overdueOpen = isOpenTask
+      && effectiveNextAt === null
+      && !activeSeriesTaskIds.has(task.id)
+      && (lastPastAt !== null || pastDueAt);
+    return {
+      ...task,
+      next_schedule: nextSchedule,
+      effective_next_schedule_at: effectiveNextAt,
+      overdue_open: overdueOpen,
+      last_schedule_at: lastPastAt,
+    };
+  });
 }
 
 function getTaskById(id: number): TaskRow | null {
@@ -15892,10 +15930,19 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
 
   const lookbackCutoffIso = new Date(nowMs - lookbackMs).toISOString();
   const allDueRows = db.query(
-    `SELECT * FROM bot_schedules
-     WHERE status = 'pending' AND scheduled_at <= ? AND scheduled_at >= ?
-     ORDER BY scheduled_at ASC, id ASC`,
-  ).all(nowIso, lookbackCutoffIso) as BotScheduleRow[];
+    `SELECT s.*, COALESCE(t.priority, 'normal') AS task_priority
+     FROM bot_schedules s
+     LEFT JOIN tasks t ON t.id = s.task_id
+     WHERE s.status = 'pending' AND s.scheduled_at <= ? AND s.scheduled_at >= ?
+     ORDER BY CASE LOWER(COALESCE(t.priority, 'normal'))
+                WHEN 'urgent' THEN 0
+                WHEN 'high' THEN 1
+                WHEN 'normal' THEN 2
+                WHEN 'low' THEN 3
+                ELSE 2
+              END ASC,
+              s.scheduled_at ASC, s.id ASC`,
+  ).all(nowIso, lookbackCutoffIso) as Array<BotScheduleRow & { task_priority?: string | null }>;
   const rows = botFilterId ? allDueRows.filter((row) => row.bot_id === botFilterId) : allDueRows;
 
   const botLastWakeRows = db.query(
@@ -16069,7 +16116,8 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       continue;
     }
 
-    if (!force && cooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < cooldownMs) {
+    const effectiveCooldownMs = priorityDurationMs(row.task_priority, cooldownMs, 5 * 60_000);
+    if (!force && effectiveCooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < effectiveCooldownMs) {
       recordSkip(row, "schedule_cooldown");
       continue;
     }
@@ -26416,6 +26464,9 @@ const taskStatusChecks = createTaskStatusCheckModule({
     // Reports and notes of the same turn land right after the schedule closes.
     settleMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_SETTLE_MS", 60_000),
     replyWaitMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_REPLY_WAIT_MS", 2 * 60 * 60_000),
+    openCooldownMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_OPEN_COOLDOWN_MS", 30 * 60_000),
+    overdueCheckInMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_OVERDUE_MS", 2 * 60 * 60_000),
+    maxFollowups: parseNonNegativeEnvInt("PEERS_TASK_STATUS_CHECK_MAX_FOLLOWUPS", 2),
   },
 });
 
