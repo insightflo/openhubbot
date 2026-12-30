@@ -6413,15 +6413,13 @@ async function handleHubBotRulesRoute(req: Request, sub: string, method: string)
 }
 
 /**
- * A person at the web page (a signed-in browser session), or HubBot citing the
- * owner's own answer to its card. The hub token alone is no person: bots and
- * scripts hold it too, whatever `actor` they name or leave out. A hub without a
- * token cannot tell anyone apart, so there only a named bot is turned away.
+ * A person at the web page: a signed-in browser session. The hub token is no
+ * person, because bots and scripts hold it too, whatever `actor` they name or
+ * chat message they cite. A hub without a token cannot tell anyone apart, so
+ * there only a named bot is turned away.
  */
 function isPersonWriting(req: Request, body: Record<string, unknown>): boolean {
-  const actorIds = botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req));
-  if (verifiedCeoConfirmation(body, actorIds)) return true;
-  if (isBotActor(actorIds, completionGuardActorRole(body))) return false;
+  if (isBotActor(botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req)), completionGuardActorRole(body))) return false;
   const source = requestAuthSources.get(req);
   return !HUB_TOKEN || source === "cookie" || source === "cf_access";
 }

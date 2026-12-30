@@ -238,6 +238,8 @@ export function createCompanyModule(deps: CompanyDeps) {
   /** At the target the owner agreed to. It is still read, and work starts again when it slips. */
   function isReached(measure: MeasureRow): boolean {
     const { value } = standing(measure);
+    // A number nobody can read any more says nothing about today.
+    if (readings(measure.id).slice(-UNREAD_TO_ASK).every((row) => row.value === null)) return false;
     return measure.target !== null && measure.target_state === "confirmed" && value !== null && (measure.better === "up" ? value >= measure.target : value <= measure.target);
   }
   const unitLabel = (measure: MeasureRow): string => `${measure.unit}${measure.window === "total" ? "/주" : ""}`;
@@ -461,7 +463,8 @@ export function createCompanyModule(deps: CompanyDeps) {
       if (wanted.some((item) => !found.has(item.id)) && !over) {
         if (ask.tries === 1 && quietFor > ASK_AGAIN_MS && (settled || !said_.length)) {
           if (!said_.length) deps.reconnect(ask.bot_id);
-          const again = deps.sendToBot(ask.bot_id, question(unit, wanted.filter((item) => !found.has(item.id))));
+          const muted = deps.listBots().some((item) => item.id === ask.bot_id && item.muted);
+          const again = muted ? null : deps.sendToBot(ask.bot_id, question(unit, wanted.filter((item) => !found.has(item.id))));
           db.run("UPDATE company_asks SET tries = 2, message_ids_json = ? WHERE id = ?", [JSON.stringify([...ids, ...(again ? [again] : [])]), ask.id]);
         }
         continue;
@@ -696,6 +699,11 @@ export function createCompanyModule(deps: CompanyDeps) {
     saveCard(cycle, card);
   }
 
+  /** Only the numbers that stood on the card. One that was changed since is a new proposal. */
+  function settleTargets(card: Card, state: "confirmed" | "declined"): void {
+    for (const item of card.targets) db.run("UPDATE company_measures SET target_state = ?, updated_at = ? WHERE id = ? AND target = ? AND target_by = ? AND target_state = 'proposed'", [state, iso(Date.now()), item.id, item.target, item.by]);
+  }
+
   /** What the owner said on the card, for exactly what stood on it. False when HubBot could not act on it yet. */
   async function takeDecision(unit: UnitRow, cycle: CycleRow): Promise<boolean> {
     const card = cardOf(cycle);
@@ -712,20 +720,19 @@ export function createCompanyModule(deps: CompanyDeps) {
       if (!redone) return false;
       const names = new Set(left.map((bet) => bet.title));
       db.transaction(() => {
-        saveBets(cycle, [...left, ...redone.bets.filter((bet) => !names.has(bet.title)).slice(0, Math.max(1, MAX_BETS - left.length))]);
+        saveBets(cycle, [...left, ...redone.bets.slice(0, Math.max(1, MAX_BETS - left.length)).map((bet) => names.has(bet.title) ? { ...bet, title: `${bet.title} (고친 일)` } : bet)]);
+        settleTargets(card, "declined");
         saveCard(cycle, null);
       })();
     } else {
       const yes = answer.status === "approved";
       db.transaction(() => {
         saveBets(cycle, betsOf(cycle).map((bet) => !isHeld(bet) ? bet : yes ? { ...bet, held: false, approved: true, message: answer.note ? `${bet.message}\n대표님 말씀: ${clip(answer.note, 300)}` : bet.message } : { ...bet, held: false, outcome: "dropped" }));
-        // Only the numbers that stood on the card. One that was changed since is a new proposal.
-        if (answer.status !== "revised") for (const item of card.targets) db.run("UPDATE company_measures SET target_state = ?, updated_at = ? WHERE id = ? AND target = ? AND target_by = ? AND target_state = 'proposed'", [yes ? "confirmed" : "declined", iso(Date.now()), item.id, item.target, item.by]);
+        settleTargets(card, yes ? "confirmed" : "declined");
         saveCard(cycle, { ...card, answered: true });
       })();
     }
     if (answer.status === "revised" && card.targets.length) {
-      db.run(`UPDATE company_measures SET target_state = 'declined' WHERE target_state = 'proposed' AND id IN (SELECT value FROM json_each(?))`, [JSON.stringify(card.targets.map((item) => item.id))]);
       deps.queueBriefing({ key: `targets:${cycle.id}`, decision: false, title: `${unit.name} 목표값은 아직 정하지 않음`, summary: `고치라고 하신 말씀: ${clip(answer.note, 300)} 숫자는 웹 허브봇 방의 회사 버튼에서 바꾸시면 그대로 씁니다.` });
     }
     carryOut(unit, cycle);

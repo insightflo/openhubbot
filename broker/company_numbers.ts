@@ -7,6 +7,7 @@ const PLAIN = /^[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/;
 const PART_OF_MORE = /^\s*(?:[십백천만억조경]|(?:thousand|million|billion|bn|mm|[kmbte])(?![a-z])|년|월|일|시|분|초|차|주|배|분의|\/)/iu;
 const UNREAD = /못\s?(?:읽|잼|재|쟀|봄|봤)|확인\s?불가|측정\s?불가|미수집|unread|not available|n\/a/iu;
 /** The number behind these words is not the one that was read. */
+const OPEN_ENDED = /^\s*(?:이상|이하|미만|초과|넘|남짓|정도|쯤|내외|가량|or more|or less|plus)/iu;
 const NOT_READ = /목표|계획|예상|예정|추정|짐작|어림|대략|(?:^|\s)약\s?\d|지난번|이전\s?값|target|goal|expected|about|approx/iu;
 
 export interface Reading { value: number | null; note: string }
@@ -28,6 +29,7 @@ export function plainNumber(words: string, unit = ""): number | null {
   if (!PLAIN.test(digits)) return null;
   const named = unit !== "" && bare(behind).startsWith(bare(plainText(unit)));
   if (!named && (PART_OF_MORE.test(behind) || /^\s*[~+*x×^<>-]/i.test(behind))) return null;
+  if (OPEN_ENDED.test(named ? behind.replace(/^\s*/, "").slice(plainText(unit).length) : behind)) return null;
   // A measure in "명" is not answered with "30회".
   if (unit !== "" && !named && /^\s*[\p{L}%]/u.test(behind) && !/^\s*(?:입니다|이에요|예요|이고|이며|임)/u.test(behind)) return null;
   const value = Number(sign.replace("+", "") + digits.replace(/,/g, ""));
@@ -51,7 +53,7 @@ export function readingIn(text: string, measure: { id: number; name?: string; un
     const head = cut < 0 ? said : said.slice(0, cut), note = cut < 0 ? "" : said.slice(cut);
     // A second number outside brackets, or a bracket that calls this one a target, leaves it open.
     const open = note.replace(/\([^)]*\)?/g, "");
-    const value = /\d/.test(open) || /=/.test(open) || /^\(\s*(?:목표|예상|계획|추정|지난번)/u.test(note) ? null : plainNumber(head, measure.unit);
+    const value = /\d/.test(open) || /=/.test(open) || (NOT_READ.test(note) || /실제|정정|아님|아니|못\s?읽/u.test(note)) ? null : plainNumber(head, measure.unit);
     if (value !== null) return [{ value, note: note.replace(/^[,\s]+/, "").slice(0, 200) }];
     return !/\d/.test(head) && saysUnread(head) ? [{ value: null, note: said.slice(0, 200) }] : [];
   });
@@ -61,7 +63,7 @@ export function readingIn(text: string, measure: { id: number; name?: string; un
 
 /** Whether HubBot's reading of a bot's own words really stands in them. `around` is what stands just before the quote. */
 export function standsIn(quote: string, value: unknown, unit: string, around = ""): boolean {
-  if (NOT_READ.test(plainText(around))) return false;
+  if (NOT_READ.test(plainText(around + quote))) return false;
   if (value === null) return !/\d/.test(quote) && saysUnread(quote);
   return typeof value === "number" && plainNumber(quote, unit) === value;
 }
