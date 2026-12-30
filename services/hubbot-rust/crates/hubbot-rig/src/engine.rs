@@ -90,10 +90,10 @@ use crate::tools::{
     classify_peer_info, denial_message, evaluate_action, execute_broker_action_with_jobs,
     execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
     hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer, resolve_peer_id,
-    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
-    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
-    tool_spec, unknown_peer_target,
+    parse_peer_infos, parse_tool_call, report_answer, resolve_internal_agent_peer, resolve_peer,
+    resolve_peer_id, resolve_requester_display_label, resolve_room_display_label,
+    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -9896,6 +9896,7 @@ impl HubBotEngine {
 
         let mut received_steering = Vec::<String>::new();
         let mut pending_confirmation = Vec::<HubBotAction>::new();
+        let mut report_made: Option<String> = None;
         let mut denied_count = 0_usize;
         let mut overflow_count = 0_usize;
         let mut last_text = String::new();
@@ -11018,6 +11019,13 @@ impl HubBotEngine {
                             last_job_id = extract_job_id(&result.data).or(last_job_id);
                         }
                         if result.ok {
+                            if matches!(
+                                action,
+                                HubBotAction::ReportResults { .. }
+                                    | HubBotAction::CreateReport { .. }
+                            ) {
+                                report_made = report_answer(&result.data).or(report_made);
+                            }
                             ready_rooms.extend(new_work::room_id(&action));
                             external_tool_executions = external_tool_executions.saturating_add(1);
                             if !is_unattended_routine
@@ -11419,6 +11427,7 @@ impl HubBotEngine {
                 Some(&*context),
                 denied_count,
                 overflow_count,
+                report_made.as_deref(),
             );
             return Ok(output);
         }
@@ -12007,6 +12016,7 @@ impl HubBotEngine {
         context: Option<&BrokerContext>,
         denied_count: usize,
         overflow_count: usize,
+        report_made: Option<&str>,
     ) -> TurnExecutionOutput {
         let id = self.next_batch_id("confirm");
         let summaries = actions
@@ -12014,8 +12024,18 @@ impl HubBotEngine {
             .map(|action| action_summary_with_context(action, peers, context))
             .collect::<Vec<_>>();
         let summary = summaries.join("; ");
-        let preview =
+        let mut preview =
             render_confirmation_preview(&actions, peers, context, denied_count, overflow_count);
+        // The card takes the place of the answer, so a report made in the same
+        // turn has to be on it or the person never sees it.
+        if let Some(report) = report_made
+            && let Some(buttons) = preview.rfind("\n\n[선택지]")
+        {
+            preview.insert_str(
+                buttons,
+                &format!("\n\n보고서\n{}", strip_trailing_choice_blocks(report)),
+            );
+        }
         let awaited_bots = request
             .carried_on
             .as_ref()

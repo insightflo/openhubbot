@@ -42,6 +42,8 @@ export type Measure = {
   better: "up" | "down";
   now: Reading | null;
   before: Reading | null;
+  /** With no reading for today, the newest one that worked. It is shown with its date, never as today's. */
+  last?: Reading | null;
   /** A target is confirmed when a person wrote it or approved it. */
   target: Reading | null;
   targetBy: string;
@@ -85,6 +87,7 @@ export type Department = {
   name: string;
   goal: string;
   status: string;
+  unit_kind?: string;
   measures: {
     id: number; name: string; kind: string; better: string; window: string; how: string; unit_label: string; reader: string;
     target: number | null; target_by: string; target_state: string;
@@ -115,13 +118,16 @@ function departmentMeasures(unit: Department): Measure[] {
     const last = m.readings.at(-1);
     // The newest try failed: what was read before it is no figure for today.
     const now = last && last.value === null ? null : read(m.now);
-    const earlier = m.readings.filter((row) => row.value !== null).at(-2);
+    const worked = m.readings.filter((row) => row.value !== null);
+    const earlier = worked.at(-2);
+    const newest = worked.at(-1);
     return {
       name: m.name,
       unit: m.unit_label,
       window: COUNTED[m.window] ?? m.window,
       better: m.better === "down" ? "down" : "up",
       now,
+      last: now || !newest ? null : read({ value: newest.value, at: newest.read_at }),
       before: read(m.before) ?? (m.window === "total" || !earlier ? null : read({ value: earlier.value, at: earlier.read_at })),
       target: m.target === null || m.target_state === "declined" ? null : { value: m.target, source: `measure:${m.id}`, at: "", dated: false, byPerson: m.target_state === "confirmed" },
       targetBy: m.target_by.replace(/^(\d{4})-0?(\d+)-0?(\d+)$/, (_, year, month, date) => `${Number(year) === new Date().getFullYear() ? "" : `${year}/`}${month}/${date}`),
@@ -285,7 +291,7 @@ const PLANNED_COUNT = [/(?<![\d.,-])\d{1,2}\s?(?:개|편|가지|곳|장|번|안)
 
 /** What may be said about a measure without naming a record. */
 function countedFor(m: Measure): number[] {
-  if (!m.now) return m.target ? [m.target.value] : [];
+  if (!m.now) return [m.last?.value, m.target?.value].filter((value): value is number => typeof value === "number");
   const change = m.before ? Math.abs(m.now.value - m.before.value) : null;
   const times = m.before?.value ? m.now.value / m.before.value : null;
   const full = share(m);
@@ -294,6 +300,7 @@ function countedFor(m: Measure): number[] {
     m.target ? Math.abs(m.target.value - m.now.value) : null,
     ...(times === null ? [] : [Math.round(times), Math.round(times * 10) / 10]),
     full === null ? null : Math.round(full),
+    m.target && m.better === "down" && m.target.value > 0 ? Math.round((m.now.value / m.target.value) * 100) : null,
     standing(m) === "reached" ? 100 : null,
   ].filter((value): value is number => typeof value === "number");
 }
@@ -358,7 +365,7 @@ function departmentFacts(unit: Department, timeZone: string): string {
   const learned = unit.past.find((cycle) => cycle.learned)?.learned;
   return [
     `- ${unit.name}${unit.goal ? `: ${unit.goal}` : ""}`,
-    ...departmentMeasures(unit).map((m) => [measureLine(m), m.now ? [sinceText(m, timeZone), `${day(m.now.at, timeZone)} 기록`, m.targetBy && `${m.targetBy}까지`].filter(Boolean).join(", ") : `${m.missing} 잴 방법: ${m.how}`].join(". ")),
+    ...departmentMeasures(unit).map((m) => [measureLine(m), m.now ? [sinceText(m, timeZone), `${day(m.now.at, timeZone)} 기록`, m.targetBy && `${m.targetBy}까지`].filter(Boolean).join(", ") : `${unreadText(m, timeZone)} 잴 방법: ${m.how}`].join(". ")),
     round ? `${round.no}회차 진행 중: ${round.bets.map((bet) => `${bet.title}(${bet.bot})`).join(", ")}, 평가 ${day(round.review_at, timeZone)}` : "",
     learned ? `지난 회차에서 배운 것: ${learned}` : "",
   ].filter(Boolean).join(" | ");
@@ -371,7 +378,8 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   const errors: string[] = [];
   const headline = sentence(body.headline, 160, "headline", errors);
   if (!headline) errors.push("headline: 결론 한 문장이 필요합니다.");
-  const units = departments.filter((unit) => unit.parent_id !== null && unit.status === "active");
+  // A unit that only groups bots has no result of its own to report on.
+  const units = departments.filter((unit) => unit.parent_id !== null && unit.status === "active" && (unit.unit_kind !== "org" || unit.measures.some((m) => m.kind === "result")));
   const sources: string[] = [];
   const seen = new Set<string>();
   const areas = rows(body.areas, MAX_AREAS, "areas", errors).map((row, index): Area => {
@@ -419,6 +427,8 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   }).filter((row) => row.question);
   const left = body.only_some === true && areas.length ? [] : units.filter((unit) => !areas.some((area) => sameName(area.name, unit.name)));
   if (left.length) {
+    // The first call comes empty to ask how the departments stand; nothing else is wrong with it.
+    if (!areas.length) errors.length = 0;
     errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(unit, timeZone)).join("\n")}`);
   }
   if (errors.length) throw new RequestValidationError(`results를 고쳐 다시 부르세요.\n- ${errors.slice(0, 20).join("\n- ")}`);
@@ -495,6 +505,11 @@ function sinceText(m: Measure, timeZone: string): string {
   return `${from} ${withUnit(m.before.value, m)}에서 ${changeText(m)}`;
 }
 
+/** Why there is no figure for today, and the newest one there was. */
+function unreadText(m: Measure, timeZone: string): string {
+  return m.last ? `${m.missing.replace(/[.\s]*$/, ".")} 마지막으로 읽은 값은 ${day(m.last.at, timeZone)} ${withUnit(m.last.value, m)}입니다.` : m.missing;
+}
+
 /** How full the bar is. Only a target worth growing toward has one. */
 function share(m: Measure): number | null {
   if (!m.now || m.target === null || m.better === "down" || m.target.value <= 0) return null;
@@ -554,7 +569,7 @@ function tag(s: Standing): string {
 
 function measureHtml(m: Measure, timeZone: string): string {
   if (!m.now) {
-    return `<div class="m"><div class="top"><b>${esc(measureName(m))}</b>${tag("unread")}</div><div class="d">${esc(m.missing)}</div><div class="d">잴 방법: ${esc(m.how)}</div></div>`;
+    return `<div class="m"><div class="top"><b>${esc(measureName(m))}</b>${tag("unread")}</div><div class="d">${esc(unreadText(m, timeZone))}</div><div class="d">잴 방법: ${esc(m.how)}</div></div>`;
   }
   const full = share(m);
   const days = daysToTarget(m);
@@ -627,7 +642,7 @@ export function resultsMarkdown(report: ResultsReport, timeZone: string): string
     out.push("", `## ${area.name}`, "", area.goal ? `목표: ${area.goal}` : "정해진 목표가 없습니다.", "");
     for (const m of area.measures) {
       if (!m.now) {
-        out.push(`- **${measureName(m)}** 못 읽음: ${m.missing} 잴 방법: ${m.how}`);
+        out.push(`- **${measureName(m)}** 못 읽음: ${unreadText(m, timeZone)} 잴 방법: ${m.how}`);
         continue;
       }
       const days = daysToTarget(m);

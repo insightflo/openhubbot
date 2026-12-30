@@ -265,6 +265,7 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         # Nothing at all brings back where everyone stands, to write from.
         status, body = self._req("POST", "/api/hubbot/reports", {"title": "성과", "results": {}})
         self.assertIn("다시 온 손님 15명 (+5명), 목표 30명의 50%", body["message"])
+        self.assertNotIn("headline", body["message"])
         status, body = self._report("단골 관리", "새 메뉴", "오늘 한 일")
         self.assertEqual(status, 400)
         self.assertIn("오늘 한 일: 회사에 없는 부서", body["message"])
@@ -282,4 +283,18 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         self._read("단골 관리", None, "2026-01-18T00:00:00Z")
         status, body = self._report("단골 관리", only_some=True)
         self.assertEqual(status, 201, body)
-        self.assertIn("못 읽음: 로그인이 풀림", body["report"]["body_md"])
+        self.assertIn("못 읽음: 로그인이 풀림. 마지막으로 읽은 값은 1/11 15명입니다.", body["report"]["body_md"])
+
+    def test_a_unit_that_only_groups_bots_is_left_alone(self) -> None:
+        parent = self._req("GET", "/api/hubbot/company")[1]["units"][0]["id"]
+        self._company("units", {"name": "야간 조", "goal": "", "parent_id": parent, "unit_kind": "org"})
+        status, body = self._report("단골 관리", "새 메뉴")
+        self.assertEqual(status, 201, body)
+
+    def test_what_is_kept_under_a_limit_has_a_share_too(self) -> None:
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE company_measures SET better = 'down', target = 20 WHERE id = ?", (self.measures["단골 관리"],))
+        status, body = self._report("단골 관리", only_some=True, headline="한도의 75%를 썼습니다.")
+        self.assertEqual(status, 201, body)
+        status, body = self._report("단골 관리", only_some=True, headline="한도의 74%를 썼습니다.")
+        self.assertEqual(status, 400, body)

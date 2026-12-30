@@ -8417,6 +8417,21 @@ fn ensure_report_chat_contract(response: &mut Value, fallback_title: &str) {
     }
 }
 
+/// What the chat shows for a report just made: its short text, if the hub
+/// wrote one, and the link that opens it.
+pub(crate) fn report_answer(data: &Value) -> Option<String> {
+    let part = |key: &str| data.get(key).and_then(Value::as_str).map(str::trim);
+    let answer = part("answer").map(str::to_owned).unwrap_or_else(|| {
+        [part("chat_text"), part("open_marker")]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    });
+    (!answer.is_empty()).then_some(answer)
+}
+
 /// Count rows in a `GET /api/hubbot/reports` response without assuming one
 /// fixed envelope: the broker may answer with a `reports` array, a `count`
 /// field, or a bare array, and stays the schema owner.
@@ -11285,15 +11300,12 @@ pub async fn execute_broker_action_with_jobs(
             match broker.create_report(&payload).await {
                 Ok(mut value) => {
                     ensure_report_chat_contract(&mut value, title);
-                    let part =
-                        |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                    let answer = report_answer(&value).unwrap_or_default();
                     ActionExecutionResult::success(
                         format!(
-                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요.\n\n{}\n\n{}",
-                            part("chat_text"),
-                            part("open_marker")
+                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요. 사용자가 시키지 않은 검수 부탁이나 알림도 시작하지 마세요.\n\n{answer}"
                         ),
-                        json!({"id": value.get("id")}),
+                        json!({"id": value.get("id"), "answer": answer}),
                     )
                 }
                 Err(error) => broker_error("성과 보고서 작성", error),
