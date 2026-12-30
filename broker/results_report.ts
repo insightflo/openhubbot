@@ -109,7 +109,7 @@ const NO_MEASURE: Measure = {
 function departmentMeasures(unit: Department): Measure[] {
   const results = unit.measures.filter((m) => m.kind === "result");
   if (!results.length) return [NO_MEASURE];
-  return results.slice(0, MAX_MEASURES).map((m) => {
+  return results.map((m) => {
     const read = (from: { value: number | null; at: string } | null | undefined): Reading | null =>
       from && from.value !== null ? { value: from.value, source: `measure:${m.id}`, at: from.at, dated: true, byPerson: false } : null;
     const last = m.readings.at(-1);
@@ -123,8 +123,8 @@ function departmentMeasures(unit: Department): Measure[] {
       better: m.better === "down" ? "down" : "up",
       now,
       before: read(m.before) ?? (m.window === "total" || !earlier ? null : read({ value: earlier.value, at: earlier.read_at })),
-      target: m.target === null ? null : { value: m.target, source: `measure:${m.id}`, at: "", dated: false, byPerson: m.target_state === "confirmed" },
-      targetBy: m.target_by.replace(/^\d{4}-0?(\d+)-0?(\d+)$/, "$1/$2"),
+      target: m.target === null || m.target_state === "declined" ? null : { value: m.target, source: `measure:${m.id}`, at: "", dated: false, byPerson: m.target_state === "confirmed" },
+      targetBy: m.target_by.replace(/^(\d{4})-0?(\d+)-0?(\d+)$/, (_, year, month, date) => `${Number(year) === new Date().getFullYear() ? "" : `${year}/`}${month}/${date}`),
       missing: last?.note || (last ? "까닭이 적혀 있지 않습니다." : "아직 잰 적이 없습니다."),
       how: [m.reader, m.how].filter(Boolean).join(", ") || "잴 봇을 정해야 합니다.",
     };
@@ -192,23 +192,59 @@ function figure(raw: unknown): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-/** Digits that are no figure: dates, times, versions, record numbers. */
+/** Digits that are no figure: addresses, dates, times, versions, record numbers. */
 const NOT_FIGURES = [
+  /https?:\/\/\S+/g,
   /\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:T[\d:.]+Z?)?/g,
   /(?<!\d)\d{1,2}월(?:\s*\d{1,2}일)?/g,
-  /(?<!\d)(?:0?[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)/g,
+  // "12-24" is a day, "10-20%" and "10-20건" are figures.
+  /(?<![\d-])(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d%]|\s?(?:회|명|건|개|편|원|장|배|시간|분))/g,
   /\d{1,2}:\d{2}(?::\d{2})?/g,
   /[vV]?\d+(?:\.\d+){2,}/g,
-  /#\s?\d+/g,
+  /#\s?\d+(?![\d,.]*\s?[백천만억%])/g,
 ];
-const SCALES: Record<string, number> = { "": 1, 천: 1e3, 만: 1e4, 백만: 1e6, 천만: 1e7, 억: 1e8 };
+
+/** Numbers that only name a day, a round or a length of time. In a sentence they claim nothing. */
+const NAMES_A_TIME = [
+  /(?<![\d/])(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])(?![\d/%])/g,
+  /(?<!\d)(?:19|20|21)\d{2}\s?년/g,
+  /(?<!\d)(?:[1-9]|[12]\d|3[01])\s?일/g,
+  /(?<!\d)(?:1?\d|2[0-4])\s?시(?!간|청)/g,
+  /(?<!\d)\d{1,2}\s?(?:분기|주(?!문|소)|단계|회차|번째)/g,
+  /(?<!\d)\d{1,3}\s?호(?![가-힣])/g,
+];
+
+const SMALL: Record<string, number> = { 십: 10, 백: 100, 천: 1000 };
+const LARGE: Record<string, number> = { 만: 1e4, 억: 1e8, 조: 1e12 };
+
+/** "2천5백만" is 25,000,000 and "1억 2천만" is 120,000,000. */
+function koreanFigures(run: string): number[] {
+  const values: number[] = [];
+  let total = 0, section = 0, digits = 0, last = Infinity;
+  for (const [part] of run.matchAll(/\d+(?:\.\d+)?|[십백천만억조]/g)) {
+    if (part in SMALL) {
+      section += digits * SMALL[part];
+      digits = 0;
+    } else if (part in LARGE) {
+      // A scale that doesn't get smaller starts the next figure: "30만 40만".
+      if (LARGE[part] >= last) {
+        values.push(total);
+        total = 0;
+      }
+      total += (section + digits) * LARGE[part];
+      last = LARGE[part];
+      section = digits = 0;
+    } else digits = Number(part);
+  }
+  return [...values, total + section + digits];
+}
 
 /** The figures in a text, each as a number of its own: 1,300 holds no 30, and neither do 12-30 and #30. */
-function figuresIn(text: string): number[] {
+function figuresIn(text: string, leaveOut: RegExp[] = NOT_FIGURES): number[] {
   let plain = text.replace(/(\d),(?=\d{3}(?!\d))/g, "$1");
-  for (const other of NOT_FIGURES) plain = plain.replace(other, " ");
-  const found = plain.matchAll(/(?<![A-Za-z0-9_.])(?<![A-Za-z]-)(?<!\d\s?[천만억]\s?)([-−]?)(\d+(?:\.\d+)?)(?![\d.]*\d)(?![A-Za-z]+\d)(?:(백만|천만|천|만|억)(?!\s?\d)|(?![천만억]|백만))/g);
-  return [...found].map(([, sign, digits, scale]) => Number(digits) * SCALES[scale ?? ""] * (sign ? -1 : 1));
+  for (const other of leaveOut) plain = plain.replace(other, " ");
+  const found = plain.matchAll(/(?<![A-Za-z0-9_.])(?<![A-Za-z]-)([-−]?)(\d+(?:\.\d+)?(?![\d.]*\d)(?![A-Za-z]+\d)(?:[십백천만억조]+(?:\s?\d+(?:\.\d+)?(?=[십백천만억조]|\s?[원회명건개장]))?)*)/g);
+  return [...found].flatMap(([, sign, run]) => koreanFigures(run).map((value) => (sign ? -value : value)));
 }
 
 const sameFigure = (one: number, other: number): boolean => Math.abs(one - other) <= Math.abs(other) * 1e-9;
@@ -216,9 +252,6 @@ const sameFigure = (one: number, other: number): boolean => Math.abs(one - other
 export function saysFigure(text: string, value: number): boolean {
   return figuresIn(text).some((said) => sameFigure(said, value));
 }
-
-/** Numbers that only name a day or a round. In a sentence they are no claim. */
-const NAMES_A_TIME = /\d+\s?(?:년|월|일|시(?!간|청)|분기|주차|회차|번째|호)/g;
 
 const REFERENCE = /^(state|message|task|schedule|approval):(\d+)$/;
 
@@ -241,7 +274,9 @@ function sourceText(db: Database, raw: unknown, where: string, errors: string[])
 
 /** Every figure in a sentence is one the report counted, or stands in a record it names. */
 function backed(text: string, where: string, counted: number[], sources: string, errors: string[]): void {
-  const loose = figuresIn(text.replace(NAMES_A_TIME, " ")).filter((value) => !counted.some((known) => sameFigure(value, known)) && !saysFigure(sources, value));
+  // "41% 줄었다" and "-41%" are the same claim.
+  const known = [...counted, ...figuresIn(sources)].map(Math.abs);
+  const loose = figuresIn(text, [...NOT_FIGURES, ...NAMES_A_TIME]).filter((value) => !known.some((one) => sameFigure(Math.abs(value), one)));
   if (loose.length) errors.push(`${where}: 숫자 ${[...new Set(loose)].join(", ")}의 근거가 없습니다. 그 숫자가 적힌 기록을 sources에 넣거나 숫자를 빼세요.`);
 }
 
@@ -256,6 +291,7 @@ function countedFor(m: Measure): number[] {
     m.target ? Math.abs(m.target.value - m.now.value) : null,
     ...(times === null ? [] : [Math.round(times), Math.round(times * 10) / 10]),
     full === null ? null : Math.round(full),
+    standing(m) === "reached" ? 100 : null,
   ].filter((value): value is number => typeof value === "number");
 }
 
@@ -319,7 +355,7 @@ function departmentFacts(unit: Department, timeZone: string): string {
   const learned = unit.past.find((cycle) => cycle.learned)?.learned;
   return [
     `- ${unit.name}${unit.goal ? `: ${unit.goal}` : ""}`,
-    ...departmentMeasures(unit).map(measureLine),
+    ...departmentMeasures(unit).map((m) => [measureLine(m), m.now ? [sinceText(m, timeZone), `${day(m.now.at, timeZone)} 기록`, m.targetBy && `${m.targetBy}까지`].filter(Boolean).join(", ") : `${m.missing} 잴 방법: ${m.how}`].join(". ")),
     round ? `${round.no}회차 진행 중: ${round.bets.map((bet) => `${bet.title}(${bet.bot})`).join(", ")}, 평가 ${day(round.review_at, timeZone)}` : "",
     learned ? `지난 회차에서 배운 것: ${learned}` : "",
   ].filter(Boolean).join(" | ");
@@ -334,11 +370,14 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   if (!headline) errors.push("headline: 결론 한 문장이 필요합니다.");
   const units = departments.filter((unit) => unit.parent_id !== null && unit.status === "active");
   const sources: string[] = [];
+  const seen = new Set<string>();
   const areas = rows(body.areas, MAX_AREAS, "areas", errors).map((row, index): Area => {
     const name = line(row.name, 40);
     const where = name || `분야 ${index + 1}`;
     if (!name) errors.push(`${where}: 이름이 필요합니다.`);
     const unit = units.find((entry) => sameName(entry.name, name));
+    if (unit && seen.has(unit.name)) errors.push(`${where}: 같은 부서가 두 번 있습니다. 하나로 합치세요.`);
+    if (unit) seen.add(unit.name);
     if (units.length && !unit) errors.push(`${where}: 회사에 없는 부서입니다. 부서 이름을 그대로 쓰고, 부서 밖의 일은 그 일이 닿는 부서의 activity에 적으세요.`);
     const measures = unit ? departmentMeasures(unit) : rows(row.measures, MAX_MEASURES, `${where}(measures)`, errors).map((entry) => measure(db, entry, where, errors));
     if (!measures.length) errors.push(`${where}: 결과 지표가 하나는 필요합니다. 발행 수 같은 활동 수는 activity에 적으세요.`);
@@ -353,9 +392,11 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
     };
     const records = sourceText(db, row.sources, where, errors);
     sources.push(records);
-    const counted = measures.flatMap(countedFor);
+    const counted = [...measures.flatMap(countedFor), ...(unit?.measures ?? []).flatMap((m) => (m.now.value === null ? [] : [m.now.value]))];
+    const goal = unit?.goal || sentence(row.goal, 200, `${where}(goal)`, errors);
+    if (!unit?.goal) backed(goal, `${where}(goal)`, counted, records, errors);
     for (const [part, text] of Object.entries(said)) backed(text, `${where}(${part})`, counted, records, errors);
-    return { name: unit?.name ?? name, goal: unit?.goal || sentence(row.goal, 200, `${where}(goal)`, errors), measures, ...said, next };
+    return { name: unit?.name ?? name, goal, measures, ...said, next };
   });
   if (!areas.length) errors.push("areas: 분야가 하나는 필요합니다.");
   // A figure with nothing to hold it against says what was done, not how far it got.
@@ -364,15 +405,15 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
     errors.push("measures: 목표치도 지난 값도 없는 지표가 절반을 넘습니다. 그러면 한 일의 목록일 뿐입니다. list_shared_states로 목표치와 지난 값을 찾아 넣고, 활동 수는 activity로 옮기세요.");
   }
   // Counting departments ("two of eight moved") needs no record.
-  const counts = areas.map((_, at) => at + 1);
-  backed(headline, "headline", [...counts, ...areas.flatMap((area) => area.measures.flatMap(countedFor))], sources.join("\n"), errors);
+  const counted = [0, ...areas.map((_, at) => at + 1), ...areas.flatMap((area) => area.measures.flatMap(countedFor))];
+  backed(headline, "headline", counted, sources.join("\n"), errors);
   const decisions = rows(body.decisions, MAX_DECISIONS, "decisions", errors).map((row) => {
     const question = sentence(row.question, 200, "decisions(question)", errors);
     const recommend = sentence(row.recommend, 200, "decisions(recommend)", errors);
-    backed(`${question} ${recommend}`, "decisions", areas.flatMap((area) => area.measures.flatMap(countedFor)), sourceText(db, row.sources, "decisions", errors), errors);
+    backed(`${question} ${recommend}`, "decisions", counted, sourceText(db, row.sources, "decisions", errors), errors);
     return { question, recommend, by: line(row.by, 30) };
   }).filter((row) => row.question);
-  const left = body.only_some === true ? [] : units.filter((unit) => !areas.some((area) => sameName(area.name, unit.name)));
+  const left = body.only_some === true && areas.length ? [] : units.filter((unit) => !areas.some((area) => sameName(area.name, unit.name)));
   if (left.length) {
     errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(unit, timeZone)).join("\n")}`);
   }

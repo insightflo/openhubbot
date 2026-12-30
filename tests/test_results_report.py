@@ -89,7 +89,7 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         self._message(900, "2026-12-30 09:20 v1.2.3 #130 12월 25일, 문의 40건 감소, 방문 -70회, 1.5만 원, glm-5.3, 1,000-2,000, 3억 7천만 원")
         for value, stands in [
             (40, True), (-70, True), (15000, True), (1000, True), (2000, True),
-            (-40, False), (70, False), (2026, False), (12, False), (30, False), (20, False), (130, False), (25, False), (5.3, False), (1.5, False), (3, False), (70000000, False),
+            (-40, False), (70, False), (2026, False), (12, False), (30, False), (20, False), (130, False), (25, False), (5.3, False), (1.5, False), (3, False), (70000000, False), (370000000, True),
         ]:
             measure = self._measure(value=value, source="message:900", previous=None)
             status, body = self._create(self._results(measure))
@@ -109,6 +109,19 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         results["areas"][0]["sources"] = ["state:2", "state:5"]
         status, body = self._create(results)
         self.assertEqual(status, 201, body)
+
+    def test_what_a_sentence_may_say_freely(self) -> None:
+        self._state(5, "광고비 1억 2천만 원, 유입 -41%", "2026-01-11T00:00:00Z")
+        for text, stands in [
+            ("1/15에 다시 재고, 2주 뒤 3회차에 정합니다. 28일에 바꿨습니다.", True),
+            ("광고비 1억2천만원으로 유입이 41% 줄었습니다.", True),
+            ("목표까지 -500회입니다.", True),
+            ("광고비 1억 3천만 원", False), ("광고비 2천만 원", False), ("5-10% 늘었습니다.", False), ("9999일", False), ("9999회차", False), ("조회 13/31%", False),
+        ]:
+            results = self._results()
+            results["areas"][0].update(meaning=text, sources=["state:2", "state:5"])
+            status, body = self._create(results)
+            self.assertEqual(status, 201 if stands else 400, (text, body))
 
     def test_a_list_of_work_is_no_report(self) -> None:
         done = {"unit": "편", "window": "오늘", "value": 3, "source": "state:2", "previous": None, "target": None}
@@ -233,7 +246,7 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         md = body["report"]["body_md"]
         self.assertIn("목표: 단골 관리의 목표", md)
         self.assertIn("가까워지는 중: 다시 온 손님 15명 (+5명), 목표 30명의 50%", md)
-        self.assertIn("목표 30명, 3/31까지, 1/1 10명에서 +5명, 지금 속도면 약 30일 뒤 목표", md)
+        self.assertIn("목표 30명, 2030/3/31까지, 1/1 10명에서 +5명, 지금 속도면 약 30일 뒤 목표", md)
         self.assertNotIn("(제안)", md)
         self.assertIn("아직 잰 적이 없습니다.", md)
         self.assertNotIn("보낸 쿠폰", md)
@@ -250,6 +263,13 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         self.assertIn("오늘 한 일: 회사에 없는 부서", body["message"])
         status, body = self._report("단골 관리", only_some=True)
         self.assertEqual(status, 201, body)
+
+    def test_a_target_turned_down_is_none(self) -> None:
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE company_measures SET target_state = 'declined'")
+        status, body = self._report("단골 관리", only_some=True)
+        self.assertEqual(status, 201, body)
+        self.assertIn("목표치 없음: 다시 온 손님 15명", body["report"]["body_md"])
 
     def test_a_failed_reading_is_no_figure(self) -> None:
         self._read("단골 관리", None, "2026-01-18T00:00:00Z")

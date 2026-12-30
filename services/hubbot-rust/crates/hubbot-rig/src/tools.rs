@@ -8190,12 +8190,12 @@ fn report_results_tool_def() -> LlmToolDef {
         schema_object(
             json!({
                 "title": str_schema("보고서 제목"),
-                "headline": str_schema("결론 한 문장. 목표에 다가갔는지와 가장 급한 것"),
+                "headline": str_schema("결론 한 문장. 목표에 다가갔는지와 가장 급한 것. areas를 비워 부를 때는 빈 글"),
                 "period": opt_str_schema("기간"),
                 "areas": items(
                     json!({
-                        "name": str_schema("분야 이름. 사용자가 나눈 이름 그대로"),
-                        "goal": opt_str_schema("사용자가 말한 그 분야의 목표"),
+                        "name": str_schema("부서 이름 그대로. 회사 목록이 없으면 사용자가 나눈 이름"),
+                        "goal": opt_str_schema("사용자가 말한 그 분야의 목표. 회사 목록에 있으면 허브가 채움"),
                         "measures": measures,
                         "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것"),
                         "worked": opt_str_schema("통한 것과 그 근거"),
