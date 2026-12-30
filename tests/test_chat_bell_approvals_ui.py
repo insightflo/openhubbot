@@ -162,9 +162,9 @@ class ChatBellApprovalUiTests(live.BoardTopicColorLiveChromeTests):
         self.theme("light")
         self.shot("bell-three-light.png")
         self.js(f"{POPOVER}.querySelector('.cqt-approval-more').click()")
-        self._wait_js_cls("!document.getElementById('messengerDialog').open && !document.getElementById('ceoInboxDrawer').hidden")
+        self._wait_js_cls("!document.getElementById('messengerDialog').open && document.body.classList.contains('overview-mode') && document.getElementById('ceoInboxDrawer').hidden && !!document.getElementById('ovCardDecisions')")
         self._wait_js_cls(
-            "(text => " + " && ".join(f"text.includes({json.dumps(title)})" for title in TITLES) + ")(document.getElementById('ceoInboxDrawer').textContent)"
+            "(text => " + " && ".join(f"text.includes({json.dumps(title)})" for title in TITLES) + ")(document.getElementById('ovCardDecisions').textContent)"
         )
         self.assertEqual({self.status_of(approval) for approval in approvals}, {"pending"})
 

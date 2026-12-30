@@ -1115,7 +1115,7 @@ function filterBoardTasksWithStatus(tasks, opts = {}) {
 const BUILTIN_BOARD_VIEWS = [
  { id: 'builtin:all', builtin: true, labelKo: '전체', labelEn: 'All', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: '' } },
  { id: 'builtin:high', builtin: true, labelKo: '🔥 긴급', labelEn: '🔥 High', filters: { search: '', high: true, unassigned: false, hideDone: false, assignee: '', status: '' } },
- { id: 'builtin:review', builtin: true, labelKo: '👀 검토 대기', labelEn: '👀 Needs Review', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: 'review' } },
+ { id: 'builtin:review', builtin: true, labelKo: '👀 확인 필요', labelEn: '👀 Needs review', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: 'review' } },
  { id: 'builtin:unassigned', builtin: true, labelKo: '미배정', labelEn: 'Unassigned', filters: { search: '', high: false, unassigned: true, hideDone: false, assignee: '', status: '' } },
 ];
 function createSavedViewsStore(storage, storageKey = 'peers_bridge.boardSavedViews') {

@@ -150,7 +150,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 56, "template must wire exactly 56 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 57, "template must wire exactly 57 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -168,7 +168,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
             directory = ROOT / "web" / "dashboard" / subdir
             self.assertTrue(directory.is_dir(), f"missing module directory: {directory}")
             modules.extend(sorted(p for p in directory.iterdir() if p.is_file()))
-        self.assertEqual(len(modules), 56, f"expected 56 modular sources, found {len(modules)}")
+        self.assertEqual(len(modules), 57, f"expected 57 modular sources, found {len(modules)}")
         data = HYBRID_CSS_PATH.read_bytes()
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")
@@ -814,7 +814,7 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         self.assertIn("pill.setAttribute('aria-pressed', String(isCurrent));", render_fn)
         self.assertIn("void moveTaskStatus(tk.id, st.id);", render_fn)
         self.assertIn("typeof moveTaskStatus === 'function'", render_fn)
-        for short_label in ("대기", "진행", "검토", "완료"):
+        for short_label in ("대기", "진행", "확인 필요", "완료"):
             with self.subTest(short_label=short_label):
                 self.assertIn(short_label, render_fn)
         self.assertIn("board-list-title-text", render_fn)
@@ -947,7 +947,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["stripCount"], 1)
         self.assertEqual(result["groupRole"], "group")
         self.assertEqual(result["pillCount"], 4)
-        self.assertEqual(result["labels"], ["대기", "진행", "검토", "완료"])
+        self.assertEqual(result["labels"], ["대기", "진행", "확인 필요", "완료"])
         self.assertEqual(result["types"], ["button", "button", "button", "button"])
         self.assertEqual(result["statuses"], ["queued", "in_progress", "review", "done"])
         self.assertEqual(result["pressed"], ["true", "false", "false", "false"])

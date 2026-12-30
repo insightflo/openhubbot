@@ -4898,7 +4898,7 @@ body:not(.overview-mode) #homeOverviewSpace{display:none!important}
 .ov-count.is-teal{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
 .ov-count.is-warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
 .ov-count.is-danger{border-color:var(--danger-border);background:var(--error-bg);color:var(--error-text)}
-.ov-card-link{padding:4px 9px;font-size:11.5px;font-weight:600;border-radius:7px;border:1px solid var(--border);background:var(--panel-2);color:var(--soft);white-space:nowrap}
+.ov-card-link{padding:4px 9px;min-height:26px;font-size:11.5px;font-weight:600;border-radius:7px;border:1px solid var(--border);background:var(--panel-2);color:var(--soft);white-space:nowrap}
 .ov-card-link:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .ov-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
 .ov-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--panel-2)}
@@ -4910,7 +4910,7 @@ body:not(.overview-mode) #homeOverviewSpace{display:none!important}
 .ov-pill.is-teal{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
 .ov-pill.is-warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
 .ov-pill.is-danger{border-color:var(--danger-border);background:var(--error-bg);color:var(--error-text)}
-.ov-item-act{padding:5px 10px;font-size:11.5px;font-weight:600;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--text);white-space:nowrap;flex-shrink:0}
+.ov-item-act{padding:5px 10px;min-height:28px;font-size:11.5px;font-weight:600;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--text);white-space:nowrap;flex-shrink:0}
 .ov-item-act:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .ov-empty{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 14px;border:1px dashed var(--border);border-radius:10px;background:var(--panel-2)}
 .ov-empty-msg{margin:0;font-size:12px;color:var(--soft);text-wrap:pretty}
@@ -5041,7 +5041,7 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  .board-head{padding:6px 10px}
 }
 @media (prefers-reduced-motion: reduce){
- .conn-health-tip,.task-card--slim .task-acts{transition:none}
+ .conn-health-tip,.task-card--slim .task-acts,.centered-modal-backdrop,#taskInspectorDrawer.task-inspector-drawer,#scheduleInspectorDrawer.schedule-inspector-drawer{transition:none}
 }
 
 /* --- Wave 2 (#461): Compact Bot Rows, Slim Kanban Cards, 4-State List Stripes & Grouped Global Search --- */
@@ -5130,6 +5130,112 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  .task-card.task-card--slim:hover .task-acts{opacity:1}
  #peerList .peer-card.peer-card--compact:hover{border-color:var(--teal)}
  .gs-group-more:hover{border-color:var(--teal)}
+ .rdm-btn:hover,.rdm-room-link:hover,.ti-assignee-toggle:hover,.ti-assignee-option:hover{border-color:var(--teal)}
+}
+
+/* --- Wave 3 (#462): Review/Decision Modal, Compact Bot Picker & Centered Modals --- */
+
+/* 11. Overview Section 1 focus highlight when jumped from header badge */
+#ovCardDecisions.is-attention-focus{border-color:var(--teal);box-shadow:0 0 0 2px color-mix(in srgb,var(--teal) 30%,transparent)}
+
+/* 12. #7 & #8 Dedicated Review / Decision Modal */
+.review-decision-modal{padding:0;margin:auto;width:min(640px,92vw);max-width:min(640px,92vw);max-height:min(86dvh,86vh);border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text);box-shadow:0 24px 64px rgba(0,0,0,.48);overflow:hidden}
+.review-decision-modal[hidden]{display:none!important}
+.review-decision-modal[open]{display:flex;flex-direction:column}
+.review-decision-modal::backdrop{background:rgba(7,11,18,.6)}
+:root[data-theme="light"] .review-decision-modal{background:#ffffff;border-color:#cbd5e1;color:#0f172a;box-shadow:0 24px 56px rgba(15,23,42,.2)}
+:root[data-theme="light"] .review-decision-modal::backdrop{background:rgba(15,23,42,.38)}
+.rdm-shell{display:flex;flex-direction:column;min-height:0;max-height:min(86dvh,86vh)}
+.rdm-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px 13px;border-bottom:1px solid var(--border);background:var(--panel-2);flex-shrink:0}
+.rdm-head-main{display:grid;gap:6px;min-width:0;flex:1 1 auto}
+.rdm-badges{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.rdm-ref-id{font:700 11px/1.2 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--muted)}
+.rdm-title{margin:0;font-size:16px;font-weight:700;line-height:1.35;color:var(--text);text-wrap:balance}
+.rdm-close{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:17px;line-height:1;flex-shrink:0}
+.rdm-close:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.rdm-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:16px 18px;display:grid;gap:13px}
+.rdm-meta-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rdm-meta-chip{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--panel-2);font-size:11.5px;color:var(--soft)}
+.rdm-meta-val{font-weight:600;color:var(--text)}
+.rdm-room-link{padding:4px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--teal);font-size:11.5px;font-weight:600;white-space:nowrap}
+.rdm-room-link:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.rdm-reason-box{display:grid;gap:6px;padding:13px 14px;border-radius:12px;border:1px solid var(--border);background:var(--panel-2)}
+.rdm-section-lbl{margin:0;font-size:11.5px;font-weight:700;color:var(--soft)}
+.rdm-reason-text{margin:0;font-size:13.5px;line-height:1.55;color:var(--text);text-wrap:pretty}
+.rdm-context-section{display:grid;gap:7px}
+.rdm-context-body{display:grid;gap:6px}
+.rdm-update-row{display:grid;gap:2px;padding:8px 10px;border-radius:9px;border:1px solid var(--border-subtle);background:var(--panel-2);font-size:12px}
+.rdm-update-who{font-size:11px;font-weight:700;color:var(--soft)}
+.rdm-update-txt{color:var(--text);line-height:1.45}
+.rdm-approval-host{display:grid;gap:8px}
+.rdm-note-wrap{display:grid;gap:6px}
+.rdm-note-input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-size:12.5px}
+.rdm-note-input:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.rdm-status-msg{margin:0;font-size:12px;color:var(--soft)}
+.rdm-status-msg.is-error{color:var(--error-text)}
+.rdm-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:13px 18px;border-top:1px solid var(--border);background:var(--panel-2);flex-shrink:0}
+.rdm-primary-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rdm-secondary-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto}
+.rdm-btn{padding:8px 13px;border-radius:9px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:12.5px;font-weight:600;white-space:nowrap}
+.rdm-btn-primary{background:var(--primary-bg);border-color:var(--teal);color:var(--primary-text);font-weight:700}
+.rdm-btn-danger{background:#3b121c;border-color:var(--danger-border);color:#fecdd3}
+.rdm-btn-subtle{padding:6px 10px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--soft);font-size:12px;font-weight:600;white-space:nowrap}
+.rdm-btn:focus-visible,.rdm-btn-subtle:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+:root[data-theme="light"] .rdm-head,:root[data-theme="light"] .rdm-foot,:root[data-theme="light"] .rdm-reason-box,:root[data-theme="light"] .rdm-meta-chip,:root[data-theme="light"] .rdm-update-row{background:#f8fafc;border-color:#e2e8f0}
+:root[data-theme="light"] .rdm-section-lbl,:root[data-theme="light"] .rdm-meta-chip,:root[data-theme="light"] .rdm-btn-subtle{color:#475569}
+:root[data-theme="light"] .rdm-title,:root[data-theme="light"] .rdm-reason-text,:root[data-theme="light"] .rdm-meta-val,:root[data-theme="light"] .rdm-update-txt{color:#0f172a}
+:root[data-theme="light"] .rdm-btn-primary{background:#0f766e;border-color:#0f766e;color:#ffffff}
+:root[data-theme="light"] .rdm-btn-danger{background:#fff1f2;border-color:#fda4af;color:#9f1239}
+:root[data-theme="light"] .rdm-room-link{color:#0f766e;background:#f0fdfa;border-color:#99f6e4}
+
+/* 13. #10 Compact searchable bot picker in Task Detail */
+.task-inspector-assignees{display:grid;gap:7px;min-width:0}
+.ti-assignee-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 9px;border-radius:10px;border:1px solid var(--border);background:var(--panel-2)}
+.ti-assignee-selected{display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0;flex:1 1 auto}
+.ti-assignee-none{font-size:11.5px;color:var(--soft)}
+.ti-assignee-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 6px 2px 9px;border-radius:999px;border:1px solid var(--teal);background:var(--primary-bg);color:var(--primary-text);font-size:11.5px;font-weight:600;max-width:100%}
+.ti-assignee-chip-lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
+.ti-assignee-chip-rm{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;border-radius:999px;background:transparent;color:inherit;font-size:13px;line-height:1;cursor:pointer}
+.ti-assignee-chip-rm:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.ti-assignee-toggle{padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:11.5px;font-weight:600;white-space:nowrap;flex-shrink:0}
+.ti-assignee-toggle[aria-expanded="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
+.ti-assignee-toggle:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.ti-assignee-picker{display:grid;gap:7px;padding:9px;border-radius:10px;border:1px solid var(--border);background:var(--panel)}
+.ti-assignee-picker[hidden]{display:none!important}
+.ti-assignee-search{width:100%;padding:6px 9px;border-radius:8px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-size:12px}
+.ti-assignee-search:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.ti-assignee-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:5px;max-height:200px;overflow-y:auto;overscroll-behavior:contain;padding:2px 0}
+.ti-assignee-option{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--text);font-size:11.5px;font-weight:500;text-align:left;min-width:0}
+.ti-assignee-option[hidden]{display:none!important}
+.ti-assignee-option[aria-pressed="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text);font-weight:600}
+.ti-assignee-option:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.ti-assignee-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:4px;border:1px solid var(--border);background:var(--panel);flex-shrink:0;font-size:10px;line-height:1}
+.ti-assignee-option[aria-pressed="true"] .ti-assignee-check{border-color:var(--teal);background:var(--teal);color:#062825}
+.ti-assignee-option[aria-pressed="true"] .ti-assignee-check::after{content:"✓"}
+.ti-assignee-opt-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 auto}
+.ti-assignee-empty{margin:0;padding:8px 4px;font-size:11.5px;color:var(--soft);text-align:center}
+:root[data-theme="light"] .ti-assignee-chip{background:#0f766e;border-color:#0f766e;color:#ffffff}
+:root[data-theme="light"] .ti-assignee-option[aria-pressed="true"]{background:#f0fdfa;border-color:#0f766e;color:#115e59}
+:root[data-theme="light"] .ti-assignee-option[aria-pressed="true"] .ti-assignee-check{background:#0f766e;border-color:#0f766e;color:#ffffff}
+
+/* 14. #11, #12, #19, #23 Single-focus centered modals with calm dimmed backdrop */
+.centered-modal-backdrop{position:fixed;inset:0;z-index:39;background:rgba(7,11,18,.58);opacity:0;pointer-events:none;transition:opacity 140ms ease-out}
+.centered-modal-backdrop[hidden]{display:none!important}
+.centered-modal-backdrop.is-open{opacity:1;pointer-events:auto}
+:root[data-theme="light"] .centered-modal-backdrop{background:rgba(15,23,42,.36)}
+
+#taskInspectorDrawer.task-inspector-drawer{position:fixed;top:50%;left:50%;right:auto;bottom:auto;width:min(640px,92vw);max-width:min(640px,92vw);max-height:min(86dvh,86vh);z-index:40;border:1px solid var(--border);border-radius:16px;box-shadow:0 24px 64px rgba(0,0,0,.46);transform:translate(-50%,-48%) scale(.985);opacity:0;pointer-events:none;transition:transform 140ms ease-out,opacity 140ms ease-out;padding-bottom:0;overflow:hidden}
+#taskInspectorDrawer.task-inspector-drawer.open{transform:translate(-50%,-50%) scale(1);opacity:1;pointer-events:auto}
+:root[data-theme="light"] #taskInspectorDrawer.task-inspector-drawer{border-color:#cbd5e1;box-shadow:0 24px 56px rgba(15,23,42,.2)}
+
+#scheduleInspectorDrawer.schedule-inspector-drawer{position:fixed;top:50%;left:50%;right:auto;bottom:auto;width:min(640px,92vw);max-width:min(640px,92vw);max-height:min(86dvh,86vh);height:auto;z-index:40;border:1px solid var(--sched-border,var(--border));border-radius:16px;box-shadow:0 24px 64px rgba(0,0,0,.46);transform:translate(-50%,-48%) scale(.985);opacity:0;pointer-events:none;transition:transform 140ms ease-out,opacity 140ms ease-out;overflow:hidden}
+#scheduleInspectorDrawer.schedule-inspector-drawer.is-open{transform:translate(-50%,-50%) scale(1);opacity:1;pointer-events:auto}
+#scheduleInspectorDrawer.schedule-inspector-drawer .sched-sheet-handle{display:none}
+:root[data-theme="light"] #scheduleInspectorDrawer.schedule-inspector-drawer{border-color:#cbd5e1;box-shadow:0 24px 56px rgba(15,23,42,.2)}
+
+@media (max-width:760px){
+ .review-decision-modal,#taskInspectorDrawer.task-inspector-drawer,#scheduleInspectorDrawer.schedule-inspector-drawer{width:min(640px,94vw);max-width:min(640px,94vw);max-height:88dvh}
+ .ti-assignee-options{grid-template-columns:1fr}
 }
 </style>
 </head>
@@ -5140,7 +5246,7 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
   <div class="brand"><svg class="brandmark" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9 16 16 26 9M6 23 16 16 26 23M16 3V29" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="16" r="4" fill="var(--bg)" stroke="currentColor"/><circle cx="6" cy="9" r="2" fill="currentColor"/><circle cx="26" cy="23" r="2" fill="currentColor"/></svg><div><b>OpenHubBot</b><small>Live Signal Hub</small></div><button type="button" id="connHealthBtn" class="conn-health-btn" aria-label="허브 연결 상태: 대기 중" title="연결 상태: 대기 중"><span class="dot off" id="sseDot" role="status" aria-label="Stream disconnected"></span><span id="connHealthTip" class="conn-health-tip" role="tooltip">연결 확인 중</span></button></div>
   <nav class="pills group home-surface-switch" id="homeSurfaceSwitch" aria-label="홈 화면 전환"><button type="button" id="homeViewOverviewBtn" data-home-view="overview" aria-pressed="true" aria-label="홈 개요 보기">홈</button><button type="button" id="homeViewTopologyBtn" data-home-view="topology" aria-pressed="false" aria-label="실시간 토폴로지 보기">토폴로지</button></nav>
   <nav class="pills group" aria-label="Peer visibility" id="viewFilters"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="online" aria-pressed="false">Online</button><button type="button" data-filter="offline" aria-pressed="false">Offline</button><button type="button" data-filter="managed" aria-pressed="false">Managed</button></nav>
-  <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="ceoInboxDrawer" aria-label="승인·막힘 인박스 열기" title="승인·막힘 인박스 열기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">승인·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
+  <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="homeOverviewSpace" aria-label="지금 결정 필요 보기" title="지금 결정 필요 보기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">승인·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
   <div class="group top-actions">
    <button type="button" id="openMessenger" class="chat-launch mob-primary" aria-label="대화방 열기" data-tip-ko="대화방" data-tip-en="Chat"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="kub-ico-spark"><path class="ktm-ico-duo" d="M21 12a8.5 8.5 0 0 1-12.5 7.5L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12z" fill="currentColor" fill-opacity="0.14"/><path d="M9 11.5h6M9 14.5h3.8"/></g></svg><span id="openMessengerLabel" class="btn-lbl kub-lbl">대화방</span><span id="messengerUnread" class="unread-dot" hidden>0</span></button>
    <button type="button" id="toggleBoard" class="board-launch mob-primary" aria-pressed="false" aria-label="업무 현황판 열기" title="업무 현황판 열기" data-tip-ko="업무 현황판" data-tip-en="Task Board"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="ktm-ico-check"><rect class="ktm-ico-duo" x="3.5" y="4" width="17" height="16" rx="2.5" fill="currentColor" fill-opacity="0.14"/><path d="M9 4v16M15 4v16M6.2 8.5h.1M12 8.5h.1M17.8 8.5h.1"/></g></svg><span id="toggleBoardLabel" class="btn-lbl kub-lbl">현황판</span><span id="boardReviewBadge" class="unread-dot" hidden>0</span></button>
@@ -5536,14 +5642,15 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
   <span id="boardBulkCount" class="board-bulk-count">0개 선택됨</span>
   <button type="button" id="bulkMoveQueued" data-bulk-status="queued"><span class="kub-ico-slot" data-kub-ico="clock" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대기</span></button>
   <button type="button" id="bulkMoveProgress" data-bulk-status="in_progress"><span class="kub-ico-slot" data-kub-ico="bolt" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">진행 중</span></button>
-  <button type="button" id="bulkMoveReview" data-bulk-status="review"><span class="kub-ico-slot" data-kub-ico="eye" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">확인</span></button>
+  <button type="button" id="bulkMoveReview" data-bulk-status="review"><span class="kub-ico-slot" data-kub-ico="eye" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">확인 필요</span></button>
   <button type="button" id="bulkMoveDone" data-bulk-status="done"><span class="kub-ico-slot" data-kub-ico="check" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">완료</span></button>
   <button type="button" id="bulkPrioHigh" data-bulk-prio="high"><span class="kub-ico-slot" data-kub-ico="flame" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">긴급</span></button>
   <button type="button" id="bulkPrioNormal" data-bulk-prio="normal">보통</button>
   <button type="button" id="bulkDeleteBtn" class="danger"><span class="kub-ico-slot" data-kub-ico="trash" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">삭제</span></button>
   <button type="button" id="bulkClearBtn" aria-label="선택 해제">✕</button>
  </div>
- <aside id="taskInspectorDrawer" class="task-inspector-drawer" aria-label="업무 상세" hidden>
+ <div id="taskInspectorBackdrop" class="centered-modal-backdrop" hidden aria-hidden="true"></div>
+ <aside id="taskInspectorDrawer" class="task-inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="taskInspectorHeading" aria-label="업무 상세" hidden>
   <header class="task-inspector-head">
    <h2 id="taskInspectorHeading">업무 상세</h2>
    <button type="button" id="taskInspectorClose" aria-label="상세 패널 닫기">×</button>
@@ -5707,7 +5814,8 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
    <div id="schedAgendaView" class="sched-agenda-view" aria-label="모바일 일정 카드 목록" hidden></div>
   </div>
  </section>
- <aside id="scheduleInspectorDrawer" class="schedule-inspector-drawer" aria-labelledby="schedInspTitle" hidden>
+ <div id="scheduleInspectorBackdrop" class="centered-modal-backdrop" hidden aria-hidden="true"></div>
+ <aside id="scheduleInspectorDrawer" class="schedule-inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="schedInspTitle" hidden>
   <div class="sched-sheet-handle" aria-hidden="true"></div>
   <div class="sched-insp-head">
    <div class="sched-insp-head-main">
@@ -5790,6 +5898,41 @@ button.light-toggle[aria-pressed="true"] strong{color:var(--btn-active-text)}
  <div id="queuePopoverList" class="qp-body"></div>
 </div>
 <div id="mobTip" class="mob-tip" role="tooltip" hidden></div>
+<dialog id="reviewDecisionModal" class="review-decision-modal" role="dialog" aria-modal="true" aria-labelledby="rdmTitle" aria-describedby="rdmReasonText" hidden>
+ <div class="rdm-shell">
+  <header class="rdm-head">
+   <div class="rdm-head-main">
+    <div class="rdm-badges">
+     <span id="rdmTypePill" class="ov-pill is-warn">승인 요청</span>
+     <span id="rdmRefId" class="rdm-ref-id" hidden></span>
+    </div>
+    <h2 id="rdmTitle" class="rdm-title">검토 · 결정</h2>
+   </div>
+   <button type="button" id="rdmCloseBtn" class="rdm-close" aria-label="검토 · 결정 창 닫기">×</button>
+  </header>
+  <div class="rdm-body">
+   <div id="rdmMetaRow" class="rdm-meta-row"></div>
+   <section id="rdmReasonBox" class="rdm-reason-box" aria-labelledby="rdmReasonHeading">
+    <h3 id="rdmReasonHeading" class="rdm-section-lbl">왜 대표님 확인이 필요한가</h3>
+    <p id="rdmReasonText" class="rdm-reason-text"></p>
+   </section>
+   <section id="rdmContextSection" class="rdm-context-section" hidden>
+    <h3 id="rdmContextHeading" class="rdm-section-lbl">최근 진행 기록</h3>
+    <div id="rdmContextBody" class="rdm-context-body"></div>
+   </section>
+   <div id="rdmApprovalHost" class="rdm-approval-host" hidden></div>
+   <div id="rdmNoteWrap" class="rdm-note-wrap" hidden>
+    <label for="rdmNoteInput" id="rdmNoteLabel" class="rdm-section-lbl">수정 · 재작업 지시 메모 (선택)</label>
+    <input type="text" id="rdmNoteInput" class="rdm-note-input" maxlength="500" placeholder="담당 봇에게 전달할 수정 · 재작업 요청(선택)…">
+   </div>
+   <p id="rdmStatusMsg" class="rdm-status-msg" role="status" aria-live="polite" hidden></p>
+  </div>
+  <footer class="rdm-foot">
+   <div id="rdmPrimaryActions" class="rdm-primary-actions"></div>
+   <div id="rdmSecondaryActions" class="rdm-secondary-actions"></div>
+  </footer>
+ </div>
+</dialog>
 <dialog id="scheduleEditDialog" class="schedule-edit-dialog" aria-labelledby="schedEditTitle">
  <div class="sched-edit-shell">
   <div class="sched-sheet-handle" aria-hidden="true"></div>
@@ -9109,7 +9252,7 @@ function filterBoardTasksWithStatus(tasks, opts = {}) {
 const BUILTIN_BOARD_VIEWS = [
  { id: 'builtin:all', builtin: true, labelKo: '전체', labelEn: 'All', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: '' } },
  { id: 'builtin:high', builtin: true, labelKo: '🔥 긴급', labelEn: '🔥 High', filters: { search: '', high: true, unassigned: false, hideDone: false, assignee: '', status: '' } },
- { id: 'builtin:review', builtin: true, labelKo: '👀 검토 대기', labelEn: '👀 Needs Review', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: 'review' } },
+ { id: 'builtin:review', builtin: true, labelKo: '👀 확인 필요', labelEn: '👀 Needs review', filters: { search: '', high: false, unassigned: false, hideDone: false, assignee: '', status: 'review' } },
  { id: 'builtin:unassigned', builtin: true, labelKo: '미배정', labelEn: 'Unassigned', filters: { search: '', high: false, unassigned: true, hideDone: false, assignee: '', status: '' } },
 ];
 function createSavedViewsStore(storage, storageKey = 'peers_bridge.boardSavedViews') {
@@ -12964,11 +13107,11 @@ function computeOverviewModel(snap, opts) {
   decisionItems.push({
    key: 'ap:' + ovText(ap.id),
    kind: 'approval',
-   badge: tr('승인', 'Approval'),
+   badge: tr('승인 요청', 'Approval'),
    tone: 'warn',
    title: ovText(ap.title || ap.action || tr('승인 요청', 'Approval request')),
    detail: req + (summary ? ' · ' + summary : ''),
-   actionLabel: tr('인박스', 'Inbox'),
+   actionLabel: tr('결정', 'Decide'),
    approval: ap,
   });
  }
@@ -12980,12 +13123,13 @@ function computeOverviewModel(snap, opts) {
   decisionItems.push({
    key: 'rev:' + ovText(tk.id),
    kind: 'review_task',
-   badge: tr('확인 필요', 'Review'),
-   tone: 'teal',
+   badge: tr('확인 필요', 'Needs review'),
+   tone: 'warn',
    title: '#' + ovText(tk.id) + ' ' + ovText(tk.title || tr('제목 없음', 'Untitled')),
    detail: assignee + (note ? ' · ' + note : ''),
-   actionLabel: tr('검토', 'Review'),
+   actionLabel: tr('확인 · 결정', 'Review'),
    taskId: Number(tk.id),
+   task: tk,
   });
  }
  for (const sc of attentionSchedules) {
@@ -12995,12 +13139,13 @@ function computeOverviewModel(snap, opts) {
   decisionItems.push({
    key: 'sched:' + ovText(sc.id),
    kind: 'schedule',
-   badge: tr('일정', 'Schedule'),
+   badge: wakeSkip ? tr('막힘', 'Blocked') : tr('확인 필요', 'Needs review'),
    tone: 'warn',
    title: ovText(sc.title || tr('예정 일정', 'Scheduled item')),
    detail: (when ? when + ' · ' : '') + reason,
-   actionLabel: tr('일정', 'Schedule'),
+   actionLabel: tr('확인 · 결정', 'Review'),
    scheduleId: Number(sc.id),
+   schedule: sc,
   });
  }
 
@@ -13205,23 +13350,61 @@ function ovBuildItemList(items, onAction, emptyText, emptyCtaLabel, onEmptyCta) 
   btn.type = 'button';
   btn.dataset.ovKey = item.key;
   btn.setAttribute('aria-label', item.title + ' ' + item.actionLabel);
-  btn.addEventListener('click', () => onAction(item));
+  btn.addEventListener('click', ev => onAction(item, ev.currentTarget));
   li.append(main, btn);
   list.append(li);
  }
  return list;
 }
 
-function handleOverviewItemAction(item) {
+function jumpToOverviewDecisions(triggerEl) {
+ const md = $('messengerDialog');
+ if (md && md.open && typeof md.close === 'function') {
+  try { md.close(); } catch {}
+ }
+ if (typeof closeCeoInboxDrawer === 'function') {
+  const drawer = $('ceoInboxDrawer');
+  if (drawer && !drawer.hidden) closeCeoInboxDrawer(false);
+ }
+ if (typeof closeSharedStatesDrawer === 'function') {
+  const ss = $('sharedStatesDrawer');
+  if (ss && !ss.hidden) closeSharedStatesDrawer(false);
+ }
+ setHomeSurface('overview', { leaveSubModes: true });
+ renderHomeOverview(true);
+ requestAnimationFrame(() => {
+  const card = $('ovCardDecisions');
+  if (!card) return;
+  if (typeof card.scrollIntoView === 'function') {
+   try { card.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch {}
+  }
+  card.classList.add('is-attention-focus');
+  setTimeout(() => { card.classList.remove('is-attention-focus'); }, 1100);
+  const firstAction = card.querySelector('.ov-item-act, .ov-empty-cta, .ov-card-link');
+  const title = $('ovCardDecisionsTitle');
+  const target = firstAction || title;
+  if (target) {
+   if (target === title && target.getAttribute('tabindex') == null) target.setAttribute('tabindex', '-1');
+   if (typeof target.focus === 'function') {
+    try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+   }
+  }
+ });
+}
+
+function handleOverviewItemAction(item, triggerEl) {
  if (!item) return;
- if (item.kind === 'approval') {
-  if (item.approval && typeof focusWorkspaceApprovalCard === 'function') focusWorkspaceApprovalCard(item.approval);
-  else if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer();
- } else if (item.kind === 'review_task' || item.kind === 'task') {
+ if (item.kind === 'approval' || item.kind === 'review_task' || item.kind === 'schedule') {
+  if (typeof openReviewDecisionModal === 'function') {
+   openReviewDecisionModal(item, triggerEl || document.activeElement);
+   return;
+  }
+ }
+ if (item.kind === 'task') {
   if (Number.isInteger(item.taskId) && item.taskId > 0) {
    if (typeof focusBoardTask === 'function') focusBoardTask(item.taskId, true);
    else if (typeof setBoardMode === 'function') setBoardMode(true);
-   if (typeof openTaskInspector === 'function') requestAnimationFrame(() => openTaskInspector(item.taskId, null));
+   if (typeof openTaskInspector === 'function') requestAnimationFrame(() => openTaskInspector(item.taskId, triggerEl || null));
   } else if (typeof setBoardMode === 'function') {
    setBoardMode(true);
   }
@@ -13281,17 +13464,17 @@ function renderHomeOverview(force) {
   ovEl('span', 'ov-sync', snap && typeof relative === 'function' ? ovT('갱신 ', 'Updated ') + relative(snap.ts) : ovT('실시간 연결 대기 중', 'Waiting for live snapshot')),
  );
  const headRight = ovEl('div', 'ov-head-right');
- const inboxBtn = ovEl('button', 'ov-head-btn', ovT('인박스', 'Inbox'));
- inboxBtn.type = 'button';
- inboxBtn.dataset.ovKey = 'head-inbox';
- inboxBtn.setAttribute('aria-label', ovT('승인·막힘 인박스 열기', 'Open approvals inbox'));
- inboxBtn.addEventListener('click', () => { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); });
+ const boardJumpBtn = ovEl('button', 'ov-head-btn', ovT('현황판 보기', 'Task Board'));
+ boardJumpBtn.type = 'button';
+ boardJumpBtn.dataset.ovKey = 'head-board';
+ boardJumpBtn.setAttribute('aria-label', ovT('업무 현황판으로 이동', 'Open task board'));
+ boardJumpBtn.addEventListener('click', () => { if (typeof setBoardMode === 'function') setBoardMode(true); });
  const topoJumpBtn = ovEl('button', 'ov-head-btn', ovT('토폴로지 보기', 'View Topology'));
  topoJumpBtn.type = 'button';
  topoJumpBtn.dataset.ovKey = 'head-topo';
  topoJumpBtn.setAttribute('aria-label', ovT('실시간 토폴로지 화면으로 전환', 'Switch to live topology'));
  topoJumpBtn.addEventListener('click', () => setHomeSurface('topology'));
- headRight.append(inboxBtn, topoJumpBtn);
+ headRight.append(boardJumpBtn, topoJumpBtn);
  head.append(headLeft, headRight);
  wrap.append(head);
 
@@ -13299,23 +13482,27 @@ function renderHomeOverview(force) {
 
  // Card 1: 지금 결정 필요
  const cardDec = ovEl('section', 'ov-card');
+ cardDec.id = 'ovCardDecisions';
  cardDec.setAttribute('aria-labelledby', 'ovCardDecisionsTitle');
  const decHead = ovEl('div', 'ov-card-head');
  const decTitleWrap = ovEl('div', 'ov-card-title-row');
  const decTitle = ovEl('h2', 'ov-card-title', ovT('지금 결정 필요', 'Needs Decision'));
  decTitle.id = 'ovCardDecisionsTitle';
  decTitleWrap.append(decTitle, ovEl('span', 'ov-count' + (model.decisions.total > 0 ? ' is-warn' : ''), String(model.decisions.total)));
- const decHeadBtn = ovEl('button', 'ov-card-link', ovT('인박스 열기', 'Open Inbox'));
+ const decHeadBtn = ovEl('button', 'ov-card-link', ovT('확인 필요 모아보기', 'Filter Needs Review'));
  decHeadBtn.type = 'button';
- decHeadBtn.dataset.ovKey = 'dec-inbox';
- decHeadBtn.addEventListener('click', () => { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); });
+ decHeadBtn.dataset.ovKey = 'dec-board-review';
+ decHeadBtn.addEventListener('click', () => {
+  if (typeof applyBoardFilterPreset === 'function') applyBoardFilterPreset({ status: 'review' });
+  if (typeof setBoardMode === 'function') setBoardMode(true);
+ });
  decHead.append(decTitleWrap, decHeadBtn);
  cardDec.append(
   decHead,
   ovBuildItemList(
    model.decisions.items,
    handleOverviewItemAction,
-   ovT('지금 결정하거나 검토할 항목이 없습니다.', 'Nothing waiting for your decision right now.'),
+   ovT('지금 결정하거나 확인이 필요한 항목이 없습니다.', 'Nothing waiting for your decision right now.'),
    ovT('업무 현황판 보기', 'Open Task Board'),
    () => { if (typeof setBoardMode === 'function') setBoardMode(true); },
   ),
@@ -13369,14 +13556,14 @@ function renderHomeOverview(force) {
   makeKpi(ovT('오늘 완료', 'Done Today'), model.progress.todayDone, 'is-teal'),
   makeKpi(ovT('전체 완료율', 'Completion'), model.progress.completionRate + '%', ''),
   makeKpi(ovT('진행 중', 'Active'), model.progress.inProgress, ''),
-  makeKpi(ovT('대기 · 검토', 'Pending'), model.progress.queued + model.progress.review, ''),
+  makeKpi(ovT('대기 · 확인 필요', 'Queued & Review'), model.progress.queued + model.progress.review, ''),
  );
 
  const bar = ovEl('div', 'ov-progress-bar');
  bar.setAttribute('role', 'img');
  bar.setAttribute('aria-label', ovT(
-  '업무 진행 현황: 완료 ' + model.progress.done + '건, 진행 중 ' + model.progress.inProgress + '건, 검토 ' + model.progress.review + '건, 대기 ' + model.progress.queued + '건',
-  'Task progress: ' + model.progress.done + ' done, ' + model.progress.inProgress + ' active, ' + model.progress.review + ' review, ' + model.progress.queued + ' queued',
+  '업무 진행 현황: 완료 ' + model.progress.done + '건, 진행 중 ' + model.progress.inProgress + '건, 확인 필요 ' + model.progress.review + '건, 대기 ' + model.progress.queued + '건',
+  'Task progress: ' + model.progress.done + ' done, ' + model.progress.inProgress + ' active, ' + model.progress.review + ' needs review, ' + model.progress.queued + ' queued',
  ));
  if (model.progress.total > 0) {
   const segs = [
@@ -13838,6 +14025,7 @@ function syncHomeOverviewLang() {
 
  renderHomeOverviewIfVisible();
  refreshQueuePopoverIfOpen();
+ if (typeof syncReviewDecisionModalLang === 'function') syncReviewDecisionModalLang();
 }
 
 function initHomeOverviewModule() {
@@ -13941,6 +14129,599 @@ function initHomeOverviewModule() {
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initHomeOverviewModule);
 else initHomeOverviewModule();
+// --- Wave 3 (#462): Dedicated Review / Decision Modal (#7 & #8) ---
+// Single-focus centered modal for pending approvals, `확인 필요` tasks, and
+// blocked / wake-limited schedules. Never reuses the generic Task Edit CRUD
+// form unless the user explicitly clicks the secondary `업무 편집` action.
+
+var reviewDecisionState = {
+ open: false,
+ item: null,
+ returnFocus: null,
+ noteOpen: false,
+ busy: false,
+};
+
+function rdmIsEn() {
+ try { return String((document.documentElement || {}).lang || '').toLowerCase() === 'en'; } catch { return false; }
+}
+function rdmT(ko, en) { return rdmIsEn() ? en : ko; }
+function rdmText(v) { return v == null ? '' : String(v); }
+function rdmEl(tag, cls, txt) {
+ const node = document.createElement(tag);
+ if (cls) node.className = cls;
+ if (txt !== undefined && txt !== null) node.textContent = String(txt);
+ return node;
+}
+
+function rdmFindTask(taskId) {
+ const tid = Number(taskId);
+ if (!Number.isInteger(tid) || tid <= 0) return null;
+ if (typeof boardTasks === 'function') {
+  const found = boardTasks().find(x => x && Number(x.id) === tid);
+  if (found) return found;
+ }
+ if (typeof displayed !== 'undefined' && displayed && Array.isArray(displayed.tasks)) {
+  const found = displayed.tasks.find(x => x && Number(x.id) === tid);
+  if (found) return found;
+ }
+ return null;
+}
+
+function rdmFindSchedule(scheduleId) {
+ const sid = String(scheduleId == null ? '' : scheduleId);
+ if (!sid) return null;
+ if (typeof ovScheduleRows === 'function') {
+  const found = ovScheduleRows(typeof displayed !== 'undefined' ? displayed : null).find(s => s && String(s.id) === sid);
+  if (found) return found;
+ }
+ return null;
+}
+
+function rdmFindApproval(approvalId) {
+ const aid = Number(approvalId);
+ if (!Number.isInteger(aid) || aid <= 0) return null;
+ if (typeof displayed !== 'undefined' && displayed && Array.isArray(displayed.approvals)) {
+  const found = displayed.approvals.find(a => a && Number(a.id) === aid);
+  if (found) return found;
+ }
+ return null;
+}
+
+function extractReviewDecisionReason(item, task, schedule, en) {
+ const isEn = typeof en === 'boolean' ? en : rdmIsEn();
+ const tr = (ko, eng) => (isEn ? eng : ko);
+ const kind = item && item.kind ? String(item.kind) : 'review_task';
+
+ if (kind === 'approval') {
+  const ap = (item && item.approval) || {};
+  const summary = rdmText(ap.summary || ap.reason || (item && item.detail) || '').replace(/\s+/g, ' ').trim();
+  return {
+   badge: tr('승인 요청', 'Approval'),
+   tone: 'warn',
+   heading: tr('왜 대표님 확인이 필요한가', 'Why your decision is needed'),
+   reason: summary || tr('담당 봇이 다음 단계 실행 전 대표님의 승인을 요청했습니다.', 'The bot is waiting for your approval before continuing.'),
+  };
+ }
+
+ if (kind === 'schedule') {
+  const sc = schedule || (item && item.schedule) || {};
+  const wakeSkip = rdmText(sc.wakeup_skip_reason).trim();
+  const why = rdmText(sc.why || sc.details || '').replace(/\s+/g, ' ').trim();
+  const prefix = wakeSkip
+   ? tr('자동 깨우기 제한으로 일정이 멈춰 있습니다 (' + wakeSkip + ').', 'Schedule paused due to wake limit (' + wakeSkip + ').')
+   : tr('예정 시각이 지나 진행 여부를 확인해야 합니다.', 'Scheduled time has passed and needs confirmation.');
+  return {
+   badge: wakeSkip ? tr('막힘', 'Blocked') : tr('확인 필요', 'Needs review'),
+   tone: 'warn',
+   heading: tr('왜 대표님 확인이 필요한가', 'Why your review is needed'),
+   reason: why ? (prefix + ' ' + why) : prefix,
+  };
+ }
+
+ const tk = task || (item && item.task) || {};
+ const updates = Array.isArray(tk.updates) ? tk.updates : [];
+ let latestBotNote = '';
+ for (let i = updates.length - 1; i >= 0; i -= 1) {
+  const u = updates[i];
+  const txt = rdmText(u && u.text).replace(/\s+/g, ' ').trim();
+  if (txt) { latestBotNote = txt; break; }
+ }
+ const latest = rdmText(tk.latest_update).replace(/\s+/g, ' ').trim();
+ const desc = rdmText(tk.description).replace(/\s+/g, ' ').trim();
+ const reason = latest || latestBotNote || desc || tr('담당 봇이 작업을 마치고 대표님의 최종 확인을 기다리고 있습니다.', 'The assigned bot finished work and is waiting for your review.');
+ return {
+  badge: tr('확인 필요', 'Needs review'),
+  tone: 'warn',
+  heading: tr('왜 대표님 확인이 필요한가', 'Why your review is needed'),
+  reason,
+ };
+}
+
+function resolveReviewDecisionActions(kind, entity, en) {
+ const isEn = typeof en === 'boolean' ? en : rdmIsEn();
+ const tr = (ko, eng) => (isEn ? eng : ko);
+ if (kind === 'approval') {
+  return {
+   primary: [
+    { id: 'approve', label: tr('승인', 'Approve'), variant: 'primary' },
+    { id: 'revise', label: tr('수정 지시', 'Request revision'), variant: 'default' },
+    { id: 'reject', label: tr('거절', 'Reject'), variant: 'danger' },
+   ],
+   secondary: [
+    { id: 'open_chat', label: tr('대화방 열기', 'Open Chat') },
+   ],
+  };
+ }
+ if (kind === 'schedule') {
+  return {
+   primary: [
+    { id: 'rearm', label: tr('다시 깨우기 / 진행', 'Resume & Re-arm'), variant: 'primary' },
+    { id: 'done', label: tr('완료', 'Mark Done'), variant: 'default' },
+    { id: 'hold', label: tr('보류', 'Hold'), variant: 'default' },
+   ],
+   secondary: [
+    { id: 'edit_schedule', label: tr('일정 상세 편집', 'Edit Schedule') },
+   ],
+  };
+ }
+ return {
+  primary: [
+   { id: 'approve_done', label: tr('확인 완료 (승인)', 'Approve & Complete'), variant: 'primary' },
+   { id: 'request_rework', label: tr('수정 · 재작업 요청', 'Request Changes'), variant: 'default' },
+   { id: 'hold_task', label: tr('보류', 'Hold'), variant: 'default' },
+  ],
+  secondary: [
+   { id: 'edit_task', label: tr('업무 편집', 'Edit Task') },
+   { id: 'open_chat', label: tr('대화방 열기', 'Open Chat') },
+  ],
+ };
+}
+
+function rdmSetStatus(msg, isError) {
+ const el = $('rdmStatusMsg');
+ if (!el) return;
+ const clean = rdmText(msg).trim();
+ el.hidden = !clean;
+ el.textContent = clean;
+ el.classList.toggle('is-error', Boolean(isError));
+}
+
+function rdmSetBusy(busy) {
+ reviewDecisionState.busy = Boolean(busy);
+ const dlg = $('reviewDecisionModal');
+ if (!dlg) return;
+ for (const btn of dlg.querySelectorAll('.rdm-foot button')) {
+  btn.disabled = reviewDecisionState.busy;
+ }
+}
+
+function closeReviewDecisionModal(restoreFocus) {
+ if (!reviewDecisionState) return;
+ const dlg = $('reviewDecisionModal');
+ const prevFocus = reviewDecisionState.returnFocus;
+ reviewDecisionState.open = false;
+ reviewDecisionState.item = null;
+ reviewDecisionState.returnFocus = null;
+ reviewDecisionState.noteOpen = false;
+ reviewDecisionState.busy = false;
+ if (dlg) {
+  if (typeof dlg.close === 'function' && dlg.open) {
+   try { dlg.close(); } catch {}
+  } else {
+   dlg.open = false;
+  }
+  dlg.hidden = true;
+ }
+ if (restoreFocus !== false && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+  requestAnimationFrame(() => { try { prevFocus.focus(); } catch {} });
+ }
+}
+
+function finishReviewDecisionApproval(approvalId) {
+ if (!reviewDecisionState || !reviewDecisionState.open || !reviewDecisionState.item) return;
+ if (reviewDecisionState.item.kind !== 'approval') return;
+ const cur = reviewDecisionState.item.approval;
+ if (!cur || Number(cur.id) !== Number(approvalId)) return;
+ closeReviewDecisionModal(true);
+ if (typeof renderHomeOverview === 'function') renderHomeOverview(true);
+}
+
+async function rdmExecuteTaskAction(task, actionId) {
+ if (!task || task.id == null || typeof api !== 'function') return;
+ const tid = Number(task.id);
+ if (actionId === 'request_rework' && !reviewDecisionState.noteOpen) {
+  reviewDecisionState.noteOpen = true;
+  const wrap = $('rdmNoteWrap');
+  const inp = $('rdmNoteInput');
+  if (wrap) wrap.hidden = false;
+  if (inp && typeof inp.focus === 'function') inp.focus();
+  return;
+ }
+ rdmSetBusy(true);
+ rdmSetStatus('', false);
+ try {
+  if (actionId === 'approve_done') {
+   await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify({ status: 'done' }) });
+   if (typeof showToast === 'function') showToast(rdmT('업무 #' + tid + ' 확인 완료 처리됨', 'Task #' + tid + ' approved & completed'), 'success');
+  } else if (actionId === 'request_rework') {
+   const inp = $('rdmNoteInput');
+   const note = inp ? inp.value.trim() : '';
+   await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify({ status: 'in_progress' }) });
+   if (note) {
+    try {
+     const me = typeof mePeer === 'function' ? mePeer() : null;
+     await api('/api/tasks/' + tid + '/followup', {
+      method: 'POST',
+      body: JSON.stringify({ text: note, ...(me ? { from_id: me.id } : {}) }),
+     });
+    } catch {}
+   }
+   if (typeof showToast === 'function') showToast(rdmT('업무 #' + tid + ' 재작업 요청됨', 'Changes requested for task #' + tid), 'success');
+  } else if (actionId === 'hold_task') {
+   await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify({ status: 'queued' }) });
+   if (typeof showToast === 'function') showToast(rdmT('업무 #' + tid + ' 보류(대기)로 이동됨', 'Task #' + tid + ' moved to hold'), 'success');
+  }
+  closeReviewDecisionModal(true);
+  if (typeof refresh === 'function') await refresh();
+  if (typeof renderHomeOverview === 'function') renderHomeOverview(true);
+ } catch (err) {
+  rdmSetStatus((err && err.message) ? err.message : rdmT('처리에 실패했습니다.', 'Action failed.'), true);
+ } finally {
+  rdmSetBusy(false);
+ }
+}
+
+async function rdmExecuteScheduleAction(sc, actionId) {
+ if (!sc || sc.id == null || typeof api !== 'function') return;
+ const sid = encodeURIComponent(String(sc.id));
+ rdmSetBusy(true);
+ rdmSetStatus('', false);
+ try {
+  if (actionId === 'rearm') {
+   await api('/api/schedules/' + sid, { method: 'PATCH', body: JSON.stringify({ status: 'pending', re_arm: true, updated_by: 'human' }) });
+   if (typeof showToast === 'function') showToast(rdmT('일정을 다시 깨우기 상태로 전환했습니다.', 'Schedule re-armed and resumed.'), 'success');
+  } else if (actionId === 'done') {
+   await api('/api/schedules/' + sid, { method: 'PATCH', body: JSON.stringify({ status: 'done', updated_by: 'human' }) });
+   if (typeof showToast === 'function') showToast(rdmT('일정을 완료 처리했습니다.', 'Schedule marked done.'), 'success');
+  } else if (actionId === 'hold') {
+   await api('/api/schedules/' + sid, { method: 'PATCH', body: JSON.stringify({ status: 'hold', updated_by: 'human' }) });
+   if (typeof showToast === 'function') showToast(rdmT('일정을 보류 처리했습니다.', 'Schedule placed on hold.'), 'success');
+  }
+  closeReviewDecisionModal(true);
+  if (typeof loadSchedules === 'function') await loadSchedules({ silent: true });
+  if (typeof refresh === 'function') await refresh();
+  if (typeof renderHomeOverview === 'function') renderHomeOverview(true);
+ } catch (err) {
+  rdmSetStatus((err && err.message) ? err.message : rdmT('일정 변경에 실패했습니다.', 'Failed to update schedule.'), true);
+ } finally {
+  rdmSetBusy(false);
+ }
+}
+
+async function rdmExecuteApprovalAction(ap, actionId, selectedOption) {
+ if (!ap || ap.id == null) return;
+ if (actionId === 'revise' && !reviewDecisionState.noteOpen) {
+  reviewDecisionState.noteOpen = true;
+  const wrap = $('rdmNoteWrap');
+  const inp = $('rdmNoteInput');
+  if (wrap) wrap.hidden = false;
+  if (inp && typeof inp.focus === 'function') inp.focus();
+  return;
+ }
+ const inp = $('rdmNoteInput');
+ const note = inp ? inp.value.trim() : '';
+ if (actionId === 'revise' && !note) {
+  rdmSetStatus(rdmT('수정 지시 내용을 입력해 주세요.', 'Enter revision instructions.'), true);
+  if (inp && typeof inp.focus === 'function') inp.focus();
+  return;
+ }
+ rdmSetBusy(true);
+ rdmSetStatus('', false);
+ try {
+  const decision = actionId === 'approve' ? 'approved' : actionId === 'reject' ? 'rejected' : 'revised';
+  if (typeof submitApprovalDecision === 'function') {
+   await submitApprovalDecision(ap, decision, note, null, selectedOption || null);
+  } else if (typeof api === 'function') {
+   const body = { decision, decided_by: 'dashboard' };
+   if (note) body.note = note;
+   if (selectedOption) body.selected_option = selectedOption;
+   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify(body) });
+  }
+  closeReviewDecisionModal(true);
+  if (typeof renderHomeOverview === 'function') renderHomeOverview(true);
+ } catch (err) {
+  rdmSetStatus((err && err.message) ? err.message : rdmT('승인 처리에 실패했습니다.', 'Approval action failed.'), true);
+ } finally {
+  rdmSetBusy(false);
+ }
+}
+
+function renderReviewDecisionModal() {
+ const dlg = $('reviewDecisionModal');
+ const item = reviewDecisionState.item;
+ if (!dlg || !item) return;
+
+ const kind = String(item.kind || 'review_task');
+ const task = kind === 'review_task' ? (rdmFindTask(item.taskId) || item.task || { id: item.taskId, title: item.title }) : null;
+ const sc = kind === 'schedule' ? (rdmFindSchedule(item.scheduleId) || item.schedule || { id: item.scheduleId, title: item.title }) : null;
+ const ap = kind === 'approval' ? (rdmFindApproval(item.approval && item.approval.id) || item.approval || {}) : null;
+
+ const info = extractReviewDecisionReason(item, task, sc);
+ const pill = $('rdmTypePill');
+ if (pill) {
+  pill.className = 'ov-pill is-' + info.tone;
+  pill.textContent = info.badge;
+ }
+ const refEl = $('rdmRefId');
+ if (refEl) {
+  const refId = kind === 'approval' ? ap.id : kind === 'schedule' ? sc.id : task.id;
+  refEl.hidden = refId == null || refId === '';
+  refEl.textContent = refId != null && refId !== '' ? '#' + refId : '';
+ }
+ const titleEl = $('rdmTitle');
+ if (titleEl) {
+  const rawTitle = kind === 'approval'
+   ? (ap.title || ap.action || item.title || rdmT('승인 요청', 'Approval request'))
+   : kind === 'schedule'
+    ? (sc.title || item.title || rdmT('일정 확인', 'Schedule review'))
+    : (task.title || item.title || rdmT('업무 확인 필요', 'Task needs review'));
+  titleEl.textContent = rdmText(rawTitle).replace(/^#\d+\s+/, '');
+ }
+ const closeBtn = $('rdmCloseBtn');
+ if (closeBtn) closeBtn.setAttribute('aria-label', rdmT('검토 · 결정 창 닫기', 'Close review and decision modal'));
+ const reasonHead = $('rdmReasonHeading');
+ if (reasonHead) reasonHead.textContent = info.heading;
+ const reasonText = $('rdmReasonText');
+ if (reasonText) reasonText.textContent = info.reason;
+
+ // Meta row: assigned bot(s) / requester + room link
+ const metaRow = $('rdmMetaRow');
+ if (metaRow) {
+  metaRow.replaceChildren();
+  const addChip = (label, val) => {
+   const chip = rdmEl('span', 'rdm-meta-chip');
+   chip.append(rdmEl('span', 'rdm-meta-lbl', label), rdmEl('strong', 'rdm-meta-val', val));
+   metaRow.append(chip);
+  };
+  let targetRoomId = '';
+  if (kind === 'approval') {
+   const who = rdmText(ap.requester_alias || ap.requester_id || rdmT('봇', 'Bot'));
+   addChip(rdmT('요청 봇', 'Requester'), who);
+   targetRoomId = rdmText(ap.room_id || ap.source_room_id).trim();
+  } else if (kind === 'schedule') {
+   const botName = typeof displayName === 'function' && sc.bot_id ? displayName(sc.bot_id) : rdmText(sc.bot_alias || sc.bot_id || rdmT('허브봇', 'HubBot'));
+   addChip(rdmT('담당 봇', 'Bot'), botName);
+   if (sc.scheduled_at && typeof ovFormatShortTime === 'function') addChip(rdmT('예정 시각', 'Scheduled'), ovFormatShortTime(sc.scheduled_at));
+   targetRoomId = rdmText(sc.room_id).trim() || (sc.bot_id ? 'direct:' + sc.bot_id : '');
+  } else {
+   const list = Array.isArray(task.assignees) && task.assignees.length ? task.assignees : ['hubbot'];
+   const names = list.map(id => (typeof boardAssigneeLabel === 'function' ? boardAssigneeLabel(id) : typeof displayName === 'function' ? displayName(id) : rdmText(id))).join(', ');
+   addChip(rdmT('담당 봇', 'Assignees'), names);
+   targetRoomId = rdmText(task.room_id).trim() || (task.id != null ? 'task:' + task.id : '');
+  }
+  if (targetRoomId) {
+   const roomBtn = rdmEl('button', 'rdm-room-link', rdmT('대화방 이동', 'Open Room'));
+   roomBtn.type = 'button';
+   roomBtn.addEventListener('click', () => {
+    closeReviewDecisionModal(false);
+    if (typeof openMessengerRoom === 'function') openMessengerRoom(targetRoomId);
+   });
+   metaRow.append(roomBtn);
+  }
+ }
+
+ // Context updates for review tasks
+ const ctxSec = $('rdmContextSection');
+ const ctxBody = $('rdmContextBody');
+ if (ctxSec && ctxBody) {
+  ctxBody.replaceChildren();
+  const updates = kind === 'review_task' && Array.isArray(task.updates) ? task.updates.slice(-3).reverse() : [];
+  const ctxHead = $('rdmContextHeading');
+  if (ctxHead) ctxHead.textContent = rdmT('최근 진행 기록', 'Recent updates');
+  if (updates.length > 1) {
+   ctxSec.hidden = false;
+   for (const u of updates) {
+    const row = rdmEl('div', 'rdm-update-row');
+    const who = u && u.by && u.by !== 'dashboard'
+     ? (typeof displayName === 'function' ? displayName(u.by) : rdmText(u.by))
+     : rdmT('메모', 'Note');
+    row.append(rdmEl('strong', 'rdm-update-who', who), rdmEl('span', 'rdm-update-txt', rdmText(u && u.text)));
+    ctxBody.append(row);
+   }
+  } else {
+   ctxSec.hidden = true;
+  }
+ }
+
+ // Delegated interactive approval form host vs direct decision buttons
+ const approvalHost = $('rdmApprovalHost');
+ const primaryBox = $('rdmPrimaryActions');
+ const secondaryBox = $('rdmSecondaryActions');
+ const noteWrap = $('rdmNoteWrap');
+ const noteLabel = $('rdmNoteLabel');
+ const noteInput = $('rdmNoteInput');
+
+ if (noteWrap) noteWrap.hidden = !reviewDecisionState.noteOpen;
+ if (noteInput) {
+  noteInput.value = '';
+  noteInput.placeholder = kind === 'approval'
+   ? rdmT('수정 지시 내용을 1줄로 입력…', 'Enter 1-line revision instructions…')
+   : rdmT('담당 봇에게 전달할 수정 · 재작업 요청(선택)…', 'Optional 1-line note for rework…');
+ }
+ if (noteLabel) {
+  noteLabel.textContent = kind === 'approval'
+   ? rdmT('수정 지시 내용', 'Revision instructions')
+   : rdmT('수정 · 재작업 지시 메모 (선택)', 'Rework note (optional)');
+ }
+ rdmSetStatus('', false);
+
+ if (primaryBox) primaryBox.replaceChildren();
+ if (secondaryBox) secondaryBox.replaceChildren();
+ if (approvalHost) {
+  approvalHost.replaceChildren();
+  approvalHost.hidden = true;
+ }
+
+ const needsDelegatedForm = kind === 'approval' &&
+  typeof approvalCardNeedsDelegatedForm === 'function' &&
+  typeof renderApprovalCard === 'function' &&
+  approvalCardNeedsDelegatedForm(ap);
+
+ if (needsDelegatedForm && approvalHost) {
+  approvalHost.hidden = false;
+  if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('review_modal');
+  const card = renderApprovalCard({ ...ap, status: ap.status || 'pending' }, 'review_modal');
+  if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('chat');
+  if (card) approvalHost.append(card);
+ } else if (primaryBox) {
+  if (kind === 'approval') {
+   const options = (Array.isArray(ap.options) ? ap.options : []).map(o => rdmText(o).trim()).filter(Boolean);
+   if (options.length >= 2) {
+    for (const opt of options) {
+     const optBtn = rdmEl('button', 'rdm-btn rdm-btn-primary', opt);
+     optBtn.type = 'button';
+     optBtn.dataset.rdmAction = 'approve_option';
+     optBtn.addEventListener('click', () => { void rdmExecuteApprovalAction(ap, 'approve', opt); });
+     primaryBox.append(optBtn);
+    }
+   }
+   const actions = resolveReviewDecisionActions('approval', ap);
+   for (const act of actions.primary) {
+    if (act.id === 'approve' && options.length >= 2) continue;
+    const btn = rdmEl('button', 'rdm-btn rdm-btn-' + act.variant, act.label);
+    btn.type = 'button';
+    btn.dataset.rdmAction = act.id;
+    btn.addEventListener('click', () => { void rdmExecuteApprovalAction(ap, act.id, null); });
+    primaryBox.append(btn);
+   }
+  } else if (kind === 'schedule') {
+   const actions = resolveReviewDecisionActions('schedule', sc);
+   for (const act of actions.primary) {
+    const btn = rdmEl('button', 'rdm-btn rdm-btn-' + act.variant, act.label);
+    btn.type = 'button';
+    btn.dataset.rdmAction = act.id;
+    btn.addEventListener('click', () => { void rdmExecuteScheduleAction(sc, act.id); });
+    primaryBox.append(btn);
+   }
+  } else {
+   const actions = resolveReviewDecisionActions('review_task', task);
+   for (const act of actions.primary) {
+    const btn = rdmEl('button', 'rdm-btn rdm-btn-' + act.variant, act.label);
+    btn.type = 'button';
+    btn.dataset.rdmAction = act.id;
+    btn.addEventListener('click', () => { void rdmExecuteTaskAction(task, act.id); });
+    primaryBox.append(btn);
+   }
+  }
+ }
+
+ if (secondaryBox) {
+  if (kind === 'review_task' && task && task.id != null) {
+   const editBtn = rdmEl('button', 'rdm-btn-subtle', rdmT('업무 편집', 'Edit Task'));
+   editBtn.type = 'button';
+   editBtn.id = 'rdmEditTaskBtn';
+   editBtn.dataset.rdmSecondary = 'edit_task';
+   editBtn.addEventListener('click', () => {
+    const tid = Number(task.id);
+    const ret = reviewDecisionState.returnFocus;
+    closeReviewDecisionModal(false);
+    if (typeof openTaskInspector === 'function') openTaskInspector(tid, ret);
+   });
+   secondaryBox.append(editBtn);
+  } else if (kind === 'schedule' && sc && sc.id != null) {
+   const editSchedBtn = rdmEl('button', 'rdm-btn-subtle', rdmT('일정 상세 편집', 'Edit Schedule'));
+   editSchedBtn.type = 'button';
+   editSchedBtn.id = 'rdmEditScheduleBtn';
+   editSchedBtn.dataset.rdmSecondary = 'edit_schedule';
+   editSchedBtn.addEventListener('click', () => {
+    const target = sc;
+    const ret = reviewDecisionState.returnFocus;
+    closeReviewDecisionModal(false);
+    if (typeof openScheduleInspector === 'function') openScheduleInspector(target, ret);
+   });
+   secondaryBox.append(editSchedBtn);
+   if (sc.task_id != null) {
+    const editTaskBtn = rdmEl('button', 'rdm-btn-subtle', rdmT('업무 편집', 'Edit Task'));
+    editTaskBtn.type = 'button';
+    editTaskBtn.dataset.rdmSecondary = 'edit_task';
+    editTaskBtn.addEventListener('click', () => {
+     const tid = Number(sc.task_id);
+     const ret = reviewDecisionState.returnFocus;
+     closeReviewDecisionModal(false);
+     if (typeof openTaskInspector === 'function') openTaskInspector(tid, ret);
+    });
+    secondaryBox.append(editTaskBtn);
+   }
+  }
+ }
+}
+
+function openReviewDecisionModal(item, triggerEl) {
+ if (!reviewDecisionState) reviewDecisionState = { open: false, item: null, returnFocus: null, noteOpen: false, busy: false };
+ const dlg = $('reviewDecisionModal');
+ if (!dlg || !item) return;
+ reviewDecisionState.item = item;
+ reviewDecisionState.returnFocus = triggerEl || document.activeElement || null;
+ reviewDecisionState.noteOpen = false;
+ reviewDecisionState.busy = false;
+ reviewDecisionState.open = true;
+ renderReviewDecisionModal();
+ dlg.hidden = false;
+ if (typeof dlg.showModal === 'function') {
+  if (!dlg.open) {
+   try { dlg.showModal(); } catch { dlg.open = true; }
+  }
+ } else {
+  dlg.open = true;
+ }
+ requestAnimationFrame(() => {
+  const firstPrimary = dlg.querySelector('#rdmPrimaryActions button, #rdmApprovalHost input, #rdmCloseBtn');
+  if (firstPrimary && typeof firstPrimary.focus === 'function') firstPrimary.focus();
+ });
+}
+
+function syncReviewDecisionModalLang() {
+ if (reviewDecisionState && reviewDecisionState.open) renderReviewDecisionModal();
+}
+
+function initReviewDecisionModal() {
+ const dlg = $('reviewDecisionModal');
+ if (!dlg) return;
+ const closeBtn = $('rdmCloseBtn');
+ if (closeBtn) closeBtn.addEventListener('click', () => closeReviewDecisionModal(true));
+ dlg.addEventListener('cancel', ev => {
+  ev.preventDefault();
+  closeReviewDecisionModal(true);
+ });
+ dlg.addEventListener('click', ev => {
+  if (ev.target === dlg) closeReviewDecisionModal(true);
+ });
+ dlg.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+   ev.preventDefault();
+   ev.stopPropagation();
+   closeReviewDecisionModal(true);
+   return;
+  }
+  if (ev.key !== 'Tab') return;
+  const focusables = [...dlg.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+   .filter(el => !el.hidden && !(typeof el.closest === 'function' && el.closest('[hidden]')));
+  if (focusables.length < 2) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (ev.shiftKey && document.activeElement === first) {
+   ev.preventDefault();
+   last.focus();
+  } else if (!ev.shiftKey && document.activeElement === last) {
+   ev.preventDefault();
+   first.focus();
+  }
+ });
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initReviewDecisionModal);
+else initReviewDecisionModal();
 // --- Wave 1 (#460 #5): Retired duplicate in-canvas three-axis strip ---
 // Navigation controls (Chat / Board / Home / Topology) live once in the global
 // top header, and Schedule lives inside Board's peer view switcher. This module
@@ -14960,6 +15741,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
    if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
    try { await refresh(); } catch {}
    if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+   if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
    try { await refreshCeoInbox(); } catch {}
    return;
   }
@@ -14973,6 +15755,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+ if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
  try { await refreshCeoInbox(); } catch {}
  if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
@@ -14994,6 +15777,7 @@ async function submitApprovalCancel(ap, card = null) {
    if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    try { await refresh(); } catch {}
    if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+   if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
    try { await refreshCeoInbox(); } catch {}
    return;
   }
@@ -15004,6 +15788,7 @@ async function submitApprovalCancel(ap, card = null) {
  }
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+ if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
  try { await refreshCeoInbox(); } catch {}
  if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
@@ -23108,7 +23893,7 @@ function applyStaticLang() {
  setPh('boardSearch', '업무 검색…', 'Search tasks…');
  setTxt('#colTitleQueued .kub-lbl', '대기', 'Queued');
  setTxt('#colTitleProgress .kub-lbl', '진행 중', 'In Progress');
- setTxt('#colTitleReview .kub-lbl', '확인 필요', 'Needs Review');
+ setTxt('#colTitleReview .kub-lbl', '확인 필요', 'Needs review');
  setTxt('#colTitleDone .kub-lbl', '완료', 'Done');
  setTxt('#newPeerLabel', '새 봇', 'New Bot');
  setTxt('#openOnboardingBtn .kub-lbl', '시작', 'Start');
@@ -23893,8 +24678,8 @@ function applyStaticLang() {
     const fullLbl = pill.querySelector('.kub-lbl');
     if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
     const pillAria = cnt > 0
-     ? t('승인·막힘 항목 ' + cnt + '건 열기', 'Open Inbox (' + cnt + ' approvals or blockers)')
-     : t('승인·막힘 인박스 열기', 'Open Inbox');
+     ? t('지금 결정 필요 ' + cnt + '건 보기', 'View ' + cnt + ' approvals or blockers in Overview')
+     : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
     pill.setAttribute('aria-label', pillAria);
     pill.title = pillAria;
    }
@@ -24937,7 +25722,7 @@ document.addEventListener('keydown',event => {
   if (typeof closeBoardExportMenu === 'function') closeBoardExportMenu(true);
   return;
  }
- if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden && boardOpen) {
+ if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden) {
   event.preventDefault();
   if (typeof closeTaskInspector === 'function') closeTaskInspector(true);
   return;
@@ -25661,6 +26446,10 @@ function jumpBackToObjectThreadSource(cfg) {
   void openCeoInboxSchedule({ id: parsed.objectId });
   return;
  }
+ if (typeof jumpToOverviewDecisions === 'function') {
+  jumpToOverviewDecisions(document.activeElement);
+  return;
+ }
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
 }
@@ -25772,7 +26561,7 @@ function taskForRoomId(roomId) {
 }
 function taskStatusLabel(status) {
  if (status === 'in_progress') return t('진행 중','In Progress');
- if (status === 'review') return t('확인 필요','Review');
+ if (status === 'review') return t('확인 필요','Needs review');
  if (status === 'done') return t('완료','Done');
  return t('대기','Queued');
 }
@@ -26690,6 +27479,12 @@ function scheduleCeoInboxRefresh(delay = 220) {
  }, delay);
 }
 function openCeoInboxDrawer() {
+ if (typeof openReviewDecisionModal === 'function' && ceoInboxState.focusApproval) {
+  const focused = ceoInboxState.focusApproval;
+  clearCeoInboxFocusApproval();
+  openReviewDecisionModal({ kind: 'approval', approval: focused }, document.activeElement);
+  return;
+ }
  if (typeof sharedStatesState !== 'undefined' && sharedStatesState.open) closeSharedStatesDrawer(false);
  const drawer = $('ceoInboxDrawer');
  const btn = $('openCeoInboxBtn');
@@ -26757,6 +27552,10 @@ function initCeoInbox() {
  renderCeoInbox();
  const btn = $('openCeoInboxBtn');
  if (btn) btn.addEventListener('click', () => {
+  if (typeof jumpToOverviewDecisions === 'function') {
+   jumpToOverviewDecisions(btn);
+   return;
+  }
   if (ceoInboxState.open) closeCeoInboxDrawer();
   else openCeoInboxDrawer();
  });
@@ -35413,7 +36212,7 @@ let boardRenderFlushInProgress = false;
 const BOARD_STATUSES = [
  {id:'queued', icon:'⏳', kubIcon:'clock', ko:'대기', en:'Queued', bodyId:'colBodyQueued', cntId:'colCntQueued'},
  {id:'in_progress', icon:'⚡', kubIcon:'bolt', ko:'진행 중', en:'In Progress', bodyId:'colBodyProgress', cntId:'colCntProgress'},
- {id:'review', icon:'👀', kubIcon:'eye', ko:'확인 필요', en:'Review', bodyId:'colBodyReview', cntId:'colCntReview'},
+ {id:'review', icon:'👀', kubIcon:'eye', ko:'확인 필요', en:'Needs review', bodyId:'colBodyReview', cntId:'colCntReview'},
  {id:'done', icon:'✅', kubIcon:'check', ko:'완료', en:'Done', bodyId:'colBodyDone', cntId:'colCntDone'},
 ];
 function boardTasks() {
@@ -35747,12 +36546,14 @@ function renderBoardSavedViewsBar() {
 }
 function closeTaskInspector(restoreFocus = true) {
  const drawer = $('taskInspectorDrawer');
+ const backdrop = $('taskInspectorBackdrop');
  const prevFocus = inspectorReturnFocus;
  inspectorTaskId = null;
  ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
  inspectorEditDraft = null;
  if (drawer) { drawer.classList.remove('open'); drawer.hidden = true; }
+ if (backdrop) { backdrop.classList.remove('is-open'); backdrop.hidden = true; }
  if (restoreFocus && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
   requestAnimationFrame(() => { try { prevFocus.focus(); } catch {} });
  }
@@ -35768,6 +36569,152 @@ function ensureInspectorDraft(serverAssignees) {
   inspectorEditDraft = { task: Number(inspectorTaskId), status: $('taskInspectorStatus') ? $('taskInspectorStatus').value : '', priority: $('taskInspectorPriority') ? $('taskInspectorPriority').value : '', assignees: new Set(Array.isArray(serverAssignees) ? serverAssignees : []), statusDirty: false, prioDirty: false, assigneesDirty: false };
  }
  return inspectorEditDraft;
+}
+function getTaskInspectorSelectedAssignees() {
+ if (inspectorEditDraft && inspectorEditDraft.assigneesDirty && inspectorEditDraft.assignees instanceof Set) {
+  return [...inspectorEditDraft.assignees].filter(Boolean);
+ }
+ const box = $('taskInspectorAssignees');
+ if (!box) return [];
+ return [...box.querySelectorAll('button.ti-assignee-option[aria-pressed="true"], button.ti-assignee-pill[aria-pressed="true"]')]
+  .map(node => node.dataset.botId)
+  .filter(Boolean);
+}
+function renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, botsList) {
+ assigneesBox.replaceChildren();
+ const bots = Array.isArray(botsList) ? botsList : assignableBotsWithHubBot();
+ if (!bots.length) {
+  assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
+  return;
+ }
+ const selectedIds = new Set([...currentSet].map(String));
+ const botMap = new Map(bots.map(b => [String(b.id), b]));
+
+ const bar = el('div', 'ti-assignee-bar');
+ const summaryChips = el('div', 'ti-assignee-selected');
+ summaryChips.id = 'taskInspectorAssigneeSelected';
+ const toggleBtn = el('button', 'ti-assignee-toggle');
+ toggleBtn.type = 'button';
+ toggleBtn.id = 'taskInspectorAssigneeToggleBtn';
+ toggleBtn.setAttribute('aria-expanded', 'false');
+ toggleBtn.setAttribute('aria-controls', 'taskInspectorAssigneePicker');
+ bar.append(summaryChips, toggleBtn);
+
+ const picker = el('div', 'ti-assignee-picker');
+ picker.id = 'taskInspectorAssigneePicker';
+ picker.hidden = true;
+
+ const searchInput = document.createElement('input');
+ searchInput.type = 'search';
+ searchInput.id = 'taskInspectorAssigneeSearch';
+ searchInput.className = 'ti-assignee-search';
+ searchInput.autocomplete = 'off';
+ searchInput.placeholder = t('봇 이름으로 검색…', 'Search bots…');
+ searchInput.setAttribute('aria-label', t('담당 봇 검색', 'Search assignees'));
+
+ const list = el('div', 'ti-assignee-options');
+ list.setAttribute('role', 'group');
+ list.setAttribute('aria-label', t('담당 봇 선택 목록', 'Selectable bots'));
+ const emptyNotice = el('p', 'ti-assignee-empty', t('일치하는 봇이 없습니다.', 'No matching bots.'));
+ emptyNotice.hidden = true;
+
+ const optionBtns = [];
+ const syncSummaryAndToggle = () => {
+  summaryChips.replaceChildren();
+  const ids = [...selectedIds];
+  if (!ids.length) {
+   summaryChips.append(el('span', 'ti-assignee-none', t('미배정 (허브봇 기본)', 'Unassigned (HubBot default)')));
+  } else {
+   for (const id of ids) {
+    const bot = botMap.get(id);
+    const label = bot ? peerLabel(bot) : (typeof boardAssigneeLabel === 'function' ? boardAssigneeLabel(id) : id);
+    const chip = el('span', 'ti-assignee-chip');
+    chip.dataset.botId = id;
+    chip.append(el('span', 'ti-assignee-chip-lbl', label));
+    const rm = el('button', 'ti-assignee-chip-rm', '×');
+    rm.type = 'button';
+    rm.setAttribute('aria-label', label + ' ' + t('담당 해제', 'remove assignee'));
+    rm.addEventListener('click', () => {
+     selectedIds.delete(id);
+     const draft = ensureInspectorDraft(tk.assignees);
+     draft.assignees = new Set(selectedIds);
+     draft.assigneesDirty = true;
+     const optBtn = optionBtns.find(b => b.dataset.botId === id);
+     if (optBtn) optBtn.setAttribute('aria-pressed', 'false');
+     syncSummaryAndToggle();
+    });
+    chip.append(rm);
+    summaryChips.append(chip);
+   }
+  }
+  const open = !picker.hidden;
+  toggleBtn.setAttribute('aria-expanded', String(open));
+  toggleBtn.textContent = open
+   ? t('선택 닫기', 'Done')
+   : (ids.length ? t('+ 담당 봇 변경 (' + ids.length + ')', '+ Change bots (' + ids.length + ')') : t('+ 담당 봇 선택', '+ Select bots'));
+ };
+
+ const applyFilter = () => {
+  const q = String(searchInput.value || '').trim().toLowerCase();
+  let visible = 0;
+  for (const btn of optionBtns) {
+   const hay = btn.dataset.searchText || '';
+   const show = !q || hay.includes(q);
+   btn.hidden = !show;
+   if (show) visible += 1;
+  }
+  emptyNotice.hidden = visible > 0;
+ };
+
+ for (const bot of bots) {
+  const bid = String(bot.id);
+  const lbl = peerLabel(bot);
+  const mutedTag = isMuted(bot) ? t(' (일시정지)', ' (paused)') : '';
+  const opt = el('button', 'ti-assignee-option');
+  opt.type = 'button';
+  opt.dataset.botId = bid;
+  opt.dataset.searchText = (lbl + ' ' + bid + ' ' + text(bot.role)).toLowerCase();
+  opt.setAttribute('aria-pressed', String(selectedIds.has(bid)));
+  opt.append(
+   el('span', 'ti-assignee-check', ''),
+   el('span', 'ti-assignee-opt-name', lbl + mutedTag),
+  );
+  opt.addEventListener('click', () => {
+   const on = selectedIds.has(bid);
+   if (on) selectedIds.delete(bid); else selectedIds.add(bid);
+   opt.setAttribute('aria-pressed', String(!on));
+   const draft = ensureInspectorDraft(tk.assignees);
+   draft.assignees = new Set(selectedIds);
+   draft.assigneesDirty = true;
+   syncSummaryAndToggle();
+  });
+  optionBtns.push(opt);
+  list.append(opt);
+ }
+
+ toggleBtn.addEventListener('click', () => {
+  const willOpen = picker.hidden;
+  picker.hidden = !willOpen;
+  syncSummaryAndToggle();
+  if (willOpen) {
+   applyFilter();
+   requestAnimationFrame(() => { if (typeof searchInput.focus === 'function') searchInput.focus(); });
+  }
+ });
+ searchInput.addEventListener('input', applyFilter);
+ picker.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+   ev.preventDefault();
+   ev.stopPropagation();
+   picker.hidden = true;
+   syncSummaryAndToggle();
+   if (typeof toggleBtn.focus === 'function') toggleBtn.focus();
+  }
+ });
+
+ picker.append(searchInput, list, emptyNotice);
+ assigneesBox.append(bar, picker);
+ syncSummaryAndToggle();
 }
 function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
@@ -35793,31 +36740,11 @@ function renderTaskInspectorIfOpen() {
  if (jumpBtn) jumpBtn.hidden = !Boolean(tk.source_message_id || tk.room_id);
 
  const assigneesBox = $('taskInspectorAssignees');
- if (assigneesBox && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
-  assigneesBox.replaceChildren();
+ const existingPicker = $('taskInspectorAssigneePicker');
+ const pickerOpen = Boolean(existingPicker && !existingPicker.hidden);
+ if (assigneesBox && !pickerOpen && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
-  const bots = assignableBotsWithHubBot();
-  if (!bots.length) {
-   assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
-  } else {
-   for (const bot of bots) {
-    const pill = el('button', 'ti-assignee-pill');
-    pill.type = 'button';
-    pill.dataset.botId = String(bot.id);
-    pill.setAttribute('aria-pressed', String(currentSet.has(bot.id)));
-    const mutedTag = isMuted(bot) ? t(' (일시정지)', ' (paused)') : '';
-    pill.textContent = peerLabel(bot) + mutedTag;
-    pill.addEventListener('click', () => {
-     const on = pill.getAttribute('aria-pressed') === 'true';
-     pill.setAttribute('aria-pressed', String(!on));
-     const draft = ensureInspectorDraft(tk.assignees);
-     if (!draft.assigneesDirty) draft.assignees = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
-     if (!on) draft.assignees.add(bot.id); else draft.assignees.delete(bot.id);
-     draft.assigneesDirty = true;
-    });
-    assigneesBox.append(pill);
-   }
-  }
+  renderTaskInspectorAssigneePicker(assigneesBox, tk, currentSet, assignableBotsWithHubBot());
  }
 
  const canFollowup = canSubmitTaskFollowup(tk, id => peerById.get(id));
@@ -35860,14 +36787,17 @@ function openTaskInspector(taskId, triggerEl = null) {
  if (tk) ceoInboxPinnedTask = tk;
  else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) tk = ceoInboxPinnedTask;
  const drawer = $('taskInspectorDrawer');
+ const backdrop = $('taskInspectorBackdrop');
  if (!tk || !drawer) return;
  inspectorTaskId = tid;
  inspectorEditDraft = null;
  inspectorReturnFocus = triggerEl || document.activeElement;
  drawer.hidden = false;
+ if (backdrop) backdrop.hidden = false;
  renderTaskInspectorIfOpen();
  requestAnimationFrame(() => {
   drawer.classList.add('open');
+  if (backdrop) backdrop.classList.add('is-open');
   if ($('taskInspectorTitle')) $('taskInspectorTitle').focus();
  });
 }
@@ -35987,7 +36917,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   return;
  }
 
- const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['검토', 'Review'], done: ['완료', 'Done'] };
+ const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['확인 필요', 'Needs review'], done: ['완료', 'Done'] };
  for (const tk of paged) {
   const isSel = selectedTaskIds.has(tk.id);
   const tr = document.createElement('tr');
@@ -36480,6 +37410,16 @@ function renderBoard() {
    return grp;
   };
   const commBtns = [];
+  if (tk.status === 'review' && typeof openReviewDecisionModal === 'function') {
+   const reviewBtn = el('button', 'task-act-btn primary', t('확인 · 결정', 'Review'));
+   reviewBtn.type = 'button';
+   reviewBtn.title = t('확인 · 결정 창 열기', 'Open review & decision modal');
+   reviewBtn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    openReviewDecisionModal({ kind: 'review_task', taskId: tk.id, task: tk }, ev.currentTarget);
+   });
+   commBtns.push(reviewBtn);
+  }
   if (assignees.length || tk.room_id) {
    const goChat = el('button', 'task-act-btn');
    goChat.type = 'button';
@@ -36851,6 +37791,24 @@ if ($('boardColumns')) {
  }
 }
 if ($('taskInspectorClose')) $('taskInspectorClose').addEventListener('click', () => closeTaskInspector(true));
+if ($('taskInspectorBackdrop')) $('taskInspectorBackdrop').addEventListener('click', () => closeTaskInspector(true));
+if ($('taskInspectorDrawer')) {
+ $('taskInspectorDrawer').addEventListener('keydown', ev => {
+  if (ev.key !== 'Tab' || $('taskInspectorDrawer').hidden) return;
+  const focusables = [...$('taskInspectorDrawer').querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+   .filter(node => !node.hidden && !(typeof node.closest === 'function' && node.closest('[hidden]')));
+  if (focusables.length < 2) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (ev.shiftKey && document.activeElement === first) {
+   ev.preventDefault();
+   last.focus();
+  } else if (!ev.shiftKey && document.activeElement === last) {
+   ev.preventDefault();
+   first.focus();
+  }
+ });
+}
 for (const segWrap of [$('taskInspectorStatusPills'), $('taskInspectorPriorityPills')]) {
  if (!segWrap) continue;
  segWrap.addEventListener('click', ev => {
@@ -36884,7 +37842,9 @@ if ($('taskInspectorForm')) {
   const saveBtn = $('taskInspectorSaveBtn');
   if (saveBtn) saveBtn.disabled = true;
   try {
-   const assignees = [...$('taskInspectorAssignees').querySelectorAll('button[aria-pressed="true"]')].map(pill => pill.dataset.botId).filter(Boolean);
+   const assignees = typeof getTaskInspectorSelectedAssignees === 'function'
+    ? getTaskInspectorSelectedAssignees()
+    : [...$('taskInspectorAssignees').querySelectorAll('button[aria-pressed="true"]')].map(pill => pill.dataset.botId).filter(Boolean);
    const payload = {
     title: $('taskInspectorTitle').value.trim(),
     description: $('taskInspectorDesc').value.trim(),
@@ -45961,8 +46921,8 @@ function syncSimplePendingPill(explicitCount) {
  const shortLbl = $('simplePendingPillShort');
  if (shortLbl) shortLbl.textContent = displayNum;
  const aria = count > 0
-  ? t('승인·막힘 항목 ' + count + '건 열기', 'Open Inbox (' + count + ' approvals or blockers)')
-  : t('승인·막힘 인박스 열기', 'Open Inbox');
+  ? t('지금 결정 필요 ' + count + '건 보기', 'View ' + count + ' approvals or blockers in Overview')
+  : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
  pill.setAttribute('aria-label', aria);
  pill.title = aria;
 }
@@ -46019,7 +46979,11 @@ if ($('uiModeToggleBtn')) {
  });
 }
 if ($('simplePendingPill')) {
- $('simplePendingPill').addEventListener('click', () => {
+ $('simplePendingPill').addEventListener('click', ev => {
+  if (typeof jumpToOverviewDecisions === 'function') {
+   jumpToOverviewDecisions(ev.currentTarget);
+   return;
+  }
   if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer();
   else if ($('openCeoInboxBtn')) $('openCeoInboxBtn').click();
  });
@@ -46191,7 +47155,10 @@ function osiCloseInboxTarget(target) {
  else if (target === 'shared') { if (typeof closeSharedStatesDrawer === 'function') closeSharedStatesDrawer(false); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = true; } }
 }
 function osiOpenInboxTarget(target) {
- if (target === 'inbox') { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; } }
+ if (target === 'inbox') {
+  if (typeof jumpToOverviewDecisions === 'function') { jumpToOverviewDecisions(document.activeElement); return; }
+  if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; }
+ }
  else if (target === 'activity') { if (typeof openActivityFeedDialog === 'function') openActivityFeedDialog(null); else { const dlg = $('activityFeedDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
  else if (target === 'today') { if (typeof openTodayOverviewDialog === 'function') openTodayOverviewDialog(); else { const dlg = $('todayOverviewDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
  else if (target === 'shared') { if (typeof openSharedStatesDrawer === 'function') openSharedStatesDrawer(); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = false; } }
@@ -54366,6 +55333,10 @@ function cqtOpenApproval(ap) {
 function cqtOpenAllApprovals() {
  closeChatQuickToolsPopover();
  closeMessengerIfOpenForNav();
+ if (typeof jumpToOverviewDecisions === 'function') {
+  jumpToOverviewDecisions(document.activeElement);
+  return;
+ }
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
  renderCeoInbox();
@@ -60932,11 +61903,16 @@ function openHubBotWithSchedulePrompt(promptText) {
 function closeScheduleInspector(restoreFocus = true) {
  const st = getScheduleState();
  const drawer = $('scheduleInspectorDrawer');
+ const backdrop = $('scheduleInspectorBackdrop');
  st.inspectorOpen = false;
  st.selectedId = null;
  if (drawer) {
   drawer.classList.remove('is-open');
   drawer.hidden = true;
+ }
+ if (backdrop) {
+  backdrop.classList.remove('is-open');
+  backdrop.hidden = true;
  }
  for (const card of document.querySelectorAll('#schedGrid .sched-card.is-selected, #schedAgendaView .sched-agenda-card.is-selected')) {
   card.classList.remove('is-selected');
@@ -61118,17 +62094,29 @@ function openScheduleInspector(item, triggerEl = null) {
  if (!item) return;
  const st = getScheduleState();
  const drawer = $('scheduleInspectorDrawer');
+ const backdrop = $('scheduleInspectorBackdrop');
  if (!drawer) return;
  st.selectedId = String(item.id);
  st.inspectorOpen = true;
  if (triggerEl) st.returnFocusEl = triggerEl;
+ else if (!st.returnFocusEl && document.activeElement && !drawer.contains(document.activeElement)) st.returnFocusEl = document.activeElement;
  const deferRearmInput = $('schedDeferRearm');
  if (deferRearmInput) {
   deferRearmInput.checked = false;
   if (deferRearmInput.dataset) deferRearmInput.dataset.scheduleId = String(item.id);
  }
  drawer.hidden = false;
- requestAnimationFrame(() => { if (st.inspectorOpen) drawer.classList.add('is-open'); });
+ if (backdrop) backdrop.hidden = false;
+ requestAnimationFrame(() => {
+  if (st.inspectorOpen) {
+   drawer.classList.add('is-open');
+   if (backdrop) backdrop.classList.add('is-open');
+   if (!drawer.contains(document.activeElement)) {
+    const closeBtn = $('schedInspCloseBtn');
+    if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
+   }
+  }
+ });
  renderScheduleInspectorContent(item, st.bots, st.timezone, buildScheduleInspectorCallbacks(false));
  for (const card of document.querySelectorAll('#schedGrid .sched-card, #schedAgendaView .sched-agenda-card')) {
   const match = card.getAttribute('data-schedule-id') === String(item.id);
@@ -61539,7 +62527,7 @@ function topicStatusLabel(status) {
  const map = {
   queued: ['대기', 'Queued'],
   in_progress: ['진행', 'Active'],
-  review: ['검토', 'Review'],
+  review: ['확인 필요', 'Needs review'],
   done: ['완료', 'Done'],
  };
  const pair = map[s] || map.queued;
@@ -63018,6 +64006,24 @@ function wireScheduleDashboard() {
  if ($('schedAskHubbotBtn')) $('schedAskHubbotBtn').addEventListener('click', () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt));
  if ($('schedEmptyFillBtn')) $('schedEmptyFillBtn').addEventListener('click', () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt));
  if ($('schedInspCloseBtn')) $('schedInspCloseBtn').addEventListener('click', () => closeScheduleInspector(true));
+ if ($('scheduleInspectorBackdrop')) $('scheduleInspectorBackdrop').addEventListener('click', () => closeScheduleInspector(true));
+ if ($('scheduleInspectorDrawer')) {
+  $('scheduleInspectorDrawer').addEventListener('keydown', ev => {
+   if (ev.key !== 'Tab' || $('scheduleInspectorDrawer').hidden) return;
+   const focusables = [...$('scheduleInspectorDrawer').querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(node => !node.hidden && !(typeof node.closest === 'function' && node.closest('[hidden]')));
+   if (focusables.length < 2) return;
+   const first = focusables[0];
+   const last = focusables[focusables.length - 1];
+   if (ev.shiftKey && document.activeElement === first) {
+    ev.preventDefault();
+    last.focus();
+   } else if (!ev.shiftKey && document.activeElement === last) {
+    ev.preventDefault();
+    first.focus();
+   }
+  });
+ }
  if ($('schedEditCloseBtn')) $('schedEditCloseBtn').addEventListener('click', () => { if ($('scheduleEditDialog') && $('scheduleEditDialog').open) $('scheduleEditDialog').close(); });
  if ($('schedEditCancelBtn')) $('schedEditCancelBtn').addEventListener('click', () => { if ($('scheduleEditDialog') && $('scheduleEditDialog').open) $('scheduleEditDialog').close(); });
  if ($('schedEditStatus')) $('schedEditStatus').addEventListener('change', syncScheduleEditDeferField);

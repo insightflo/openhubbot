@@ -767,31 +767,69 @@ INBOX_JS = HELPERS_JS + r'''
 (async expectedCards => {
   const metrics = commonMetrics();
   const failures = [];
-  const drawer = document.getElementById('ceoInboxDrawer');
-  const cards = [...document.querySelectorAll('#ceoInboxList .kt-approval-card')];
-  const bodies = cards.map(card => {
-    const body = card.querySelector('.kt-approval-body');
-    const r = body ? rectObj(body) : null;
-    if (document.documentElement.clientWidth === 360 && !(r && r.width >= 240)) failures.push('approval body width ' + (r && r.width) + ' < 240 at 360');
-    return r;
-  });
-  if (cards.length !== expectedCards) failures.push('inbox card count ' + cards.length + ' != ' + expectedCards);
-  const drawerRect = rectObj(drawer);
-  for (const card of cards) {
-    if (drawer && !insideRect(card.getBoundingClientRect(), drawer.getBoundingClientRect(), 2)) failures.push('approval card outside drawer');
+  const legacyDrawer = document.getElementById('ceoInboxDrawer');
+  if (legacyDrawer && !legacyDrawer.hidden) failures.push('retired #ceoInboxDrawer must remain hidden');
+  const card = document.getElementById('ovCardDecisions');
+  if (!card) failures.push('missing #ovCardDecisions in overview-mode');
+  const approvalBtns = card ? [...card.querySelectorAll('.ov-item-act[data-ov-key^="ap:"]')] : [];
+  const items = card ? [...card.querySelectorAll('.ov-item')] : [];
+  if (approvalBtns.length !== expectedCards) failures.push('decision approval count ' + approvalBtns.length + ' != ' + expectedCards);
+  const cardRect = rectObj(card);
+  for (const item of items) {
+    if (card && !insideRect(item.getBoundingClientRect(), card.getBoundingClientRect(), 2)) failures.push('decision item outside #ovCardDecisions');
   }
-  const targets = [
-    ...document.querySelectorAll('#ceoInboxList .kt-approval-approve'),
-    ...document.querySelectorAll('#ceoInboxList .kt-approval-reject'),
-    ...document.querySelectorAll('#ceoInboxList .kt-approval-revise'),
-    ...document.querySelectorAll('#ceoInboxList .kt-approval-cancel'),
-    ...document.querySelectorAll('#ceoInboxList .kt-approval-option-btn'),
-    ...document.querySelectorAll('#ceoInboxList .kt-approval-thread-btn'),
-    ...document.querySelectorAll('#ceoInboxTabs .ceo-inbox-tab'),
-  ];
-  const targetAudit = await auditTargets(targets, 'inbox');
-  failures.push(...targetAudit.failures);
-  return {...metrics, drawer: drawerRect, cardCount: cards.length, bodies, targetAudit, failures};
+  const overviewTargets = card ? [
+    ...card.querySelectorAll('.ov-item-act'),
+    ...card.querySelectorAll('.ov-card-link'),
+  ] : [];
+  const overviewAudit = await auditTargets(overviewTargets, 'decisions overview');
+  failures.push(...overviewAudit.failures);
+
+  // Open the dedicated centered Review / Decision modal from the first approval item.
+  const bodies = [];
+  let modalRect = null;
+  let modalAudit = {count: 0, visibleCount: 0, failures: [], hitFailures: []};
+  if (approvalBtns.length) {
+    approvalBtns[0].click();
+    await nextFrame();
+    await nextFrame();
+    const modal = document.getElementById('reviewDecisionModal');
+    const crudDrawer = document.getElementById('taskInspectorDrawer');
+    if (!modal || !modal.open || modal.hidden) {
+      failures.push('clicking approval decision item did not open #reviewDecisionModal');
+    } else {
+      if (crudDrawer && !crudDrawer.hidden) failures.push('generic #taskInspectorDrawer opened instead of #reviewDecisionModal');
+      modalRect = rectObj(modal);
+      const reasonBox = document.getElementById('rdmReasonBox');
+      const r = reasonBox ? rectObj(reasonBox) : null;
+      bodies.push(r);
+      if (document.documentElement.clientWidth === 360 && !(r && r.width >= 240)) {
+        failures.push('review modal reason box width ' + (r && r.width) + ' < 240 at 360');
+      }
+      const modalTargets = [
+        ...modal.querySelectorAll('#rdmPrimaryActions button'),
+        ...modal.querySelectorAll('#rdmSecondaryActions button'),
+        document.getElementById('rdmCloseBtn'),
+      ].filter(Boolean);
+      for (const btn of modalTargets) {
+        if (!insideRect(btn.getBoundingClientRect(), modal.getBoundingClientRect(), 2)) {
+          failures.push('review modal control outside modal bounds: ' + describe(btn));
+        }
+      }
+      modalAudit = await auditTargets(modalTargets, 'review modal');
+      failures.push(...modalAudit.failures);
+      const closeBtn = document.getElementById('rdmCloseBtn');
+      if (closeBtn) closeBtn.click();
+      await nextFrame();
+    }
+  }
+  const targetAudit = {
+    count: overviewAudit.count + modalAudit.count,
+    visibleCount: overviewAudit.visibleCount + modalAudit.visibleCount,
+    failures: [...overviewAudit.failures, ...modalAudit.failures],
+    hitFailures: [...overviewAudit.hitFailures, ...modalAudit.hitFailures],
+  };
+  return {...metrics, drawer: cardRect, modal: modalRect, cardCount: approvalBtns.length, bodies, targetAudit, failures};
 })(%EXPECTED_CARDS%)
 '''
 
@@ -1045,7 +1083,7 @@ class UiCdpGatewayTest(unittest.TestCase):
     def prepare_inbox(cls, session_id):
         cls.cdp.evaluate(session_id, "(()=>{document.getElementById('openCeoInboxBtn').click();return true})()", timeout=5)
         expected = len(cls.fixtures['approvals'])
-        expr = "document.getElementById('ceoInboxDrawer') && document.getElementById('ceoInboxDrawer').classList.contains('is-open') && !document.getElementById('ceoInboxDrawer').hidden && document.querySelectorAll('#ceoInboxList .kt-approval-card').length === %d && document.getElementById('ceoInboxStatus') && !/Checking the latest inbox|최신 인박스 확인 중/.test(document.getElementById('ceoInboxStatus').textContent)" % expected
+        expr = "document.body.classList.contains('overview-mode') && document.getElementById('ceoInboxDrawer') && document.getElementById('ceoInboxDrawer').hidden && document.getElementById('ovCardDecisions') && document.querySelectorAll('#ovCardDecisions .ov-item-act[data-ov-key^=\"ap:\"]').length === %d" % expected
         cls.wait_js(session_id, expr, timeout=12, description='inbox readiness')
 
     @classmethod
