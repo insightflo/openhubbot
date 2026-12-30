@@ -507,6 +507,35 @@ out({ down, worded: rows().filter((row) => row.question.endsWith("할까요?")).
         self.assertLess(data["down"], 12)
         self.assertEqual(data["worded"], 12)
 
+    def test_a_record_in_its_own_words_is_checked_before_the_briefing_and_reworded_later(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+now = START - 20 * HOUR; mark("부스");
+for (let i = 0; i < 8; i++) { await tick(); now += 30 * 60_000; }
+const raw = rows()[0].question;
+answer = (look) => look.mode === "again" ? null : [ask(look.mark.topic)];
+db.run("UPDATE person_question_marks SET next_at = ?", [iso(START + HOUR)]);
+now = START - 50 * 60_000; const before = log.looks.length;
+for (let i = 0; i < 50; i++) { await tick(); now += 60_000; }
+const again = log.looks.length - before;
+now = START + 2 * HOUR; await tick(2);
+out({ raw, again, after: rows().map((row) => [row.question, row.state]) });
+""")
+        self.assertEqual(data["raw"], "부스 결정 대기")
+        self.assertIn(data["again"], range(2, 7), "a failed look is tried again, not every minute")
+        self.assertEqual(data["after"], [["부스할까요?", "open"]])
+
+    def test_new_words_in_a_record_start_afresh(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+mark("부스");
+for (let i = 0; i < 3; i++) { await tick(); now += HOUR; }
+db.run("UPDATE shared_states SET summary = '숙소도 정해야 함', updated_at = ?", [iso(now)]);
+await tick();
+out({ rows: rows().length, mark: db.query("SELECT attempts FROM person_question_marks").get().attempts });
+""")
+        self.assertEqual(data, {"rows": 0, "mark": 1})
+
     def test_the_briefing_asks_what_nobody_could_read(self) -> None:
         data = self.run_js("""
 answer = () => null;

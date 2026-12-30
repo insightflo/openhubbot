@@ -673,12 +673,13 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   const looksToday = (nowMs: number, prefix = ""): number =>
     Number((db.query("SELECT COUNT(*) AS n FROM person_question_looks WHERE hub_id = ? AND at >= ? AND substr(key, 1, ?) = ?")
       .get(hubId, iso(nowMs - DAY_MS), prefix.length, prefix) as { n: number }).n);
-  /** Failed looks use up the day's share as well, so a model that is down is not asked every minute. */
-  function isResting(nowMs: number): boolean {
+  /** Failed looks use up the day's share as well, so a model that is down is not asked every minute. Shortly before a briefing it rests only briefly. */
+  function isResting(nowMs: number, briefly: boolean): boolean {
     const last = db.query("SELECT at, ok FROM person_question_looks WHERE hub_id = ? ORDER BY id DESC LIMIT 8").all(hubId) as Array<{ at: string; ok: number }>;
     const answered = last.findIndex((look) => look.ok === 1);
     const failed = answered < 0 ? last.length : answered;
-    return failed >= FAILURES_TO_REST && retryAt(failed - FAILURES_TO_REST + 1, Date.parse(last[0]!.at)) > iso(nowMs);
+    const step = failed - FAILURES_TO_REST + 1;
+    return step > 0 && retryAt(briefly ? Math.min(step, 2) : step, Date.parse(last[0]!.at)) > iso(nowMs);
   }
   const retryAt = (attempts: number, nowMs: number): string => iso(nowMs + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1)));
 
@@ -723,9 +724,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   function unreadMarks(nowMs: number): Array<{ row: LedgerRow; key: string; print: string; mark: Mark | null; gaveUp: boolean }> {
     return markedLedger().filter((row) => !isOver(row.status) && row.updated_at <= iso(nowMs - settings.settleMs)).map((row) => {
       const [key, print] = [ledgerKey(row), fingerprint(row)];
-      const mark = markOf(key);
-      return { row, key, print, mark, gaveUp: mark?.fingerprint === print && mark.attempts >= MAX_ATTEMPTS };
-    }).filter(({ mark, print }) => !mark || mark.next_at !== "" || mark.fingerprint !== print)
+      // Looks at what it said before count for nothing: a record with new words starts afresh.
+      const known = markOf(key);
+      const mark = known?.fingerprint === print ? known : null;
+      return { row, key, print, mark, gaveUp: (mark?.attempts ?? 0) >= MAX_ATTEMPTS };
+    }).filter(({ mark }) => !mark || mark.next_at !== "")
       .sort((a, b) => Number(a.gaveUp) - Number(b.gaveUp));
   }
 
@@ -734,7 +737,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const mayRetry = looksToday(nowMs) < MAX_LOOKS_WITH_UNREAD;
     for (const { row, key, print, mark, gaveUp } of unreadMarks(nowMs)) {
       // Given up for now: once the person has seen the bot's words they stay, and a second reading would only double them.
-      if (gaveUp ? !mayRetry || mark!.next_at > iso(nowMs) || !openOf(key).every(isUnread) : mark && mark.attempts < MAX_ATTEMPTS && mark.next_at > iso(nowMs)) continue;
+      if (gaveUp ? !mayRetry || mark!.next_at > iso(nowMs) || !openOf(key).every(isUnread) : mark && mark.next_at > iso(nowMs)) continue;
       const unread = openOf(key).filter(isUnread).map((item) => item.id);
       const own = openOf(key).filter((item) => !unread.includes(item.id));
       const seen = look({
@@ -895,12 +898,16 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const raw = await ask(seen.payload, due ? row.key : `${SAID_LOOK}${row.key}`, nowMs);
     const fresh = get(row.id);
     if (fresh?.state !== "open") return true;
-    if (!raw && fresh.attempts + 1 < MAX_ATTEMPTS) {
+    if (isUnread(fresh)) {
+      // Whether or not this look got an answer, the record behind it still needs better words.
+      save(row.id, raw ? { read_at: iso(nowMs) } : { retry_at: retryAt(2, nowMs) });
+    } else if (!raw && fresh.attempts + 1 < MAX_ATTEMPTS) {
       // Without an answer nothing was read: what the person wrote still waits to be seen.
       save(row.id, { attempts: fresh.attempts + 1, retry_at: retryAt(fresh.attempts + 1, nowMs) });
       return true;
+    } else {
+      save(row.id, { read_at: iso(nowMs), attempts: 0, retry_at: "" });
     }
-    save(row.id, { read_at: iso(nowMs), attempts: 0, retry_at: "" });
     const item = raw ? parse(raw, seen, nowMs)[0] : undefined;
     if (item?.verdict !== "settled") return true;
     close(fresh, "settled", `이미 정해짐: ${item.quote}`, nowMs, `이미 정해짐: ${item.quote}`);
@@ -1077,9 +1084,9 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       collect(nowMs);
       expire(nowMs);
       const looks = looksToday(nowMs);
-      if (deps.isReady() && looks < MAX_LOOKS_PER_DAY + MAX_SHOWING_LOOKS && !isResting(nowMs)) {
+      const soon = aboutToShow(nowMs);
+      if (deps.isReady() && looks < MAX_LOOKS_PER_DAY + MAX_SHOWING_LOOKS && !isResting(nowMs, soon.size > 0)) {
         // One look at a time: what goes out soon first, then what nobody has read yet.
-        const soon = aboutToShow(nowMs);
         if (looks < MAX_LOOKS_PER_DAY) await readAgain(nowMs, soon, false) || await readNew(nowMs, isNew) || await readLedger(nowMs)
           || (looks < MAX_LOOKS_WITH_UNREAD && await readNew(nowMs, isUnread));
         else await readAgain(nowMs, soon, true) || await readNew(nowMs, (row) => soon.has(row.id) && (isNew(row) || isUnread(row)));
