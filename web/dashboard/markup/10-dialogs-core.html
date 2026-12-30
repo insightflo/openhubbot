@@ -1,3 +1,38 @@
+<dialog id="reviewDecisionModal" class="review-decision-modal" role="dialog" aria-modal="true" aria-labelledby="rdmTitle" aria-describedby="rdmReasonText" hidden>
+ <div class="rdm-shell">
+  <header class="rdm-head">
+   <div class="rdm-head-main">
+    <div class="rdm-badges">
+     <span id="rdmTypePill" class="ov-pill is-warn">승인 요청</span>
+     <span id="rdmRefId" class="rdm-ref-id" hidden></span>
+    </div>
+    <h2 id="rdmTitle" class="rdm-title">검토 · 결정</h2>
+   </div>
+   <button type="button" id="rdmCloseBtn" class="rdm-close" aria-label="검토 · 결정 창 닫기">×</button>
+  </header>
+  <div class="rdm-body">
+   <div id="rdmMetaRow" class="rdm-meta-row"></div>
+   <section id="rdmReasonBox" class="rdm-reason-box" aria-labelledby="rdmReasonHeading">
+    <h3 id="rdmReasonHeading" class="rdm-section-lbl">왜 대표님 확인이 필요한가</h3>
+    <p id="rdmReasonText" class="rdm-reason-text"></p>
+   </section>
+   <section id="rdmContextSection" class="rdm-context-section" hidden>
+    <h3 id="rdmContextHeading" class="rdm-section-lbl">최근 진행 기록</h3>
+    <div id="rdmContextBody" class="rdm-context-body"></div>
+   </section>
+   <div id="rdmApprovalHost" class="rdm-approval-host" hidden></div>
+   <div id="rdmNoteWrap" class="rdm-note-wrap" hidden>
+    <label for="rdmNoteInput" id="rdmNoteLabel" class="rdm-section-lbl">수정 · 재작업 지시 메모 (선택)</label>
+    <input type="text" id="rdmNoteInput" class="rdm-note-input" maxlength="500" placeholder="담당 봇에게 전달할 수정 · 재작업 요청(선택)…">
+   </div>
+   <p id="rdmStatusMsg" class="rdm-status-msg" role="status" aria-live="polite" hidden></p>
+  </div>
+  <footer class="rdm-foot">
+   <div id="rdmPrimaryActions" class="rdm-primary-actions"></div>
+   <div id="rdmSecondaryActions" class="rdm-secondary-actions"></div>
+  </footer>
+ </div>
+</dialog>
 <dialog id="scheduleEditDialog" class="schedule-edit-dialog" aria-labelledby="schedEditTitle">
  <div class="sched-edit-shell">
   <div class="sched-sheet-handle" aria-hidden="true"></div>

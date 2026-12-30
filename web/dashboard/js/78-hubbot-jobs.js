@@ -973,6 +973,10 @@ function cqtOpenApproval(ap) {
 function cqtOpenAllApprovals() {
  closeChatQuickToolsPopover();
  closeMessengerIfOpenForNav();
+ if (typeof jumpToOverviewDecisions === 'function') {
+  jumpToOverviewDecisions(document.activeElement);
+  return;
+ }
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
  renderCeoInbox();

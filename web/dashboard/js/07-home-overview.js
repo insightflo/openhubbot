@@ -126,11 +126,11 @@ function computeOverviewModel(snap, opts) {
   decisionItems.push({
    key: 'ap:' + ovText(ap.id),
    kind: 'approval',
-   badge: tr('승인', 'Approval'),
+   badge: tr('승인 요청', 'Approval'),
    tone: 'warn',
    title: ovText(ap.title || ap.action || tr('승인 요청', 'Approval request')),
    detail: req + (summary ? ' · ' + summary : ''),
-   actionLabel: tr('인박스', 'Inbox'),
+   actionLabel: tr('결정', 'Decide'),
    approval: ap,
   });
  }
@@ -142,12 +142,13 @@ function computeOverviewModel(snap, opts) {
   decisionItems.push({
    key: 'rev:' + ovText(tk.id),
    kind: 'review_task',
-   badge: tr('확인 필요', 'Review'),
-   tone: 'teal',
+   badge: tr('확인 필요', 'Needs review'),
+   tone: 'warn',
    title: '#' + ovText(tk.id) + ' ' + ovText(tk.title || tr('제목 없음', 'Untitled')),
    detail: assignee + (note ? ' · ' + note : ''),
-   actionLabel: tr('검토', 'Review'),
+   actionLabel: tr('확인 · 결정', 'Review'),
    taskId: Number(tk.id),
+   task: tk,
   });
  }
  for (const sc of attentionSchedules) {
@@ -157,12 +158,13 @@ function computeOverviewModel(snap, opts) {
   decisionItems.push({
    key: 'sched:' + ovText(sc.id),
    kind: 'schedule',
-   badge: tr('일정', 'Schedule'),
+   badge: wakeSkip ? tr('막힘', 'Blocked') : tr('확인 필요', 'Needs review'),
    tone: 'warn',
    title: ovText(sc.title || tr('예정 일정', 'Scheduled item')),
    detail: (when ? when + ' · ' : '') + reason,
-   actionLabel: tr('일정', 'Schedule'),
+   actionLabel: tr('확인 · 결정', 'Review'),
    scheduleId: Number(sc.id),
+   schedule: sc,
   });
  }
 
@@ -367,23 +369,61 @@ function ovBuildItemList(items, onAction, emptyText, emptyCtaLabel, onEmptyCta) 
   btn.type = 'button';
   btn.dataset.ovKey = item.key;
   btn.setAttribute('aria-label', item.title + ' ' + item.actionLabel);
-  btn.addEventListener('click', () => onAction(item));
+  btn.addEventListener('click', ev => onAction(item, ev.currentTarget));
   li.append(main, btn);
   list.append(li);
  }
  return list;
 }
 
-function handleOverviewItemAction(item) {
+function jumpToOverviewDecisions(triggerEl) {
+ const md = $('messengerDialog');
+ if (md && md.open && typeof md.close === 'function') {
+  try { md.close(); } catch {}
+ }
+ if (typeof closeCeoInboxDrawer === 'function') {
+  const drawer = $('ceoInboxDrawer');
+  if (drawer && !drawer.hidden) closeCeoInboxDrawer(false);
+ }
+ if (typeof closeSharedStatesDrawer === 'function') {
+  const ss = $('sharedStatesDrawer');
+  if (ss && !ss.hidden) closeSharedStatesDrawer(false);
+ }
+ setHomeSurface('overview', { leaveSubModes: true });
+ renderHomeOverview(true);
+ requestAnimationFrame(() => {
+  const card = $('ovCardDecisions');
+  if (!card) return;
+  if (typeof card.scrollIntoView === 'function') {
+   try { card.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch {}
+  }
+  card.classList.add('is-attention-focus');
+  setTimeout(() => { card.classList.remove('is-attention-focus'); }, 1100);
+  const firstAction = card.querySelector('.ov-item-act, .ov-empty-cta, .ov-card-link');
+  const title = $('ovCardDecisionsTitle');
+  const target = firstAction || title;
+  if (target) {
+   if (target === title && target.getAttribute('tabindex') == null) target.setAttribute('tabindex', '-1');
+   if (typeof target.focus === 'function') {
+    try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+   }
+  }
+ });
+}
+
+function handleOverviewItemAction(item, triggerEl) {
  if (!item) return;
- if (item.kind === 'approval') {
-  if (item.approval && typeof focusWorkspaceApprovalCard === 'function') focusWorkspaceApprovalCard(item.approval);
-  else if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer();
- } else if (item.kind === 'review_task' || item.kind === 'task') {
+ if (item.kind === 'approval' || item.kind === 'review_task' || item.kind === 'schedule') {
+  if (typeof openReviewDecisionModal === 'function') {
+   openReviewDecisionModal(item, triggerEl || document.activeElement);
+   return;
+  }
+ }
+ if (item.kind === 'task') {
   if (Number.isInteger(item.taskId) && item.taskId > 0) {
    if (typeof focusBoardTask === 'function') focusBoardTask(item.taskId, true);
    else if (typeof setBoardMode === 'function') setBoardMode(true);
-   if (typeof openTaskInspector === 'function') requestAnimationFrame(() => openTaskInspector(item.taskId, null));
+   if (typeof openTaskInspector === 'function') requestAnimationFrame(() => openTaskInspector(item.taskId, triggerEl || null));
   } else if (typeof setBoardMode === 'function') {
    setBoardMode(true);
   }
@@ -443,17 +483,17 @@ function renderHomeOverview(force) {
   ovEl('span', 'ov-sync', snap && typeof relative === 'function' ? ovT('갱신 ', 'Updated ') + relative(snap.ts) : ovT('실시간 연결 대기 중', 'Waiting for live snapshot')),
  );
  const headRight = ovEl('div', 'ov-head-right');
- const inboxBtn = ovEl('button', 'ov-head-btn', ovT('인박스', 'Inbox'));
- inboxBtn.type = 'button';
- inboxBtn.dataset.ovKey = 'head-inbox';
- inboxBtn.setAttribute('aria-label', ovT('승인·막힘 인박스 열기', 'Open approvals inbox'));
- inboxBtn.addEventListener('click', () => { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); });
+ const boardJumpBtn = ovEl('button', 'ov-head-btn', ovT('현황판 보기', 'Task Board'));
+ boardJumpBtn.type = 'button';
+ boardJumpBtn.dataset.ovKey = 'head-board';
+ boardJumpBtn.setAttribute('aria-label', ovT('업무 현황판으로 이동', 'Open task board'));
+ boardJumpBtn.addEventListener('click', () => { if (typeof setBoardMode === 'function') setBoardMode(true); });
  const topoJumpBtn = ovEl('button', 'ov-head-btn', ovT('토폴로지 보기', 'View Topology'));
  topoJumpBtn.type = 'button';
  topoJumpBtn.dataset.ovKey = 'head-topo';
  topoJumpBtn.setAttribute('aria-label', ovT('실시간 토폴로지 화면으로 전환', 'Switch to live topology'));
  topoJumpBtn.addEventListener('click', () => setHomeSurface('topology'));
- headRight.append(inboxBtn, topoJumpBtn);
+ headRight.append(boardJumpBtn, topoJumpBtn);
  head.append(headLeft, headRight);
  wrap.append(head);
 
@@ -461,23 +501,27 @@ function renderHomeOverview(force) {
 
  // Card 1: 지금 결정 필요
  const cardDec = ovEl('section', 'ov-card');
+ cardDec.id = 'ovCardDecisions';
  cardDec.setAttribute('aria-labelledby', 'ovCardDecisionsTitle');
  const decHead = ovEl('div', 'ov-card-head');
  const decTitleWrap = ovEl('div', 'ov-card-title-row');
  const decTitle = ovEl('h2', 'ov-card-title', ovT('지금 결정 필요', 'Needs Decision'));
  decTitle.id = 'ovCardDecisionsTitle';
  decTitleWrap.append(decTitle, ovEl('span', 'ov-count' + (model.decisions.total > 0 ? ' is-warn' : ''), String(model.decisions.total)));
- const decHeadBtn = ovEl('button', 'ov-card-link', ovT('인박스 열기', 'Open Inbox'));
+ const decHeadBtn = ovEl('button', 'ov-card-link', ovT('확인 필요 모아보기', 'Filter Needs Review'));
  decHeadBtn.type = 'button';
- decHeadBtn.dataset.ovKey = 'dec-inbox';
- decHeadBtn.addEventListener('click', () => { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); });
+ decHeadBtn.dataset.ovKey = 'dec-board-review';
+ decHeadBtn.addEventListener('click', () => {
+  if (typeof applyBoardFilterPreset === 'function') applyBoardFilterPreset({ status: 'review' });
+  if (typeof setBoardMode === 'function') setBoardMode(true);
+ });
  decHead.append(decTitleWrap, decHeadBtn);
  cardDec.append(
   decHead,
   ovBuildItemList(
    model.decisions.items,
    handleOverviewItemAction,
-   ovT('지금 결정하거나 검토할 항목이 없습니다.', 'Nothing waiting for your decision right now.'),
+   ovT('지금 결정하거나 확인이 필요한 항목이 없습니다.', 'Nothing waiting for your decision right now.'),
    ovT('업무 현황판 보기', 'Open Task Board'),
    () => { if (typeof setBoardMode === 'function') setBoardMode(true); },
   ),
@@ -531,14 +575,14 @@ function renderHomeOverview(force) {
   makeKpi(ovT('오늘 완료', 'Done Today'), model.progress.todayDone, 'is-teal'),
   makeKpi(ovT('전체 완료율', 'Completion'), model.progress.completionRate + '%', ''),
   makeKpi(ovT('진행 중', 'Active'), model.progress.inProgress, ''),
-  makeKpi(ovT('대기 · 검토', 'Pending'), model.progress.queued + model.progress.review, ''),
+  makeKpi(ovT('대기 · 확인 필요', 'Queued & Review'), model.progress.queued + model.progress.review, ''),
  );
 
  const bar = ovEl('div', 'ov-progress-bar');
  bar.setAttribute('role', 'img');
  bar.setAttribute('aria-label', ovT(
-  '업무 진행 현황: 완료 ' + model.progress.done + '건, 진행 중 ' + model.progress.inProgress + '건, 검토 ' + model.progress.review + '건, 대기 ' + model.progress.queued + '건',
-  'Task progress: ' + model.progress.done + ' done, ' + model.progress.inProgress + ' active, ' + model.progress.review + ' review, ' + model.progress.queued + ' queued',
+  '업무 진행 현황: 완료 ' + model.progress.done + '건, 진행 중 ' + model.progress.inProgress + '건, 확인 필요 ' + model.progress.review + '건, 대기 ' + model.progress.queued + '건',
+  'Task progress: ' + model.progress.done + ' done, ' + model.progress.inProgress + ' active, ' + model.progress.review + ' needs review, ' + model.progress.queued + ' queued',
  ));
  if (model.progress.total > 0) {
   const segs = [
@@ -1000,6 +1044,7 @@ function syncHomeOverviewLang() {
 
  renderHomeOverviewIfVisible();
  refreshQueuePopoverIfOpen();
+ if (typeof syncReviewDecisionModalLang === 'function') syncReviewDecisionModalLang();
 }
 
 function initHomeOverviewModule() {

@@ -1136,7 +1136,7 @@ function applyStaticLang() {
  setPh('boardSearch', '업무 검색…', 'Search tasks…');
  setTxt('#colTitleQueued .kub-lbl', '대기', 'Queued');
  setTxt('#colTitleProgress .kub-lbl', '진행 중', 'In Progress');
- setTxt('#colTitleReview .kub-lbl', '확인 필요', 'Needs Review');
+ setTxt('#colTitleReview .kub-lbl', '확인 필요', 'Needs review');
  setTxt('#colTitleDone .kub-lbl', '완료', 'Done');
  setTxt('#newPeerLabel', '새 봇', 'New Bot');
  setTxt('#openOnboardingBtn .kub-lbl', '시작', 'Start');
@@ -1921,8 +1921,8 @@ function applyStaticLang() {
     const fullLbl = pill.querySelector('.kub-lbl');
     if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
     const pillAria = cnt > 0
-     ? t('승인·막힘 항목 ' + cnt + '건 열기', 'Open Inbox (' + cnt + ' approvals or blockers)')
-     : t('승인·막힘 인박스 열기', 'Open Inbox');
+     ? t('지금 결정 필요 ' + cnt + '건 보기', 'View ' + cnt + ' approvals or blockers in Overview')
+     : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
     pill.setAttribute('aria-label', pillAria);
     pill.title = pillAria;
    }

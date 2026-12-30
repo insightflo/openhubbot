@@ -1218,6 +1218,24 @@ function wireScheduleDashboard() {
  if ($('schedAskHubbotBtn')) $('schedAskHubbotBtn').addEventListener('click', () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt));
  if ($('schedEmptyFillBtn')) $('schedEmptyFillBtn').addEventListener('click', () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt));
  if ($('schedInspCloseBtn')) $('schedInspCloseBtn').addEventListener('click', () => closeScheduleInspector(true));
+ if ($('scheduleInspectorBackdrop')) $('scheduleInspectorBackdrop').addEventListener('click', () => closeScheduleInspector(true));
+ if ($('scheduleInspectorDrawer')) {
+  $('scheduleInspectorDrawer').addEventListener('keydown', ev => {
+   if (ev.key !== 'Tab' || $('scheduleInspectorDrawer').hidden) return;
+   const focusables = [...$('scheduleInspectorDrawer').querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(node => !node.hidden && !(typeof node.closest === 'function' && node.closest('[hidden]')));
+   if (focusables.length < 2) return;
+   const first = focusables[0];
+   const last = focusables[focusables.length - 1];
+   if (ev.shiftKey && document.activeElement === first) {
+    ev.preventDefault();
+    last.focus();
+   } else if (!ev.shiftKey && document.activeElement === last) {
+    ev.preventDefault();
+    first.focus();
+   }
+  });
+ }
  if ($('schedEditCloseBtn')) $('schedEditCloseBtn').addEventListener('click', () => { if ($('scheduleEditDialog') && $('scheduleEditDialog').open) $('scheduleEditDialog').close(); });
  if ($('schedEditCancelBtn')) $('schedEditCancelBtn').addEventListener('click', () => { if ($('scheduleEditDialog') && $('scheduleEditDialog').open) $('scheduleEditDialog').close(); });
  if ($('schedEditStatus')) $('schedEditStatus').addEventListener('change', syncScheduleEditDeferField);

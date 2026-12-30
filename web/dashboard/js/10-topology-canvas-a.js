@@ -1007,6 +1007,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
    if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
    try { await refresh(); } catch {}
    if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+   if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
    try { await refreshCeoInbox(); } catch {}
    return;
   }
@@ -1020,6 +1021,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+ if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
  try { await refreshCeoInbox(); } catch {}
  if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
@@ -1041,6 +1043,7 @@ async function submitApprovalCancel(ap, card = null) {
    if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    try { await refresh(); } catch {}
    if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+   if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
    try { await refreshCeoInbox(); } catch {}
    return;
   }
@@ -1051,6 +1054,7 @@ async function submitApprovalCancel(ap, card = null) {
  }
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
+ if (typeof finishReviewDecisionApproval === 'function') finishReviewDecisionApproval(ap.id);
  try { await refreshCeoInbox(); } catch {}
  if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }

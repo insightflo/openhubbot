@@ -932,7 +932,7 @@ document.addEventListener('keydown',event => {
   if (typeof closeBoardExportMenu === 'function') closeBoardExportMenu(true);
   return;
  }
- if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden && boardOpen) {
+ if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden) {
   event.preventDefault();
   if (typeof closeTaskInspector === 'function') closeTaskInspector(true);
   return;

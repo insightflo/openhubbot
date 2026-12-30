@@ -39,6 +39,7 @@ class HomeAxisRetiredStaticTest(unittest.TestCase):
         self.assertIn(
             "<!-- @include js/05-pure-helpers-b.js -->\n"
             "<!-- @include js/07-home-overview.js -->\n"
+            "<!-- @include js/07b-review-decision-modal.js -->\n"
             "<!-- @include js/08-home-axis.js -->\n"
             "<!-- @include js/10-topology-canvas-a.js -->\n",
             template,
