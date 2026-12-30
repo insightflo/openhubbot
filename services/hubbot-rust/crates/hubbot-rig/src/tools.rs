@@ -8154,6 +8154,7 @@ fn report_results_tool_def() -> LlmToolDef {
             "{what} 읽은 기록. state:번호, message:번호, task:번호, schedule:번호, approval:번호 가운데 하나"
         ))
     };
+    let sources = json!({"type": ["array", "null"], "items": {"type": "string"}, "description": "문장 속 숫자가 적힌 기록들(state:번호, message:번호 등). 허브가 센 값과 목표치는 적지 않아도 됨"});
     let items = |properties: Value, required: &[&str], what: &str| json!({"type": "array", "description": what, "items": schema_object(properties, required)});
     let measures = items(
         json!({
@@ -8185,7 +8186,7 @@ fn report_results_tool_def() -> LlmToolDef {
     );
     tool_def(
         "report_results",
-        "분야별 실적·성과·목표 대비 보고서를 만듭니다. '실적', '성과', '그룹별 보고'를 부탁받으면 글로 길게 쓰거나 create_report를 쓰지 말고 이 도구를 씁니다. 숫자마다 읽은 기록 번호를 적으면 허브가 그 기록에 그 숫자가 있는지 대조하고, 변화와 목표까지의 거리를 세어 보고서를 만듭니다. 기록에 없는 숫자는 거절되므로, 못 읽은 값은 null로 두고 까닭과 잴 방법을 적습니다.",
+        "분야별 실적·성과·목표 대비 보고서를 만듭니다. '실적', '성과', '그룹별 보고'를 부탁받으면 글로 길게 쓰거나 create_report를 쓰지 말고 이 도구를 씁니다. 맥락에 [회사의 목표]가 있으면 먼저 areas를 비워 불러 부서마다 지금 값, 진행 중인 회차, 배운 것을 받고, 그다음 부서마다 뜻과 다음 수를 채워 다시 부릅니다. 이때 measures는 허브가 채웁니다. 회사의 목표가 없으면 숫자마다 읽은 기록 번호를 적습니다. 허브는 지표와 문장의 숫자가 기록에 있는지 대조하고, 변화와 목표까지의 거리를 셉니다. 기록에 없는 숫자는 거절되므로, 못 읽은 값은 null로 두고 까닭과 잴 방법을 적습니다.",
         schema_object(
             json!({
                 "title": str_schema("보고서 제목"),
@@ -8200,6 +8201,7 @@ fn report_results_tool_def() -> LlmToolDef {
                         "worked": opt_str_schema("통한 것과 그 근거"),
                         "failed": opt_str_schema("안 통한 것과 그 근거"),
                         "activity": opt_str_schema("그동안 한 일 한 줄(맨 끝에 접어 둠)"),
+                        "sources": sources.clone(),
                         "next": next,
                     }),
                     &["name", "measures", "next"],
@@ -8210,6 +8212,7 @@ fn report_results_tool_def() -> LlmToolDef {
                         "question": str_schema("대표가 정할 일"),
                         "recommend": opt_str_schema("추천과 까닭"),
                         "by": opt_str_schema("언제까지"),
+                        "sources": sources,
                     }),
                     &["question"],
                     "사용자만 정할 수 있는 일. 없으면 빈 목록",

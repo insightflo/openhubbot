@@ -21,7 +21,7 @@ class ResultsReportTests(HubBotReportsBrokerBase):
     def setUp(self) -> None:
         super().setUp()
         self._state(1, "방문 1,000회, 주간 목표 치 2,000회", "2026-01-01T00:00:00Z")
-        self._state(2, "방문 1,500회, 문의 30건", "2026-01-11T00:00:00Z")
+        self._state(2, "방문 1,500회, 문의 30건, 글 3편", "2026-01-11T00:00:00Z")
 
     def _measure(self, **over: Any) -> dict[str, Any]:
         return {
@@ -32,13 +32,13 @@ class ResultsReportTests(HubBotReportsBrokerBase):
 
     def _results(self, *measures: dict[str, Any], **over: Any) -> dict[str, Any]:
         return {
-            "headline": "방문은 늘고 있지만 목표까지 500회가 남았습니다.",
+            "headline": "방문은 늘고 있지만 목표에는 못 미칩니다.",
             "period": "1월 1일~11일",
             "areas": [{
                 "name": "안내 페이지", "goal": "더 많은 사람이 찾는다",
                 "measures": list(measures) or [self._measure()],
                 "meaning": "지금 방법이 통합니다.", "worked": "검색 제목", "failed": "광고",
-                "activity": "글 3편을 올림",
+                "activity": "글 3편을 올림", "sources": ["state:2"],
                 "next": [{"what": "제목을 더 고치기", "owner": "작성 봇", "due": "1/15"}],
             }],
             "decisions": [{"question": "광고를 멈출까요?", "recommend": "멈추기", "by": "1/13"}],
@@ -49,12 +49,12 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         return self._req("POST", "/api/hubbot/reports", {"title": "주간 성과", "results": results})
 
     def test_conclusion_first_and_counted_by_code(self) -> None:
-        status, body = self._create(self._results())
+        status, body = self._create(self._results(headline="방문은 1.5배로 늘고 있지만 목표까지 500회가 남았습니다."))
         self.assertEqual(status, 201, body)
         report = body["report"]
-        self.assertEqual(report["summary"], "방문은 늘고 있지만 목표까지 500회가 남았습니다.")
+        self.assertEqual(report["summary"], "방문은 1.5배로 늘고 있지만 목표까지 500회가 남았습니다.")
         md = report["body_md"]
-        self.assertTrue(md.startswith("**방문은 늘고 있지만"))
+        self.assertTrue(md.startswith("**방문은 1.5배로"))
         self.assertIn("가까워지는 중: 방문(누적) 1,500회 (+500회), 목표 2,000회(제안)의 75%", md)
         self.assertIn("지금 속도면 약 10일 뒤 목표", md)
         for earlier, later in [("## 지금 어디인가", "## 정하실 일 1건"), ("## 정하실 일 1건", "## 안내 페이지"), ("## 안내 페이지", "## 그동안 한 일")]:
@@ -91,9 +91,30 @@ class ResultsReportTests(HubBotReportsBrokerBase):
             (40, True), (-70, True), (15000, True), (1000, True), (2000, True),
             (-40, False), (70, False), (2026, False), (12, False), (30, False), (20, False), (130, False), (25, False), (5.3, False), (1.5, False), (3, False), (70000000, False),
         ]:
-            measure = self._measure(value=value, source="message:900", previous=None, target=None)
+            measure = self._measure(value=value, source="message:900", previous=None)
             status, body = self._create(self._results(measure))
             self.assertEqual(status, 201 if stands else 400, (value, body))
+
+    def test_a_figure_in_a_sentence_needs_a_record_too(self) -> None:
+        for wrong in ("방문이 700회 늘었습니다.", "절반인 45%가 검색에서 왔습니다."):
+            for results in (self._results(headline=wrong), self._results(decisions=[{"question": wrong}])):
+                status, body = self._create(results)
+                self.assertEqual(status, 400, (wrong, body))
+                self.assertIn("근거", body["message"])
+            results = self._results()
+            results["areas"][0]["meaning"] = wrong
+            self.assertEqual(self._create(results)[0], 400, wrong)
+        self._state(5, "유입의 45%가 검색", "2026-01-11T00:00:00Z")
+        results = self._results(headline="방문은 11일에 1,500회였고 45%가 검색에서 왔습니다.")
+        results["areas"][0]["sources"] = ["state:2", "state:5"]
+        status, body = self._create(results)
+        self.assertEqual(status, 201, body)
+
+    def test_a_list_of_work_is_no_report(self) -> None:
+        done = {"unit": "편", "window": "오늘", "value": 3, "source": "state:2", "previous": None, "target": None}
+        status, body = self._create(self._results(self._measure(name="쓴 글", **done), self._measure(name="고친 글", **done)))
+        self.assertEqual(status, 400, body)
+        self.assertIn("activity", body["message"])
 
     def test_an_unfit_record_is_refused(self) -> None:
         self._state(3, "방문 1,500회", "2026-01-12T00:00:00Z")
@@ -211,7 +232,7 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         self.assertEqual(status, 201, body)
         md = body["report"]["body_md"]
         self.assertIn("목표: 단골 관리의 목표", md)
-        self.assertIn("가까워지는 중: 다시 온 손님(지금) 15명 (+5명), 목표 30명의 50%", md)
+        self.assertIn("가까워지는 중: 다시 온 손님 15명 (+5명), 목표 30명의 50%", md)
         self.assertIn("목표 30명, 3/31까지, 1/1 10명에서 +5명, 지금 속도면 약 30일 뒤 목표", md)
         self.assertNotIn("(제안)", md)
         self.assertIn("아직 잰 적이 없습니다.", md)
@@ -220,7 +241,13 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
     def test_no_department_is_left_out_unseen(self) -> None:
         status, body = self._report("단골 관리")
         self.assertEqual(status, 400)
-        self.assertIn("새 메뉴", body["message"])
+        self.assertIn("- 새 메뉴: 새 메뉴의 목표 | 다시 온 손님 못 읽음", body["message"])
+        # Nothing at all brings back where everyone stands, to write from.
+        status, body = self._req("POST", "/api/hubbot/reports", {"title": "성과", "results": {}})
+        self.assertIn("다시 온 손님 15명 (+5명), 목표 30명의 50%", body["message"])
+        status, body = self._report("단골 관리", "새 메뉴", "오늘 한 일")
+        self.assertEqual(status, 400)
+        self.assertIn("오늘 한 일: 회사에 없는 부서", body["message"])
         status, body = self._report("단골 관리", only_some=True)
         self.assertEqual(status, 201, body)
 
