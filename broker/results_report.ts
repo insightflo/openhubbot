@@ -273,12 +273,15 @@ function sourceText(db: Database, raw: unknown, where: string, errors: string[])
 }
 
 /** Every figure in a sentence is one the report counted, or stands in a record it names. */
-function backed(text: string, where: string, counted: number[], sources: string, errors: string[]): void {
+function backed(text: string, where: string, counted: number[], sources: string, errors: string[], leaveOut: RegExp[] = []): void {
   // "41% 줄었다" and "-41%" are the same claim.
   const known = [...counted, ...figuresIn(sources)].map(Math.abs);
-  const loose = figuresIn(text, [...NOT_FIGURES, ...NAMES_A_TIME]).filter((value) => !known.some((one) => sameFigure(Math.abs(value), one)));
+  const loose = figuresIn(text, [...NOT_FIGURES, ...NAMES_A_TIME, ...leaveOut]).filter((value) => !known.some((one) => sameFigure(Math.abs(value), one)));
   if (loose.length) errors.push(`${where}: 숫자 ${[...new Set(loose)].join(", ")}의 근거가 없습니다. 그 숫자가 적힌 기록을 sources에 넣거나 숫자를 빼세요.`);
 }
+
+/** How many of something a next step will do. That is a plan, so no record can hold it yet. */
+const PLANNED_COUNT = [/(?<![\d.,-])\d{1,2}\s?(?:개|편|가지|곳|장|번|안)(?!월)/g];
 
 /** What may be said about a measure without naming a record. */
 function countedFor(m: Measure): number[] {
@@ -396,6 +399,7 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
     const goal = unit?.goal || sentence(row.goal, 200, `${where}(goal)`, errors);
     if (!unit?.goal) backed(goal, `${where}(goal)`, counted, records, errors);
     for (const [part, text] of Object.entries(said)) backed(text, `${where}(${part})`, counted, records, errors);
+    for (const step of next) backed(step.what, `${where}(next)`, counted, records, errors, PLANNED_COUNT);
     return { name: unit?.name ?? name, goal, measures, ...said, next };
   });
   if (!areas.length) errors.push("areas: 분야가 하나는 필요합니다.");

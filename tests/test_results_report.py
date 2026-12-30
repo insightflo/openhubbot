@@ -123,6 +123,13 @@ class ResultsReportTests(HubBotReportsBrokerBase):
             status, body = self._create(results)
             self.assertEqual(status, 201 if stands else 400, (text, body))
 
+    def test_a_next_step_claims_nothing_uncounted(self) -> None:
+        for what, stands in [("1/20까지 제목 3개를 바꿔 봅니다.", True), ("지난달 9,999회 나온 제목을 다시 씁니다.", False), ("전환율 7%를 지킵니다.", False)]:
+            results = self._results()
+            results["areas"][0]["next"][0]["what"] = what
+            status, body = self._create(results)
+            self.assertEqual(status, 201 if stands else 400, (what, body))
+
     def test_a_list_of_work_is_no_report(self) -> None:
         done = {"unit": "편", "window": "오늘", "value": 3, "source": "state:2", "previous": None, "target": None}
         status, body = self._create(self._results(self._measure(name="쓴 글", **done), self._measure(name="고친 글", **done)))
