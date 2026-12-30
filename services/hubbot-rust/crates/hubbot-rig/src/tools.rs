@@ -2166,7 +2166,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             "백그라운드 작업 목록과 상태를 조회합니다.",
             schema_object(
                 json!({
-                    "status": opt_str_schema("queued, running, completed, failed, cancelled 중 하나"),
+                    "status": opt_str_schema("queued, running, waiting, completed, failed, cancelled 중 하나"),
                     "limit": int_schema("최대 작업 수(기본 20)"),
                 }),
                 &[],

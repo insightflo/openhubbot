@@ -5,12 +5,24 @@ const REQUEST: &str = "1월 블로그 글감 10개 골라줘. 연말정산 위�
 const OFF_REQUEST_NOTE: &str = "모은 후보가 대부분 여행 글감이에요.";
 
 fn plan_call(topic: &str, expected: Option<(&str, i64)>) -> Value {
+    plan_call_with_step_status(topic, "in_progress", expected)
+}
+
+fn plan_call_completed(topic: &str, expected: Option<(&str, i64)>) -> Value {
+    plan_call_with_step_status(topic, "completed", expected)
+}
+
+fn plan_call_with_step_status(
+    topic: &str,
+    second_step_status: &str,
+    expected: Option<(&str, i64)>,
+) -> Value {
     let mut args = json!({
         "goal": "블로그 글감 고르기",
         "phase": "active",
         "steps": [
             {"content": "지난 글 살펴보기", "status": "completed", "evidence": "3편을 봤어요."},
-            {"content": format!("{topic} 후보 모으기"), "status": "in_progress"}
+            {"content": format!("{topic} 후보 모으기"), "status": second_step_status}
         ],
         "facts": []
     });
@@ -129,7 +141,7 @@ async fn a_job_that_leaves_the_request_is_flagged_and_told_to_return() {
             1 | 3 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": call}))]),
             2 => {
                 let (instance, revision) = quoted_plan_version(body);
-                plan_call("연말정산", Some((&instance, revision)))
+                plan_call_completed("연말정산", Some((&instance, revision)))
             }
             _ => openai_response_text("연말정산 글감 10개를 골랐어요."),
         },
@@ -193,9 +205,13 @@ async fn an_accepted_direction_is_no_longer_a_problem() {
                 "{{\"off_request\": true, \"note\": \"{OFF_REQUEST_NOTE}\"}}"
             ))
         },
-        |call, _| match call {
+        |call, body| match call {
             0 => plan_call("여행", None),
-            1..=8 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": call}))]),
+            1..=7 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": call}))]),
+            8 => {
+                let (instance, revision) = quoted_plan_version(body);
+                plan_call_completed("여행", Some((&instance, revision)))
+            }
             _ => openai_response_text("골랐어요."),
         },
     )
@@ -257,7 +273,7 @@ async fn work_nobody_asked_for_gets_no_card_and_no_extra_model_calls() {
         false,
         |_| panic!("an unwatched job must not be checked"),
         |call, _| match call {
-            0 => plan_call("여행", None),
+            0 => plan_call_completed("여행", None),
             _ => openai_response_text("끝났어요."),
         },
     )
@@ -279,9 +295,13 @@ async fn a_detached_turn_card_points_at_the_message_that_asked() {
     let model = CardModel::start(
         false,
         |_| openai_response_text("{\"off_request\": false}"),
-        |call, _| match call {
+        |call, body| match call {
             0 => plan_call("연말정산", None),
-            1 | 2 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": call}))]),
+            1 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": call}))]),
+            2 => {
+                let (instance, revision) = quoted_plan_version(body);
+                plan_call_completed("연말정산", Some((&instance, revision)))
+            }
             _ => openai_response_text("끝났어요."),
         },
     )
@@ -320,4 +340,177 @@ async fn a_quick_job_without_steps_shows_no_card() {
     let cards = engine.pool().job_cards(10).expect("cards");
     assert!(cards.cards.is_empty());
     assert_eq!(cards.pending, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_step_goal_enters_waiting_and_resumes_same_job_through_bot_report_and_followup() {
+    let model = CardModel::start(
+        false,
+        |_| openai_response_text("{\"off_request\": false}"),
+        |call, body| match call {
+            // Turn 1 (soft-detached foreground turn): creates 5-step plan with only step 1 done.
+            0 => openai_response_tool(&[(
+                "todo_write",
+                json!({
+                    "goal": "5단계 출시 점검",
+                    "phase": "active",
+                    "steps": [
+                        {"content": "1단계 요구사항 정리", "status": "completed", "evidence": "정리 끝"},
+                        {"content": "2단계 초안 작성", "status": "in_progress", "owner_bot_id": "worker-a"},
+                        {"content": "3단계 QA 검증", "status": "pending"},
+                        {"content": "4단계 문서 보완", "status": "pending"},
+                        {"content": "5단계 배포 확인", "status": "pending"}
+                    ],
+                    "facts": []
+                }),
+            )]),
+            1 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            2 => openai_response_text("1단계를 마쳤고 worker-a의 2단계 결과를 기다리고 있어요."),
+            // Turn 2 (bound bot report from worker-a): completes step 2 only, steps 3..5 stay pending.
+            3 => {
+                let (instance, revision) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    json!({
+                        "goal": "5단계 출시 점검",
+                        "phase": "active",
+                        "expected_instance_id": instance,
+                        "expected_revision": revision,
+                        "steps": [
+                            {"content": "1단계 요구사항 정리", "status": "completed", "evidence": "정리 끝"},
+                            {"content": "2단계 초안 작성", "status": "completed", "owner_bot_id": "worker-a", "evidence": "초안 수신"},
+                            {"content": "3단계 QA 검증", "status": "pending"},
+                            {"content": "4단계 문서 보완", "status": "pending"},
+                            {"content": "5단계 배포 확인", "status": "pending"}
+                        ],
+                        "facts": ["worker-a 초안 도착"]
+                    }),
+                )])
+            }
+            4 => openai_response_text("worker-a 초안을 반영했고 3단계 진행을 기다리고 있어요."),
+            // Turn 3 (operator follow-up via steer_or_resume_job): completes steps 3..5.
+            5 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    json!({
+                        "goal": "5단계 출시 점검",
+                        "phase": "complete",
+                        "expected_instance_id": instance,
+                        "expected_revision": 2,
+                        "steps": [
+                            {"content": "1단계 요구사항 정리", "status": "completed", "evidence": "정리 끝"},
+                            {"content": "2단계 초안 작성", "status": "completed", "owner_bot_id": "worker-a", "evidence": "초안 수신"},
+                            {"content": "3단계 QA 검증", "status": "completed", "evidence": "통과"},
+                            {"content": "4단계 문서 보완", "status": "completed", "evidence": "완료"},
+                            {"content": "5단계 배포 확인", "status": "completed", "evidence": "정상"}
+                        ],
+                        "facts": ["worker-a 초안 도착"]
+                    }),
+                )])
+            }
+            _ => openai_response_text("5단계 출시 점검을 모두 완료했습니다."),
+        },
+    )
+    .await;
+    let (mut engine, _broker, _dir) = job_card_engine(&model.server.base_url).await;
+    engine.text_soft_detach_env = Some(100);
+    engine.report_coalesce_ms = 10;
+
+    let mut request = turn_request("5단계 출시 점검 진행해줘", test_config(&model.server.base_url));
+    request.message_id = Some(5501);
+    let response = engine.handle_turn(request).await;
+    let job_id = response.job_id.expect("turn 1 soft-detached");
+
+    // Turn 1 finishes -> job MUST enter Waiting (NOT Completed) with finished_at = None.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("job transitions to waiting after step 1");
+
+    let waiting_row = engine.pool().get_job(job_id).unwrap().unwrap();
+    assert_eq!(waiting_row.status, HubBotJobStatus::Waiting);
+    assert!(waiting_row.finished_at.is_none());
+    let cards = engine.pool().job_cards(10).expect("cards");
+    assert_eq!(cards.cards.len(), 1);
+    assert_eq!(cards.cards[0]["id"], job_id);
+    assert_eq!(cards.cards[0]["status"], "waiting");
+    assert!(cards.cards[0]["finished_at"].is_null());
+    assert!(cards.active.is_empty(), "waiting job must not hold active typing indicator");
+
+    // Bound bot report arrives -> resumes the SAME job_id (no duplicate job rows!).
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "worker-a".to_owned(),
+            bot_name: "Worker A".to_owned(),
+            text: "2단계 초안 작성 완료했습니다.".to_owned(),
+            report_message_id: Some(7701),
+            attachments: Vec::new(),
+            room_id: Some("direct:worker-a".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            config: Some(test_config(&model.server.base_url)),
+        })
+        .await;
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 2 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bound bot report advances step 2 and keeps job waiting");
+
+    assert_eq!(
+        engine.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "bound bot report must resume the SAME job row rather than fragmenting"
+    );
+    let after_bot = engine.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(after_bot["id"], job_id);
+    assert_eq!(after_bot["status"], "waiting");
+    assert_eq!(after_bot["steps"][1]["status"], "completed");
+    assert_eq!(after_bot["steps"][2]["status"], "pending");
+
+    // Follow-up instruction resumes the SAME job row and finishes steps 3..5 -> Completed!
+    let resumed = engine
+        .steer_or_resume_job(job_id, "남은 3~5단계 끝까지 마무리해 줘")
+        .await
+        .expect("resume waiting job");
+    assert_eq!(resumed.id, job_id);
+
+    let finished = wait_for_terminal_job(&engine, job_id).await;
+    assert_eq!(finished.id, job_id);
+    assert_eq!(finished.status, HubBotJobStatus::Completed);
+    assert!(finished.finished_at.is_some());
+    assert_eq!(
+        engine.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "entire multi-step goal must stay in a single job row"
+    );
+    let final_card = engine.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(final_card["id"], job_id);
+    assert_eq!(final_card["status"], "completed");
+    assert!(final_card["steps"].as_array().unwrap().iter().all(|s| s["status"] == "completed"));
 }

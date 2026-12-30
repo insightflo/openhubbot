@@ -437,20 +437,29 @@ const jobs = [
  normalizeHubBotJob({ id: 5, status: 'cancelled', kind: 'background', started_at: '2026-04-01T07:00:00Z', finished_at: '2026-04-01T07:00:09Z' }),
 ];
 const counts = hubBotJobCounts(jobs);
+const waitingJob = normalizeHubBotJob({ id: 6, status: 'waiting', kind: 'detached_turn', progress_detail: '2단계 대기: 검토' });
+const countsWithWaiting = hubBotJobCounts(jobs.concat([waitingJob]));
 __lang = 'ko';
 const countersKo = hubBotJobCountersText(counts);
-const labelsKo = ['queued', 'running', 'completed', 'failed', 'cancelled'].map(hubBotJobStatusLabel);
+const countersWaitingKo = hubBotJobCountersText(countsWithWaiting);
+const labelsKo = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'].map(hubBotJobStatusLabel);
 __lang = 'en';
 const countersEn = hubBotJobCountersText(counts);
-const labelsEn = ['queued', 'running', 'completed', 'failed', 'cancelled'].map(hubBotJobStatusLabel);
+const countersWaitingEn = hubBotJobCountersText(countsWithWaiting);
+const labelsEn = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'].map(hubBotJobStatusLabel);
 console.log(JSON.stringify({
  counts,
+ countsWithWaiting,
  countersKo,
  countersEn,
+ countersWaitingKo,
+ countersWaitingEn,
  labelsKo,
  labelsEn,
+ waitingStatus: waitingJob.status,
+ waitingIsActive: isHubBotJobActive(waitingJob),
  all: filterHubBotJobs(jobs, 'all').map(j => j.id),
- active: filterHubBotJobs(jobs, 'active').map(j => j.id),
+ active: filterHubBotJobs(jobs.concat([waitingJob]), 'active').map(j => j.id),
  completed: filterHubBotJobs(jobs, 'completed').map(j => j.id),
  failedCancelled: filterHubBotJobs(jobs, 'failed_cancelled').map(j => j.id),
  durRunning: hubBotJobDurationText(jobs[0], Date.parse('2026-04-01T10:00:45Z')),
@@ -460,13 +469,18 @@ console.log(JSON.stringify({
 }));
 """
         )
-        self.assertEqual(result["counts"], {"running": 1, "queued": 1, "active": 2, "completed": 1, "failed": 1, "cancelled": 1, "total": 5})
+        self.assertEqual(result["counts"], {"running": 1, "queued": 1, "waiting": 0, "active": 2, "completed": 1, "failed": 1, "cancelled": 1, "total": 5})
+        self.assertEqual(result["countsWithWaiting"], {"running": 1, "queued": 1, "waiting": 1, "active": 3, "completed": 1, "failed": 1, "cancelled": 1, "total": 6})
+        self.assertEqual(result["waitingStatus"], "waiting")
+        self.assertTrue(result["waitingIsActive"])
         self.assertEqual(result["countersKo"], "실행 중 1 · 대기 1 · 전체 5")
         self.assertEqual(result["countersEn"], "Running 1 · Queued 1 · Total 5")
-        self.assertEqual(result["labelsKo"], ["대기 중", "실행 중", "완료", "실패", "취소됨"])
-        self.assertEqual(result["labelsEn"], ["Queued", "Running", "Completed", "Failed", "Cancelled"])
+        self.assertEqual(result["countersWaitingKo"], "실행 중 1 · 진행 대기 1 · 대기 1 · 전체 6")
+        self.assertEqual(result["countersWaitingEn"], "Running 1 · Waiting 1 · Queued 1 · Total 6")
+        self.assertEqual(result["labelsKo"], ["대기 중", "실행 중", "진행 대기", "완료", "실패", "취소됨"])
+        self.assertEqual(result["labelsEn"], ["Queued", "Running", "Waiting", "Completed", "Failed", "Cancelled"])
         self.assertEqual(result["all"], ["1", "2", "3", "4", "5"])
-        self.assertEqual(result["active"], ["1", "2"])
+        self.assertEqual(result["active"], ["1", "2", "6"])
         self.assertEqual(result["completed"], ["3"])
         self.assertEqual(result["failedCancelled"], ["4", "5"])
         self.assertEqual(result["durRunning"], "45s")
@@ -873,6 +887,60 @@ console.log(JSON.stringify({ bunEmpty, rustEmpty, populated, filtered }));
             result["filtered"]["pressed"],
             [["all", "false"], ["active", "false"], ["completed", "true"], ["failed_cancelled", "false"]],
         )
+
+    def test_waiting_job_card_stays_active_with_step_progress(self) -> None:
+        cards_js = (ROOT / "web" / "dashboard" / "js" / "76-messenger-job-cards.js").read_text(encoding="utf-8")
+        # Strip trailing initJobCards(); call so pure helpers run under Node without full DOM.
+        cards_js = cards_js.replace("initJobCards();", "")
+        result = _run_node_json(
+            NODE_STUBS
+            + "const token = 't'; const generation = 1; const HUBBOT_ROOM_ID = 'direct:hubbot';\n"
+            + self.jobs_block
+            + "\n"
+            + cards_js
+            + """
+const card = normalizeJobCard({
+ id: 466,
+ status: 'waiting',
+ title: '5단계 목표 진행',
+ request: '5단계 작업 진행',
+ room_id: 'direct:hubbot',
+ created_at: '2026-12-30T10:00:00Z',
+ started_at: '2026-12-30T10:00:02Z',
+ finished_at: null,
+ progress_detail: '2단계 대기 (bot-a): 초안 확인',
+ steps: [
+  { title: '1단계', status: 'completed', detail: '완료' },
+  { title: '2단계', status: 'pending', detail: '' },
+  { title: '3단계', status: 'pending', detail: '' },
+  { title: '4단계', status: 'pending', detail: '' },
+  { title: '5단계', status: 'pending', detail: '' },
+ ],
+});
+__lang = 'ko';
+const ko = {
+ status: card.status,
+ active: isJobCardActive(card),
+ statusText: jobStatusText(card),
+ stepCount: jobStepCountText(card),
+ now: jobNowText(card),
+};
+__lang = 'en';
+const en = {
+ statusText: jobStatusText(card),
+ stepCount: jobStepCountText(card),
+ now: jobNowText(card),
+};
+console.log(JSON.stringify({ ko, en }));
+"""
+        )
+        self.assertEqual(result["ko"]["status"], "waiting")
+        self.assertTrue(result["ko"]["active"])
+        self.assertEqual(result["ko"]["statusText"], "진행 대기")
+        self.assertEqual(result["ko"]["stepCount"], "5단계 중 2단계")
+        self.assertEqual(result["ko"]["now"], "2단계 대기 (bot-a): 초안 확인")
+        self.assertEqual(result["en"]["statusText"], "Waiting")
+        self.assertEqual(result["en"]["stepCount"], "Step 2 of 5")
 
 
 if __name__ == "__main__":

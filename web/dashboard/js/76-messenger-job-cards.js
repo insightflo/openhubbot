@@ -73,7 +73,7 @@ function normalizeJobCard(raw) {
  };
 }
 function isJobCardActive(card) {
- return card.status === 'queued' || card.status === 'running';
+ return card.status === 'queued' || card.status === 'running' || card.status === 'waiting';
 }
 /** Index of the step being worked on; the step count when all are done. */
 function jobCurrentStep(card) {
@@ -84,6 +84,7 @@ function jobCurrentStep(card) {
 }
 function jobStatusText(card) {
  if (card.status === 'queued') return t('곧 시작해요', 'Starting soon');
+ if (card.status === 'waiting') return card.blockedReason ? t('막혔어요', 'Blocked') : t('진행 대기', 'Waiting');
  if (card.status === 'completed') return t('끝났어요', 'Done');
  if (card.status === 'failed') return t('끝내지 못했어요', 'Not finished');
  if (card.status === 'cancelled') return t('멈췄어요', 'Stopped');
@@ -115,8 +116,9 @@ function jobNowText(card) {
    : t(card.waitingOn.name + '의 답을 기다려요', 'Waiting for ' + card.waitingOn.name);
  }
  const step = card.steps[jobCurrentStep(card)];
- if (step) return step.detail || step.title;
+ if (step) return step.detail || (card.status === 'waiting' && card.progressDetail) || step.title;
  if (card.progressDetail) return card.progressDetail;
+ if (card.status === 'waiting') return t('다음 단계를 기다리고 있어요', 'Waiting for the next step');
  const label = JOB_ACTIVITY_LABELS[card.activity] || JOB_ACTIVITY_LABELS.working;
  return t(label[0], label[1]);
 }
