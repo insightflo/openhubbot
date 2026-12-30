@@ -7,7 +7,7 @@ const HUBBOT_COMPANY_WINDOWS = Object.freeze([
  { id: '7d', ko: '최근 7일', en: 'Last 7 days' },
  { id: '28d', ko: '최근 28일', en: 'Last 28 days' },
 ]);
-const HUBBOT_COMPANY_TONES = Object.freeze({ moved: 'success', worse: 'danger', flat: 'review', unread: 'review', not_done: 'neutral', dropped: 'neutral' });
+const HUBBOT_COMPANY_TONES = Object.freeze({ moved: 'success', worse: 'danger', flat: 'review', unread: 'review', not_done: 'neutral', answered: 'success', dropped: 'neutral' });
 const HUBBOT_COMPANY_VERDICTS = Object.freeze({ keep: ['이어 감', 'Keep going'], change: ['방법을 바꿈', 'Change the way'], stop: ['그만둠', 'Stop'] });
 const hubBotCompany = { open: false, data: null, error: '', editing: null, returnFocus: null };
 
@@ -24,9 +24,9 @@ function hbcMeasureLine(measure) {
  const parts = [hbcNumber(measure, now.value)];
  if (before !== null && before !== undefined && before !== now.value) parts.push(t('회차 시작 ', 'round began at ') + hbcNumber(measure, before));
  if (measure.target !== null && measure.target !== undefined) {
-  parts.push(t('목표 ', 'target ') + hbcNumber(measure, measure.target) + (measure.target_by ? ' · ' + measure.target_by : '') + (measure.target_state === 'proposed' ? t(' (제안)', ' (proposed)') : ''));
+  parts.push(t('목표 ', 'target ') + hbcNumber(measure, measure.target) + (measure.target_by ? ' · ' + measure.target_by : '') + (measure.target_state === 'confirmed' ? '' : t(' (제안)', ' (proposed)')));
  }
- return parts.join(' → ');
+ return parts.join(' → ') + (measure.reached ? t(' · 목표에 닿음', ' · target reached') : '');
 }
 function hbcMeasure(measure) {
  const row = el('div', 'hbc-measure' + (measure.kind === 'activity' ? ' is-activity' : ''));
@@ -35,7 +35,7 @@ function hbcMeasure(measure) {
  const why = last && last.value === null ? t('못 잰 까닭: ', 'Why not: ') + last.note : '';
  row.append(el('span', 'hbc-note', [
   measure.now && measure.now.at ? hbcDay(measure.now.at) + t('에 잼', ' reading') : t('아직 잰 적 없음', 'No reading yet'),
-  t('재는 곳: ', 'Read by ') + text(measure.reader), measure.self_read ? t('일한 봇이 직접 잼', 'read by the bot that does the work') : '', why,
+  t('재는 곳: ', 'Read by ') + text(measure.reader), measure.window === '28d' ? t('28일 합계라 회차보다 앞선 날도 섞임', 'A 28-day sum still holds days from before the round') : '', measure.self_read ? t('일한 봇이 직접 잼', 'read by the bot that does the work') : '', why,
  ].filter(Boolean).join(' · ')));
  return row;
 }
@@ -71,8 +71,9 @@ function hbcUnit(unit, over) {
  const name = el('h3', 'hbc-unit-name', unit.name);
  const edit = el('button', 'hbr-tool-btn', t('고치기', 'Edit'));
  edit.type = 'button';
+ edit.id = 'hbcEdit' + unit.id;
  edit.setAttribute('aria-label', unit.name + ' ' + t('고치기', 'edit'));
- edit.addEventListener('click', () => { hubBotCompany.editing = unit; renderHubBotCompany(); });
+ edit.addEventListener('click', () => { hbcEdit(unit); });
  head.append(name, edit);
  card.append(head, el('p', 'hbc-goal', unit.goal || t('아직 목표가 없습니다.', 'No goal yet.')));
  if (over) card.append(el('p', 'hbc-note', over));
@@ -87,6 +88,7 @@ function hbcUnit(unit, over) {
  }
  if (unit.cycle) card.append(hbcRound(unit.cycle, measures, unit.cycle.no + t('회차 진행 중 · 평가 ', ' · running, review ') + hbcDay(unit.cycle.review_at)));
  else if (unit.draft) card.append(hbcRound(unit.draft, measures, t('허브봇이 세워 본 계획 (아직 시작하지 않음)', 'A plan HubBot tried out (not started)')));
+ else if (measures.some(row => row.kind === 'result') && measures.every(row => row.kind !== 'result' || row.reached)) card.append(el('p', 'hbc-note', t('목표에 닿아 있어 재기만 합니다. 멀어지면 다시 회차를 시작합니다.', 'At its target, so it is only read. A new round starts when it slips.')));
  const past = unit.past || [];
  if (past.length) {
   const more = el('details', 'hbc-more');
@@ -109,6 +111,25 @@ function hbcInput(value, max, area) {
  if (max) node.maxLength = max;
  return node;
 }
+/** Two choices, one press each. Reads and writes like the select it replaces. */
+function hbcPair(label, options, value) {
+ const box = el('div', 'hbc-pair');
+ box.setAttribute('role', 'group');
+ box.setAttribute('aria-label', label);
+ const state = { value: text(value) };
+ const buttons = options.map(([id, words]) => {
+  const button = el('button', 'ti-seg-btn', words);
+  button.type = 'button';
+  button.addEventListener('click', () => { state.value = id; sync(); });
+  box.append(button);
+  return [id, button];
+ });
+ const sync = () => { for (const [id, button] of buttons) button.setAttribute('aria-pressed', String(id === state.value)); };
+ sync();
+ const wrap = el('div', 'hbc-field');
+ wrap.append(el('span', '', label), box);
+ return { wrap, state };
+}
 function hbcSelect(options, value) {
  const node = document.createElement('select');
  for (const [id, label] of options) {
@@ -130,8 +151,8 @@ function hbcMeasureForm(measure) {
  const name = hbcInput(old.name, 60), unit = hbcInput(old.unit, 12), target = hbcInput(old.target), by = hbcInput(old.target_by, 10), how = hbcInput(old.how, 300);
  target.type = 'number'; target.step = 'any'; by.type = 'date';
  const counts = (hubBotCompany.data && hubBotCompany.data.hub_counts) || [];
- const kind = hbcSelect([['result', t('결과', 'Result')], ['activity', t('한 일의 양 (참고만)', 'Amount of work (reference only)')]], old.kind);
- const better = hbcSelect([['up', t('높을수록 좋음', 'Higher is better')], ['down', t('낮을수록 좋음', 'Lower is better')]], old.better);
+ const kind = hbcPair(t('종류', 'Kind'), [['result', t('결과', 'Result')], ['activity', t('한 일의 양 (참고만)', 'Amount of work (reference only)')]], old.kind);
+ const better = hbcPair(t('방향', 'Direction'), [['up', t('높을수록 좋음', 'Higher is better')], ['down', t('낮을수록 좋음', 'Lower is better')]], old.better);
  const span = hbcSelect(HUBBOT_COMPANY_WINDOWS.map(row => [row.id, t(row.ko, row.en)]), old.window);
  const source = hbcSelect([['', t('봇이 잼', 'A bot reads it')], ...counts.map(row => [row.name, t('허브가 셈: ', 'The hub counts: ') + row.label])], old.source === 'hub' ? old.how : '');
  const reader = hbcSelect(hbcBots(), old.reader_bot_id);
@@ -143,8 +164,8 @@ function hbcMeasureForm(measure) {
  source.addEventListener('change', sync);
  sync();
  // Readings of one kind are never mixed with another, so these stay once there are any.
- if (measure && (measure.readings || []).length) { span.disabled = true; source.disabled = true; }
- box.append(hbcField(t('지표 이름', 'Measure'), name), hbcField(t('단위', 'Unit'), unit), hbcField(t('종류', 'Kind'), kind), hbcField(t('방향', 'Direction'), better), hbcField(t('기간', 'Over'), span),
+ if (measure && (measure.readings || []).length) { span.disabled = true; source.disabled = true; unit.disabled = true; }
+ box.append(el('legend', '', measure ? measure.name : t('새 지표', 'New measure')), hbcField(t('지표 이름', 'Measure'), name), hbcField(t('단위', 'Unit'), unit), kind.wrap, better.wrap, hbcField(t('기간', 'Over'), span),
   hbcField(t('재는 방법', 'How'), source), ...byBot, hbcField(t('목표값', 'Target'), target), hbcField(t('언제까지', 'By'), by), hbcField(t('이 목표값으로 정함', 'I agree to this target'), agreed));
  let gone = false;
  const drop = el('button', 'danger', t('지표 빼기', 'Remove'));
@@ -156,9 +177,9 @@ function hbcMeasureForm(measure) {
   if (!name.value.trim() && !measure) return null;
   const hub = Boolean(source.value);
   return {
-   ...(measure ? { id: measure.id } : {}), name: name.value.trim(), unit: unit.value.trim(), kind: kind.value, better: better.value, window: span.value,
+   ...(measure ? { id: measure.id } : {}), name: name.value.trim(), unit: unit.value.trim(), kind: kind.state.value, better: better.state.value, window: span.value,
    source: hub ? 'hub' : old.source === 'hub' ? 'bot' : old.source, how: hub ? source.value : how.value.trim(), reader_bot_id: hub ? '' : reader.value,
-   target: target.value === '' ? null : Number(target.value), target_by: by.value, target_state: agreed.checked ? 'confirmed' : 'proposed',
+   target: target.value === '' ? null : Number(target.value), target_by: by.value, target_state: agreed.checked ? 'confirmed' : old.target_state === 'declined' && old.target === (target.value === '' ? null : Number(target.value)) ? 'declined' : 'proposed',
   };
  };
  return { box, read };
@@ -166,6 +187,7 @@ function hbcMeasureForm(measure) {
 function hbcForm(unit) {
  const fresh = !unit.id, form = el('form', 'hbc-form');
  const name = hbcInput(unit.name, 60), goal = hbcInput(unit.goal, 300, true), words = hbcInput(unit.words, 600, true), days = hbcInput(unit.review_days || 7);
+ name.id = 'hbcName';
  days.type = 'number'; days.min = '1'; days.max = '90';
  const others = ((hubBotCompany.data && hubBotCompany.data.units) || []).filter(row => row.id !== unit.id);
  const parent = hbcSelect([['', t('없음 (회사 전체)', 'None (the whole company)')], ...others.map(row => [String(row.id), row.name])], unit.parent_id || (fresh && others.length ? others[0].id : ''));
@@ -184,7 +206,7 @@ function hbcForm(unit) {
  save.type = 'submit';
  const cancel = el('button', '', t('취소', 'Cancel'));
  cancel.type = 'button';
- cancel.addEventListener('click', () => { hubBotCompany.editing = null; renderHubBotCompany(); });
+ cancel.addEventListener('click', () => hbcLeaveForm());
  const acts = el('div', 'hbc-acts');
  acts.append(save, cancel);
  if (!fresh) {
@@ -200,35 +222,60 @@ function hbcForm(unit) {
   event.preventDefault();
   void saveHubBotCompany({
    ...(fresh ? {} : { id: unit.id }), name: name.value.trim(), goal: goal.value.trim(), words: words.value.trim(), parent_id: parent.value ? Number(parent.value) : null, review_days: Number(days.value) || 7,
-   roles: Object.fromEntries(roles.filter(row => row.node.value).map(row => [row.id, row.node.value])), measures: measures.map(row => row.read()).filter(Boolean),
+   // A role this form does not know stays as it is.
+   roles: Object.fromEntries([...(unit.roles || []).filter(row => !roles.some(shown => shown.id === row.role)).map(row => [row.role, row.bot_id]), ...roles.filter(row => row.node.value).map(row => [row.id, row.node.value])]), measures: measures.map(row => row.read()).filter(Boolean),
   }, form);
  });
  return form;
+}
+function hbcEdit(unit) {
+ hubBotCompany.editing = unit;
+ hbcSay('');
+ renderHubBotCompany();
+ const first = $('hbcName');
+ if (first) first.focus();
+}
+/** Back to the list, with the focus on the button the form was opened from. */
+function hbcLeaveForm() {
+ const id = hubBotCompany.editing && hubBotCompany.editing.id;
+ hubBotCompany.editing = null;
+ renderHubBotCompany();
+ const back = $(id ? 'hbcEdit' + id : 'hbcAdd');
+ if (back) back.focus();
+}
+/** Setting goals takes a signed-in session, so the request goes out as the session, never as the token. */
+async function hbcSend(body) {
+ const reply = await fetch(API_BASE + '/hubbot/company/units', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+ const said = await reply.json().catch(() => ({}));
+ if (!reply.ok) throw new Error(reply.status === 401 || reply.status === 403 ? t('로그인한 웹 화면에서만 목표를 바꿀 수 있습니다. 새로고침한 뒤 다시 해 주세요.', 'Goals can only be changed while signed in on the web. Reload and try again.') : said.message || t('저장하지 못했습니다.', 'Could not save.'));
 }
 async function saveHubBotCompany(body, form) {
  const buttons = form.querySelectorAll('button');
  for (const button of buttons) button.disabled = true;
  try {
-  await api('/api/hubbot/company/units', { method: 'POST', body: JSON.stringify(body) });
-  hubBotCompany.editing = null;
+  await hbcSend(body);
   await loadHubBotCompany();
+  hbcLeaveForm();
  } catch (error) {
   for (const button of buttons) button.disabled = false;
-  hbcSay(error && error.message ? error.message : t('저장하지 못했습니다.', 'Could not save.'));
+  hbcSay(error && error.message ? error.message : t('저장하지 못했습니다.', 'Could not save.'), true);
  }
 }
-function hbcSay(words) {
+function hbcSay(words, wrong) {
  const node = $('hubbotCompanyStatus');
  if (!node) return;
+ node.setAttribute('role', wrong ? 'alert' : 'status');
+ node.className = 'hbr-drawer-status' + (wrong ? ' error' : '');
  node.textContent = words;
  node.hidden = !words;
 }
 async function loadHubBotCompany() {
+ if (!hubBotCompany.data) hbcSay(t('불러오는 중입니다.', 'Loading.'));
  try {
   hubBotCompany.data = await hubBotOptionalGet('/api/hubbot/company');
   hbcSay(hubBotCompany.data ? '' : t('이 허브에는 아직 회사 기능이 없습니다.', 'This hub does not have this yet.'));
  } catch (error) {
-  hbcSay(error && error.message ? error.message : t('불러오지 못했습니다.', 'Could not load.'));
+  hbcSay(error && error.message ? error.message : t('불러오지 못했습니다.', 'Could not load.'), true);
  }
  renderHubBotCompany();
 }
@@ -248,7 +295,8 @@ function renderHubBotCompany() {
  kids.push(...units.map(unit => hbcUnit(unit, [unit.parent_id && names.get(unit.parent_id), unit.status === 'paused' && t('잠시 멈춤', 'Paused')].filter(Boolean).join(' · '))));
  const add = el('button', 'primary', units.length ? t('부서 더하기', 'Add a department') : t('첫 목표 적기', 'Write the first goal'));
  add.type = 'button';
- add.addEventListener('click', () => { hubBotCompany.editing = {}; renderHubBotCompany(); });
+ add.id = 'hbcAdd';
+ add.addEventListener('click', () => { hbcEdit({}); });
  kids.push(add);
  list.replaceChildren(...kids);
 }

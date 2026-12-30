@@ -6420,17 +6420,28 @@ async function handleHubBotRulesRoute(req: Request, sub: string, method: string)
   return Response.json({ error: "not_found" }, { status: 404 });
 }
 
-/** Goals, measures and rounds (broker/company.ts). Everyone may read them; a person writes them. */
+/**
+ * A person at the web page (a signed-in browser session), or HubBot citing the
+ * owner's own answer to its card. The hub token alone is no person: bots and
+ * scripts hold it too, whatever `actor` they name or leave out. A hub without a
+ * token cannot tell anyone apart, so there only a named bot is turned away.
+ */
+function isPersonWriting(req: Request, body: Record<string, unknown>): boolean {
+  const actorIds = botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req));
+  if (verifiedCeoConfirmation(body, actorIds)) return true;
+  if (isBotActor(actorIds, completionGuardActorRole(body))) return false;
+  const source = requestAuthSources.get(req);
+  return !HUB_TOKEN || source === "cookie" || source === "cf_access";
+}
+
+/** Goals, measures and rounds (broker/company.ts). Read with the hub token or a session; bots' own tokens are not let in. A person writes them. */
 async function handleHubBotCompanyRoute(req: Request, sub: string, method: string): Promise<Response> {
   if (method === "GET" && sub === "/company") {
     return Response.json({ ok: true, ...company.view() }, { headers: { "Cache-Control": "no-store" } });
   }
   if (method !== "POST") return Response.json({ error: "not_found" }, { status: 404 });
   const body = await readJsonObject(req, { allowEmpty: true });
-  const actorIds = botActorIdsForCompletionGuard(body, peerActorIdFromRequest(req));
-  if (isBotActor(actorIds, completionGuardActorRole(body)) && !verifiedCeoConfirmation(body, actorIds)) {
-    throw new CompanyError("Goals and measures are the owner's to set", 403, "human_only");
-  }
+  if (!isPersonWriting(req, body)) throw new CompanyError("Goals and measures are the owner's to set, from the signed-in web page", 403, "human_only");
   if (sub === "/company/units") return Response.json({ ok: true, unit: company.saveUnit(body) });
   if (sub === "/company/readings") company.addReading(body, "person");
   else if (sub === "/company/rounds") company.startByHand(body);
@@ -12559,21 +12570,22 @@ function handleCancelHumanApproval(id: number, body: Record<string, unknown>, re
   return Response.json({ ok: true, approval, already_cancelled: false, cleared_unanswered: clearedUnanswered });
 }
 
-function cancelPendingApprovalsForRequester(requesterId: string, reason = "requester_unregistered"): number {
+/** Every open request of this requester, or only `onlyId`. */
+function cancelPendingApprovalsForRequester(requesterId: string, reason = "requester_unregistered", onlyId = 0): number {
   const trimmedId = requesterId.trim();
   if (!trimmedId) return 0;
   const now = new Date().toISOString();
   const note = reason.trim() || "cancelled";
   const changed = db.transaction(() => {
     const pending = db.query(
-      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
-    ).all(trimmedId) as Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }>;
+      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending' AND ? IN (0, id)",
+    ).all(trimmedId, onlyId) as Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }>;
     if (!pending.length) return 0;
     const updated = db.run(
       `UPDATE human_approvals
        SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = revision + 1
-       WHERE requester_id = ? AND status = 'pending'`,
-      [note, trimmedId, now, trimmedId],
+       WHERE requester_id = ? AND status = 'pending' AND ? IN (0, id)`,
+      [note, trimmedId, now, trimmedId, onlyId],
     );
     const count = Number(updated.changes) || 0;
     if (count > 0) {
@@ -26535,9 +26547,16 @@ const company = createCompanyModule({
   }, HUBBOT_ID).task.id),
   askPerson: ({ title, summary }) => correctedOr(null, () => handleCreateHumanApproval({ requester_id: HUBBOT_ID, title, summary }).approval.id),
   approval: (id) => {
-    const row = db.query("SELECT status, decision_note FROM human_approvals WHERE id = ?").get(id) as { status: string; decision_note: string | null } | null;
-    return row && { status: row.status, note: row.decision_note ?? "" };
+    const read = (cardId: number) => db.query("SELECT * FROM human_approvals WHERE id = ?").get(cardId) as { requester_id: string; status: string; decision_note: string | null; replaced_by?: number | null } | null;
+    const card = read(id);
+    // The same request came up again and another card took over: its answer counts for this one.
+    const kept = card?.replaced_by ? read(card.replaced_by) : card;
+    if (!kept) return null;
+    // Whoever asked on that card carries the work out. Then it is not started here a second time.
+    const status = kept.status === "approved" && kept.requester_id !== HUBBOT_ID ? "rejected" : kept.status;
+    return { status, note: kept.decision_note ?? "" };
   },
+  withdraw: (id) => { cancelPendingApprovalsForRequester(HUBBOT_ID, "회차가 끝나 다음 계획에서 다시 여쭙니다", id); },
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {
       kind: item.decision ? "approval_mention" : "digest", priority: item.decision ? BRIEFING_QUESTION_PRIORITY + 1 : 5,

@@ -16,7 +16,7 @@
 .hbc-bet{display:grid;gap:3px}
 .hbc-bet-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .hbc-bet-title{font-size:12.5px;font-weight:650;line-height:1.4;overflow-wrap:anywhere}
-.hbc-more{display:grid;gap:8px}
+.hbc-more{display:grid;gap:8px;margin-top:2px}
 .hbc-more>summary{cursor:pointer;font-size:12px;color:var(--soft);min-height:28px;display:list-item;line-height:28px}
 .hbc-more>summary:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .hbc-more[open]>*:not(summary){margin-top:8px}
@@ -26,5 +26,8 @@
 .hbc-field[hidden],.hbc-measure-form[hidden]{display:none}
 .hbc-field input:not([type="checkbox"]),.hbc-field select,.hbc-field textarea{width:100%;min-height:36px;font-size:13px}
 .hbc-field textarea{min-height:64px;resize:vertical}
-.hbc-field input[type="checkbox"]{justify-self:start;width:20px;height:20px}
+.hbc-field input[type="checkbox"]{justify-self:start;width:20px;height:20px;accent-color:var(--teal)}
+.hbc-measure-form>legend{padding:0 6px;font-size:12.5px;font-weight:750}
+.hbc-pair{display:flex;flex-wrap:wrap;gap:6px}
+.hbc-pair .ti-seg-btn{min-height:32px}
 .hbc-acts{display:flex;flex-wrap:wrap;gap:8px}
