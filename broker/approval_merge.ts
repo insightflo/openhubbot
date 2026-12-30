@@ -312,15 +312,15 @@ function hasFields(row: Row): boolean {
   return Boolean(row.fields_json) && row.fields_json !== "[]";
 }
 
-const CURRENCY = "(?:US|SG|HK|NT|AU|CA|NZ|S|A|C|R)?\\$|[€£¥₩₹₫฿₿]"
+const CURRENCY = "(?:(?<![A-Z])[A-Z]{1,3})?\\$|[€£¥₩₹₫฿₿]"
   + "|(?<![A-Z])(?:USD|KRW|EUR|JPY|GBP|CNY|RMB|SGD|HKD|TWD|AUD|CAD|NZD|CHF|INR|THB|VND|IDR|MYR|PHP|AED|SEK|NOK|DKK|MXN|BRL|TRY|USDT|USDC|BTC|ETH)(?![A-Z])"
   // A word like "직원" is no money: these follow a number.
   + "|(?<=[\\d십백천만억조]\\s*)(?:원|달러|불|유로|엔|위안|파운드|바트|루피|프랑|페소|동(?![가-힣]))";
 const SCALE = "(?<=[\\d십백천만억조]\\s*)[십백천만억조]|(?<=\\d\\s*)(?:[KMB]|BN|MN|MIL|MILLION|BILLION|THOUSAND)(?![A-Z])";
 /** Digits, money words and the signs between them, as long as nothing else comes in between. */
-const RUN = new RegExp(`(?:${CURRENCY}|${SCALE}|\\d[\\d.,]*|(?<![A-Z])X(?![A-Z])|[-+×*/~→>%,]|\\s)+`, "giu");
+const RUN = new RegExp(`(?:${CURRENCY}|${SCALE}|\\d[\\d.,]*|(?<![A-Z])X(?![A-Z])|[-+×÷*/~→>%,]|\\s)+`, "giu");
 const HAS_CURRENCY = new RegExp(CURRENCY, "iu");
-const SPELLED = /[일이삼사오육륙칠팔구십백천만억조]+\s?(?:원|달러|불|유로|엔|위안)/gu;
+const SPELLED = /(?:[일이삼사오육륙칠팔구십백천만억조]\s*)+(?:원|달러|불|유로|엔|위안|파운드|바트|루피|프랑|페소|동)/gu;
 
 /**
  * Every place a text speaks of money, in order and each wording once, as it is
@@ -329,7 +329,7 @@ const SPELLED = /[일이삼사오육륙칠팔구십백천만억조]+\s?(?:원|�
  */
 function moneyIn(raw: string): string {
   // Full-width signs and digits, the minus signs of other keyboards, "1,000".
-  const text = raw.normalize("NFKC").replace(/[−–—﹣]/g, "-").replace(/(?<=\d),(?=\d{3}(?!\d))/g, "");
+  const text = raw.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/[−–—﹣]/g, "-").replace(/(?<=\d),(?=\d{3}(?!\d))/g, "");
   const runs = [...text.matchAll(RUN)].map(([run]) => run).filter((run) => /\d/.test(run) && HAS_CURRENCY.test(run));
   const spelled = [...text.matchAll(SPELLED)].map(([words]) => words);
   const plain = [...runs, ...spelled].map((run) => run.trim().replace(/(?<=\d)\s+(?=\d)/g, "_").replace(/\s/g, "").replace(/[.,]+$|^[,]+/g, "").toUpperCase());
@@ -354,9 +354,11 @@ function namesIn(text: string): Record<"commits" | "versions" | "numbers", strin
 /** Two requests that each name their commit, version or item, and share none, are about different things. */
 export function sameNames(a: string, b: string): boolean {
   const [left, right] = [namesIn(a), namesIn(b)];
-  const share = (one: string[], other: string[]) => !one.length || !other.length
-    || one.some((name) => other.some((known) => name.startsWith(known) || known.startsWith(name)));
-  const all = (names: typeof left) => [...names.commits, ...names.versions, ...names.numbers.map((name) => `${name};`)];
+  const share = (one: string[], other: string[]) => !one.length || !other.length || one.some((name) => other.includes(name));
+  // A commit is written long or short.
+  const long = (commit: string) => right.commits.find((known) => known.startsWith(commit) || commit.startsWith(known)) ?? commit;
+  left.commits = left.commits.map(long);
+  const all = (names: typeof left) => [...names.commits, ...names.versions, ...names.numbers];
   return share(left.commits, right.commits) && share(left.versions, right.versions) && share(all(left), all(right));
 }
 

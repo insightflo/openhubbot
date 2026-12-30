@@ -433,7 +433,7 @@ async fn probe_same() {
 #[tokio::test]
 async fn a_repeat_is_read_twice_before_a_card_closes_for_it() {
     let verdict = |id: i64, same: bool| {
-        json!({"id": id, "difference": if same { "" } else { "배포와 보고" },
+        json!({"id": id, "new_does": "배포", "other_does": "배포", "difference": if same { "" } else { "배포와 보고" },
                "act": same, "target": true, "terms": true, "choices": true})
     };
     let results = |rows: Vec<Value>| openai_response_text(&json!({"results": rows}).to_string());

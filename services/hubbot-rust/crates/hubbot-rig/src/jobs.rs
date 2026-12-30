@@ -1,4 +1,3 @@
-use crate::engine::{PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals};
 use crate::job_progress::{initialize_progress_schema, insert_progress_row, is_card_job};
 use crate::live_turn::{
     LiveTurnRegistry, SteeringReceiver, SteeringRefused, SteeringSender, TurnLiveSnapshot,
@@ -6,6 +5,7 @@ use crate::live_turn::{
     tool_phase_label,
 };
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
+use crate::long_replies::clip_reply;
 use crate::redact::SecretRedactor;
 use crate::request_thread::RequestAnchor;
 use chrono::{DateTime, Utc};
@@ -4157,11 +4157,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             .unwrap_or("");
         return match job.status {
             HubBotJobStatus::Completed => {
-                let text = clip_reply_preserving_visuals(
-                    detail,
-                    PROSE_REPLY_MAX_CHARS,
-                    VISUAL_REPLY_MAX_CHARS,
-                );
+                let text = clip_reply(detail);
                 if text.trim().is_empty() {
                     "요청을 마무리했지만 결과 텍스트가 비어 있습니다.".to_owned()
                 } else {
@@ -4169,11 +4165,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
                 }
             }
             HubBotJobStatus::Failed => {
-                let text = clip_reply_preserving_visuals(
-                    detail,
-                    PROSE_REPLY_MAX_CHARS,
-                    VISUAL_REPLY_MAX_CHARS,
-                );
+                let text = clip_reply(detail);
                 if text.trim().is_empty() {
                     "요청을 확인하는 중 문제가 발생해 마무리하지 못했습니다. 잠시 후 다시 요청해 주세요."
                         .to_owned()
@@ -4204,7 +4196,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
         return if detail.is_empty() {
             "세부 결과 없음".to_owned()
         } else {
-            clip_reply_preserving_visuals(detail, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS)
+            clip_reply(detail)
         };
     }
     let heading = match job.status {
@@ -4220,10 +4212,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
         .as_deref()
         .or(job.error.as_deref())
         .unwrap_or("세부 결과 없음");
-    format!(
-        "{heading}\n{}",
-        clip_reply_preserving_visuals(detail, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS)
-    )
+    format!("{heading}\n{}", clip_reply(detail))
 }
 
 /// User-facing consolidated report for every settled job in one batch.
@@ -4276,6 +4265,7 @@ fn clip(value: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::llm::TraceSpan;
+    use crate::long_replies::REPLY_MAX_CHARS;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
@@ -5351,24 +5341,19 @@ mod tests {
     }
 
     #[test]
-    fn single_job_report_keeps_plain_prose_clipping() {
-        let job = visual_report_job(
-            HubBotJobKind::DetachedTurn,
-            "나".repeat(PROSE_REPLY_MAX_CHARS + 120),
-        );
-        let text = format_single_job_report(&job);
-        assert_eq!(text.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
-        assert!(text.starts_with(&"나".repeat(PROSE_REPLY_MAX_CHARS)));
-        assert!(text.ends_with('…'));
+    fn single_job_report_keeps_a_long_written_report_whole() {
+        let report = "■ 방문: 120회, 목표 400회.\n".repeat(300);
+        let job = visual_report_job(HubBotJobKind::DetachedTurn, report.clone());
+        assert_eq!(format_single_job_report(&job), report);
     }
 
     #[test]
     fn single_job_report_clips_over_limit_visual_reply_at_clean_boundary() {
         let reply = visual_svg_reply_summary(220);
-        assert!(reply.chars().count() > VISUAL_REPLY_MAX_CHARS);
+        assert!(reply.chars().count() > REPLY_MAX_CHARS);
         let job = visual_report_job(HubBotJobKind::DetachedTurn, reply);
         let text = format_single_job_report(&job);
-        assert!(text.chars().count() <= VISUAL_REPLY_MAX_CHARS + 96);
+        assert!(text.chars().count() <= REPLY_MAX_CHARS + 96);
         // The `…` marker never sits inside an `<svg` tag or an open fence; it
         // only ever starts its own trailing notice line.
         for (offset, ch) in text.char_indices() {

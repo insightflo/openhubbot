@@ -21,6 +21,7 @@ pub mod job_progress;
 pub mod jobs;
 pub mod live_turn;
 pub mod llm;
+mod long_replies;
 pub mod mention_boundary;
 pub(crate) mod new_work;
 pub mod on_approve;
