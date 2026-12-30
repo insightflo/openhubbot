@@ -95,6 +95,7 @@ use crate::tools::{
     routine_base_tool_names, routine_outreach_opt_in_tool_names,
     routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
+use crate::working_notes::{self, is_working_notes};
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
     ACTION_READ, DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, TARGET_HUMAN,
@@ -9912,6 +9913,7 @@ impl HubBotEngine {
         let mut retried_fake_confirmation = false;
         let mut english_narration_retried = false;
         let mut korean_promise_retry_used = false;
+        let mut working_notes_retried = false;
         let mut english_narration_seen = false;
         // A confirmation card ends the turn, so a question asked over unpressed
         // cards would get another card in place of its answer. Once per turn.
@@ -10340,6 +10342,21 @@ impl HubBotEngine {
                     );
                     messages.push(LlmMessage::assistant(response.text.clone()));
                     messages.push(LlmMessage::user(KOREAN_PROMISE_RETRY_PROMPT.to_owned()));
+                    continue;
+                }
+                if pending_confirmation.is_empty()
+                    && !working_notes_retried
+                    && is_working_notes(&response.text, &request.text)
+                    && round + 1 < FOREGROUND_MAX_TOOL_ROUNDS
+                {
+                    working_notes_retried = true;
+                    tracing::warn!(
+                        round = round + 1,
+                        chars = response.text.chars().count(),
+                        "the answer was the model's working notes; asking for the answer once"
+                    );
+                    messages.push(LlmMessage::assistant(response.text.clone()));
+                    messages.push(LlmMessage::user(working_notes::RETRY_PROMPT.to_owned()));
                     continue;
                 }
                 // An instruction that arrived while the model wrote its final
@@ -14060,6 +14077,7 @@ async fn run_background_job_inner(
     };
     let mut needs_truncation_retry = false;
     let mut english_narration_retried = false;
+    let mut working_notes_retried = false;
     let mut english_narration_seen = false;
     let mut active_checkpoint = checkpoint.clone();
     let mut handoff_state = AutoHandoffState::default();
@@ -14354,6 +14372,21 @@ async fn run_background_job_inner(
                     messages.push(LlmMessage::user(ENGLISH_NARRATION_RETRY_PROMPT.to_owned()));
                     continue;
                 }
+            }
+            if !working_notes_retried
+                && is_working_notes(&response.text, &job.prompt)
+                && round + 1 < BACKGROUND_JOB_MAX_TOOL_ROUNDS
+            {
+                working_notes_retried = true;
+                tracing::warn!(
+                    round = round + 1,
+                    job_id = job.id,
+                    chars = response.text.chars().count(),
+                    "the answer was the model's working notes; asking for the answer once"
+                );
+                messages.push(LlmMessage::assistant(response.text.clone()));
+                messages.push(LlmMessage::user(working_notes::RETRY_PROMPT.to_owned()));
+                continue;
             }
             if truncated_fragment {
                 tracing::warn!(
