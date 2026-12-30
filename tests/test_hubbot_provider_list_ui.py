@@ -4502,5 +4502,109 @@ class HubBotAuthCredentialIsolationTests(unittest.TestCase):
         self._assert_probe_isolated(payload, ("sk-leak-canary-api-key-2222", "oauth-leak-canary-token-3333"), "direct_ollama_probe")
 
 
+_CHATGPT_SUB_MODELS_SCRIPT = r"""
+import { listHubBotProviderModels } from __AUTH_IMPORT__;
+
+function makeHost() {
+  const settings = new Map<string, string>();
+  return {
+    getSetting(key: string) { return settings.get(key) ?? null; },
+    setSetting(key: string, value: string) { settings.set(key, value); },
+    deleteSetting(key: string) { settings.delete(key); },
+  };
+}
+
+const host = makeHost();
+const result = await listHubBotProviderModels(host, "chatgpt-sub");
+console.log(JSON.stringify(result));
+"""
+
+
+class HubBotChatGptSubLocalModelsTests(unittest.TestCase):
+    def _run_with_codex_home(self, codex_home: Path) -> dict:
+        bun = shutil.which("bun")
+        if bun is None:
+            raise AssertionError("bun is required for chatgpt-sub local model cache tests")
+        script = _CHATGPT_SUB_MODELS_SCRIPT.replace("__AUTH_IMPORT__", json.dumps(str(AUTH_TS)))
+        with tempfile.TemporaryDirectory(prefix="hubbot_codex_models_script_") as tmp:
+            script_path = Path(tmp) / "codex_models.ts"
+            script_path.write_text(script, encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HUBBOT_")}
+            env["CODEX_HOME"] = str(codex_home)
+            proc = subprocess.run(
+                [bun, str(script_path)],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"chatgpt-sub local model cache script failed (rc={proc.returncode}):\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
+        return json.loads(lines[-1])
+
+    def test_reads_visible_native_models_from_codex_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="codex_home_valid_") as tmp:
+            codex_home = Path(tmp)
+            cache = {
+                "models": [
+                    {
+                        "slug": "gpt-5.6-luna",
+                        "display_name": "GPT-5.6-Luna",
+                        "visibility": "list",
+                        "supported_reasoning_levels": [
+                            {"effort": "low", "description": "Fast"},
+                            {"effort": "high", "description": "Deep"},
+                        ],
+                    },
+                    {
+                        "slug": "gpt-reserve",
+                        "display_name": "GPT-Reserve",
+                        "visibility": "hide",
+                    },
+                    {
+                        "slug": "glm-zcode/glm-5.3",
+                        "display_name": "GLM-5.3",
+                        "visibility": "list",
+                    },
+                ]
+            }
+            (codex_home / "models_cache.json").write_text(json.dumps(cache), encoding="utf-8")
+            res = self._run_with_codex_home(codex_home)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["provider"], "chatgpt-sub")
+        self.assertEqual(res["source"], "catalog")
+        by_id = {m["id"]: m for m in res["models"]}
+        self.assertIn("gpt-5-codex", by_id)
+        self.assertIn("gpt-5.6-luna", by_id)
+        self.assertEqual(by_id["gpt-5.6-luna"]["label"], "GPT-5.6-Luna")
+        self.assertEqual(by_id["gpt-5.6-luna"]["reasoning_levels"], ["auto", "low", "high"])
+        self.assertNotIn("gpt-reserve", by_id)
+        self.assertNotIn("glm-zcode/glm-5.3", by_id)
+
+    def test_missing_or_corrupt_codex_cache_falls_back_to_catalog(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="codex_home_missing_") as tmp:
+            res_missing = self._run_with_codex_home(Path(tmp))
+        self.assertTrue(res_missing["ok"])
+        self.assertEqual(res_missing["provider"], "chatgpt-sub")
+        self.assertEqual(res_missing["source"], "catalog")
+        self.assertEqual([m["id"] for m in res_missing["models"]], ["gpt-5-codex"])
+
+        with tempfile.TemporaryDirectory(prefix="codex_home_corrupt_") as tmp:
+            codex_home = Path(tmp)
+            (codex_home / "models_cache.json").write_text("{not valid json", encoding="utf-8")
+            res_corrupt = self._run_with_codex_home(codex_home)
+        self.assertTrue(res_corrupt["ok"])
+        self.assertEqual(res_corrupt["provider"], "chatgpt-sub")
+        self.assertEqual(res_corrupt["source"], "catalog")
+        self.assertEqual([m["id"] for m in res_corrupt["models"]], ["gpt-5-codex"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@
  */
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import http from "node:http";
 import https from "node:https";
@@ -4704,6 +4705,58 @@ function curatedHubBotModels(spec: HubBotProviderSpec): HubBotModelOption[] {
   return Array.from(ids).map(modelIdLabel);
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractCodexReasoningLevels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const levels = new Set<string>(["auto"]);
+  for (const item of raw) {
+    const level = typeof item === "string"
+      ? asTrimmedString(item).toLowerCase()
+      : isPlainRecord(item)
+        ? asTrimmedString(item.effort).toLowerCase()
+        : "";
+    if (level) levels.add(level);
+  }
+  return levels.size > 1 ? Array.from(levels) : undefined;
+}
+
+function readLocalCodexModels(): HubBotModelOption[] {
+  const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const cachePath = join(codexHome, "models_cache.json");
+  let parsed: unknown;
+  try {
+    if (!existsSync(cachePath)) return [];
+    parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+  } catch {
+    return [];
+  }
+  const models = isPlainRecord(parsed) && Array.isArray(parsed.models) ? parsed.models : [];
+  const hasVisibility = models.some(
+    (entry) => isPlainRecord(entry) && typeof entry.visibility === "string" && entry.visibility.trim() !== "",
+  );
+  const out: HubBotModelOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of models) {
+    if (!isPlainRecord(entry)) continue;
+    const id = asTrimmedString(entry.slug) || asTrimmedString(entry.id);
+    if (!id || id.includes("/") || seen.has(id)) continue;
+    const visibility = asTrimmedString(entry.visibility).toLowerCase();
+    if (hasVisibility ? visibility !== "list" : visibility === "hide") continue;
+    seen.add(id);
+    const label = asTrimmedString(entry.display_name) || id;
+    const reasoning_levels = extractCodexReasoningLevels(entry.supported_reasoning_levels);
+    out.push({
+      id,
+      label,
+      ...(reasoning_levels ? { reasoning_levels } : {}),
+    });
+  }
+  return out;
+}
+
 function mergeHubBotModels(
   provider: string,
   saved: readonly string[],
@@ -4711,15 +4764,30 @@ function mergeHubBotModels(
   live: readonly HubBotModelOption[],
 ): HubBotModelOption[] {
   const out: HubBotModelOption[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
   const add = (item: HubBotModelOption) => {
     const id = asTrimmedString(item.id);
-    if (!id || seen.has(id) || out.length >= HUBBOT_MODELS_MAX_ITEMS) return;
-    seen.add(id);
+    if (!id) return;
+    const existingIdx = seen.get(id);
+    if (existingIdx !== undefined) {
+      const existing = out[existingIdx];
+      const nextLabel = asTrimmedString(item.label);
+      if (existing.label === id && nextLabel && nextLabel !== id) {
+        existing.label = nextLabel;
+      }
+      if (item.reasoning_levels?.length && (!existing.reasoning_levels || existing.reasoning_levels.length <= 1)) {
+        existing.reasoning_levels = [...item.reasoning_levels];
+      }
+      return;
+    }
+    if (out.length >= HUBBOT_MODELS_MAX_ITEMS) return;
+    seen.set(id, out.length);
     out.push({
       id,
       label: asTrimmedString(item.label) || id,
-      reasoning_levels: [...resolveHubBotModelReasoningPreset(provider, id).levels],
+      reasoning_levels: item.reasoning_levels?.length
+        ? [...item.reasoning_levels]
+        : [...resolveHubBotModelReasoningPreset(provider, id).levels],
     });
   };
   for (const id of saved) if (asTrimmedString(id)) add(modelIdLabel(asTrimmedString(id)));
@@ -5083,11 +5151,12 @@ export async function listHubBotProviderModels(
 
   // CLI/subscription OAuth providers never ship their token to external URLs.
   if (spec.api_style === "cli" || spec.auth_type === "subscription" && spec.api_style !== "openai") {
+    const localCodexModels = provider === "chatgpt-sub" ? readLocalCodexModels() : [];
     return {
       ok: true,
       provider,
       source: "catalog",
-      models: mergeHubBotModels(provider, savedModels, defaults, []),
+      models: mergeHubBotModels(provider, savedModels, defaults, localCodexModels),
     };
   }
   if (provider === "oauth-bearer") {
