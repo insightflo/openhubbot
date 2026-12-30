@@ -135,6 +135,7 @@ import {
   redactSecrets,
   resolveHubBotUserTimeZone,
   saveHubBotConfig,
+  startHubBotModelCatalogRefresher,
   testHubBotConnection,
   testHubBotDecisionConnection,
   validateHubBotUrl,
@@ -29588,6 +29589,7 @@ orgReview.start();
 personQuestions.start();
 company.start();
 owedAnswers.start();
+const modelCatalogRefresher = startHubBotModelCatalogRefresher(hubBotSettingStore);
 // HubBot starts beside the hub, so its first look waits a little.
 const approvalMergeResume = setTimeout(() => approvalMerge.resume(), 30_000);
 approvalMergeResume.unref?.();
@@ -29657,6 +29659,7 @@ function shutdownBroker(): void {
   personQuestions.stop();
   company.stop();
   owedAnswers.stop();
+  modelCatalogRefresher.stop();
   clearTimeout(approvalMergeResume);
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
