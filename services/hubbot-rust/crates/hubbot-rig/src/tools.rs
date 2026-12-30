@@ -8328,10 +8328,10 @@ fn report_results_tool_def() -> LlmToolDef {
                         "name": str_schema("부서 이름 그대로. 회사 목록이 없으면 사용자가 나눈 이름"),
                         "goal": opt_str_schema("사용자가 말한 그 분야의 목표. 회사 목록에 있으면 허브가 채움"),
                         "measures": measures,
-                        "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것"),
-                        "worked": opt_str_schema("통한 것과 그 근거"),
-                        "failed": opt_str_schema("안 통한 것과 그 근거"),
-                        "activity": opt_str_schema("그동안 한 일 한 줄(맨 끝에 접어 둠)"),
+                        "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것. 한 문장, 160자 안"),
+                        "worked": opt_str_schema("통한 것과 그 근거. 한 문장"),
+                        "failed": opt_str_schema("지금 막고 있는 문제나 안 통한 것. 한 문장"),
+                        "activity": opt_str_schema("그동안 한 일 한 문장(접어 둠)"),
                         "sources": sources.clone(),
                         "next": next,
                     }),
@@ -8415,6 +8415,21 @@ fn ensure_report_chat_contract(response: &mut Value, fallback_title: &str) {
         let marker = format!("[[report:{report_id}|{}]]", clip_chars(&title, 60));
         map.insert("open_marker".to_owned(), Value::String(marker));
     }
+}
+
+/// What the chat shows for a report just made: its short text, if the hub
+/// wrote one, and the link that opens it.
+pub(crate) fn report_answer(data: &Value) -> Option<String> {
+    let part = |key: &str| data.get(key).and_then(Value::as_str).map(str::trim);
+    let answer = part("answer").map(str::to_owned).unwrap_or_else(|| {
+        [part("chat_text"), part("open_marker")]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    });
+    (!answer.is_empty()).then_some(answer)
 }
 
 /// Count rows in a `GET /api/hubbot/reports` response without assuming one
@@ -11285,15 +11300,12 @@ pub async fn execute_broker_action_with_jobs(
             match broker.create_report(&payload).await {
                 Ok(mut value) => {
                     ensure_report_chat_contract(&mut value, title);
-                    let part =
-                        |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                    let answer = report_answer(&value).unwrap_or_default();
                     ActionExecutionResult::success(
                         format!(
-                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요.\n\n{}\n\n{}",
-                            part("chat_text"),
-                            part("open_marker")
+                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요. 사용자가 시키지 않은 검수 부탁이나 알림도 시작하지 마세요.\n\n{answer}"
                         ),
-                        json!({"id": value.get("id")}),
+                        json!({"id": value.get("id"), "answer": answer}),
                     )
                 }
                 Err(error) => broker_error("성과 보고서 작성", error),

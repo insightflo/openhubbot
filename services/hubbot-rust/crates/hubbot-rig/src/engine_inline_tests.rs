@@ -5520,6 +5520,44 @@ async fn foreground_unexecuted_english_narration_retries_once_with_tools_then_co
 }
 
 #[tokio::test]
+async fn working_notes_are_not_sent_as_the_answer() {
+    let notes = format!(
+        "먼저 read_spill을 읽고 list_rooms로 방을 찾습니다. {}",
+        "사용자가 화가 났으니 짧게 답합니다. ".repeat(60)
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let calls = Arc::clone(&calls);
+        MockHttpServer::start(move |_| {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let text = if first {
+                notes.as_str()
+            } else {
+                "옮기기만 해서는 자리가 모자랍니다."
+            };
+            (200, openai_response_text(text))
+        })
+        .await
+    };
+    let broker = MockHttpServer::start(|_| {
+        (
+            200,
+            json!({"config": {}, "peers": [], "recent_messages": []}),
+        )
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let response = engine
+        .handle_turn(turn_request(
+            "디스크가 왜 이래?",
+            test_config(&llm.url("/v1")),
+        ))
+        .await;
+    assert_eq!(response.text, "옮기기만 해서는 자리가 모자랍니다.");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn foreground_repeated_unexecuted_english_narration_returns_korean_fallback() {
     let llm =
         MockHttpServer::start(|_| (200, openai_response_text("Let me check the memory..."))).await;
