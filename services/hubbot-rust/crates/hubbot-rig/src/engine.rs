@@ -7593,6 +7593,7 @@ impl HubBotEngine {
             Ok(client) => client,
             Err(error) => return SameRequestsResponse::failed(error),
         };
+        let started = Instant::now();
         let read = async |new: &Value, others: &[Value]| -> Result<Vec<i64>, String> {
             let messages = vec![
                 LlmMessage::system(same_request::SYSTEM_PROMPT),
@@ -7619,11 +7620,21 @@ impl HubBotEngine {
                 Ok::<_, String>(same_request::id_of(other).filter(|_| !back.is_empty()))
             });
         match futures::future::try_join_all(again).await {
-            Ok(same) => SameRequestsResponse {
-                ok: true,
-                same: same.into_iter().flatten().collect(),
-                error: None,
-            },
+            Ok(same) => {
+                let same: Vec<i64> = same.into_iter().flatten().collect();
+                tracing::info!(
+                    new = same_request::id_of(&new),
+                    others = others.len(),
+                    ?same,
+                    ms = started.elapsed().as_millis() as u64,
+                    "same requests compared"
+                );
+                SameRequestsResponse {
+                    ok: true,
+                    same,
+                    error: None,
+                }
+            }
             Err(error) => SameRequestsResponse::failed(error),
         }
     }

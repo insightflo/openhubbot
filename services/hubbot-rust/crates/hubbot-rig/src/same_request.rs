@@ -17,8 +17,9 @@ pub(crate) const SYSTEM_PROMPT: &str = r#"당신은 승인 요청 정리 담당�
 - act: 하려는 일이 같음. 배포와 병합, 삭제와 보관, 점검과 수정처럼 일이 다르면 false.
 - target: 대상이 같음. 업무, 저장소, 서버, 파일, 버전, 커밋, PR 번호, 계정, 받는 사람, 날짜 중 양쪽에 적힌 것이 하나라도 다르면 false.
 - terms: 조건이 같음. 금액, 수량, 용량, 범위, 기한, 우회나 예외 허용처럼 한쪽에만 있거나 서로 다른 조건이 있으면 false. 한쪽이 더 넓거나 좁으면 false. 앞선 요청이 수정되어 다시 올라온 것이어도 조건이 달라졌으면 false.
-- choices: 고를 수 있는 답의 뜻이 같음. 단순 승인·거절끼리는 같음. 한쪽에만 있는 안이 있거나, 같은 이름의 안이 다른 내용이면 false.
+- choices: 고르면 무언가를 실행하는 답끼리 뜻이 같음. 단순 승인·거절끼리는 같음. 실행하는 안이 한쪽에만 있거나, 같은 이름의 안이 다른 내용이면 false. 묻는 일을 하지 않는 답(보류, 나중에, 취소, 수정 요청)은 한쪽에만 있거나 말이 달라도 false로 만들지 않고 difference에도 적지 않습니다. 사람은 어느 요청에서든 거절하거나 고쳐 달라고 할 수 있습니다. 미루는 대신 다른 일을 하는 답은 실행하는 안입니다.
 차례로 이어지는 단계(1단계와 2단계), 되풀이되는 일의 다른 회차, 앞 요청의 결과를 확인하는 요청은 같은 요청이 아닙니다.
+answered_at이 있는 요청은 사람이 그때 이미 답했습니다. 다른 쪽이 그 답 뒤에 생긴 일(실행 결과, 실패, 달라진 조건, 다음에 할 일)을 말하거나 그 답을 전제로 묻는다면 terms는 false입니다. answer가 고쳐 오라거나 더 알아보라는 답이면 그 뒤에 올라온 요청은 새 요청이니 terms는 false입니다. 매일이나 정해진 때마다 되풀이하는 일이고 answered_at 뒤로 날짜가 바뀌었으면 다른 회차이니 target은 false입니다. 이미 답한 것을 그대로 또 묻는 것만 같습니다.
 한쪽 글이 잘렸거나 짧아서 확인할 수 없는 항목은 false입니다. 애매하면 false입니다. 잘못 합치면 사람이 답하지 못한 일이 사라지지만, 둘 다 남으면 한 번 더 누르면 됩니다.
 
 [출력] 아래 모양의 JSON만 출력합니다. others마다 하나씩, difference에는 가장 중요한 차이를 짧게 적고 없으면 빈 문자열을 씁니다.
@@ -84,6 +85,16 @@ pub(crate) fn parse(content: &str, others: &[Value]) -> Option<Vec<i64>> {
                 .and_then(Value::as_str)
                 .is_some_and(|text| !text.trim().is_empty())
         });
+        // Which part kept two requests apart, without a word of either.
+        tracing::info!(
+            other,
+            act = %row["act"],
+            target_same = %row["target"],
+            terms = %row["terms"],
+            choices = %row["choices"],
+            differs,
+            "same-request reading"
+        );
         if agrees && weighed && !differs {
             same.push(other);
         }
