@@ -9,12 +9,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use hubbot_rig::engine::{
     CancellationToken, OrderCheckRequest, OrgCaseRequest, OrgReviewRequest, OwedAnswersRequest,
-    RoutineRunRequest, RoutineRunResponse, ScheduleFollowupsRequest, TaskStatusCheckRequest,
-    WatchdogTriageRequest, WatchdogTriageResponse,
+    RoutineRunRequest, RoutineRunResponse, SameRequestsRequest, ScheduleFollowupsRequest,
+    TaskStatusCheckRequest, WatchdogTriageRequest, WatchdogTriageResponse,
 };
 use hubbot_rig::org_case::OrgCaseResponse;
 use hubbot_rig::org_review::OrgReviewResponse;
 use hubbot_rig::owed_answers::OwedAnswersResponse;
+use hubbot_rig::same_request::SameRequestsResponse;
 use hubbot_rig::schedule_followups::ScheduleFollowupsResponse;
 use hubbot_rig::task_status_check::TaskStatusCheckResponse;
 use hubbot_rig::{
@@ -76,6 +77,22 @@ fn routine_timeout_ms_from_env() -> u64 {
             .ok()
             .as_deref(),
     )
+}
+
+/// Looks again this often for cards the hub could not be told about.
+const CARD_TELLER_RETRY: Duration = Duration::from_secs(30);
+
+/// Tells the hub about answered confirmation cards as soon as they change, and
+/// at start about those answered while it was away.
+fn spawn_card_teller(engine: Arc<HubBotEngine>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = engine.tell_confirm_cards().await {
+                tracing::warn!(%error, "the hub was not told about answered cards");
+            }
+            let _ = tokio::time::timeout(CARD_TELLER_RETRY, engine.confirm_card_changed()).await;
+        }
+    });
 }
 
 fn spawn_routine_scheduler(
@@ -177,6 +194,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/task-status-check", post(handle_task_status_check))
         .route("/schedule-followups", post(handle_schedule_followups))
+        .route("/same-requests", post(handle_same_requests))
         .route("/org-review", post(handle_org_review))
         .route("/org-case", post(handle_org_case))
         .route("/owed-answers", post(handle_owed_answers))
@@ -318,6 +336,13 @@ async fn handle_task_status_check(
     Json(request): Json<TaskStatusCheckRequest>,
 ) -> Json<TaskStatusCheckResponse> {
     Json(state.engine.check_task_status(request).await)
+}
+
+async fn handle_same_requests(
+    State(state): State<AppState>,
+    Json(request): Json<SameRequestsRequest>,
+) -> Json<SameRequestsResponse> {
+    Json(state.engine.find_same_requests(request).await)
 }
 
 async fn handle_schedule_followups(
@@ -626,6 +651,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("rust routine scheduler loop disabled (interval_ms=0)");
         None
     };
+
+    spawn_card_teller(Arc::clone(&engine));
 
     let bind_addr: SocketAddr = env.bind_addr;
     let state = AppState::new(engine, env.hub_token);

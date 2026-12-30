@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -247,6 +248,21 @@ class RoundTests(CompanyCase):
         self.save("units", {"id": self.unit_id, "measures": [{"id": self.measure, "target": 30, "target_state": "confirmed"}]})
         self.cycle(no=1, state="running")
 
+    def test_the_answer_on_the_card_that_took_over_counts(self) -> None:
+        self.alone()
+        self.unit(target_state="confirmed")
+        self.engine.clear = False
+        self.bets = [self.bet()]
+        self.begin()
+        self.answer("10")
+        [(card, _, _)] = self.cards()
+        kept = self.request("POST", "/api/approvals", {"requester_id": "hubbot", "title": "다시 올라온 같은 요청", "summary": "같은 일", "repeat_reason": "시험"})[1]["approval"]["id"]
+        self.sqlite_exec("UPDATE human_approvals SET status = 'cancelled', replaced_by = ? WHERE id = ?", (kept, card))
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(0,)])
+        self.sqlite_exec("UPDATE human_approvals SET status = 'approved', decided_at = ? WHERE id = ?", (ago(), kept))
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM tasks") or None, description="the work")
+
     def test_a_card_is_taken_back_when_its_round_ends_unanswered(self) -> None:
         self.alone()
         self.unit(target_state="confirmed")
@@ -326,6 +342,16 @@ class RecordingTests(CompanyCase):
         done = self.cycle(no=1, state="done")
         self.assertEqual([bet["outcome"] for bet in done["bets"]], ["flat", "answered", "dropped"])
         self.assertEqual(done["verdict"], "change", "what was tried did not move")
+
+    def test_the_hub_counts_every_card_the_person_answered(self) -> None:
+        card = self.request("POST", "/api/approvals", {"requester_id": self.worker, "title": "부탁", "summary": "하나"})[1]["approval"]["id"]
+        self.sqlite_exec("UPDATE human_approvals SET status = 'approved', decided_at = ? WHERE id = ?", (ago(hours=1), card))
+        now = int(time.time() * 1000)
+        for name, at in (("a", now - 1000), ("b", now - 9 * 86_400_000), ("c", None)):
+            self.sqlite_exec("INSERT INTO hubbot_card_states (card_id, state, answered_at_ms) VALUES (?, 'done', ?)", (name, at))
+        self.save("units", {"name": "운영", "measures": [{"name": "누른 카드", "unit": "장", "better": "down", "window": "7d", "source": "hub", "how": "answered_7d"}]})
+        self.begin()
+        _wait_for(lambda: self.sqlite_all("SELECT value FROM company_readings") == [(2,)] or None, description="the count")
 
     def test_a_round_begun_by_hand_is_taken_over(self) -> None:
         self.unit()

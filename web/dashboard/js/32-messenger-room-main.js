@@ -159,7 +159,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   typeof optimisticSigForRoom === 'function' ? optimisticSigForRoom({[cfg.id]: pendingOptimistic}, cfg.id) : '',
   (displayed?.approvals || []).map(a => a.id + ':' + a.status + ':' + a.relay_message_id + ':' + text(a.decision_note)).join(','),
   typeof peers === 'function' ? peers().map(p => p.id + ':' + text(p.avatar_character) + ':' + text(p.avatar_shape) + ':' + text(p.avatar_color)).join(',') : '',
-  ...timeline.map(it => text(it.id) + ':' + (it.ids ? it.ids.join(',') : '') + ':' + it.undelivered + ':' + text(it.unanswered_cleared_at || '') + ':' + (it.recipients || []).map(r => text(r.replied_at || '') + '/' + text(r.unanswered_cleared_at || '')).join(',') + ':' + unansweredMinutesForMsg(it) + ':' + (typeof threadIndex !== 'undefined' && threadIndex ? (threadIndex.getCount(it) + ':' + threadIndex.getLatestReplyId(it)) : '')),
+  ...timeline.map(it => text(it.id) + ':' + text(it.text).slice(-60) + ':' + (it.ids ? it.ids.join(',') : '') + ':' + it.undelivered + ':' + text(it.unanswered_cleared_at || '') + ':' + (it.recipients || []).map(r => text(r.replied_at || '') + '/' + text(r.unanswered_cleared_at || '')).join(',') + ':' + unansweredMinutesForMsg(it) + ':' + (typeof threadIndex !== 'undefined' && threadIndex ? (threadIndex.getCount(it) + ':' + threadIndex.getLatestReplyId(it)) : '')),
  ].join('|');
  const prevScrollHeight = log.scrollHeight, prevScrollTop = log.scrollTop;
  const wasNearBottom = !preserveScroll && (scrollToBottom || (log.scrollHeight - log.scrollTop - log.clientHeight < 64));

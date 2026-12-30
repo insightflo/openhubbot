@@ -749,8 +749,9 @@ function approvalForMessage(item) {
   return directRelayMatch || groupedRelayMatch || requestMatchById;
  }) || null;
 }
-function approvalStatusInfo(status) {
+function approvalStatusInfo(status, replacedBy = null) {
  const key = text(status).toLowerCase();
+ if (replacedBy != null) return {key, label:t('🔁 #' + replacedBy + '에 합쳐짐','🔁 Merged into #' + replacedBy)};
  if (key === 'approved') return {key, label:t('✅ 승인됨','✅ Approved')};
  if (key === 'rejected') return {key, label:t('❌ 거절됨','❌ Rejected')};
  if (key === 'revised') return {key, label:t('💬 수정 지시','💬 Revision Requested')};
@@ -1050,7 +1051,7 @@ async function submitApprovalCancel(ap, card = null) {
 }
 function renderApprovalCard(ap, surfaceKey = '') {
  if (!ap || typeof ap !== 'object') return null;
- const info = approvalStatusInfo(ap.status);
+ const info = approvalStatusInfo(ap.status, ap.replaced_by);
  const card = el('div','kt-approval-card is-' + info.key);
  card.dataset.approvalId = text(ap.id);
  const head = el('div','kt-approval-head');
@@ -1512,8 +1513,21 @@ function recordLiveMessageInRoomCache(message) {
   }
  }
 }
+/** A card that was answered comes again with the same id and other text. It is no new message: no chime, no bubble. */
+function replaceUpdatedMessage(message) {
+ const swap = list => Array.isArray(list) && list.some(m => m && m.id === message.id)
+  ? list.map(m => m && m.id === message.id ? {...m, ...message} : m)
+  : list;
+ for (const [key, list] of roomHistoryCache) roomHistoryCache.set(key, swap(list));
+ if (!displayed) return;
+ displayed = {...displayed, recent_messages: swap(displayed.recent_messages)};
+ renderSelectedMessages();
+ refreshOpenPairPopover();
+ renderMessengerIfOpen();
+}
 function handleLiveMessage(message, options = {}) {
  if (!message || typeof message !== 'object') return;
+ if (message.updated === true) { replaceUpdatedMessage(message); return; }
  const replayed = options.replayed === true;
  const mutationKey = text(options.mutationId).trim();
  const liveEffects = !replayed && (!mutationKey || noteDeltaMutationEffect(mutationKey, Number(options.seq) || 0));

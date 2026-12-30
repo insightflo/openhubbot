@@ -104,6 +104,9 @@ pub struct CreateDecisionCardRequest {
     pub allow_other: bool,
     #[serde(skip_serializing_if = "is_none_or_empty_vec")]
     pub fields: Option<Vec<Value>>,
+    /// Why it is asked again although the person answered it a short while ago.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_reason: Option<String>,
 }
 
 /// Wire payload for posting one human approval decision.
@@ -1090,6 +1093,15 @@ impl BrokerClient {
         self.send_json::<BrokerPostMessageResponse>(
             self.request(Method::POST, "/api/hubbot/internal/post")
                 .json(&Value::Object(body)),
+        )
+        .await
+    }
+
+    /// Tell the hub which confirmation cards were answered (see `pending_cards`).
+    pub async fn tell_confirm_cards(&self, cards: &[Value]) -> Result<Value, BrokerError> {
+        self.post_serialized(
+            "/api/hubbot/internal/confirm-cards",
+            &serde_json::json!({ "cards": cards }),
         )
         .await
     }
