@@ -62,6 +62,17 @@ import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema, priorityDurationMs } from "./broker/task_status_check";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
 import { CompanyError, createCompanyModule, ensureCompanySchema, type CompanyMode } from "./broker/company";
+import {
+  ensurePeerActivitySpansSchema,
+  reconcileOpenSpansOnBoot,
+  recordPeerStateTransition,
+  rollupOldSpans,
+  type PeerSpanSource,
+  type PeerSpanState,
+  type TransitionOptions,
+} from "./broker/peer_activity_spans";
+import { createMessageQueuesModule } from "./broker/message_queues";
+import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
 import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema } from "./broker/approval_merge";
@@ -8955,7 +8966,15 @@ if (!hasColumn("tasks", "version")) {
 if (!hasColumn("tasks", "dispatch_message_ids_json")) {
   db.run("ALTER TABLE tasks ADD COLUMN dispatch_message_ids_json TEXT NOT NULL DEFAULT '{}'");
 }
+if (!hasColumn("tasks", "org_unit_id")) {
+  db.run("ALTER TABLE tasks ADD COLUMN org_unit_id INTEGER");
+}
+if (!hasColumn("tasks", "business_unit_id")) {
+  db.run("ALTER TABLE tasks ADD COLUMN business_unit_id INTEGER");
+}
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_org_unit_id ON tasks(org_unit_id)");
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_business_unit_id ON tasks(business_unit_id)");
 
 // --- Bot Schedules (time-blocked agent timeline) ---
 db.run(`
@@ -9080,6 +9099,7 @@ ensureOrgReviewSchema(db);
 ensureOrgCasesSchema(db);
 ensurePersonQuestionSchema(db);
 ensureCompanySchema(db);
+ensurePeerActivitySpansSchema(db);
 ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
 
@@ -9834,6 +9854,8 @@ interface TaskRow {
   auto_created: number;
   priority: string;
   due_at?: string | null;
+  org_unit_id?: number | null;
+  business_unit_id?: number | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -9868,6 +9890,10 @@ interface TaskPublic {
   priority: TaskPriority;
   /** Normalized ISO-8601 UTC deadline, or null when unset. */
   due_at: string | null;
+  /** Explicit company org unit linkage (`unit_kind='org'`), or null when unlinked. */
+  org_unit_id: number | null;
+  /** Explicit company business unit linkage (`unit_kind='business'`), or null when unlinked. */
+  business_unit_id: number | null;
   next_schedule?: TaskNextSchedule | null;
   /** Earliest upcoming open schedule timestamp (ISO-8601 UTC) still carrying the task, or null. */
   effective_next_schedule_at?: string | null;
@@ -10114,6 +10140,8 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     auto_created: row.auto_created === 1,
     priority: (VALID_TASK_PRIORITIES.has(row.priority as TaskPriority) ? row.priority : "normal") as TaskPriority,
     due_at: typeof row.due_at === "string" && row.due_at.trim() ? row.due_at.trim() : null,
+    org_unit_id: typeof row.org_unit_id === "number" && Number.isInteger(row.org_unit_id) && row.org_unit_id > 0 ? row.org_unit_id : null,
+    business_unit_id: typeof row.business_unit_id === "number" && Number.isInteger(row.business_unit_id) && row.business_unit_id > 0 ? row.business_unit_id : null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     completed_at: row.completed_at,
@@ -12945,7 +12973,34 @@ type CreateTaskRecordInput = {
   priority?: TaskPriority;
   /** Normalized ISO-8601 UTC deadline (see `normalizeTaskDueAt`). */
   due_at?: string | null;
+  org_unit_id?: number | null;
+  business_unit_id?: number | null;
 };
+
+function normalizeTaskUnitLink(
+  value: unknown,
+  expectedKind: "org" | "business",
+  fieldName: string,
+): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === "") return null;
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new RequestValidationError(`${fieldName} must be a positive integer or null`);
+  }
+  const unit = db.query(
+    "SELECT id, unit_kind, status FROM company_units WHERE id = ? AND hub_id = 'default'",
+  ).get(n) as { id: number; unit_kind: string | null; status: string } | null;
+  if (!unit || unit.status === "closed") {
+    throw new RequestValidationError(`${fieldName}: company unit ${n} not found`);
+  }
+  if ((unit.unit_kind ?? "unit") !== expectedKind) {
+    throw new RequestValidationError(
+      `${fieldName}: company unit ${n} must have unit_kind='${expectedKind}' (got '${unit.unit_kind ?? "unit"}')`,
+    );
+  }
+  return unit.id;
+}
 
 function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
   const title = input.title.trim().slice(0, 140);
@@ -12961,8 +13016,8 @@ function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
     : "[]";
   const parentRoomId = normalizeTaskParentRoomId(input.parent_room_id ?? null);
   const inserted = db.run(
-    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, parent_room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
-     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, parent_room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, org_unit_id, business_unit_id, created_at, updated_at, completed_at)
+     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       title,
       (input.description ?? "").trim().slice(0, 4000),
@@ -12979,6 +13034,8 @@ function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
       input.auto_created ? 1 : 0,
       input.priority ?? "normal",
       input.due_at ?? null,
+      input.org_unit_id ?? null,
+      input.business_unit_id ?? null,
       now,
       now,
       completedAt,
@@ -13096,6 +13153,8 @@ function handleCreateTask(
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update : "";
   const createdBy = typeof body.created_by === "string" && body.created_by.trim() ? body.created_by.trim() : defaultCreator;
   const dueAt = normalizeTaskDueAt(body.due_at);
+  const orgUnitId = normalizeTaskUnitLink(body.org_unit_id, "org", "org_unit_id") ?? null;
+  const businessUnitId = normalizeTaskUnitLink(body.business_unit_id, "business", "business_unit_id") ?? null;
   const hasScheduledAt = hasOwnKey(body, "scheduled_at")
     && body.scheduled_at !== undefined
     && body.scheduled_at !== null
@@ -13121,6 +13180,8 @@ function handleCreateTask(
     auto_created: false,
     priority,
     due_at: dueAt ?? null,
+    org_unit_id: orgUnitId,
+    business_unit_id: businessUnitId,
   };
 
   // Insert the task record first so we have the numeric task.id for its dedicated topic room.
@@ -13251,6 +13312,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const parentRoomId = "parent_room_id" in body ? normalizeTaskParentRoomId(body.parent_room_id) : (existing.parent_room_id ?? null);
   const dueAtPatch = normalizeTaskDueAt(body.due_at);
   const dueAt = dueAtPatch === undefined ? (existing.due_at ?? null) : dueAtPatch;
+  const orgUnitIdPatch = normalizeTaskUnitLink(body.org_unit_id, "org", "org_unit_id");
+  const orgUnitId = orgUnitIdPatch === undefined ? (existing.org_unit_id ?? null) : orgUnitIdPatch;
+  const businessUnitIdPatch = normalizeTaskUnitLink(body.business_unit_id, "business", "business_unit_id");
+  const businessUnitId = businessUnitIdPatch === undefined ? (existing.business_unit_id ?? null) : businessUnitIdPatch;
   const now = new Date().toISOString();
   const completedAt = status === "done" ? (existing.completed_at ?? now) : null;
   // CEO completion-ownership guard: a bot actor (body actor/updated_by/by/
@@ -13323,18 +13388,20 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
     || roomId !== existing.room_id
     || parentRoomId !== (existing.parent_room_id ?? null)
     || dueAt !== (existing.due_at ?? null)
+    || orgUnitId !== (existing.org_unit_id ?? null)
+    || businessUnitId !== (existing.business_unit_id ?? null)
     || completedAt !== existing.completed_at;
   const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + (meaningfulChange ? 1 : 0);
   const expectedVersion = normalizeExpectedVersion(body);
   const updatedRow = db.transaction(() => {
     const updateSql = expectedVersion === null
-      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, org_unit_id = ?, business_unit_id = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
        WHERE id = ?`
-      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, org_unit_id = ?, business_unit_id = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
        WHERE id = ? AND version = ?`;
     const updateParams = expectedVersion === null
-      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id]
-      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id, expectedVersion];
+      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, orgUnitId, businessUnitId, now, completedAt, nextRevision, id]
+      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, orgUnitId, businessUnitId, now, completedAt, nextRevision, id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
     // 0 is the conflict. Bun before 1.4 also counts the rows a trigger wrote
     // (tasks_status_changed), so a status change that went through reads as 2.
@@ -17767,6 +17834,7 @@ function cleanStalePeers() {
     if (peer.id === HUBBOT_ID) continue;
     if (peer.status !== "offline" && isActivityStale(peer.activity, peer.activity_updated_at, nowMs)) {
       db.run("UPDATE peers SET activity = 'idle', activity_detail = '' WHERE id = ?", [peer.id]);
+      recordBotSpan(peer.id, "idle", "system", nowMs);
       changed = true;
     }
     if (peer.status === "offline") continue;
@@ -17792,6 +17860,7 @@ function cleanStalePeers() {
     if (peer.managed || peer.kind === "openbot-host") {
       const offlineAt = new Date(nowMs).toISOString();
       db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = ? WHERE id = ?", [offlineAt, peer.id]);
+      recordBotSpan(peer.id, "offline", "system", nowMs);
       if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "offline");
     } else {
       deletePeerCascade(peer.id);
@@ -17829,6 +17898,7 @@ function restoreRecentCloudPeers() {
     const lastSeen = Date.parse(row.last_seen);
     if (Number.isFinite(lastSeen) && now - lastSeen <= CLOUD_PEER_STALE_TIMEOUT_MS) {
       db.run("UPDATE peers SET status = 'online' WHERE id = ?", [row.id]);
+      recordBotSpan(row.id, "idle", "system", now);
       if (row.kind === "openbot-host") setHostChildrenStatus(row.id, "online");
       changed = true;
     }
@@ -18977,15 +19047,32 @@ function classifyActivityChange(
   return prevDetail !== nextDetail ? "detail_only" : "none";
 }
 
+function recordBotSpan(
+  peerId: string,
+  state: PeerSpanState,
+  source: PeerSpanSource,
+  nowMs: number = Date.now(),
+  opts?: TransitionOptions,
+): void {
+  if (!peerId || peerId === HUBBOT_ID || isHumanPeerId(peerId)) return;
+  try {
+    recordPeerStateTransition(db, peerId, state, source, nowMs, opts);
+  } catch {
+    /* Span bookkeeping must never fail peer traffic. */
+  }
+}
+
 function setPeerActivity(peerId: string, state: ActivityState, detail: string): ActivityChange {
   const current = db.query("SELECT activity, activity_detail FROM peers WHERE id = ?").get(peerId) as
     { activity: string; activity_detail: string } | null;
   if (!current) return "none";
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   const nextDetail = state === "idle" ? "" : detail;
   db.run("UPDATE peers SET activity = ?, activity_detail = ?, activity_updated_at = ? WHERE id = ?", [
     state, nextDetail, now, peerId,
   ]);
+  recordBotSpan(peerId, state, "reported", nowMs);
   return classifyActivityChange(current.activity, current.activity_detail, state, nextDetail);
 }
 
@@ -20331,19 +20418,24 @@ function heartbeatResponseForPeer(peer: PeerWithAlias, body: Record<string, unkn
 }
 
 function setHostChildrenStatus(hostId: string, status: "online" | "offline") {
+  const nowMs = Date.now();
+  const children = db.query("SELECT id FROM peers WHERE host_id = ? AND kind = 'openbot'").all(hostId) as Array<{ id: string }>;
   if (status === "offline") {
-    const offlineAt = new Date().toISOString();
+    const offlineAt = new Date(nowMs).toISOString();
     db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = COALESCE(offline_since, ?) WHERE host_id = ? AND kind = 'openbot' AND (status <> 'offline' OR activity <> 'idle')",
       [offlineAt, hostId]);
     db.run("UPDATE host_agents SET activity = 'idle', activity_detail = '' WHERE host_id = ? AND activity <> 'idle'", [hostId]);
+    for (const child of children) recordBotSpan(child.id, "offline", "system", nowMs);
   } else {
     db.run("UPDATE peers SET status = ?, pid = 0, offline_since = NULL WHERE host_id = ? AND kind = 'openbot' AND status <> ?",
       [status, hostId, status]);
     if (status === "online") {
       // Host children revived with it: their offline auto-held schedules
       // re-arm too (muted children stay held via the isPeerMuted guard).
-      const children = db.query("SELECT id FROM peers WHERE host_id = ? AND kind = 'openbot'").all(hostId) as Array<{ id: string }>;
-      for (const child of children) rearmOfflineHeldSchedulesForBot(child.id);
+      for (const child of children) {
+        recordBotSpan(child.id, "idle", "system", nowMs);
+        rearmOfflineHeldSchedulesForBot(child.id);
+      }
     }
   }
 }
@@ -20650,6 +20742,7 @@ function handleBoundPeerRegister(
   applyClientMeta(own.id, raw);
   applyHostCapabilities(own.id, kind, raw);
   applyBackendHealth(own.id, backendStatus, body.backend_error);
+  recordBotSpan(own.id, "idle", "system");
   broadcastSnapshot();
   return { id: own.id, alias: own.alias };
 }
@@ -20698,6 +20791,7 @@ function resumePeer(body: RegisterWithAliasRequest): (RegisterResponse & { alias
   }
   applyClientMeta(id, body as unknown as Record<string, unknown>);
   applyBackendHealth(id, backendStatus, body.backend_error);
+  recordBotSpan(id, "idle", "system");
   broadcastSnapshot();
   broadcastAlertPeers();
   return { id, alias };
@@ -20760,6 +20854,7 @@ function handleRegister(
       applyClientMeta(peerById.id, body as unknown as Record<string, unknown>);
       applyHostCapabilities(peerById.id, kind, body as unknown as Record<string, unknown>);
       applyBackendHealth(peerById.id, backendStatus, body.backend_error);
+      recordBotSpan(peerById.id, "idle", "system");
       broadcastSnapshot();
       return { id: peerById.id, alias: peerById.alias };
     }
@@ -20781,6 +20876,7 @@ function handleRegister(
       applyClientMeta(childByHostAgent.id, body as unknown as Record<string, unknown>);
       applyHostCapabilities(childByHostAgent.id, kind, body as unknown as Record<string, unknown>);
       applyBackendHealth(childByHostAgent.id, backendStatus, body.backend_error);
+      recordBotSpan(childByHostAgent.id, "idle", "system");
       broadcastSnapshot();
       return { id: childByHostAgent.id, alias: childByHostAgent.alias };
     }
@@ -20817,6 +20913,7 @@ function handleRegister(
     applyClientMeta(namedPeer.id, body as unknown as Record<string, unknown>);
     applyHostCapabilities(namedPeer.id, kind, body as unknown as Record<string, unknown>);
     applyBackendHealth(namedPeer.id, backendStatus, body.backend_error);
+    recordBotSpan(namedPeer.id, "idle", "system");
     broadcastSnapshot();
     return { id: namedPeer.id, alias: namedPeer.alias };
   }
@@ -20869,6 +20966,7 @@ function handleRegister(
   applyClientMeta(id, body as unknown as Record<string, unknown>);
   applyHostCapabilities(id, kind, body as unknown as Record<string, unknown>);
   applyBackendHealth(id, backendStatus, body.backend_error);
+  recordBotSpan(id, "idle", "system");
   broadcastSnapshot();
   broadcastAlertPeers();
   return { id, alias };
@@ -20919,6 +21017,7 @@ function handleHeartbeat(body: HeartbeatRequest & {
     if (isCloudOrMcp) {
       const now = new Date().toISOString();
       db.run("UPDATE peers SET status = 'online', last_seen = ?, offline_since = NULL WHERE id = ?", [now, existing.id]);
+      recordBotSpan(existing.id, "idle", "system");
       if (agents) replaceHostAgents(existing.id, agents);
       if (existing.kind === "openbot-host") setHostChildrenStatus(existing.id, "online");
       applyClientMeta(existing.id, body as unknown as Record<string, unknown>);
@@ -21533,6 +21632,7 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
   const roomId = normalizeRoomId(body.room_id);
   peerInterruptState.set(peer.id, { seq, requested_at: requestedAt, room_id: roomId });
   inferredActivity.answered(peer.id);
+  recordBotSpan(peer.id, "idle", "inferred", Date.now(), { onlyIfCurrentSource: "inferred" });
 
   if (peer.activity === "working" || peer.activity === "waiting") {
     setPeerActivity(peer.id, "idle", "중단 요청됨");
@@ -22096,6 +22196,7 @@ function handleUnregister(body: { id: string; bridge_mode?: string }): void {
   let deleted = false;
   if (peer?.managed || peer?.kind === "openbot-host") {
     db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '' WHERE id = ?", [body.id]);
+    recordBotSpan(body.id, "offline", "system");
     if (peer?.kind === "openbot-host") setHostChildrenStatus(body.id, "offline");
   } else if (peer) {
     deletePeerCascade(body.id);
@@ -23850,6 +23951,7 @@ function broadcastDashboardMessageDeleted(payload: {
 const inferredActivity = createInferredActivity({
   ttlMs: Math.max(100, Number(process.env.PEERS_INFERRED_ACTIVITY_TTL_MS) || 3 * 60_000),
   onChange: () => broadcastSnapshot(),
+  onExpire: (peerId) => recordBotSpan(peerId, "idle", "inferred", Date.now(), { onlyIfCurrentSource: "inferred" }),
 });
 
 /** Called for every stored message: an answer ends work, or a job. */
@@ -23858,8 +23960,12 @@ function noteMessageSent(fromId: string, toId: string): void {
     // A job ends with a message; do not wait for the next look.
     if (hubBotBackgroundWork.jobs().length) setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
   } else if (!isHumanPeerId(fromId)) {
-    if (isHumanPeerId(toId)) inferredActivity.answered(fromId);
-    else inferredActivity.acted(fromId);
+    if (isHumanPeerId(toId)) {
+      inferredActivity.answered(fromId);
+      recordBotSpan(fromId, "idle", "inferred", Date.now(), { onlyIfCurrentSource: "inferred" });
+    } else {
+      inferredActivity.acted(fromId);
+    }
   }
 }
 
@@ -23869,7 +23975,13 @@ function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
     const bot = getPeer(row.to_id);
     if (!bot || bot.activity_updated_at || bot.kind === "openbot-host" || isHumanPeerId(bot.id)) continue;
     const message = selectMessageById.get(row.id) as MessageRow | null;
-    if (message && isHumanPeerId(message.from_id)) inferredActivity.pickedUp(row.to_id);
+    if (message && isHumanPeerId(message.from_id)) {
+      inferredActivity.pickedUp(row.to_id);
+      recordBotSpan(row.to_id, "working", "inferred", Date.now(), {
+        onlyIfCurrentStates: ["idle", "unknown"],
+        allowNoOpen: true,
+      });
+    }
   }
 }
 
@@ -23917,6 +24029,7 @@ function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boo
   }
   if (revive && peer.status !== "online") {
     db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [now, peer.id]);
+    recordBotSpan(peer.id, "idle", "system");
     if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "online");
     // SSE presence revival is an online transition too.
     rearmOfflineHeldSchedulesForBot(peer.id);
@@ -26918,6 +27031,7 @@ const countSince = (sql: string, days: number): number => Number((db.query(sql).
 /** Presses on HubBot's own confirmation cards, which are no approval requests. */
 const confirmCardsAnswered = (days: number): number => Number((db.query("SELECT COUNT(*) AS n FROM hubbot_card_states WHERE answered_at_ms > ?").get(Date.now() - days * 86_400_000) as { n: number }).n);
 
+const COMPANY_TOKENS_PER_WEEK = parseNonNegativeEnvNumber("PEERS_COMPANY_TOKENS_PER_WEEK", 2_000_000);
 const company = createCompanyModule({
   db,
   mode: companyMode(),
@@ -26968,8 +27082,67 @@ const company = createCompanyModule({
   settings: {
     tickMs: parseNonNegativeEnvNumber("PEERS_COMPANY_TICK_MS", 5 * 60_000),
     // Its own share, so that a busy day of the review never starves a round, or the other way round.
-    tokensPerWeek: parseNonNegativeEnvNumber("PEERS_COMPANY_TOKENS_PER_WEEK", 2_000_000),
+    tokensPerWeek: COMPANY_TOKENS_PER_WEEK,
   },
+});
+
+const messageQueues = createMessageQueuesModule({
+  db,
+  hubBotId: HUBBOT_ID,
+  hubBotName: HUBBOT_NAME,
+  getPeer: (id) => getPeer(id),
+  resolvePeer: (address) => resolvePeer(address),
+  isPeerMuted,
+  hasActiveSseSubscriber: (peer) => (
+    (peerSubscribers.get(peer.id)?.size ?? 0) > 0
+    || Boolean(peer.host_id && peer.host_id !== peer.id && (peerSubscribers.get(peer.host_id)?.size ?? 0) > 0)
+  ),
+  nudgePeerSse: (peer) => {
+    const hint = event("wake", { type: "messages", peer_id: peer.id });
+    let nudged = false;
+    for (const controller of peerSubscribers.get(peer.id) ?? []) {
+      if (push(controller, hint)) nudged = true;
+    }
+    if (peer.host_id && peer.host_id !== peer.id) {
+      for (const controller of peerSubscribers.get(peer.host_id) ?? []) {
+        if (push(controller, hint)) nudged = true;
+      }
+    }
+    return nudged;
+  },
+  enqueueServiceDispatch,
+  hasWakeHook: (peer) => resolveWakeHookForPeer(peer as PeerWithAlias) !== null,
+  triggerWakeHookForPeer: (peer) => {
+    const hook = resolveWakeHookForPeer(peer as PeerWithAlias);
+    if (!hook) return { dispatched: false, detail: "No wake hook configured" };
+    void executeWakeHook(hook, { notifyRoomId: `direct:${peer.id}`, replyToHumanId: null, noticeFromPeer: peer as PeerWithAlias });
+    return { dispatched: true, detail: `오프라인 봇(${peer.alias || peer.id})에 wake hook 신호를 전송했습니다.` };
+  },
+  insertActivityEvent,
+  broadcastMessagesDelivered: broadcastDashboardMessagesDelivered,
+  broadcastSnapshot,
+  RequestValidationError,
+  PeerNotFoundError,
+});
+
+const executiveOverview = createExecutiveOverviewModule({
+  db,
+  hubBotId: HUBBOT_ID,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  companyView: () => company.view() as any,
+  companyTokensBudget7d: () => COMPANY_TOKENS_PER_WEEK,
+  dashboardPeers: () => dashboardPeers() as any,
+  getHumanUnreadSummary: () => messageQueues.getHumanUnreadSummary(),
+  getBotDeliverySummary: () => {
+    const d = messageQueues.getBotDelivery();
+    return {
+      total: d.total,
+      online_bot_stuck_total: d.online_bot_stuck_total,
+      offline_bot_queued_total: d.offline_bot_queued_total,
+      orphan_total: d.orphan_total,
+    };
+  },
+  RequestValidationError,
 });
 
 const orgReview = createOrgReviewModule({
@@ -28118,6 +28291,31 @@ async function route(req: Request, url: URL): Promise<Response> {
             url.searchParams.get("viewer_id"),
             url.searchParams.get("focus_approval_id"),
           ), { headers: { "Cache-Control": "no-store" } });
+        case "/api/executive-overview": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          cleanStalePeersIfDue();
+          return Response.json(
+            executiveOverview.buildExecutiveOverview(url.searchParams.get("window")),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+        case "/api/queues/human-unread": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          const caller = requestCaller(req);
+          const humanPeerId = caller?.kind === "peer" && caller.role === "human" ? caller.peerId : null;
+          return Response.json(
+            messageQueues.getHumanUnread(url.searchParams, { humanPeerId }),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+        case "/api/queues/bot-delivery": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          cleanStalePeersIfDue();
+          return Response.json(
+            messageQueues.getBotDelivery(url.searchParams),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");
           const statusFilter = (url.searchParams.get("status") ?? "all").trim().toLowerCase();
@@ -28677,6 +28875,15 @@ async function route(req: Request, url: URL): Promise<Response> {
         if (!updated) throw new RequestValidationError("Expected valid setting");
         return Response.json(result);
       }
+      const botDeliveryRetryRoute = /^\/api\/queues\/bot-delivery\/([^/]+)\/retry$/.exec(path);
+      if (method === "POST" && botDeliveryRetryRoute) {
+        if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+        return Response.json(
+          messageQueues.retryBotDelivery(decodeURIComponent(botDeliveryRetryRoute[1]), body, {
+            actorId: peerActorIdFromRequest(req) ?? "dashboard",
+          }),
+        );
+      }
       if (method === "POST") switch (path) {
         case "/api/peers":
           return Response.json(createManagedPeer(body), { status: 201 });
@@ -29219,19 +29426,78 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/ack-messages":
           bindPeerIdentity(req, body, ["peer_id", "id"], ["peer_id"]);
           return Response.json(handleAckMessages(body));
+        case "/api/queues/human-unread/ack": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          const caller = requestCaller(req);
+          const humanPeerId = caller?.kind === "peer" && caller.role === "human" ? caller.peerId : null;
+          return Response.json(
+            messageQueues.ackHumanUnread(body, {
+              humanPeerId,
+              actorId: humanPeerId ?? peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
         case "/api/messages/read": {
-          if (!Array.isArray(body.ids) || body.ids.length > 100) {
-            throw new RequestValidationError("ids must be an array of up to 100 message IDs");
+          if (!Array.isArray(body.ids) || body.ids.length > 2000) {
+            throw new RequestValidationError("ids must be an array of up to 2000 message IDs");
           }
-          let marked = 0;
+          const cleanIds: number[] = [];
+          const seenIds = new Set<number>();
           for (const rawId of body.ids) {
             if (!Number.isInteger(rawId) || rawId <= 0) {
               throw new RequestValidationError("each message id must be a positive integer");
             }
-            marked += markMessageDelivered(rawId).length;
+            if (!seenIds.has(rawId)) {
+              seenIds.add(rawId);
+              cleanIds.push(rawId);
+            }
           }
-          if (marked) broadcastSnapshot();
-          return Response.json({ ok: true, marked });
+          const caller = requestCaller(req);
+          const authSource = requestAuthSources.get(req);
+          let scopedToIds: string[] | null = null;
+          if (caller?.kind === "peer") {
+            scopedToIds = [caller.peerId];
+          } else if (authSource === "cookie" || authSource === "cf_access" || body.human_only === true) {
+            scopedToIds = messageQueues.getHumanPeers().map((h) => h.id);
+          } else if (typeof body.to_id === "string" && body.to_id.trim()) {
+            scopedToIds = [body.to_id.trim()];
+          }
+          const transitioned: DeliveredTransitionRow[] = [];
+          if (cleanIds.length > 0 && (scopedToIds === null || scopedToIds.length > 0)) {
+            db.transaction(() => {
+              const CHUNK = 100;
+              for (let i = 0; i < cleanIds.length; i += CHUNK) {
+                const chunk = cleanIds.slice(i, i + CHUNK);
+                const idPh = chunk.map(() => "?").join(", ");
+                if (scopedToIds !== null) {
+                  const toPh = scopedToIds.map(() => "?").join(", ");
+                  const matched = db.query(
+                    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND to_id IN (${toPh}) AND id IN (${idPh})`,
+                  ).all(...scopedToIds, ...chunk) as DeliveredTransitionRow[];
+                  if (matched.length > 0) {
+                    db.run(
+                      `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND to_id IN (${toPh}) AND id IN (${idPh})`,
+                      [...scopedToIds, ...chunk],
+                    );
+                    transitioned.push(...matched);
+                  }
+                } else {
+                  const matched = db.query(
+                    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${idPh})`,
+                  ).all(...chunk) as DeliveredTransitionRow[];
+                  if (matched.length > 0) {
+                    db.run(`UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${idPh})`, chunk);
+                    transitioned.push(...matched);
+                  }
+                }
+              }
+            })();
+          }
+          if (transitioned.length > 0) {
+            broadcastDashboardMessagesDelivered(transitioned);
+            broadcastSnapshot();
+          }
+          return Response.json({ ok: true, marked: transitioned.length });
         }
         case "/api/messages/clear-unanswered":
           return handleClearUnanswered(body);
@@ -29502,10 +29768,22 @@ async function route(req: Request, url: URL): Promise<Response> {
   }
 }
 
+try {
+  reconcileOpenSpansOnBoot(db, Date.now(), Number(process.env.PEERS_SPAN_BOOT_GRACE_MS) || 90_000);
+  rollupOldSpans(db, Date.now(), 35);
+} catch {
+  /* Span boot reconciliation must never block broker startup. */
+}
 restoreRecentCloudPeers();
 restorePendingWakeTimers();
 voice.syncVoiceEnvFile(voice.getVoiceSttConfig());
 cleanStalePeers();
+const spanRollupTimer = setInterval(() => {
+  try {
+    rollupOldSpans(db, Date.now(), 35);
+  } catch {}
+}, 6 * 60 * 60_000);
+spanRollupTimer.unref?.();
 // Startup SSOT healing: close stale pending/hold/deferred bot_schedules that
 // are still linked to an already-done task (pre-cascade legacy rows). This is
 // idempotent and must never block broker startup.
@@ -29768,6 +30046,7 @@ function shutdownBroker(): void {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(stalePeersTimer);
+  clearInterval(spanRollupTimer);
   clearInterval(gcAttachmentsTimer);
   for (const timer of hubBotEarlyProbes) clearTimeout(timer);
   if (hubBotProbeTimer) clearInterval(hubBotProbeTimer);
