@@ -1,0 +1,770 @@
+// Separated Human Unread / Action-Pending Queue, Bot Delivery Queue, and Legacy
+// Orphan Queue (Executive Dashboard v4, Issue #478).
+//
+// Strictly separates:
+//   1. Human Unread Queue (`messages.delivered = 0` where `to_id` is a `role='human'` peer)
+//   2. Bot Delivery Queue (`messages.delivered = 0` where `to_id` is a non-human peer)
+//   3. Legacy Orphan Queue (`messages.delivered = 0` where `to_id` is `'dashboard'` or not in `peers`)
+//
+// Read endpoints NEVER mutate rows. Human ack requires explicit `confirm: true`,
+// strictly scopes SQL updates to `role='human'` peer IDs, chunks >100 IDs inside
+// a single SQLite transaction, preserves message rows, and writes an audit event.
+// Bot delivery retry NEVER force-marks `delivered = 1` or deletes messages.
+
+import type { Database } from "bun:sqlite";
+
+export interface QueuePeerRow {
+  id: string;
+  alias: string | null;
+  role: string | null;
+  status: string;
+  kind: string;
+  host_id: string | null;
+  offline_since: string | null;
+  backend_status: string | null;
+  backend_error: string | null;
+  last_seen: string;
+  registered_at: string;
+}
+
+export interface DeliveredTransition {
+  id: number;
+  room_id: string | null;
+  to_id: string;
+}
+
+export interface MessageQueuesDeps {
+  db: Database;
+  hubBotId: string;
+  hubBotName: string;
+  getPeer: (id: string) => QueuePeerRow | null;
+  resolvePeer: (address: string) => QueuePeerRow | null;
+  isPeerMuted: (peerId: string) => boolean;
+  hasActiveSseSubscriber: (peer: QueuePeerRow) => boolean;
+  nudgePeerSse: (peer: QueuePeerRow) => boolean;
+  enqueueServiceDispatch: (peerId: string, messageId: number) => void;
+  hasWakeHook: (peer: QueuePeerRow) => boolean;
+  triggerWakeHookForPeer: (peer: QueuePeerRow) => { dispatched: boolean; detail: string };
+  insertActivityEvent: (input: {
+    kind: string;
+    objectKey: string;
+    roomId?: string | null;
+    actorId?: string | null;
+    revision?: number | null;
+    summary: string;
+    payload?: Record<string, unknown>;
+  }) => number;
+  broadcastMessagesDelivered: (rows: DeliveredTransition[]) => void;
+  broadcastSnapshot: () => void;
+  RequestValidationError: new (message: string) => Error;
+  PeerNotFoundError: new (message: string) => Error;
+}
+
+interface RawUndeliveredRow {
+  id: number;
+  from_id: string;
+  to_id: string;
+  text: string;
+  sent_at: string;
+  from_alias: string | null;
+  from_kind: string | null;
+  room_id: string | null;
+}
+
+const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요)\]/;
+const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
+const TASK_ROOM_CUE_RE = /(승인|확인|검토|결정)/;
+const ACK_CHUNK_SIZE = 100;
+const MAX_ACK_IDS = 10_000;
+const RETRY_COOLDOWN_MS = 15_000;
+
+function previewText(raw: string, maxLen = 200): string {
+  const flat = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (flat.length <= maxLen) return flat;
+  return `${flat.slice(0, maxLen - 1)}…`;
+}
+
+function parseIntParam(raw: string | null, fallback: number, min: number, max: number, name: string, ValidationError: new (m: string) => Error): number {
+  if (raw === null || raw.trim() === "") return fallback;
+  if (!/^-?\d+$/.test(raw.trim())) throw new ValidationError(`${name} must be an integer`);
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new ValidationError(`${name} must be between ${min} and ${max}`);
+  }
+  return n;
+}
+
+function parseIsoParam(raw: string | null, name: string, ValidationError: new (m: string) => Error): string | null {
+  if (raw === null || raw.trim() === "") return null;
+  const trimmed = raw.trim();
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) throw new ValidationError(`${name} must be a valid ISO timestamp`);
+  return new Date(ms).toISOString();
+}
+
+export function createMessageQueuesModule(deps: MessageQueuesDeps) {
+  const { db, RequestValidationError, PeerNotFoundError } = deps;
+  const retryCooldownByBot = new Map<string, number>();
+
+  function getHumanPeers(): Array<{ id: string; alias: string | null }> {
+    return db.query(
+      "SELECT id, alias FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC, registered_at ASC, id ASC",
+    ).all() as Array<{ id: string; alias: string | null }>;
+  }
+
+  function resolveHumanScope(explicitHumanId?: string | null): { humanPeerIds: string[]; primaryHumanId: string | null } {
+    const humans = getHumanPeers();
+    if (explicitHumanId) {
+      const match = humans.find((h) => h.id === explicitHumanId);
+      if (match) return { humanPeerIds: [match.id], primaryHumanId: match.id };
+      return { humanPeerIds: [], primaryHumanId: null };
+    }
+    return {
+      humanPeerIds: humans.map((h) => h.id),
+      primaryHumanId: humans[0]?.id ?? null,
+    };
+  }
+
+  function loadPeerLabelMap(): Map<string, string> {
+    const rows = db.query("SELECT id, alias FROM peers").all() as Array<{ id: string; alias: string | null }>;
+    const map = new Map<string, string>();
+    map.set(deps.hubBotId, deps.hubBotName);
+    map.set("dashboard", "Dashboard");
+    for (const row of rows) {
+      map.set(row.id, (row.alias ?? "").trim() || row.id);
+    }
+    return map;
+  }
+
+  function loadRoomNameMap(): Map<string, string> {
+    const rows = db.query("SELECT id, name FROM chat_rooms WHERE deleted = 0").all() as Array<{ id: string; name: string }>;
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      map.set(row.id, row.name);
+    }
+    return map;
+  }
+
+  function resolveRoomName(
+    roomId: string | null,
+    fallbackPeerId: string,
+    roomNames: Map<string, string>,
+    peerLabels: Map<string, string>,
+  ): string {
+    const effectiveId = (roomId ?? "").trim() || `direct:${fallbackPeerId}`;
+    const known = roomNames.get(effectiveId);
+    if (known) return known;
+    if (effectiveId === `direct:${deps.hubBotId}`) return deps.hubBotName;
+    if (effectiveId.startsWith("direct:")) {
+      const peerId = effectiveId.slice("direct:".length);
+      return peerLabels.get(peerId) ?? peerId;
+    }
+    return effectiveId;
+  }
+
+  function loadActionClassifierSets(): { pendingApprovalMsgIds: Set<number>; openQuestionMsgIds: Set<number> } {
+    const pendingApprovalMsgIds = new Set<number>();
+    const approvalRows = db.query(
+      "SELECT source_message_id, relay_message_id FROM human_approvals WHERE status = 'pending'",
+    ).all() as Array<{ source_message_id: number | null; relay_message_id: number | null }>;
+    for (const row of approvalRows) {
+      if (row.source_message_id !== null) pendingApprovalMsgIds.add(Number(row.source_message_id));
+      if (row.relay_message_id !== null) pendingApprovalMsgIds.add(Number(row.relay_message_id));
+    }
+
+    const openQuestionMsgIds = new Set<number>();
+    try {
+      const questionRows = db.query(
+        "SELECT shown_message_id FROM person_questions WHERE state IN ('new', 'open') AND shown_message_id IS NOT NULL",
+      ).all() as Array<{ shown_message_id: number | null }>;
+      for (const row of questionRows) {
+        if (row.shown_message_id !== null) openQuestionMsgIds.add(Number(row.shown_message_id));
+      }
+    } catch {
+      /* person_questions table may not exist in isolated unit tests */
+    }
+
+    return { pendingApprovalMsgIds, openQuestionMsgIds };
+  }
+
+  function classifyHumanUnreadAction(
+    row: RawUndeliveredRow,
+    sets: { pendingApprovalMsgIds: Set<number>; openQuestionMsgIds: Set<number> },
+  ): { requires_action: boolean; action_reason: string | null } {
+    if (sets.pendingApprovalMsgIds.has(row.id)) {
+      return { requires_action: true, action_reason: "pending_approval" };
+    }
+    if (sets.openQuestionMsgIds.has(row.id)) {
+      return { requires_action: true, action_reason: "question_open" };
+    }
+    const text = String(row.text ?? "");
+    if (ACTION_TEXT_RE.test(text)) {
+      return { requires_action: true, action_reason: "approval_request" };
+    }
+    if (
+      TASK_ACTION_TEXT_RE.test(text)
+      || (typeof row.room_id === "string" && row.room_id.startsWith("task:") && TASK_ROOM_CUE_RE.test(text))
+    ) {
+      return { requires_action: true, action_reason: "task_mention" };
+    }
+    return { requires_action: false, action_reason: null };
+  }
+
+  function effectiveRoomKeyForHumanMsg(row: Pick<RawUndeliveredRow, "room_id" | "from_id">): string {
+    return (row.room_id ?? "").trim() || `direct:${row.from_id}`;
+  }
+
+  function getHumanUnread(searchParams: URLSearchParams, opts?: { humanPeerId?: string | null }) {
+    const roomFilter = (searchParams.get("room_id") ?? "").trim() || null;
+    const sinceIso = parseIsoParam(searchParams.get("since"), "since", RequestValidationError);
+    const untilIso = parseIsoParam(searchParams.get("until"), "until", RequestValidationError);
+    const rawKind = (searchParams.get("kind") ?? "all").trim().toLowerCase() || "all";
+    if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info") {
+      throw new RequestValidationError("kind must be one of all, action, info");
+    }
+    const limit = parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError);
+    const offset = parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError);
+
+    const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
+    if (humanPeerIds.length === 0) {
+      return {
+        ok: true,
+        total: 0,
+        server_total: 0,
+        action_count: 0,
+        info_count: 0,
+        human_peer_id: null,
+        by_room: [],
+        items: [],
+      };
+    }
+
+    const ph = humanPeerIds.map(() => "?").join(", ");
+    const allRows = db.query(
+      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+       FROM messages
+       WHERE delivered = 0 AND to_id IN (${ph})
+       ORDER BY sent_at DESC, id DESC`,
+    ).all(...humanPeerIds) as RawUndeliveredRow[];
+
+    const serverTotal = allRows.length;
+    const classifierSets = loadActionClassifierSets();
+    const peerLabels = loadPeerLabelMap();
+    const roomNames = loadRoomNameMap();
+
+    const scoped = allRows.filter((row) => {
+      if (roomFilter) {
+        const effRoom = effectiveRoomKeyForHumanMsg(row);
+        if (row.room_id !== roomFilter && effRoom !== roomFilter) return false;
+      }
+      if (sinceIso && row.sent_at < sinceIso) return false;
+      if (untilIso && row.sent_at > untilIso) return false;
+      return true;
+    });
+
+    const classified = scoped.map((row) => {
+      const cls = classifyHumanUnreadAction(row, classifierSets);
+      return { row, ...cls };
+    });
+
+    let actionCount = 0;
+    let infoCount = 0;
+    for (const entry of classified) {
+      if (entry.requires_action) actionCount += 1;
+      else infoCount += 1;
+    }
+
+    const filtered = rawKind === "all"
+      ? classified
+      : classified.filter((entry) => (rawKind === "action" ? entry.requires_action : !entry.requires_action));
+
+    const byRoomMap = new Map<string, {
+      room_id: string;
+      room_name: string;
+      count: number;
+      action_count: number;
+      oldest_at: string;
+      latest_at: string;
+    }>();
+
+    for (const entry of filtered) {
+      const key = effectiveRoomKeyForHumanMsg(entry.row);
+      const existing = byRoomMap.get(key);
+      if (!existing) {
+        byRoomMap.set(key, {
+          room_id: key,
+          room_name: resolveRoomName(entry.row.room_id, entry.row.from_id, roomNames, peerLabels),
+          count: 1,
+          action_count: entry.requires_action ? 1 : 0,
+          oldest_at: entry.row.sent_at,
+          latest_at: entry.row.sent_at,
+        });
+      } else {
+        existing.count += 1;
+        if (entry.requires_action) existing.action_count += 1;
+        if (entry.row.sent_at < existing.oldest_at) existing.oldest_at = entry.row.sent_at;
+        if (entry.row.sent_at > existing.latest_at) existing.latest_at = entry.row.sent_at;
+      }
+    }
+
+    const by_room = [...byRoomMap.values()].sort((a, b) =>
+      b.latest_at.localeCompare(a.latest_at) || b.count - a.count,
+    );
+
+    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason }) => ({
+      message_id: row.id,
+      room_id: row.room_id,
+      room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
+      from_id: row.from_id,
+      from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
+      preview: previewText(row.text),
+      created_at: row.sent_at,
+      requires_action,
+      action_reason,
+    }));
+
+    return {
+      ok: true,
+      total: filtered.length,
+      server_total: serverTotal,
+      action_count: actionCount,
+      info_count: infoCount,
+      human_peer_id: primaryHumanId,
+      by_room,
+      items,
+    };
+  }
+
+  function getHumanUnreadSummary(opts?: { humanPeerId?: string | null }): {
+    total: number;
+    action_count: number;
+    info_count: number;
+    human_peer_id: string | null;
+  } {
+    const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
+    if (humanPeerIds.length === 0) {
+      return { total: 0, action_count: 0, info_count: 0, human_peer_id: null };
+    }
+    const ph = humanPeerIds.map(() => "?").join(", ");
+    const rows = db.query(
+      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+       FROM messages
+       WHERE delivered = 0 AND to_id IN (${ph})`,
+    ).all(...humanPeerIds) as RawUndeliveredRow[];
+    const sets = loadActionClassifierSets();
+    let actionCount = 0;
+    for (const row of rows) {
+      if (classifyHumanUnreadAction(row, sets).requires_action) actionCount += 1;
+    }
+    return {
+      total: rows.length,
+      action_count: actionCount,
+      info_count: rows.length - actionCount,
+      human_peer_id: primaryHumanId,
+    };
+  }
+
+  function ackHumanUnread(
+    body: Record<string, unknown>,
+    opts?: { humanPeerId?: string | null; actorId?: string | null },
+  ) {
+    if (body.confirm !== true) {
+      throw new RequestValidationError("confirm: true is required to acknowledge human unread messages");
+    }
+
+    const hasMessageIds = Object.prototype.hasOwnProperty.call(body, "message_ids") && body.message_ids !== undefined;
+    const hasRoomId = Object.prototype.hasOwnProperty.call(body, "room_id") && body.room_id !== undefined;
+    if (!hasMessageIds && !hasRoomId) {
+      throw new RequestValidationError("either message_ids or room_id is required");
+    }
+    if (hasMessageIds && hasRoomId) {
+      throw new RequestValidationError("provide either message_ids or room_id, not both");
+    }
+
+    const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
+    if (humanPeerIds.length === 0) {
+      return { ok: true, acked_count: 0, remaining_total: 0, human_peer_id: null };
+    }
+
+    let mode: "message_ids" | "room_id";
+    let targetIds: number[] = [];
+    let roomIdArg: string | null = null;
+    let scopeArg: "info_only" | "all" = "info_only";
+
+    if (hasMessageIds) {
+      mode = "message_ids";
+      if (!Array.isArray(body.message_ids)) {
+        throw new RequestValidationError("message_ids must be an array of positive integers");
+      }
+      if (body.message_ids.length > MAX_ACK_IDS) {
+        throw new RequestValidationError(`message_ids cannot exceed ${MAX_ACK_IDS} items`);
+      }
+      const dedup = new Set<number>();
+      for (const raw of body.message_ids) {
+        if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+          throw new RequestValidationError("each message_id must be a positive integer");
+        }
+        dedup.add(raw);
+      }
+      targetIds = [...dedup];
+    } else {
+      mode = "room_id";
+      roomIdArg = typeof body.room_id === "string" ? body.room_id.trim() : "";
+      if (!roomIdArg) throw new RequestValidationError("room_id must be a non-empty string");
+      const rawScope = body.scope === undefined || body.scope === null || body.scope === ""
+        ? "info_only"
+        : String(body.scope).trim().toLowerCase();
+      if (rawScope !== "info_only" && rawScope !== "all") {
+        throw new RequestValidationError("scope must be 'info_only' or 'all'");
+      }
+      scopeArg = rawScope;
+
+      let upToId: number | null = null;
+      if (body.up_to_message_id !== undefined && body.up_to_message_id !== null) {
+        if (typeof body.up_to_message_id !== "number" || !Number.isInteger(body.up_to_message_id) || body.up_to_message_id <= 0) {
+          throw new RequestValidationError("up_to_message_id must be a positive integer");
+        }
+        upToId = body.up_to_message_id;
+      }
+
+      const humanPh = humanPeerIds.map(() => "?").join(", ");
+      const candidates = db.query(
+        `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+         FROM messages
+         WHERE delivered = 0 AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
+      ).all(...humanPeerIds, ...(upToId !== null ? [upToId] : [])) as RawUndeliveredRow[];
+
+      const roomMatched = candidates.filter((row) =>
+        row.room_id === roomIdArg || effectiveRoomKeyForHumanMsg(row) === roomIdArg,
+      );
+
+      if (scopeArg === "info_only") {
+        const sets = loadActionClassifierSets();
+        targetIds = roomMatched
+          .filter((row) => !classifyHumanUnreadAction(row, sets).requires_action)
+          .map((row) => row.id);
+      } else {
+        targetIds = roomMatched.map((row) => row.id);
+      }
+    }
+
+    const humanPh = humanPeerIds.map(() => "?").join(", ");
+    const result = db.transaction(() => {
+      const transitioned: DeliveredTransition[] = [];
+      for (let i = 0; i < targetIds.length; i += ACK_CHUNK_SIZE) {
+        const chunk = targetIds.slice(i, i + ACK_CHUNK_SIZE);
+        const idPh = chunk.map(() => "?").join(", ");
+        const matched = db.query(
+          `SELECT id, room_id, to_id FROM messages
+           WHERE delivered = 0 AND to_id IN (${humanPh}) AND id IN (${idPh})`,
+        ).all(...humanPeerIds, ...chunk) as DeliveredTransition[];
+        if (matched.length === 0) continue;
+        db.run(
+          `UPDATE messages SET delivered = 1
+           WHERE delivered = 0 AND to_id IN (${humanPh}) AND id IN (${idPh})`,
+          [...humanPeerIds, ...chunk],
+        );
+        for (const row of matched) transitioned.push(row);
+      }
+
+      const remRow = db.query(
+        `SELECT COUNT(*) AS n FROM messages WHERE delivered = 0 AND to_id IN (${humanPh})`,
+      ).get(...humanPeerIds) as { n: number } | null;
+      const remainingTotal = Number(remRow?.n ?? 0) || 0;
+
+      if (transitioned.length > 0) {
+        deps.insertActivityEvent({
+          kind: "queue_ack",
+          objectKey: "queue:human-unread",
+          roomId: roomIdArg,
+          actorId: opts?.actorId ?? primaryHumanId ?? "dashboard",
+          summary: mode === "room_id"
+            ? `사람 미확인 읽음 처리 (${roomIdArg}, ${scopeArg}): ${transitioned.length}건`
+            : `사람 미확인 읽음 처리: ${transitioned.length}건`,
+          payload: {
+            mode,
+            acked_count: transitioned.length,
+            remaining_total: remainingTotal,
+            requested_count: targetIds.length,
+            scope: mode === "room_id" ? scopeArg : "explicit_ids",
+            room_id: roomIdArg,
+            sample_ids: transitioned.slice(0, 20).map((r) => r.id),
+          },
+        });
+      }
+
+      return { transitioned, remainingTotal };
+    })();
+
+    if (result.transitioned.length > 0) {
+      deps.broadcastMessagesDelivered(result.transitioned);
+      deps.broadcastSnapshot();
+    }
+
+    return {
+      ok: true,
+      acked_count: result.transitioned.length,
+      remaining_total: result.remainingTotal,
+      human_peer_id: primaryHumanId,
+    };
+  }
+
+  function getBotDelivery(searchParams?: URLSearchParams) {
+    const botIdFilter = (searchParams?.get("bot_id") ?? "").trim() || null;
+    const rawStatus = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
+    if (rawStatus !== "all" && rawStatus !== "online" && rawStatus !== "offline") {
+      throw new RequestValidationError("status must be one of all, online, offline");
+    }
+    const limit = searchParams
+      ? parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError)
+      : 50;
+    const offset = searchParams
+      ? parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError)
+      : 0;
+
+    const allPeers = db.query(
+      `SELECT id, alias, role, status, kind, host_id, offline_since, backend_status, backend_error, last_seen, registered_at
+       FROM peers`,
+    ).all() as QueuePeerRow[];
+    const peerMap = new Map<string, QueuePeerRow>();
+    const humanIds = new Set<string>();
+    for (const p of allPeers) {
+      peerMap.set(p.id, p);
+      if ((p.role ?? "").toLowerCase() === "human") humanIds.add(p.id);
+    }
+
+    const peerLabels = loadPeerLabelMap();
+    const roomNames = loadRoomNameMap();
+
+    const undeliveredRows = db.query(
+      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+       FROM messages
+       WHERE delivered = 0
+       ORDER BY sent_at DESC, id DESC`,
+    ).all() as RawUndeliveredRow[];
+
+    const botRows: Array<{ row: RawUndeliveredRow; peer: QueuePeerRow }> = [];
+    const orphanRows: RawUndeliveredRow[] = [];
+
+    for (const row of undeliveredRows) {
+      if (humanIds.has(row.to_id)) continue;
+      const targetPeer = peerMap.get(row.to_id);
+      if (!targetPeer) {
+        orphanRows.push(row);
+        continue;
+      }
+      botRows.push({ row, peer: targetPeer });
+    }
+
+    let onlineBotStuckTotal = 0;
+    let offlineBotQueuedTotal = 0;
+
+    const byBotMap = new Map<string, {
+      bot_id: string;
+      bot_label: string;
+      status: string;
+      offline_since: string | null;
+      backend_status: string | null;
+      backend_error: string | null;
+      count: number;
+      oldest_at: string;
+      can_retry: boolean;
+      retry_policy_note: string;
+    }>();
+
+    for (const { row, peer } of botRows) {
+      const isOnline = peer.status === "online";
+      if (isOnline) onlineBotStuckTotal += 1;
+      else offlineBotQueuedTotal += 1;
+
+      const existing = byBotMap.get(peer.id);
+      if (!existing) {
+        const muted = deps.isPeerMuted(peer.id);
+        const hasWake = deps.hasWakeHook(peer);
+        const hasSse = deps.hasActiveSseSubscriber(peer);
+        const canRetry = !muted && (isOnline || hasSse || hasWake);
+        const retryPolicyNote = muted
+          ? "음소거 상태 — 재전송 보류"
+          : isOnline
+            ? "온라인 상태 — SSE 재전송 알림 가능"
+            : hasWake
+              ? "오프라인 — wake hook 깨우기 가능"
+              : "오프라인(wake hook 없음) — 재연결 시 자동 전달";
+        byBotMap.set(peer.id, {
+          bot_id: peer.id,
+          bot_label: (peer.alias ?? "").trim() || peer.id,
+          status: peer.status,
+          offline_since: peer.offline_since ?? null,
+          backend_status: peer.backend_status ?? null,
+          backend_error: peer.backend_error ?? null,
+          count: 1,
+          oldest_at: row.sent_at,
+          can_retry: canRetry,
+          retry_policy_note: retryPolicyNote,
+        });
+      } else {
+        existing.count += 1;
+        if (row.sent_at < existing.oldest_at) existing.oldest_at = row.sent_at;
+      }
+    }
+
+    const filteredBotRows = botRows.filter(({ peer }) => {
+      if (botIdFilter && peer.id !== botIdFilter) return false;
+      if (rawStatus === "online" && peer.status !== "online") return false;
+      if (rawStatus === "offline" && peer.status === "online") return false;
+      return true;
+    });
+
+    const by_bot = [...byBotMap.values()]
+      .filter((entry) => {
+        if (botIdFilter && entry.bot_id !== botIdFilter) return false;
+        if (rawStatus === "online" && entry.status !== "online") return false;
+        if (rawStatus === "offline" && entry.status === "online") return false;
+        return true;
+      })
+      .sort((a, b) => b.count - a.count || a.oldest_at.localeCompare(b.oldest_at));
+
+    const items = filteredBotRows.slice(offset, offset + limit).map(({ row, peer }) => ({
+      message_id: row.id,
+      to_id: row.to_id,
+      to_label: (peer.alias ?? "").trim() || peer.id,
+      from_id: row.from_id,
+      from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
+      room_id: row.room_id,
+      room_name: resolveRoomName(row.room_id, peer.id, roomNames, peerLabels),
+      preview: previewText(row.text),
+      created_at: row.sent_at,
+    }));
+
+    const orphans = orphanRows.slice(0, 100).map((row) => ({
+      message_id: row.id,
+      to_id: row.to_id,
+      from_id: row.from_id,
+      from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
+      room_id: row.room_id,
+      room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
+      preview: previewText(row.text),
+      created_at: row.sent_at,
+    }));
+
+    return {
+      ok: true,
+      total: botRows.length,
+      filtered_total: filteredBotRows.length,
+      online_bot_stuck_total: onlineBotStuckTotal,
+      offline_bot_queued_total: offlineBotQueuedTotal,
+      orphan_total: orphanRows.length,
+      by_bot,
+      items,
+      orphans,
+    };
+  }
+
+  function retryBotDelivery(rawBotId: string, body: Record<string, unknown>, opts?: { actorId?: string | null }) {
+    if (body.confirm !== true) {
+      throw new RequestValidationError("confirm: true is required to trigger bot delivery retry");
+    }
+    const cleanId = String(rawBotId ?? "").trim();
+    if (!cleanId) throw new RequestValidationError("botId is required");
+    const peer = deps.resolvePeer(cleanId) ?? deps.getPeer(cleanId);
+    if (!peer) throw new PeerNotFoundError(`Bot peer ${cleanId} not found`);
+    if ((peer.role ?? "").toLowerCase() === "human") {
+      throw new RequestValidationError("Bot delivery retry cannot target a human peer");
+    }
+
+    const pendingRow = db.query(
+      "SELECT COUNT(*) AS n, MIN(id) AS oldest_id FROM messages WHERE to_id = ? AND delivered = 0",
+    ).get(peer.id) as { n: number; oldest_id: number | null } | null;
+    const pendingCount = Number(pendingRow?.n ?? 0) || 0;
+    const oldestId = pendingRow?.oldest_id ? Number(pendingRow.oldest_id) : null;
+
+    if (deps.isPeerMuted(peer.id)) {
+      return {
+        ok: true,
+        bot_id: peer.id,
+        action: "offline_deferred" as const,
+        pending_count: pendingCount,
+        detail: "봇이 음소거(일시 정지) 상태여서 재전송을 보류했습니다. 음소거를 해제하면 메시지가 전달됩니다.",
+      };
+    }
+
+    const nowMs = Date.now();
+    const lastRetryMs = retryCooldownByBot.get(peer.id) ?? 0;
+    const inCooldown = nowMs - lastRetryMs < RETRY_COOLDOWN_MS;
+
+    const isOnlineOrSubscribed = peer.status === "online" || deps.hasActiveSseSubscriber(peer);
+    if (isOnlineOrSubscribed) {
+      if (!inCooldown) {
+        retryCooldownByBot.set(peer.id, nowMs);
+        deps.nudgePeerSse(peer);
+        if (peer.kind === "service" && oldestId !== null) {
+          deps.enqueueServiceDispatch(peer.id, oldestId);
+        }
+        deps.insertActivityEvent({
+          kind: "queue_retry",
+          objectKey: `queue:bot-delivery:${peer.id}`,
+          roomId: `direct:${peer.id}`,
+          actorId: opts?.actorId ?? "dashboard",
+          summary: `봇 전달 재시도 알림: ${peer.alias || peer.id} (대기 ${pendingCount}건)`,
+          payload: { bot_id: peer.id, action: "nudged", pending_count: pendingCount },
+        });
+      }
+      return {
+        ok: true,
+        bot_id: peer.id,
+        action: "nudged" as const,
+        pending_count: pendingCount,
+        detail: inCooldown
+          ? "방금 재전송 알림을 보냈습니다(쿨다운 내 중복 무시). 미전달 메시지는 그대로 유지됩니다."
+          : `온라인 봇(${peer.alias || peer.id})에 재전송 SSE wake 알림을 보냈습니다.`,
+      };
+    }
+
+    if (deps.hasWakeHook(peer)) {
+      if (!inCooldown) {
+        retryCooldownByBot.set(peer.id, nowMs);
+        const wake = deps.triggerWakeHookForPeer(peer);
+        deps.insertActivityEvent({
+          kind: "queue_retry",
+          objectKey: `queue:bot-delivery:${peer.id}`,
+          roomId: `direct:${peer.id}`,
+          actorId: opts?.actorId ?? "dashboard",
+          summary: `오프라인 봇 wake hook 호출: ${peer.alias || peer.id} (대기 ${pendingCount}건)`,
+          payload: { bot_id: peer.id, action: "wake_dispatched", pending_count: pendingCount, detail: wake.detail },
+        });
+        return {
+          ok: true,
+          bot_id: peer.id,
+          action: "wake_dispatched" as const,
+          pending_count: pendingCount,
+          detail: wake.detail,
+        };
+      }
+      return {
+        ok: true,
+        bot_id: peer.id,
+        action: "wake_dispatched" as const,
+        pending_count: pendingCount,
+        detail: "이미 wake 신호가 최근에 전송되었습니다(쿨다운 내 중복 무시).",
+      };
+    }
+
+    return {
+      ok: true,
+      bot_id: peer.id,
+      action: "offline_deferred" as const,
+      pending_count: pendingCount,
+      detail: `${peer.alias || peer.id}은(는) 현재 오프라인이며 설정된 wake hook이 없습니다. 봇이 다시 연결되면 대기 중인 ${pendingCount}건이 자동 전달됩니다.`,
+    };
+  }
+
+  return {
+    getHumanPeers,
+    resolveHumanScope,
+    getHumanUnread,
+    getHumanUnreadSummary,
+    ackHumanUnread,
+    getBotDelivery,
+    retryBotDelivery,
+  };
+}

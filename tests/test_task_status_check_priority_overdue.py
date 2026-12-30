@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -105,8 +106,12 @@ class PriorityOrderingAndCadenceTests(TaskStatusCheckCase):
         # Simulate a legacy/direct DB row carrying `urgent` priority.
         self.sqlite_exec("UPDATE tasks SET priority = 'urgent' WHERE id = ?", (urgent_id,))
 
-        # Close all schedules directly in SQLite and insert identical `due` timestamps
-        # so priority is the decisive ordering factor for the first batch of 5.
+        # Close all schedules and seed identical `due` timestamps atomically AFTER
+        # reconnecting HubBot. Inserting `due` rows while provider="none" races with
+        # the 50ms interval calling `releaseWithoutHubBot()`, which drains `due` rows
+        # to `review`+`idle` before `connect_brain()` completes; keeping all 7
+        # schedules `pending` until after `connect_brain()` guarantees `collect()`
+        # skips them until the single atomic commit exposes all 7 simultaneously.
         all_pairs = [
             (low_id, low_sched),
             *zip(normal_ids, normal_scheds),
@@ -114,16 +119,6 @@ class PriorityOrderingAndCadenceTests(TaskStatusCheckCase):
             (urgent_id, urgent_sched),
         ]
         due_at = "2020-01-01T00:00:00.000Z"
-        for tid, sid in all_pairs:
-            self.sqlite_exec("UPDATE bot_schedules SET status = 'done' WHERE id = ?", (sid,))
-            self.sqlite_exec(
-                """INSERT INTO task_status_checks (task_id, state, next_at, seen_at, checked_at)
-                   VALUES (?, 'due', ?, '', '')
-                   ON CONFLICT(task_id) DO UPDATE SET state='due', next_at=excluded.next_at""",
-                (tid, due_at),
-            )
-
-        batches: list[list[int]] = []
 
         def judge(task: dict[str, Any]) -> dict[str, Any]:
             return verdict("finished", "완료 확인")
@@ -131,6 +126,28 @@ class PriorityOrderingAndCadenceTests(TaskStatusCheckCase):
         # Record exact order received by the engine.
         self.engine.judge = judge
         self.connect_brain()
+
+        conn = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for tid, sid in all_pairs:
+                    conn.execute("UPDATE bot_schedules SET status = 'done' WHERE id = ?", (sid,))
+                    conn.execute(
+                        """INSERT INTO task_status_checks (task_id, state, next_at, seen_at, checked_at)
+                           VALUES (?, 'due', ?, '', '')
+                           ON CONFLICT(task_id) DO UPDATE SET state='due', next_at=excluded.next_at""",
+                        (tid, due_at),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+        batches: list[list[int]] = []
 
         _wait_for(lambda: len(self.engine.asked) >= 5, description="first batch of 5 swept")
         first_batch_ids = [item["task_id"] for item in self.engine.asked[:5]]
@@ -330,6 +347,7 @@ class OverdueOpenGapAndDoneSafetyTests(TaskStatusCheckCase):
 
     def test_completed_done_tasks_are_never_renagged(self) -> None:
         """Completed (`done`) tasks with past schedules, past due_at, and high priority are never swept."""
+        self.put_config({"provider": "none"})
         task_id, schedule_id = self.task_with_schedule("이미 완료된 긴급 업무", priority="high")
         past_at = iso_offset(-7200)
         self.request("PATCH", f"/api/tasks/{task_id}", {"status": "done", "due_at": past_at})
@@ -342,6 +360,7 @@ class OverdueOpenGapAndDoneSafetyTests(TaskStatusCheckCase):
         self.assertIsNone(view["effective_next_schedule_at"], view)
 
         self.engine.judge = lambda _t: verdict("working", "절대 호출되면 안 됨")
+        self.connect_brain()
         self.settle(0.5)
         self.assertEqual(self.looks(task_id), [], "done task must NEVER be re-nagged")
         self.assertEqual(self.sqlite_all("SELECT id FROM hubbot_briefing_items"), [])

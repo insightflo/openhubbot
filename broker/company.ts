@@ -73,8 +73,11 @@ export type Window = (typeof WINDOWS)[number];
 export const SOURCES = ["public", "admin", "bot", "hub"] as const;
 export type Source = (typeof SOURCES)[number];
 
+export const UNIT_KINDS = ["business", "org", "unit"] as const;
+export type UnitKind = (typeof UNIT_KINDS)[number];
+
 export interface UnitRow {
-  id: number; parent_id: number | null; name: string; goal: string; words: string; roles_json: string; room_id: string | null;
+  id: number; parent_id: number | null; name: string; unit_kind: UnitKind; goal: string; words: string; roles_json: string; room_id: string | null;
   status: "active" | "paused" | "closed"; review_days: number; created_at: string; updated_at: string; version: number;
 }
 export interface MeasureRow {
@@ -163,9 +166,12 @@ const PLACE = `hub_id TEXT NOT NULL DEFAULT '${HUB}'`;
 
 export function ensureCompanySchema(db: Database): void {
   db.run(`CREATE TABLE IF NOT EXISTS company_units (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ${PLACE}, parent_id INTEGER, name TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '', words TEXT NOT NULL DEFAULT '',
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ${PLACE}, parent_id INTEGER, name TEXT NOT NULL, unit_kind TEXT NOT NULL DEFAULT 'unit', goal TEXT NOT NULL DEFAULT '', words TEXT NOT NULL DEFAULT '',
     roles_json TEXT NOT NULL DEFAULT '{}', room_id TEXT, status TEXT NOT NULL DEFAULT 'active', review_days INTEGER NOT NULL DEFAULT 7,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1)`);
+  if (!(db.query("PRAGMA table_info(company_units)").all() as Array<{ name: string }>).some((c) => c.name === "unit_kind")) {
+    db.run("ALTER TABLE company_units ADD COLUMN unit_kind TEXT NOT NULL DEFAULT 'unit'");
+  }
   db.run(`CREATE TABLE IF NOT EXISTS company_measures (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ${PLACE}, unit_id INTEGER NOT NULL, name TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'result',
     better TEXT NOT NULL DEFAULT 'up', window TEXT NOT NULL DEFAULT 'now', source TEXT NOT NULL DEFAULT 'bot', reader_bot_id TEXT NOT NULL DEFAULT '', how TEXT NOT NULL DEFAULT '',
@@ -309,7 +315,9 @@ export function createCompanyModule(deps: CompanyDeps) {
       at = over.parent_id;
     }
     const row = {
-      parent_id: parent, name: has("name") || !old ? text(body.name, 60, "name", true) : old.name, goal: has("goal") ? text(body.goal, 300, "goal") : old?.goal ?? "",
+      parent_id: parent, name: has("name") || !old ? text(body.name, 60, "name", true) : old.name,
+      unit_kind: pick(body.unit_kind, UNIT_KINDS, (old?.unit_kind && UNIT_KINDS.includes(old.unit_kind as UnitKind) ? old.unit_kind : "unit") as UnitKind, "unit_kind"),
+      goal: has("goal") ? text(body.goal, 300, "goal") : old?.goal ?? "",
       words: has("words") ? text(body.words, 600, "words") : old?.words ?? "", roles_json: JSON.stringify(roles), room_id: has("room_id") ? flat(body.room_id) || null : old?.room_id ?? null,
       status: pick(body.status, ["active", "paused", "closed"] as const, old?.status ?? "active", "status"), review_days: number(body.review_days, old?.review_days ?? 7, 1, 90, "review_days"),
     };
