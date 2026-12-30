@@ -233,6 +233,7 @@ function resetBoardFiltersForRoute() {
   boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
   for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
  }
+ if (typeof clearBoardListColumnFilters === 'function') clearBoardListColumnFilters();
 }
 function applyWorkspaceBoardRoute(route) {
  const values = route && route.values ? route.values : {};

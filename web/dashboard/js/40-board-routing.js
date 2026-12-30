@@ -55,6 +55,7 @@ function boardActiveControl() {
  if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;
  if (active.id === 'boardSearch' || active.id === 'boardQuickAddInput') return null;
  if (tag === 'INPUT' && typeof active.closest === 'function' && active.closest('.task-followup-form')) return null;
+ if (typeof active.closest === 'function' && active.closest('.board-col-filter-pop, .board-challenge-pop')) return null;
  return active;
 }
 function clearBoardRenderDeferBinding() {
@@ -121,7 +122,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : '', typeof boardTopicColorSig === 'function' ? boardTopicColorSig() : ''
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : '', typeof boardTopicColorSig === 'function' ? boardTopicColorSig() : '', typeof boardListColumnFiltersSig === 'function' ? boardListColumnFiltersSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -247,6 +248,7 @@ function resetBoardFilters() {
   boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
   for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
  }
+ if (typeof clearBoardListColumnFilters === 'function') clearBoardListColumnFilters();
  if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); renderBoard();
 }
 async function moveTaskStatus(taskId, nextStatus, opts = {}) {
@@ -699,7 +701,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  thCb.append(allCb);
  hr.append(thCb);
 
- const makeSortTh = (key, label) => {
+ const makeSortTh = (key, label, filterKey = null) => {
   const th = document.createElement('th');
   const active = boardListSort.key === key;
   th.setAttribute('aria-sort', active ? (boardListSort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
@@ -711,15 +713,22 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
    persistBoardListSort();
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');   renderBoard();
   });
-  th.append(btn);
+  if (filterKey && typeof createBoardColFilterButton === 'function') {
+   const inner = el('div', 'board-th-inner');
+   inner.append(btn, createBoardColFilterButton(filterKey));
+   th.append(inner);
+  } else {
+   th.append(btn);
+  }
   return th;
  };
  hr.append(
   makeSortTh('title', t('제목', 'Title')),
-  makeSortTh('status', t('상태', 'Status')),
-  makeSortTh('priority', t('우선순위', 'Priority')),
-  el('th', '', t('담당 봇', 'Assignees')),
-  makeSortTh('scheduled', t('일정', 'Schedule')), makeSortTh('updated', t('업데이트', 'Updated'))
+  makeSortTh('status', t('상태', 'Status'), 'status'),
+  makeSortTh('priority', t('우선순위', 'Priority'), 'priority'),
+  typeof createBoardAssigneesHeaderTh === 'function' ? createBoardAssigneesHeaderTh() : el('th', '', t('담당 봇', 'Assignees')),
+  makeSortTh('scheduled', t('일정', 'Schedule')), makeSortTh('updated', t('업데이트', 'Updated')),
+  el('th', 'board-list-act-th', t('실행', 'Action'))
  );
  thead.append(hr);
  table.append(thead);
@@ -729,8 +738,8 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   if (typeof renderBoardListPager === 'function') renderBoardListPager({ totalItems: 0 });
   const tr = document.createElement('tr');
   const td = document.createElement('td');
-  td.colSpan = 7;
-  const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter);
+  td.colSpan = 8;
+  const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter || (typeof hasActiveBoardListColumnFilters === 'function' && hasActiveBoardListColumnFilters()));
   const emptyBox = el('div', 'empty-state');
   emptyBox.append(el('p', 'empty', hasActiveFilter && allTasksLength ? t('필터 조건에 맞는 업무가 없습니다.', 'No tasks match active filters.') : t('등록된 업무가 없습니다.', 'No tasks yet.')));
   if (hasActiveFilter && allTasksLength) {
@@ -818,9 +827,10 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
 
   const tdPrio = document.createElement('td');
   const prio = String(tk.priority || 'normal').toLowerCase();
-  const prioSpan = el('span', 'board-prio-pill' + (prio === 'high' ? ' is-high' : ''));
-  if (prio === 'high') prioSpan.append(createKubaiIcon('flame', { size: 'sm' }));
-  prioSpan.append(el('span', 'kub-lbl', prio === 'high' ? t('높음', 'High') : (prio === 'low' ? t('낮음', 'Low') : t('보통', 'Normal'))));
+  const isHotPrio = prio === 'urgent' || prio === 'high';
+  const prioSpan = el('span', 'board-prio-pill' + (prio === 'urgent' ? ' is-urgent is-high' : (prio === 'high' ? ' is-high' : '')));
+  if (isHotPrio) prioSpan.append(createKubaiIcon('flame', { size: 'sm' }));
+  prioSpan.append(el('span', 'kub-lbl', prio === 'urgent' ? t('긴급', 'Urgent') : (prio === 'high' ? t('높음', 'High') : (prio === 'low' ? t('낮음', 'Low') : t('보통', 'Normal')))));
   tdPrio.append(prioSpan);
 
   const tdAssignees = document.createElement('td');
@@ -844,8 +854,10 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   const tdUpdated = document.createElement('td');
   const updatedStamp = tk.updated_at || tk.created_at;
   tdUpdated.append(el('span', 'board-list-time', typeof relative === 'function' ? relative(updatedStamp) : text(updatedStamp)));
+  const tdAction = typeof createBoardRowChallengeCell === 'function' ? createBoardRowChallengeCell(tk, peerById) : document.createElement('td');
 
   tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdSched, tdUpdated);
+  tr.append(tdAction);
   if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(tr, tk); tbody.append(tr);
  }
  table.append(tbody);
@@ -914,6 +926,8 @@ function setBoardMode(open, pushUrl = true) {
   renderBoard();
  } else {
   closeTaskInspector(false);
+  if (typeof closeBoardColFilterPopover === 'function') closeBoardColFilterPopover(false);
+  if (typeof closeBoardChallengePopover === 'function') closeBoardChallengePopover(false);
   if (typeof closeBoardExportMenu === 'function') closeBoardExportMenu(false);
   renderBoardBulkBar();
   requestAnimationFrame(() => {
@@ -931,6 +945,11 @@ function handleBoardFilterChipClick(event) {
  const start = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget && rawTarget.parentNode;
  const btn = start && typeof start.closest === 'function' ? start.closest('.board-chip') : null;
  if (!btn || !btn.dataset) return;
+ if (btn.dataset.colFilter) {
+  if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+  if (typeof openBoardColFilterPopover === 'function') openBoardColFilterPopover(btn.dataset.colFilter, btn);
+  return;
+ }
  const quick = btn.dataset.quickFilter || '';
  let handled = true;
  if (quick === 'high') {
@@ -940,6 +959,11 @@ function handleBoardFilterChipClick(event) {
   if (boardUnassignedOnly) boardAssigneeFilter = '';
  } else if (quick === 'hide_done') {
   boardHideDone = !boardHideDone;
+ } else if (quick === 'reset_col_filters') {
+  if (typeof clearBoardListColumnFilters === 'function') clearBoardListColumnFilters();
+  boardAssigneeFilter = '';
+  boardStatusFilter = '';
+  boardUnassignedOnly = false;
  } else if (Object.prototype.hasOwnProperty.call(btn.dataset, 'assigneeId')) {
   boardAssigneeFilter = btn.dataset.assigneeId || '';
   boardUnassignedOnly = false;
@@ -956,28 +980,32 @@ function syncBoardFilterChips(filtersEl, allTasks) {
   filtersEl.dataset.delegatedBound = '1';
   filtersEl.addEventListener('click', handleBoardFilterChipClick);
  }
- const bots = botPeers();
- const activeCountByBot = new Map();
  let highCnt = 0, unassignedCnt = 0;
  for (const tk of allTasks) {
-  const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
-  if (tk.status !== 'done') {
-   for (const aid of assignees) activeCountByBot.set(aid, (activeCountByBot.get(aid) || 0) + 1);
-   if (tk.priority === 'high') highCnt += 1;
+  if (tk && tk.status !== 'done') {
+   const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
+   const pr = String(tk.priority || '').toLowerCase();
+   if (pr === 'high' || pr === 'urgent') highCnt += 1;
    if (!assignees.length) unassignedCnt += 1;
   }
  }
- const openTotal = allTasks.filter(x => x.status !== 'done').length;
+ const assigneeCnt = typeof getBoardColFilterCount === 'function'
+  ? getBoardColFilterCount('assignees')
+  : (boardAssigneeFilter ? 1 : 0);
+ const hasColFilters = Boolean(
+  (typeof hasActiveBoardListColumnFilters === 'function' && hasActiveBoardListColumnFilters()) ||
+  boardAssigneeFilter ||
+  boardStatusFilter
+ );
  const filtersSig = JSON.stringify([
   typeof lang !== 'undefined' ? lang : '',
   boardHighOnly,
   boardUnassignedOnly,
   boardHideDone,
-  boardAssigneeFilter,
   highCnt,
   unassignedCnt,
-  openTotal,
-  bots.map(b => b.id + ':' + peerLabel(b) + ':' + (activeCountByBot.get(b.id) || 0)),
+  assigneeCnt,
+  hasColFilters,
  ]);
  if (filtersEl.dataset.renderSig === filtersSig) return;
  filtersEl.dataset.renderSig = filtersSig;
@@ -993,19 +1021,26 @@ function syncBoardFilterChips(filtersEl, allTasks) {
  addQuickChip('high', t('🔥 긴급', '🔥 High'), boardHighOnly, highCnt);
  addQuickChip('unassigned', t('👤 미배정', '👤 Unassigned'), boardUnassignedOnly, unassignedCnt);
  addQuickChip('hide_done', t('🙈 완료 숨김', '🙈 Hide Done'), boardHideDone, null);
- filtersEl.append(el('span', 'board-filter-sep'));
- const addChip = (id, label, color, cnt) => {
-  const b = el('button','board-chip');
-  b.type = 'button';
-  b.dataset.assigneeId = id;
-  b.setAttribute('aria-pressed', String(boardAssigneeFilter === id && !boardUnassignedOnly));
-  if (color) { const d = el('i'); d.style.background = color; b.append(d); }
-  b.append(document.createTextNode(label + (cnt > 0 ? ' · ' + cnt : '')));
-  filtersEl.append(b);
- };
- addChip('', t('전체','All'), '', openTotal);
- for (const bot of bots) {
-  addChip(bot.id, peerLabel(bot), colorForEndpoint(bot.id), activeCountByBot.get(bot.id) || 0);
+ const botTrigger = el('button', 'board-chip board-toolbar-bot-trigger' + (assigneeCnt > 0 ? ' is-active' : ''));
+ botTrigger.type = 'button';
+ botTrigger.id = 'boardToolbarAssigneeFilterBtn';
+ botTrigger.dataset.colFilter = 'assignees';
+ botTrigger.setAttribute('aria-haspopup', 'dialog');
+ botTrigger.setAttribute('aria-controls', 'boardColFilterPopover');
+ botTrigger.setAttribute('aria-expanded', 'false');
+ botTrigger.setAttribute('aria-pressed', String(assigneeCnt > 0));
+ const botLabel = assigneeCnt > 0
+  ? t('담당 봇 (' + assigneeCnt + ')', 'Assignees (' + assigneeCnt + ')')
+  : t('담당 봇', 'Assignees');
+ botTrigger.setAttribute('aria-label', botLabel + ' ' + t('다중 필터', 'multi-select filter'));
+ botTrigger.append(document.createTextNode(botLabel + ' ▾'));
+ filtersEl.append(botTrigger);
+ if (hasColFilters) {
+  const resetChip = el('button', 'board-chip board-toolbar-reset-chip', t('필터 초기화', 'Reset filters'));
+  resetChip.type = 'button';
+  resetChip.dataset.quickFilter = 'reset_col_filters';
+  resetChip.setAttribute('aria-label', t('활성 필터 초기화', 'Reset active filters'));
+  filtersEl.append(resetChip);
  }
 }
 function renderBoard() {
@@ -1044,9 +1079,12 @@ function renderBoard() {
   resolveName: displayName,
  });
  if (typeof syncBoardMultiFilterUi === 'function') syncBoardMultiFilterUi();
- const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
+ const multiVisible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
   ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
   : baseVisible;
+ const visible = typeof applyBoardListColumnFilters === 'function'
+  ? applyBoardListColumnFilters(multiVisible)
+  : multiVisible;
  lastFilteredBoardTasks = visible;
  const isListMode = boardViewMode === 'list';
  const isTimelineMode = boardViewMode === 'timeline';

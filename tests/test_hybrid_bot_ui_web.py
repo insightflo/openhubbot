@@ -150,7 +150,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 57, "template must wire exactly 57 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 58, "template must wire exactly 58 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -168,7 +168,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
             directory = ROOT / "web" / "dashboard" / subdir
             self.assertTrue(directory.is_dir(), f"missing module directory: {directory}")
             modules.extend(sorted(p for p in directory.iterdir() if p.is_file()))
-        self.assertEqual(len(modules), 57, f"expected 57 modular sources, found {len(modules)}")
+        self.assertEqual(len(modules), 58, f"expected 58 modular sources, found {len(modules)}")
         data = HYBRID_CSS_PATH.read_bytes()
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")
@@ -1069,8 +1069,11 @@ let boardHighOnly = false;
 let boardUnassignedOnly = false;
 let boardHideDone = false;
 let boardAssigneeFilter = '';
+let boardStatusFilter = '';
 const routeCalls = [];
+const colFilterOpens = [];
 let renderCalls = 0;
+function openBoardColFilterPopover(kind, btn) { colFilterOpens.push({ kind, id: btn && btn.id }); }
 const tasks = [
  { id: 1, status: 'in_progress', priority: 'high', assignees: ['bot-a'] },
  { id: 2, status: 'queued', priority: 'normal', assignees: [] },
@@ -1089,7 +1092,7 @@ function renderBoard() {
         harness += click_fn + "\n" + sync_fn + r'''
 function chips() { return filtersEl.querySelectorAll('.board-chip'); }
 function quickChip(key) { return chips().find(btn => btn.dataset.quickFilter === key) || null; }
-function assigneeChip(id) { return chips().find(btn => btn.dataset.assigneeId === id) || null; }
+function botTriggerChip() { return chips().find(btn => btn.dataset.colFilter === 'assignees') || null; }
 function delegatedListenerCount() { return (filtersEl.listeners.click || []).length; }
 syncBoardFilterChips(filtersEl, tasks);
 const firstHigh = quickChip('high');
@@ -1103,6 +1106,7 @@ const stable = {
  delegatedListeners: delegatedListenerCount(),
  childCount: firstChildCount,
  quickButtonListeners: Object.keys(firstHigh.listeners).length,
+ hasPerBotStrip: chips().some(btn => Object.prototype.hasOwnProperty.call(btn.dataset, 'assigneeId')),
 };
 firstHigh.click();
 const afterHigh = {
@@ -1112,26 +1116,10 @@ const afterHigh = {
  replaceCalls: filtersEl.replaceChildrenCalls,
  delegatedListeners: delegatedListenerCount(),
 };
-quickChip('unassigned').click();
-const afterUnassigned = {
- active: boardUnassignedOnly,
- assignee: boardAssigneeFilter,
- renderCalls,
- replaceCalls: filtersEl.replaceChildrenCalls,
-};
-const botChip = assigneeChip('bot-a');
-const colorDot = botChip.children.find(child => child.tagName === 'I') || botChip;
-colorDot.click();
-const afterBot = {
- assignee: boardAssigneeFilter,
- unassigned: boardUnassignedOnly,
- renderCalls,
+botTriggerChip().click();
+const afterBotTrigger = {
+ colFilterOpens: colFilterOpens.slice(),
  delegatedListeners: delegatedListenerCount(),
-};
-assigneeChip('').click();
-const afterAll = {
- assignee: boardAssigneeFilter,
- renderCalls,
 };
 tasks.push({ id: 4, status: 'queued', priority: 'high', assignees: ['bot-b'] });
 const beforeCountUpdate = filtersEl.replaceChildrenCalls;
@@ -1147,7 +1135,7 @@ const afterHideDone = {
  renderCalls,
  delegatedListeners: delegatedListenerCount(),
 };
-console.log(JSON.stringify({ stable, afterHigh, afterUnassigned, afterBot, afterAll, countUpdate, afterHideDone }));
+console.log(JSON.stringify({ stable, afterHigh, afterBotTrigger, countUpdate, afterHideDone }));
 '''
         result = _run_node_json(harness)
 
@@ -1155,18 +1143,21 @@ console.log(JSON.stringify({ stable, afterHigh, afterUnassigned, afterBot, after
         self.assertTrue(result["stable"]["sameNode"])
         self.assertTrue(result["stable"]["sigUnchanged"])
         self.assertEqual(result["stable"]["delegatedListeners"], 1)
-        self.assertEqual(result["stable"]["childCount"], 7)
+        # Wave 4B (#17): High, hidden-by-CSS Unassigned anchor, Hide Done, and compact Assignees trigger (no 40-bot chip strip)
+        self.assertEqual(result["stable"]["childCount"], 4)
+        self.assertFalse(result["stable"]["hasPerBotStrip"])
         self.assertEqual(result["stable"]["quickButtonListeners"], 0)
 
         self.assertEqual(
             result["afterHigh"],
             {"active": True, "renderCalls": 1, "routeCalls": 1, "replaceCalls": 2, "delegatedListeners": 1},
         )
-        self.assertEqual(result["afterUnassigned"], {"active": True, "assignee": "", "renderCalls": 2, "replaceCalls": 3})
-        self.assertEqual(result["afterBot"], {"assignee": "bot-a", "unassigned": False, "renderCalls": 3, "delegatedListeners": 1})
-        self.assertEqual(result["afterAll"], {"assignee": "", "renderCalls": 4})
+        self.assertEqual(
+            result["afterBotTrigger"],
+            {"colFilterOpens": [{"kind": "assignees", "id": "boardToolbarAssigneeFilterBtn"}], "delegatedListeners": 1},
+        )
         self.assertEqual(result["countUpdate"], {"rebuilt": True, "delegatedListeners": 1, "renderSigChanged": True})
-        self.assertEqual(result["afterHideDone"], {"active": True, "renderCalls": 5, "delegatedListeners": 1})
+        self.assertEqual(result["afterHideDone"], {"active": True, "renderCalls": 2, "delegatedListeners": 1})
 
 
 class SseActiveControlRenderDeferTests(unittest.TestCase):

@@ -475,6 +475,37 @@
    </section>
   </div>
  </aside>
+ <div id="boardColFilterPopover" class="board-col-filter-pop kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="boardColFilterTitle" hidden>
+  <header class="bcf-head">
+   <strong id="boardColFilterTitle" class="bcf-title">필터</strong>
+   <span id="boardColFilterCount" class="bcf-active-cnt" hidden>0</span>
+   <button type="button" id="boardColFilterCloseBtn" class="bcf-close" aria-label="컬럼 필터 닫기">×</button>
+  </header>
+  <div id="boardColFilterSearchWrap" class="bcf-search-wrap" hidden>
+   <input type="search" id="boardColFilterSearch" class="bcf-search" placeholder="봇 이름으로 검색…" aria-label="담당 봇 검색" autocomplete="off">
+  </div>
+  <div id="boardColFilterList" class="bcf-list" role="group" aria-label="필터 항목 선택"></div>
+  <footer class="bcf-foot">
+   <button type="button" id="boardColFilterSelectAllBtn" class="bcf-foot-btn" hidden>모두 선택</button>
+   <button type="button" id="boardColFilterClearBtn" class="bcf-foot-btn">초기화</button>
+   <button type="button" id="boardColFilterDoneBtn" class="bcf-foot-btn bcf-foot-done">닫기</button>
+  </footer>
+ </div>
+ <div id="boardChallengePopover" class="board-challenge-pop kub-pop-card" role="dialog" aria-modal="false" aria-labelledby="boardChallengeTitle" hidden>
+  <header class="bch-head">
+   <div class="bch-head-meta">
+    <strong id="boardChallengeTitle" class="bch-title">빠른 챌린지</strong>
+    <span id="boardChallengeTargets" class="bch-targets"></span>
+   </div>
+   <button type="button" id="boardChallengeCloseBtn" class="bcf-close" aria-label="챌린지 창 닫기">×</button>
+  </header>
+  <div id="boardChallengePresets" class="bch-presets" role="group" aria-label="빠른 독촉 문구"></div>
+  <form id="boardChallengeForm" class="bch-form" autocomplete="off">
+   <input type="text" id="boardChallengeInput" class="bch-input" maxlength="500" placeholder="직접 메시지 입력…" aria-label="챌린지 메시지 입력">
+   <button type="submit" id="boardChallengeSendBtn" class="bch-send-btn">전송</button>
+  </form>
+  <p id="boardChallengeStatus" class="bch-status" role="status" aria-live="polite" hidden></p>
+ </div>
 </section>
  <section id="scheduleSpace" class="schedule-space hidden" aria-labelledby="scheduleTitle">
   <header class="schedule-head">
