@@ -861,6 +861,78 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                     }
                 )
                 return
+            if path == "/api/executive-overview":
+                with lock:
+                    approvals = copy.deepcopy(state["approvals"])
+                pending = [a for a in approvals if a.get("status") == "pending"]
+                now_iso = _utc_iso(datetime.now(timezone.utc))
+                self._json(
+                    {
+                        "ok": True,
+                        "window": (query.get("window") or ["7d"])[0],
+                        "range_start_iso": now_iso,
+                        "range_end_iso": now_iso,
+                        "range_label_kst": "12/24-12/30 KST",
+                        "snapshot_at": now_iso,
+                        "prior_comparison_available": False,
+                        "kpis": {
+                            "orgs": {"total": 0, "active": 0, "paused": 0, "has_unassigned_bots": True},
+                            "businesses": {"total": 0, "on_track": 0, "warning": 0, "unmeasured": 0, "unclassified_count": 0},
+                            "tasks": {"open": 0, "in_progress": 0, "review": 0, "queued": 0, "overdue": 0, "done_total": 0, "done_in_window": 0, "completion_rate_pct": None},
+                            "ceo_decisions": {"total": len(pending), "approvals_pending": len(pending), "questions_open": 0, "org_problems": 0, "operational_alerts": 0},
+                            "bots": {"online": 1, "total": 1, "offline": 0, "working_now": 0, "waiting_now": 0, "idle_now": 1},
+                            "queues": {"human_unread_total": 0, "human_action_total": 0, "bot_delivery_total": 0, "bot_online_stuck_total": 0, "orphan_total": 0},
+                        },
+                        "orgs": [],
+                        "businesses": [],
+                        "financial_summary": {"revenue_cost_profit": {"status": "unlinked"}, "customer_funnel": {"status": "by_goal_measure", "count": 0}},
+                        "operations": {
+                            "snapshot": {"at": now_iso, "working_now_bots": 0, "waiting_now_bots": 0, "idle_now_bots": 1, "offline_bots": 0, "human_unread_total": 0, "bot_delivery_total": 0, "bot_online_stuck_total": 0, "orphan_total": 0, "next_schedules_count": 0, "company_mode": "off", "missing_reviews_count": 0, "missing_measures_count": 0, "open_incidents_count": 0},
+                            "last_24h": {"window_hours": 24, "delayed_or_failed_count": 0, "adapter_error_count": 0, "delivery_rate_pct": None, "delivery_total_24h": 0, "delivery_delivered_24h": 0, "company_tokens_7d": 0, "company_tokens_budget_7d": 0, "cost_budget": {"status": "unmeasured"}, "verified_cycles_7d": {"completed": 0, "total": 0}},
+                        },
+                        "matrix": {"businesses": [], "rows": [], "unlinked_summary": {"missing_business_count": 0, "missing_org_count": 0, "missing_both_count": 0, "total_unlinked_active": 0}, "unlinked_tasks_count": 0},
+                        "decisions": [
+                            {
+                                "id": f"approval:{a['id']}",
+                                "source_kind": "approval",
+                                "source_id": a["id"],
+                                "category": "approval",
+                                "category_label": "승인 대기",
+                                "title": a.get("title", ""),
+                                "detail": a.get("summary", ""),
+                                "due_at": None,
+                                "room_id": None,
+                                "task_id": None,
+                                "bot_id": a.get("requester_id"),
+                                "unit_id": None,
+                                "action_label": "승인 검토",
+                                "action_target": f"/api/approvals/{a['id']}",
+                            }
+                            for a in pending
+                        ],
+                        "activity_time": {
+                            "window": "7d",
+                            "range_start_iso": now_iso,
+                            "range_end_iso": now_iso,
+                            "range_label_kst": "12/24-12/30 KST",
+                            "has_history": False,
+                            "coverage_pct": 0,
+                            "utilization_pct": None,
+                            "idle_pct": None,
+                            "working_hours": 0,
+                            "waiting_hours": 0,
+                            "idle_hours": 0,
+                            "offline_hours": 0,
+                            "unknown_hours": 0,
+                            "prior_comparison_available": False,
+                            "prior_period": {"available": False, "coverage_pct": 0, "utilization_pct": None, "idle_pct": None, "delta_utilization_pp": None},
+                            "by_org": [],
+                            "by_bot": [],
+                            "long_idle_bots": [],
+                        },
+                    }
+                )
+                return
             if path == "/api/messages":
                 room = (query.get("room_id") or [""])[0]
                 rows = [m for m in fixture["messages"] if not room or m.get("room_id") == room]

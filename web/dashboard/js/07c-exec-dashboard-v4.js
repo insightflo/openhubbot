@@ -17,6 +17,7 @@ var execV4State = {
  lastFetchedAt: 0,
  lastFetchWindow: '',
  fetchSeq: 0,
+ inFlightPromise: null,
  lastRenderSig: '',
 };
 
@@ -182,42 +183,53 @@ function execActiveOverviewData() {
 async function fetchExecutiveOverviewV4(opts) {
  const options = opts || {};
  const win = options.window || execV4State.window || '7d';
- if (typeof api !== 'function') return null;
+ if (typeof api !== 'function' || execV4State.fallbackOnly) return null;
+ if (!options.force && execV4State.inFlightPromise && execV4State.lastFetchWindow === win) {
+  return execV4State.inFlightPromise;
+ }
  const now = Date.now();
  if (!options.force && execV4State.data && execV4State.lastFetchWindow === win && (now - execV4State.lastFetchedAt) < 1200) {
   return execV4State.data;
  }
  const seq = ++execV4State.fetchSeq;
  execV4State.loading = true;
+ execV4State.lastFetchWindow = win;
  execV4State.error = '';
- try {
-  const payload = await api('/api/executive-overview?window=' + encodeURIComponent(win));
-  if (seq !== execV4State.fetchSeq) return null;
-  if (payload && payload.ok) {
-   execV4State.data = payload;
-   execV4State.fallbackOnly = false;
-   execV4State.lastFetchedAt = Date.now();
-   execV4State.lastFetchWindow = win;
-   execV4State.error = '';
+ const run = (async () => {
+  try {
+   const payload = await api('/api/executive-overview?window=' + encodeURIComponent(win));
+   if (seq !== execV4State.fetchSeq) return null;
+   if (payload && payload.ok) {
+    execV4State.data = payload;
+    execV4State.fallbackOnly = false;
+    execV4State.lastFetchedAt = Date.now();
+    execV4State.lastFetchWindow = win;
+    execV4State.error = '';
+    renderExecDashboardV4(true, { skipFetch: true });
+    return payload;
+   }
+   execV4State.error = execT('경영 대시보드 응답 형식이 올바르지 않습니다.', 'Invalid executive overview response.');
    renderExecDashboardV4(true, { skipFetch: true });
-   return payload;
+   return null;
+  } catch (err) {
+   if (seq !== execV4State.fetchSeq) return null;
+   if (err && (err.status === 404 || err.status === 501)) {
+    execV4State.fallbackOnly = true;
+    execV4State.error = '';
+   } else {
+    execV4State.error = (err && err.message) ? String(err.message) : execT('경영 현황을 불러오지 못했습니다.', 'Could not load executive overview.');
+   }
+   renderExecDashboardV4(true, { skipFetch: true });
+   return null;
+  } finally {
+   if (seq === execV4State.fetchSeq) {
+    execV4State.loading = false;
+    execV4State.inFlightPromise = null;
+   }
   }
-  execV4State.error = execT('경영 대시보드 응답 형식이 올바르지 않습니다.', 'Invalid executive overview response.');
-  renderExecDashboardV4(true, { skipFetch: true });
-  return null;
- } catch (err) {
-  if (seq !== execV4State.fetchSeq) return null;
-  if (err && (err.status === 404 || err.status === 501)) {
-   execV4State.fallbackOnly = true;
-   execV4State.error = '';
-  } else {
-   execV4State.error = (err && err.message) ? String(err.message) : execT('경영 현황을 불러오지 못했습니다.', 'Could not load executive overview.');
-  }
-  renderExecDashboardV4(true, { skipFetch: true });
-  return null;
- } finally {
-  if (seq === execV4State.fetchSeq) execV4State.loading = false;
- }
+ })();
+ execV4State.inFlightPromise = run;
+ return run;
 }
 
 function refreshExecutiveOverviewV4(opts) {
@@ -1253,6 +1265,7 @@ function execBuildSignature(data) {
 }
 
 function renderExecDashboardV4(force, opts) {
+ if (typeof execV4State === 'undefined' || !execV4State) return;
  const host = $('homeOverviewSpace');
  if (!host) return;
  const options = opts || {};
@@ -1265,8 +1278,9 @@ function renderExecDashboardV4(force, opts) {
   host.replaceChildren(root);
  }
 
- // Trigger live fetch if needed (never blocking immediate render)
- if (!options.skipFetch && !execV4State.fallbackOnly) {
+ // Trigger live fetch once the initial snapshot/session is ready (never blocking immediate render)
+ const hasSnapshot = typeof displayed !== 'undefined' && Boolean(displayed);
+ if (!options.skipFetch && !execV4State.fallbackOnly && hasSnapshot) {
   const needsFetch = Boolean(force) || !execV4State.data || execV4State.lastFetchWindow !== execV4State.window || (Date.now() - execV4State.lastFetchedAt) > 15000;
   if (needsFetch && !execV4State.loading) {
    void fetchExecutiveOverviewV4({ window: execV4State.window, force: Boolean(force) });
@@ -1362,4 +1376,7 @@ if (typeof window !== 'undefined') {
  window.refreshExecutiveOverviewV4 = refreshExecutiveOverviewV4;
  window.setExecV4Window = setExecV4Window;
  window.setExecV4Focus = setExecV4Focus;
+}
+if (document.body && document.body.classList.contains('overview-mode')) {
+ renderExecDashboardV4(false);
 }

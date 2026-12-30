@@ -37,6 +37,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -56,12 +57,7 @@ TEMPLATE_HTML = DASH / "index.template.html"
 DASHBOARD_HTML = ROOT / "dashboard.html"
 
 FORBIDDEN_TOKENS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "state.peers", "\u2014")
-SHOT_DIR = Path(
-    os.environ.get(
-        "PEERS_EXEC_V4_SHOT_DIR",
-        "/Users/kwak/.gemini/antigravity-cli/brain/8baeb5be-859f-42d9-b466-93dd2aa7d0ca/scratch/exec-v4-shots",
-    )
-)
+ENV_SHOT_DIR = os.environ.get("EXEC_V4_SHOTS_DIR") or os.environ.get("PEERS_EXEC_V4_SHOT_DIR") or ""
 
 
 def _iso(dt: datetime) -> str:
@@ -124,13 +120,34 @@ class ExecDashboardV4StaticGateTests(unittest.TestCase):
 
 class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
     test_real_chrome_screenshots_board_list_schedule_and_popover = None  # inherited setup only
+    _shot_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    _shot_dir: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        if ENV_SHOT_DIR:
+            cls._shot_dir = Path(ENV_SHOT_DIR)
+        else:
+            cls._shot_tmpdir = tempfile.TemporaryDirectory(prefix="exec-v4-shots-")
+            cls._shot_dir = Path(cls._shot_tmpdir.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            super().tearDownClass()
+        finally:
+            if cls._shot_tmpdir is not None:
+                cls._shot_tmpdir.cleanup()
+                cls._shot_tmpdir = None
 
     def js(self, expr: str) -> Any:
         return self.cdp.evaluate(self.session, expr)
 
     def shot(self, name: str) -> Path:
-        SHOT_DIR.mkdir(parents=True, exist_ok=True)
-        with mock.patch.object(live, "QA_DIR", SHOT_DIR):
+        assert self._shot_dir is not None
+        self._shot_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(live, "QA_DIR", self._shot_dir):
             path = self._screenshot(name)
         self.assertGreater(path.stat().st_size, 5_000)
         return path
