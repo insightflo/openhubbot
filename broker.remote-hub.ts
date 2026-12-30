@@ -62,6 +62,7 @@ import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
+import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
 import { ORG_REVIEW_MESSAGE_PREFIX, createOrgReviewModule, ensureOrgReviewSchema } from "./broker/org_review";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema } from "./broker/schedule_followups";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
@@ -74,6 +75,7 @@ import {
   BRIEFING_DEFAULT_LIST_LIMIT,
   HubBotBriefingError,
   ackBriefingItems,
+  BRIEFING_DEFAULT_HUB_ID,
   BRIEFING_QUESTION_PRIORITY,
   dropPendingBriefingItem,
   enqueueBriefingItem,
@@ -898,7 +900,7 @@ function maybeDispatchBriefingFallback(
   if (!posted || !posted.ok || !(Number.isInteger(posted.message_id) && posted.message_id > 0)) {
     return { posted: false, acked: 0 };
   }
-  const ack = ackBriefingItems(db, {
+  const ack = ackBriefing({
     ids: pending.items.map((item) => item.id),
     routineRunId: saved.run.id,
     messageId: posted.message_id,
@@ -906,6 +908,15 @@ function maybeDispatchBriefingFallback(
   });
   const routine = hubBotRoutines.completeBriefingFallback(routineId, finishedAt);
   return { posted: true, message_id: posted.message_id, acked: ack.acked, routine };
+}
+
+/** Marks what a briefing said as said. A question to the person stays open until it is answered (broker/person_questions.ts). */
+function ackBriefing(opts: Parameters<typeof ackBriefingItems>[1]): ReturnType<typeof ackBriefingItems> {
+  const keyOf = db.query("SELECT dedup_key FROM hubbot_briefing_items WHERE id = ? AND processed_at IS NULL");
+  const keys = opts.ids.flatMap((id) => (keyOf.get(id) as { dedup_key: string } | null)?.dedup_key ?? []);
+  const result = ackBriefingItems(db, opts);
+  personQuestions.wasShown(keys, Number(opts.messageId));
+  return result;
 }
 
 function listHubBotPeers(): HubBotPeerView[] {
@@ -4056,7 +4067,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
 }
 
 function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; message_id: number } {
-  const text = typeof body.text === "string" ? body.text.trim() : "";
+  let text = typeof body.text === "string" ? body.text.trim() : "";
   if (!text) throw new RequestValidationError("text must not be empty");
   const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
   const replyToId = normalizeReplyToId(body.reply_to_id);
@@ -4069,6 +4080,8 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const isDailyBriefing = body.daily_briefing === true
     || body.kind === "daily_briefing"
     || body.routine_kind === "daily_briefing";
+  // How many questions still wait is counted by code, never by the model that words the briefing.
+  if (isDailyBriefing && personQuestions.briefingNote()) text += `\n\n${personQuestions.briefingNote()}`;
   const decisionNeeded = body.decision_needed === true || body.kind === "decision";
   const explicitNotify = body.notify === true;
   const incidentMarker = parseIncidentMarker(text);
@@ -4312,6 +4325,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
       pending_approvals_count: countPendingApprovals(),
       hideable_completed_rooms_count: hideableCompletedRooms,
       org_review: orgReview.report(),
+      person_questions: personQuestions.report(),
       rust_health: rustHealth,
     },
     { headers: { "Cache-Control": "no-store" } },
@@ -5023,6 +5037,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const limitParam = url.searchParams.get("limit");
     const limit = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : BRIEFING_DEFAULT_LIST_LIMIT;
     const hubId = url.searchParams.get("hub_id");
+    personQuestions.intoBriefing();
     const listed = listPendingBriefingItems(db, { limit, hubId });
     return Response.json(
       { ok: true, items: listed.items, overflow_count: listed.overflow_count, total_pending: listed.total_pending },
@@ -5055,7 +5070,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const routineRunId = body.routine_run_id !== undefined && body.routine_run_id !== null
       ? Number(body.routine_run_id)
       : null;
-    const acked = ackBriefingItems(db, { ids, routineRunId, messageId });
+    const acked = ackBriefing({ ids, routineRunId, messageId });
     return Response.json({ ok: true, acked: acked.acked }, { headers: { "Cache-Control": "no-store" } });
   }
   // Runtime defect ledger: HubBot (or its sidecar) reports system/API/schema
@@ -8934,6 +8949,7 @@ ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
 ensureOrgReviewSchema(db);
 ensureOrgCasesSchema(db);
+ensurePersonQuestionSchema(db);
 ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
 
@@ -12298,6 +12314,8 @@ function applyHumanApprovalDecision(
   if (!replyRoomId && isHumanVisibleRoom(approval.source_room_id)) {
     replyRoomId = approval.source_room_id;
   }
+  // Nothing to quote: the answer has to say what it answers.
+  if (!approval.relay_message_id && !replyText.includes(approval.title)) replyText += `\n요청: ${approval.title}`;
   const finalReplyRoomId = replyRoomId ?? `direct:${approval.requester_id}`;
   if (isHubBotTargetId(approval.requester_id)) {
     // HubBot is a virtual peer that never polls /poll-messages, so the legacy
@@ -12348,6 +12366,28 @@ function applyHumanApprovalDecision(
   );
   notifyMessage(approval.requester_id, replyId);
   return { ok: true, status: 200, approval, message_id: replyId };
+}
+
+/** Takes back a card HubBot laid down itself, because its question is over. */
+function withdrawHubBotCard(id: number, reason: string): void {
+  const card = getHumanApproval(id);
+  if (card?.status !== "pending") return;
+  const at = new Date().toISOString();
+  const updated = db.run(
+    "UPDATE human_approvals SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ? WHERE id = ? AND status = 'pending'",
+    [reason, HUBBOT_ID, at, card.revision + 1, id],
+  );
+  if (Number(updated.changes) !== 1) return;
+  insertActivityEvent({
+    kind: "approval",
+    objectKey: objectThreadKey("approval", id),
+    roomId: objectThreadKey("approval", id),
+    actorId: HUBBOT_ID,
+    revision: card.revision + 1,
+    summary: `승인 취소: ${card.title}`,
+    payload: { action: "cancelled", approval_id: id, reason },
+  });
+  broadcastSnapshot();
 }
 
 /** The choices the person picked on a card, in the card's own words. */
@@ -17871,15 +17911,16 @@ function sweepWatchedHostOutages(nowMs: number): void {
 
 /**
  * Matches (on `messages m`) the note a decision leaves for the bot after the
- * human decided on a HubBot-fronted card. The human answered HubBot, not that
+ * human decided on a HubBot-fronted card, or on one HubBot laid down without a
+ * message (`personQuestions`). The human answered HubBot, not that
  * bot, so the note does not open a conversation the bot may ring back in.
  */
 const FRONTED_DECISION_NOTE_SQL = `EXISTS (
   SELECT 1 FROM human_approvals fa
-    JOIN messages fr ON fr.id = fa.relay_message_id
+    LEFT JOIN messages fr ON fr.id = fa.relay_message_id
    WHERE fa.requester_id = m.to_id
      AND fa.requester_id != '${HUBBOT_ID}'
-     AND fr.from_id = '${HUBBOT_ID}'
+     AND (fr.from_id = '${HUBBOT_ID}' OR fa.relay_message_id IS NULL)
      AND fa.decided_at = m.unanswered_cleared_at
 )`;
 
@@ -26234,7 +26275,10 @@ const scheduleFollowups = createScheduleFollowupModule({
       expires_at: item.expiresAt,
     });
   },
-  dropQuestion: (dedupKey) => void dropPendingBriefingItem(db, dedupKey),
+  dropQuestion: (dedupKey) => {
+    dropPendingBriefingItem(db, dedupKey);
+    personQuestions.settle(`queue:${dedupKey}`, "일정에서 정리됨");
+  },
   hubBotId: HUBBOT_ID,
   settings: {
     // `PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS=0` turns the look off.
@@ -26435,6 +26479,81 @@ function orgCasesMode(): OrgCasesMode {
   return mode === "record" || mode === "act" ? mode : "off";
 }
 
+/** Null when no judgement came. */
+async function orderMayGoAhead(what: string, text: string): Promise<boolean | null> {
+  const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
+    what, text, config: loadHubBotConfig(hubBotSettingStore),
+  }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
+  return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
+}
+
+function nextBriefingAt(): number | null {
+  return hubBotRoutines.listRoutines({ includeRuns: false })
+    .filter((routine) => routine.enabled && routine.is_daily_briefing && routine.next_run_at > 0)
+    .map((routine) => routine.next_run_at).sort((a, b) => a - b)[0] ?? null;
+}
+
+const personQuestions: PersonQuestions = createPersonQuestions({
+  db,
+  hubId: BRIEFING_DEFAULT_HUB_ID,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  read: async (look) => {
+    const result = await callRustHubBot<{ ok?: unknown; items?: unknown }>("POST", "/internal/person-questions", {
+      look,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
+    return result.ok && result.status === 200 && result.data?.ok === true && Array.isArray(result.data.items) ? result.data.items : null;
+  },
+  peerLabel: orgReviewName,
+  isBot: (id) => {
+    const peer = getPeer(id);
+    return peer !== null && !isHumanPeerId(id) && !isHubBotTargetId(id) && !isPeerMuted(id);
+  },
+  humanIds: () => (db.query("SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human'").all() as Array<{ id: string }>).map((row) => row.id),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  toUtc: resolveZonedWallClockOccurrence,
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  openCard: (card) => correctedOr<number | null>(null, () => insertHumanApprovalRecord({
+    // The bot that waits hears the answer. Without one HubBot does.
+    requester: getPeer(card.botId) ?? hubBotVirtualApprovalRequester(),
+    targetHumanId: resolvePrimaryHumanRecipient().id,
+    title: card.title.slice(0, 200),
+    summary: card.summary.slice(0, 2000),
+    options: card.options,
+    sourceRoomId: card.taskId === null ? null : `task:${card.taskId}`,
+  }).id),
+  cancelCard: withdrawHubBotCard,
+  clearMark: (id, next) => void correctedOr(null, () => patchSharedState(id, {
+    needs_ceo_decision: false, ...(next === undefined ? {} : { next_action: next }),
+  }, { callerIsPeerToken: false })),
+  tellBot: sendAsHubBot,
+  mayLeaveToBots: async (what, text) => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator" ? orderMayGoAhead(what, text) : false,
+  ring: (text) => correctedOr<number | null>(null, () => postHubBotInternalMessage({ text, decision_needed: true }).message_id),
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: "approval_mention",
+      priority: BRIEFING_QUESTION_PRIORITY,
+      bot_id: item.botId,
+      source_room_id: HUBBOT_ROOM_ID,
+      title: item.title,
+      summary: item.summary,
+      dedup_key: item.key,
+      expires_at: item.expiresAt,
+    });
+  },
+  dropBriefing: (key) => void dropPendingBriefingItem(db, key),
+  nextBriefingAt,
+  homeRoomId: HUBBOT_ROOM_ID,
+  settings: {
+    // `PEERS_PERSON_QUESTIONS_TICK_MS=0` turns this off. A tick without news costs no LLM call.
+    tickMs: parseNonNegativeEnvNumber("PEERS_PERSON_QUESTIONS_TICK_MS", 60_000),
+    // A bot often writes its record in several steps.
+    settleMs: parseNonNegativeEnvNumber("PEERS_PERSON_QUESTIONS_SETTLE_MS", 2 * 60_000),
+    // `PEERS_PERSON_QUESTIONS_RING=0`: questions only come with the briefing, however soon they run out.
+    ring: (process.env.PEERS_PERSON_QUESTIONS_RING ?? "").trim() !== "0",
+  },
+});
+
 const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -26475,19 +26594,18 @@ const orgReview = createOrgReviewModule({
       pickGapMs: parseNonNegativeEnvNumber("PEERS_ORG_CASES_PICK_GAP_MS", 6 * 60 * 60_000),
     },
   }),
-  askNow: ({ title, summary }) => {
+  asksEveryDecision: () => personQuestions.on,
+  onSettled: (key) => personQuestions.settle(`queue:org-review:case:${key}`, "조직 점검에서 풀린 것을 확인함"),
+  askNow: ({ key, botId, dueAt, title, summary }) => {
+    // It rings from there, unless the same question is open already.
+    if (personQuestions.on) return personQuestions.raise({ key: `queue:org-review:case:${key}`, source: "queue", botId, title, summary, dueAt }) !== null;
     try {
       return postHubBotInternalMessage({ text: `[결정 필요] ${title}\n${summary}`, decision_needed: true }).ok;
     } catch {
       return false;
     }
   },
-  mayGoAhead: async (what, text) => {
-    const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
-      what, text, config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
-    return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
-  },
+  mayGoAhead: orderMayGoAhead,
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {
       kind: item.decision ? "approval_mention" : "digest",
@@ -26503,9 +26621,7 @@ const orgReview = createOrgReviewModule({
   setIncident: (target, detail, open) => {
     postHubBotInternalMessage({ text: `[${open ? "장애" : "장애해소"}] ${target}\n${detail}`, proactive: true });
   },
-  nextBriefingAt: () => hubBotRoutines.listRoutines({ includeRuns: false })
-    .filter((routine) => routine.enabled && routine.is_daily_briefing && routine.next_run_at > 0)
-    .map((routine) => routine.next_run_at).sort((a, b) => a - b)[0] ?? null,
+  nextBriefingAt,
   reportRoomIds: () => hubBotRoutines.listRoutines({ includeRuns: false }).map((routine) => routine.report_room_id).filter(Boolean),
   hubBotId: HUBBOT_ID,
   settings: {
@@ -29180,6 +29296,7 @@ watchers.start();
 taskStatusChecks.start();
 scheduleFollowups.start();
 orgReview.start();
+personQuestions.start();
 owedAnswers.start();
 // Telegram Bot API polling loop: starts only when a config with enabled +
 // bot_token is already stored; `CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL=1`
@@ -29244,6 +29361,7 @@ function shutdownBroker(): void {
   taskStatusChecks.stop();
   scheduleFollowups.stop();
   orgReview.stop();
+  personQuestions.stop();
   owedAnswers.stop();
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);

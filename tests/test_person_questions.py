@@ -1,0 +1,493 @@
+"""A decision that waits for a person is asked until it has an answer.
+
+The first class drives broker/person_questions.ts with its own clock, because
+most of the rules are about days. The second talks to a real broker with a mock
+HubBot engine. Bot names and records here are arbitrary: it must work on any hub.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+
+from tests.test_broker_aliases import REPO_ROOT
+from tests.test_hubbot_ops import HubBotOpsTestCase, _wait_for
+
+HARNESS = r"""
+import { Database } from "bun:sqlite";
+import { ackBriefingItems, dropPendingBriefingItem, enqueueBriefingItem, ensureHubBotBriefingSchema, listPendingBriefingItems } from "./broker/hubbot_briefing.ts";
+import { createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions.ts";
+
+const HOUR = 3_600_000, DAY = 24 * HOUR;
+const db = new Database(":memory:");
+ensureHubBotBriefingSchema(db);
+ensurePersonQuestionSchema(db);
+db.run("CREATE TABLE shared_states (id INTEGER PRIMARY KEY, topic_key TEXT, topic TEXT, bot_id TEXT, status TEXT DEFAULT 'in_progress', summary TEXT, next_action TEXT DEFAULT '', needs_ceo_decision INTEGER DEFAULT 1, task_id INTEGER, superseded_by INTEGER, poison_flagged INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)");
+db.run("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, status TEXT, latest_update TEXT, status_changed_at TEXT)");
+db.run("CREATE TABLE messages (id INTEGER PRIMARY KEY, from_id TEXT, from_kind TEXT, text TEXT, sent_at TEXT, room_id TEXT, reply_to_id INTEGER)");
+db.run("CREATE TABLE bot_schedules (id INTEGER PRIMARY KEY, bot_id TEXT, task_id INTEGER, title TEXT, why TEXT, details TEXT, status TEXT DEFAULT 'pending', source TEXT, scheduled_at TEXT, created_at TEXT)");
+db.run("CREATE TABLE human_approvals (id INTEGER PRIMARY KEY, requester_id TEXT, title TEXT, summary TEXT, status TEXT DEFAULT 'pending', selected_option TEXT, decision_note TEXT, vault_lease_meta_json TEXT, created_at TEXT, decided_at TEXT, replaced_by INTEGER)");
+
+const iso = (ms) => new Date(ms).toISOString();
+// 10:00 UTC, the hour of the daily briefing. The hub's time zone is UTC here.
+const START = Date.parse("2031-03-03T10:00:00Z");
+let now = START;
+let briefing = true;
+let answer = () => null;
+const log = { looks: [], told: [], rang: [], cancelled: [] };
+const settings = { tickMs: 1000, settleMs: 0, ring: true };
+const q = createPersonQuestions({
+  db, hubId: "default", isReady: () => true,
+  read: async (look) => { log.looks.push(look); const items = answer(look); return items; },
+  peerLabel: (id) => id, isBot: (id) => id.startsWith("bot"), humanIds: () => ["owner"], timeZone: () => "UTC",
+  toUtc: (day, clock) => iso(Date.parse(`${day}T${clock}:00Z`)), redact: (text) => text.replaceAll("SECRET", "***"),
+  openCard: (card) => Number(db.run("INSERT INTO human_approvals (requester_id, title, summary, created_at) VALUES (?, ?, ?, ?)", [card.botId, card.title, card.summary, iso(now)]).lastInsertRowid),
+  cancelCard: (id) => { log.cancelled.push(id); db.run("UPDATE human_approvals SET status = 'cancelled' WHERE id = ?", [id]); },
+  clearMark: (id, next) => db.run("UPDATE shared_states SET needs_ceo_decision = 0, next_action = COALESCE(?, next_action) WHERE id = ?", [next ?? null, id]),
+  tellBot: (bot, text) => { log.told.push({ bot, text }); },
+  mayLeaveToBots: async () => true,
+  ring: (text) => { log.rang.push(text); return 9000 + log.rang.length; },
+  queueBriefing: (item) => enqueueBriefingItem(db, { kind: "approval_mention", priority: 10, bot_id: item.botId, title: item.title, summary: item.summary, dedup_key: item.key, expires_at: item.expiresAt }, now),
+  dropBriefing: (key) => dropPendingBriefingItem(db, key),
+  nextBriefingAt: () => briefing ? START + Math.ceil((now + 1 - START) / DAY) * DAY : null,
+  homeRoomId: "direct:hubbot", settings,
+});
+const ask = (title, more = {}) => ({ verdict: "ask", ref: "mark", quote: "", same_as: "", title, question: `${title}할까요?`, situation: "정해야 다음으로 갑니다.", options: [], recommend: "", reason: "", due: "", due_quote: "", ...more });
+const mark = (topic, more = {}) => {
+  const row = { topic_key: topic, topic, bot_id: "bot1", summary: `${topic} 결정 대기`, created_at: iso(now), updated_at: iso(now), ...more };
+  return Number(db.run(`INSERT INTO shared_states (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`, Object.values(row)).lastInsertRowid);
+};
+let sayId = 0;
+const say = (text, room = "direct:hubbot", reply = null) => db.run("INSERT INTO messages (id, from_id, text, sent_at, room_id, reply_to_id) VALUES (?, 'owner', ?, ?, ?, ?)", [++sayId, text, iso(now), room, reply]);
+const tick = async (times = 1) => { for (let i = 0; i < times; i++) await q.tick(now); };
+/** The daily briefing: what it asked and what code added. */
+let posts = 100;
+const brief = () => {
+  q.intoBriefing(now);
+  const items = listPendingBriefingItems(db, { now }).items;
+  const note = q.briefingNote();
+  const keys = items.map((item) => item.dedup_key);
+  ackBriefingItems(db, { ids: items.map((item) => item.id), messageId: ++posts, now });
+  q.wasShown(keys, posts, now);
+  return { titles: items.map((item) => item.title), summaries: items.map((item) => item.summary), note };
+};
+const rows = () => db.query("SELECT * FROM person_questions ORDER BY id").all();
+const out = (value) => console.log(JSON.stringify(value));
+// The clock of the module is the one of the test.
+Date.now = () => now;
+"""
+
+
+class QuestionRules(unittest.TestCase):
+    def run_js(self, script: str) -> Any:
+        proc = subprocess.run(["bun", "-e", HARNESS + script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, f"bun failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_a_mark_is_asked_again_until_it_is_answered(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("부스 신청", { options: ["신청", "안 함"], recommend: "신청", reason: "자리가 곧 참" })];
+const id = mark("부스");
+await tick(2);
+const days = [];
+for (let day = 0; day < 9; day++) { now = START + day * DAY; const post = brief(); if (post.titles.length) days.push([day, ...post.summaries]); }
+const card = db.query("SELECT * FROM human_approvals").all();
+db.run("UPDATE human_approvals SET status = 'approved', selected_option = '신청', decided_at = ?", [iso(now)]);
+await tick();
+now += DAY;
+out({ days, cards: card.length, asker: card[0].requester_id, after: brief(), state: rows()[0].state, row: db.query("SELECT * FROM shared_states WHERE id = ?").get(id), looks: log.looks.length, cancelled: log.cancelled });
+""")
+        self.assertEqual([day[0] for day in data["days"]], [0, 2, 6])
+        self.assertIn("추천: 신청 (자리가 곧 참).", data["days"][0][1])
+        self.assertIn("2번째 여쭙니다.", data["days"][1][1])
+        self.assertEqual((data["cards"], data["asker"]), (1, "bot1"), "one card, and its answer goes to the bot that waits")
+        self.assertEqual(data["after"], {"titles": [], "summaries": [], "note": ""})
+        self.assertEqual(data["state"], "answered")
+        self.assertEqual(data["row"]["needs_ceo_decision"], 0)
+        self.assertIn("부스 신청 → 승인, 신청", data["row"]["next_action"])
+        self.assertEqual(data["cancelled"], [])
+
+    def test_the_rest_waits_its_turn_and_is_counted(self) -> None:
+        data = self.run_js("""
+answer = (look) => [ask(look.mark.topic, look.mark.topic === "급한 일" ? { due: "2031-03-04 08:00", due_quote: "3월 4일 08:00" } : {})];
+now = START - HOUR;
+for (let i = 1; i <= 7; i++) { mark(`일 ${i}`, { created_at: iso(now - (20 - i) * HOUR) }); }
+mark("급한 일", { summary: "3월 4일 08:00까지 결정" });
+await tick(8);
+now = START;
+const first = brief();
+await tick();
+now += DAY;
+out({ first, second: brief(), rang: log.rang });
+""")
+        self.assertEqual(data["first"]["titles"][0], "[승인 #1] 급한 일")
+        self.assertEqual([title.split("] ")[1] for title in data["first"]["titles"][1:]], ["일 1", "일 2", "일 3", "일 4"])
+        self.assertIn("여쭐 것이 3건 더 있습니다.", data["first"]["note"])
+        self.assertEqual([title.split("] ")[1] for title in data["second"]["titles"]], ["일 5", "일 6", "일 7"])
+        self.assertIn("기한이 지나 닫은 것: 급한 일", data["second"]["note"])
+        self.assertEqual(data["rang"], [], "the briefing said it already")
+
+    def test_without_an_answer_it_is_named_now_and_then_and_never_closed(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("도메인 이름")];
+mark("도메인");
+await tick(2);
+const seen = [];
+for (let day = 0; day <= 60; day++) {
+  now = START + day * DAY;
+  const post = brief();
+  if (post.titles.length) seen.push([day, "asked"]);
+  if (post.note) seen.push([day, post.note]);
+}
+out({ seen, state: rows()[0].state, card: db.query("SELECT status FROM human_approvals").get().status, told: log.told });
+""")
+        self.assertEqual([day for day, what in data["seen"] if what == "asked"], [0, 2, 6, 13])
+        named = [day for day, what in data["seen"] if what != "asked"]
+        self.assertEqual(named, [27, 41, 55])
+        self.assertIn("아직 답을 기다리는 것: 도메인 이름", data["seen"][-1][1])
+        self.assertEqual((data["state"], data["card"], data["told"]), ("open", "pending", []))
+
+    def test_only_words_of_the_person_from_after_the_question_settle_it(self) -> None:
+        data = self.run_js("""
+say("로고는 파란색으로 해 줘");
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, status, decided_at, created_at) VALUES (50, 'bot1', '로고 색 승인', '파란색 로고', 'approved', ?, ?)", [iso(now - HOUR), iso(now - DAY)]);
+now += HOUR;
+const settled = (ref, quote) => ({ verdict: "settled", ref, quote });
+const id = mark("로고 색", { summary: "로고 색을 파란색으로 할지 결정 대기" });
+// Old words, the bot's own words and invented words: none of these is an answer.
+answer = (look) => look.mode === "again" ? [] : [settled("said-1", "파란색으로 해 줘"), settled("approval-50", "승인"), settled("mark", "결정 대기"), ask("로고 색")];
+await tick(2);
+const before = { rows: rows().map((row) => [row.title, row.state]), look: log.looks[0] };
+now += HOUR; say("로고 색은 초록으로 할게");
+answer = (look) => [settled(look.person_said.at(-1).ref, "보라색으로")];
+await tick();
+const invented = rows()[0].state;
+now += HOUR; say("로고 색 초록 확정이야");
+answer = (look) => [settled(look.person_said.at(-1).ref, "초록 확정")];
+await tick();
+out({ before, invented, state: rows()[0].state, row: db.query("SELECT * FROM shared_states WHERE id = ?").get(id), told: log.told });
+""")
+        self.assertEqual(data["before"]["rows"], [["로고 색", "open"]])
+        self.assertEqual((data["before"]["look"]["decided"], data["before"]["look"]["person_said"]), ([], []))
+        self.assertEqual(data["invented"], "open")
+        self.assertEqual(data["state"], "settled")
+        self.assertEqual((data["row"]["needs_ceo_decision"], data["row"]["next_action"]), (0, "이미 정해짐: 초록 확정"))
+        self.assertEqual([told["bot"] for told in data["told"]], ["bot1"])
+        self.assertIn("초록 확정", data["told"][0]["text"])
+
+    def test_a_short_answer_after_the_briefing_is_read(self) -> None:
+        data = self.run_js("""
+answer = (look) => look.mode === "again" && look.person_said.length ? [{ verdict: "settled", ref: look.person_said[0].ref, quote: "그건 하자" }] : look.mode === "again" ? [] : [ask("부스 신청")];
+mark("부스");
+await tick(2);
+brief();
+now += HOUR; say("그건 하자", "direct:hubbot", posts);
+await tick();
+out({ state: rows()[0].state, cancelled: log.cancelled });
+""")
+        self.assertEqual(data, {"state": "settled", "cancelled": [1]})
+
+    def test_a_deadline_rings_only_when_the_briefing_would_be_too_late(self) -> None:
+        data = self.run_js("""
+answer = (look) => [ask(look.mark.topic, { due: look.mark.text.match(/\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/)?.[0] ?? "", due_quote: look.mark.text.match(/\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/)?.[0] ?? "" })];
+now = START + HOUR;
+mark("오늘 밤", { summary: "2031-03-03 22:00까지" });
+mark("모레", { summary: "2031-03-05 22:00까지" });
+mark("언젠가");
+await tick(4);
+const day = log.rang.slice();
+now = START + 13 * HOUR + 30 * 60_000;
+mark("새벽", { summary: "2031-03-04 07:30까지" });
+await tick(2);
+const night = log.rang.length;
+now = START + 21 * HOUR + 60_000;
+await tick(2);
+const morning = log.rang.length;
+settings.ring = false;
+mark("또 오늘", { summary: "2031-03-04 09:00까지" });
+await tick(2);
+out({ day, night, morning, off: log.rang.length, shown: rows().filter((row) => row.title === "오늘 밤").map((row) => [row.state, row.shown_count]) });
+""")
+        self.assertEqual(len(data["day"]), 1)
+        self.assertTrue(data["day"][0].startswith("[결정 필요] 오늘 밤 (승인 #1)\n오늘 밤할까요? 기한: 3월 3일 22:00."), data["day"])
+        self.assertEqual((data["night"], data["morning"], data["off"]), (1, 2, 2))
+        self.assertEqual(data["shown"], [["expired", 1]])
+
+    def test_a_deadline_brings_it_back_earlier_and_its_end_is_told(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("행사 참가", { due: "2031-03-10", due_quote: "3월 10일까지" })];
+const id = mark("행사", { summary: "3월 10일까지 참가 여부 결정" });
+await tick(2);
+const days = [];
+for (let day = 0; day < 8; day++) { now = START + day * DAY; await tick(); if (brief().titles.length) days.push(day); }
+now = START + 8 * DAY; await tick();
+const post = brief();
+now += DAY;
+out({ days, post, next: brief().note, told: log.told, cancelled: log.cancelled, row: db.query("SELECT * FROM shared_states WHERE id = ?").get(id) });
+""")
+        self.assertEqual(data["days"], [0, 2, 5, 7])
+        self.assertEqual(data["post"]["note"], "답을 받지 못한 채 기한이 지나 닫은 것: 행사 참가.")
+        self.assertEqual((data["next"], data["cancelled"]), ("", [1]))
+        self.assertEqual(data["told"][0]["bot"], "bot1")
+        self.assertIn("승인된 것이 아니니 진행하지 말고", data["told"][0]["text"])
+        self.assertEqual(data["row"]["needs_ceo_decision"], 0)
+
+    def test_a_deadline_nobody_wrote_is_not_believed(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("행사 참가", { due: "2031-03-04 12:00", due_quote: "3월 4일까지" })];
+mark("행사");
+await tick(2);
+out(rows().map((row) => row.due_at));
+""")
+        self.assertEqual(data, [""])
+
+    def test_the_same_question_is_open_once(self) -> None:
+        data = self.run_js("""
+answer = (look) => look.open_questions.length ? [{ verdict: "same", same_as: look.open_questions[0].id }] : [ask("부스 신청")];
+mark("부스");
+await tick(2);
+mark("행사 부스", { bot_id: "bot2" });
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, created_at) VALUES (70, 'bot3', '항공권', '항공권 결제', ?)", [iso(now)]);
+await tick(1);
+answer = (look) => [{ verdict: "same", same_as: "card-70" }];
+const flight = mark("항공권", { bot_id: "bot2" });
+await tick(1);
+const open = rows().map((row) => [row.key, row.approval_id]);
+db.run("UPDATE human_approvals SET status = 'rejected', decision_note = '비싸', decided_at = ? WHERE id = 70", [iso(now)]);
+await tick(1);
+out({ open, row: db.query("SELECT * FROM shared_states WHERE id = ?").get(flight), cancelled: log.cancelled });
+""")
+        self.assertEqual(data["open"], [["ledger:bot1:부스", None], ["ledger:bot2:항공권", 70]])
+        self.assertIn("거절, 비싸", data["row"]["next_action"])
+        self.assertEqual(data["cancelled"], [], "a bot's own card is its own to take back")
+
+    def test_small_choices_stay_with_the_bots(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("파일 이름", { verdict: "internal", recommend: "날짜로" })];
+const id = mark("파일 이름");
+await tick(2);
+out({ rows: rows().map((row) => row.state), told: log.told, needs: db.query("SELECT needs_ceo_decision AS n FROM shared_states").get().n, post: brief() });
+""")
+        self.assertEqual((data["rows"], data["needs"]), (["settled"], 0))
+        self.assertIn("대표님께 여쭙지 않고", data["told"][0]["text"])
+        self.assertEqual(data["post"]["titles"], [])
+
+    def test_a_next_report_without_the_mark_does_not_lose_the_question(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("부스 신청")];
+const first = mark("부스");
+await tick(2);
+now += HOUR;
+const second = mark("부스", { needs_ceo_decision: 0, summary: "부스 자료 준비 중" });
+db.run("UPDATE shared_states SET superseded_by = ? WHERE id = ?", [second, first]);
+await tick();
+const kept = rows()[0].state;
+db.run("UPDATE shared_states SET status = 'done' WHERE id = ?", [second]);
+await tick();
+out({ kept, end: rows()[0].state });
+""")
+        self.assertEqual(data, {"kept": "open", "end": "settled"})
+
+    def test_a_question_in_the_briefing_queue_is_taken_over(self) -> None:
+        data = self.run_js("""
+const queue = (key, more = {}) => enqueueBriefingItem(db, { kind: "approval_mention", priority: 10, bot_id: "bot1", title: key, summary: `${key} 여쭙니다.`, dedup_key: key, ...more }, now);
+db.run("INSERT INTO tasks (id, title, status) VALUES (5, '자료 정리', 'review')");
+queue("쿠폰", { expires_at: now + 5 * DAY }); queue("이름"); queue("task-review:5", { title: "완료 확인: 자료 정리", source_room_id: "task:5" });
+enqueueBriefingItem(db, { kind: "report", title: "보고", dedup_key: "report" }, now);
+answer = () => null;
+const post = brief();
+const known = rows().map((row) => [row.key, row.due_at, row.approval_id]);
+now += HOUR;
+db.run("UPDATE tasks SET status = 'done', status_changed_at = ? WHERE id = 5", [iso(now)]);
+q.settle("queue:이름", "풀림");
+await tick();
+out({ post, known, states: rows().map((row) => row.state) });
+""")
+        self.assertEqual({title.split("] ")[-1] for title in data["post"]["titles"]}, {"보고", "쿠폰", "완료 확인: 자료 정리", "이름"})
+        self.assertEqual(data["known"], [["queue:쿠폰", "2031-03-06T10:00:00.000Z", 1], ["queue:이름", "", 2], ["queue:task-review:5", "", None]])
+        self.assertEqual(data["states"], ["new", "settled", "settled"])
+
+    def test_a_slot_that_only_wakes_a_bot_becomes_the_question_itself(self) -> None:
+        data = self.run_js("""
+db.run("INSERT INTO bot_schedules (id, bot_id, title, why, details, source, scheduled_at, created_at) VALUES (3, 'bot1', '대표님께 여쭙기: 구독 갱신', '갱신 여부', '', 'report_followup', ?, ?)", [iso(now + 2 * HOUR), iso(now - DAY)]);
+db.run("INSERT INTO bot_schedules (id, bot_id, title, why, details, source, scheduled_at, created_at) VALUES (4, 'bot1', '대표님께 여쭙기: 먼 일', '', '', 'report_followup', ?, ?)", [iso(now + 9 * DAY), iso(now)]);
+answer = () => [ask("구독 갱신")];
+await tick();
+db.run("UPDATE bot_schedules SET status = 'done' WHERE id = 3");
+await tick();
+out(rows().map((row) => [row.key, row.title, row.state, row.due_at]));
+""")
+        self.assertEqual(data, [["slot:3", "구독 갱신", "open", "2031-03-10T12:00:00.000Z"]])
+
+    def test_a_card_nobody_pressed_for_a_day_is_brought_up(self) -> None:
+        data = self.run_js("""
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, created_at) VALUES (8, 'bot1', '서버 증설', '월 3만 원 더 듭니다.', ?)", [iso(now - 25 * HOUR)]);
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, created_at) VALUES (9, 'bot1', '새 카드', '방금 올림', ?)", [iso(now)]);
+const post = brief();
+db.run("INSERT INTO human_approvals (id, requester_id, title, summary, created_at) VALUES (10, 'bot1', '서버 증설', '월 3만 원 더 듭니다.', ?)", [iso(now)]);
+db.run("UPDATE human_approvals SET status = 'cancelled', replaced_by = 10 WHERE id = 8");
+await tick();
+out({ post, looks: log.looks.length, row: rows().map((row) => [row.state, row.approval_id]) });
+""")
+        self.assertEqual(data["post"]["titles"], ["[승인 #8] 서버 증설"])
+        self.assertEqual(data["looks"], 0)
+        self.assertEqual(data["row"], [["open", 10]], "the card that took over carries the question on")
+
+    def test_no_answer_from_the_model_never_means_silence(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+mark("비밀 SECRET 부스", { next_action: "대표님이 부스 신청 여부를 정해야 함" });
+for (let i = 0; i < 6; i++) { await tick(); now += HOUR; }
+out({ looks: log.looks.length, rows: rows().map((row) => [row.title, row.question]) });
+""")
+        self.assertEqual(data["looks"], 4)
+        self.assertEqual(data["rows"], [["비밀 *** 부스", "대표님이 부스 신청 여부를 정해야 함"]])
+
+    def test_off_means_nothing_is_touched(self) -> None:
+        data = self.run_js("""
+const off = createPersonQuestions({ db, hubId: "default", settings: { tickMs: 0, settleMs: 0, ring: true } });
+mark("부스");
+off.intoBriefing(now);
+await off.tick(now);
+out({ on: off.on, raised: off.raise({ key: "x", source: "module", botId: null, title: "x", summary: "x" }), rows: rows().length });
+""")
+        self.assertEqual(data, {"on": False, "raised": None, "rows": 0})
+
+
+class EngineMock:
+    def __init__(self) -> None:
+        self.looks: list[dict[str, Any]] = []
+        self.answer: Callable[[dict[str, Any]], list[dict[str, Any]] | None] = lambda _look: []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def reply(self, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self.reply({"ok": True, "cards": [], "pending": 0, "active": []})
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.path == "/internal/person-questions":
+                    items = outer.answer(body["look"])
+                    outer.looks.append(body["look"])
+                    self.reply({"ok": items is not None, "items": items or []})
+                else:
+                    self.reply({"ok": True, "digested": True})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class QuestionsOnARealHub(HubBotOpsTestCase):
+    def setUp(self) -> None:
+        self.engine = EngineMock()
+        self.addCleanup(self.engine.close)
+        self.env_overrides = {
+            "HUBBOT_RUST_URL": self.engine.base_url,
+            "PEERS_PERSON_QUESTIONS_TICK_MS": "50",
+            "PEERS_PERSON_QUESTIONS_SETTLE_MS": "0",
+            "PEERS_PERSON_QUESTIONS_RING": "0",
+        }
+        super().setUp()
+        self.human = self.create_peer("Owner", role="human")
+        self.worker = self.create_peer("Worker")
+        status, payload = self.put_config({
+            "provider": "openai-compat", "base_url": f"{self.engine.base_url}/v1", "model": "mock", "api_key": "sk-test",
+            "user_timezone": "Asia/Tokyo",
+        })
+        self.assertEqual(status, 200, payload)
+
+    def mark(self, topic: str, summary: str) -> int:
+        code, payload = self.request("POST", "/api/shared-states", {
+            "topic": topic, "bot_id": self.worker, "status": "blocked", "summary": summary, "needs_ceo_decision": True})
+        self.assertEqual(code, 201, payload)
+        return int(payload["state"]["id"])
+
+    def states(self) -> list[tuple[Any, ...]]:
+        return self.sqlite_all("SELECT title, state, shown_count FROM person_questions ORDER BY id")
+
+    def briefing(self) -> tuple[list[dict[str, Any]], str]:
+        """What HubBot does at the hour of the briefing: read the queue, post, acknowledge."""
+        status, listed = self.request("GET", "/api/hubbot/internal/briefing-items?limit=100")
+        self.assertEqual(status, 200, listed)
+        status, posted = self.request("POST", "/api/hubbot/internal/post", {"text": "오늘의 브리핑", "daily_briefing": True})
+        self.assertEqual(status, 200, posted)
+        ids = [item["id"] for item in listed["items"]]
+        status, acked = self.request("POST", "/api/hubbot/internal/briefing-items/ack", {"ids": ids, "message_id": posted["message_id"]})
+        self.assertEqual((status, acked["acked"]), (200, len(ids)))
+        return listed["items"], str(self.sqlite_one("SELECT text FROM messages WHERE id = ?", (posted["message_id"],))[0])
+
+    def test_from_the_mark_to_the_answer_that_wakes_the_bot(self) -> None:
+        self.engine.answer = lambda look: [{
+            "verdict": "ask", "ref": "mark", "quote": "", "same_as": "", "title": "부스 신청", "question": "부스를 신청할까요?",
+            "situation": "자리가 곧 찹니다.", "options": ["신청", "안 함"], "recommend": "신청", "reason": "자리가 참", "due": "", "due_quote": ""}]
+        ledger = self.mark("행사 부스", "부스 신청 여부 결정 대기")
+        _wait_for(lambda: self.states() == [("부스 신청", "open", 0)], description="the question")
+        self.assertEqual(self.engine.looks[0]["mark"]["bot"], "Worker")
+        self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM human_approvals")[0], 0, "no card before it is asked")
+
+        items, text = self.briefing()
+        self.assertEqual([item["title"] for item in items], ["[승인 #1] 부스 신청"])
+        self.assertEqual(items[0]["summary"], "부스를 신청할까요? 추천: 신청 (자리가 참).")
+        self.assertEqual(text, "오늘의 브리핑")
+        self.assertEqual(self.states(), [("부스 신청", "open", 1)])
+
+        status, listed = self.request("GET", "/api/approvals?status=pending")
+        self.assertEqual(status, 200, listed)
+        card = listed["approvals"][0]
+        self.assertEqual((card["requester_id"], card["options"], card["relay_message_id"]), (self.worker, ["신청", "안 함"], None))
+        status, audit = self.request("GET", "/api/hubbot/internal/self-audit")
+        self.assertEqual((status, audit["person_questions"]["open"]), (200, 1))
+
+        status, decided = self.request("POST", "/api/approvals/1/decide", {"decision": "approved", "selected_option": "신청", "decided_by": self.human})
+        self.assertEqual(status, 200, decided)
+        _wait_for(lambda: self.states()[0][1] == "answered", description="the question to close")
+        needs, next_action = self.sqlite_one("SELECT needs_ceo_decision, next_action FROM shared_states WHERE id = ?", (ledger,))
+        self.assertEqual(needs, 0)
+        self.assertIn("부스 신청 → 승인, 신청", next_action)
+        room, answer = self.sqlite_one("SELECT room_id, text FROM messages WHERE to_id = ? ORDER BY id DESC LIMIT 1", (self.worker,))
+        self.assertEqual(room, f"direct:{self.worker}")
+        self.assertIn("부스 신청", answer)
+        self.assertEqual(self.briefing()[0], [])
+
+    def test_the_post_says_how_many_wait(self) -> None:
+        self.engine.answer = lambda look: [{"verdict": "ask", "ref": "mark", "title": look["mark"]["topic"], "question": "할까요?"}]
+        for number in range(7):
+            self.mark(f"일 {number}", "결정 대기")
+        _wait_for(lambda: len(self.states()) == 7, description="seven questions")
+        items, text = self.briefing()
+        self.assertEqual(len(items), 5)
+        self.assertEqual(text, "오늘의 브리핑\n\n여쭐 것이 2건 더 있습니다. 다음 브리핑에서 차례로 여쭙겠습니다.")
+
+    def test_a_question_that_is_over_takes_its_card_back(self) -> None:
+        self.engine.answer = lambda look: [{"verdict": "ask", "ref": "mark", "title": "이름", "question": "이름을 바꿀까요?"}]
+        ledger = self.mark("이름", "결정 대기")
+        _wait_for(lambda: len(self.states()) == 1, description="the question")
+        self.briefing()
+        status, payload = self.request("PATCH", f"/api/shared-states/{ledger}", {"needs_ceo_decision": False})
+        self.assertEqual(status, 200, payload)
+        _wait_for(lambda: self.states()[0][1] == "settled", description="the question to close")
+        self.assertEqual(self.sqlite_one("SELECT status, decided_by FROM human_approvals"), ("cancelled", "hubbot"))
+
+
+if __name__ == "__main__":
+    unittest.main()

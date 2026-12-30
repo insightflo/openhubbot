@@ -169,6 +169,27 @@
         }
     }
 
+    // So does the look for what waits on a person.
+    #[tokio::test]
+    async fn person_questions_are_tool_free_and_an_empty_list_is_an_answer() {
+        let ask = json!({"items": [{"verdict": "ask", "title": "부스", "question": "신청할까요?"}]});
+        for (reply, expected) in [(ask, 1), (json!({"items": []}), 0)] {
+            let llm = MockHttpServer::start(move |_| (200, openai_response_text(&reply.to_string()))).await;
+            let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+            let response = engine
+                .read_person_questions(PersonQuestionsRequest {
+                    look: json!({"mode": "new", "mark": {"ref": "mark", "text": "부스 신청 여부 결정 대기"}}),
+                    config: Some(test_config(&llm.base_url)),
+                })
+                .await;
+            assert!(response.ok, "{response:?}");
+            assert_eq!(response.items.len(), expected);
+            let wire: Value = serde_json::from_str(&llm.requests()[0].body).expect("wire json");
+            assert!(wire.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+            assert!(wire["messages"].to_string().contains("부스 신청 여부"));
+        }
+    }
+
     // So does the look for reported checks and deadlines.
     #[tokio::test]
     async fn schedule_followups_are_tool_free_and_an_empty_list_is_an_answer() {
