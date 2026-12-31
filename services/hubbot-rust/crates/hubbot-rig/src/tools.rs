@@ -7801,7 +7801,7 @@ fn already_answered_note(answered: &Value) -> String {
             .trim()
     };
     format!(
-        "카드를 올리지 않았습니다. 같은 결정에 대표님이 이미 답하셨습니다. #{} '{}': {} ({}). 이 답대로 이어 가고 다시 여쭙지 마세요. 그 답만으로는 정할 수 없거나 그 뒤로 사정이 달라졌을 때만 repeat_reason에 이유를 적어 다시 부르세요.",
+        "카드를 올리지 않았습니다. 같은 결정에 대표님이 이미 답하셨습니다. #{} '{}': {} ({}). 이 답대로 이어 가고 다시 여쭙지 마세요. 이미 실행한 일은 또 실행하지 말고, 미루거나 고치라는 답이면 실행하지 마세요. 그 답만으로는 정할 수 없거나 그 뒤로 사정이 달라졌을 때만 repeat_reason에 이유를 적어 다시 부르세요.",
         answered
             .get("id")
             .and_then(Value::as_i64)
@@ -8317,21 +8317,21 @@ fn report_results_tool_def() -> LlmToolDef {
     );
     tool_def(
         "report_results",
-        "분야별 실적·성과·목표 대비 보고서를 만듭니다. '실적', '성과', '그룹별 보고'를 부탁받으면 글로 길게 쓰거나 create_report를 쓰지 말고 이 도구를 씁니다. 맥락에 [회사의 목표]가 있으면 먼저 areas를 비워 불러 부서마다 지금 값, 진행 중인 회차, 배운 것을 받고, 그다음 부서마다 뜻과 다음 수를 채워 다시 부릅니다. 이때 measures는 허브가 채웁니다. 회사의 목표가 없으면 숫자마다 읽은 기록 번호를 적습니다. 허브는 지표와 문장의 숫자가 기록에 있는지 대조하고, 변화와 목표까지의 거리를 셉니다. 기록에 없는 숫자는 거절되므로, 못 읽은 값은 null로 두고 까닭과 잴 방법을 적습니다.",
+        "분야별 실적·성과·목표 대비 보고서를 만듭니다. '실적', '성과', '그룹별 보고'를 부탁받으면 글로 길게 쓰거나 create_report를 쓰지 말고 이 도구를 씁니다. 맥락에 [회사의 목표]가 있으면 먼저 areas를 비워 불러 부서마다 지금 값, 조사한 상황, 맡은 일의 실제 진행, 배운 것을 받고, 그다음 부서마다 뜻과 다음 수를 채워 다시 부릅니다. 글은 회사 밖 사람도 알아들을 쉬운 말과 '…습니다' 문장으로 쓰고, 사내 약어·줄표·메모체는 쓰지 않습니다. 이때 measures는 허브가 채웁니다. 회사의 목표가 없으면 숫자마다 읽은 기록 번호를 적습니다. 허브는 지표와 문장의 숫자가 기록에 있는지 대조하고, 변화와 목표까지의 거리를 셉니다. 기록에 없는 숫자는 거절되므로, 못 읽은 값은 null로 두고 까닭과 잴 방법을 적습니다.",
         schema_object(
             json!({
                 "title": str_schema("보고서 제목"),
-                "headline": str_schema("결론 한 문장. 목표에 다가갔는지와 가장 급한 것. areas를 비워 부를 때는 빈 글"),
+                "headline": str_schema("결론 한 문장, 90자 안. 끝낸 일이 아니라 목표에 다가갔는지와 가장 급한 것 하나. 목표에 닿은 부서가 하나라도 있으면 '모든 부서'라고 하지 않고, 여러 지표를 한 범위로 묶지 않음. areas를 비워 부를 때는 빈 글"),
                 "period": opt_str_schema("기간"),
                 "areas": items(
                     json!({
                         "name": str_schema("부서 이름 그대로. 회사 목록이 없으면 사용자가 나눈 이름"),
                         "goal": opt_str_schema("사용자가 말한 그 분야의 목표. 회사 목록에 있으면 허브가 채움"),
                         "measures": measures,
-                        "meaning": opt_str_schema("숫자가 목표에 비추어 뜻하는 것"),
-                        "worked": opt_str_schema("통한 것과 그 근거"),
-                        "failed": opt_str_schema("안 통한 것과 그 근거"),
-                        "activity": opt_str_schema("그동안 한 일 한 줄(맨 끝에 접어 둠)"),
+                        "meaning": opt_str_schema("왜 이런지와 그래서 무엇이 먼저인지. 짧은 한 문장, 120자 안. 화면에 이미 나오는 지표 값과 목표는 되풀이하지 않음"),
+                        "worked": opt_str_schema("지표를 실제로 움직인 것. 한 문장. 측정했다, 원인을 찾았다, 끝냈다는 여기에 쓰지 않으며, 없으면 비움"),
+                        "failed": opt_str_schema("지금 막고 있는 문제나 안 통한 것. 한 문장"),
+                        "activity": opt_str_schema("그동안 한 일 한 문장(접어 둠)"),
                         "sources": sources.clone(),
                         "next": next,
                     }),
@@ -8340,8 +8340,8 @@ fn report_results_tool_def() -> LlmToolDef {
                 ),
                 "decisions": items(
                     json!({
-                        "question": str_schema("대표가 정할 일"),
-                        "recommend": opt_str_schema("추천과 까닭"),
+                        "question": str_schema("대표가 정할 일 하나. 예나 아니요로 답할 수 있게 '~할까요?'로 끝나는 질문"),
+                        "recommend": opt_str_schema("추천하는 답과 까닭 하나. 앞에 '추천:'을 붙이지 않음"),
                         "by": opt_str_schema("언제까지"),
                         "sources": sources,
                     }),
@@ -8415,6 +8415,21 @@ fn ensure_report_chat_contract(response: &mut Value, fallback_title: &str) {
         let marker = format!("[[report:{report_id}|{}]]", clip_chars(&title, 60));
         map.insert("open_marker".to_owned(), Value::String(marker));
     }
+}
+
+/// What the chat shows for a report just made: its short text, if the hub
+/// wrote one, and the link that opens it.
+pub(crate) fn report_answer(data: &Value) -> Option<String> {
+    let part = |key: &str| data.get(key).and_then(Value::as_str).map(str::trim);
+    let answer = part("answer").map(str::to_owned).unwrap_or_else(|| {
+        [part("chat_text"), part("open_marker")]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    });
+    (!answer.is_empty()).then_some(answer)
 }
 
 /// Count rows in a `GET /api/hubbot/reports` response without assuming one
@@ -11285,15 +11300,12 @@ pub async fn execute_broker_action_with_jobs(
             match broker.create_report(&payload).await {
                 Ok(mut value) => {
                     ensure_report_chat_contract(&mut value, title);
-                    let part =
-                        |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+                    let answer = report_answer(&value).unwrap_or_default();
                     ActionExecutionResult::success(
                         format!(
-                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요.\n\n{}\n\n{}",
-                            part("chat_text"),
-                            part("open_marker")
+                            "성과 보고서를 등록했습니다. 채팅에는 아래 글과 마커만 그대로 보내고, 한 일을 덧붙여 늘어놓지 마세요. 사용자가 시키지 않은 검수 부탁이나 알림도 시작하지 마세요.\n\n{answer}"
                         ),
-                        json!({"id": value.get("id")}),
+                        json!({"id": value.get("id"), "answer": answer}),
                     )
                 }
                 Err(error) => broker_error("성과 보고서 작성", error),

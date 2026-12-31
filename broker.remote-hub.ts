@@ -75,7 +75,7 @@ import { createMessageQueuesModule } from "./broker/message_queues";
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
-import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema } from "./broker/approval_merge";
+import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema, withReason } from "./broker/approval_merge";
 import { type SettledCards, createSettledCards, ensureSettledCardsSchema } from "./broker/settled_cards";
 import { ORG_REVIEW_MESSAGE_PREFIX, createOrgReviewModule, ensureOrgReviewSchema } from "./broker/org_review";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema, localTime } from "./broker/schedule_followups";
@@ -3978,10 +3978,11 @@ function buildHubBotTodaySummary(timeZone: string, nowMs = Date.now()): Record<s
   });
   const doneSchedules = (db.query(
     `SELECT ${slotColumns} FROM bot_schedules
-      WHERE status = 'done' AND (updated_at >= ? OR (scheduled_at >= ? AND scheduled_at < ?))
+      WHERE status = 'done' AND updated_at >= ?
       ORDER BY updated_at DESC, id DESC`,
-  ).all(since, since, until) as SlotRow[])
-    .filter((row) => localDay(row.scheduled_at) === today || localDay(row.updated_at) === today)
+  ).all(since) as SlotRow[])
+    // The day it was closed, not the day it was due: a deadline of today may have been closed days ago.
+    .filter((row) => localDay(row.updated_at) === today)
     .map(slot);
   // Newest slot first, so today's rows survive the cap ahead of older overdue ones.
   const openSchedules = (db.query(
@@ -11666,19 +11667,25 @@ function createHumanApprovalWithRelay(input: {
   db.run("UPDATE human_approvals SET relay_message_id = ? WHERE id = ?", [msgId, initial.id]);
   const approval = getHumanApproval(initial.id) ?? initial;
   notifyMessage(input.targetHuman.id, msgId);
-  dispatchApprovalEscalationPush(
-    approval,
-    input.title,
-    `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
-    frontedByHubBot,
-  );
-  if (canDispatchNotify(getDecisionAlertMode(input.requester.id), "approval")) {
-    dispatchAndRecordAlertMessage({
-      messageId: msgId,
-      roomId: roomId ?? null,
-      kind: "approval",
-    });
-  }
+  const ring = () => {
+    dispatchApprovalEscalationPush(
+      approval,
+      input.title,
+      `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
+      frontedByHubBot,
+    );
+    if (canDispatchNotify(getDecisionAlertMode(input.requester.id), "approval")) {
+      dispatchAndRecordAlertMessage({
+        messageId: msgId,
+        roomId: roomId ?? null,
+        kind: "approval",
+      });
+    }
+  };
+  // What the person may have answered already does not ring before that is clear.
+  const answering = approvalMerge.answering(approval.id);
+  if (answering) void answering.then(() => { if (getHumanApproval(approval.id)?.status === "pending") ring(); });
+  else ring();
   return { approval, message_id: msgId };
 }
 
@@ -11759,7 +11766,8 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
     ? hubBotVirtualApprovalRequester()
     : resolvePeer(rawRequester);
   if (!requester) throw new PeerNotFoundError(`Peer ${rawRequester} not found`);
-  const { title, summary } = validateApprovalTextFields(body.title, body.summary);
+  const { title, summary: said } = validateApprovalTextFields(body.title, body.summary);
+  const summary = withReason(said, body.repeat_reason, 2000);
   const targetHuman = resolveApprovalTargetHuman(body.target_human_id);
   const rawOptions = body.options !== undefined ? body.options : body.choices;
   const sourceRoomId = normalizeRoomId(body.source_room_id);
@@ -12685,6 +12693,22 @@ function closeRepeatedApproval(id: number, keptId: number): boolean {
   return true;
 }
 
+/** For the bot that asked again what the person had answered: the answer, and never a second run. */
+function answeredBeforeNote(card: MergedCard, kept: HumanApprovalPublic): string {
+  const own = kept.requester_id === card.requesterId;
+  const next = kept.status === "rejected"
+    ? "거절하신 일이니 실행하지 마세요."
+    : own
+      ? "이 답은 한 번에 대한 답입니다. 답대로 이미 했으면 또 하지 말고, 아직이면 한 번만 하세요. 미루거나 고치라는 답이면 실행하지 마세요."
+      : `이 답에 따르는 일은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 하지 말고, 이 답을 기다리던 나머지 일만 이어 가세요. 미루거나 고치라는 답이면 나머지 일도 멈추세요.`;
+  return [
+    `📌 [이미 답하신 승인 #${card.id}] ${card.title}`,
+    `같은 요청 #${kept.id} '${kept.title}'에 먼저 답하셨습니다: ${answerOf(kept)}`,
+    `새 카드는 닫았습니다. ${next}`,
+    "그 뒤로 사정이 달라졌거나 새로 해야 하는 일이면 repeat_reason에 까닭을 한 문장 적거나, 내용에 '다시 여쭙는 까닭: …' 줄을 넣어 다시 올려 주세요.",
+  ].join("\n");
+}
+
 /** The bot behind a closed repeat waits for an answer too. The act itself stays with the bot of the card that was kept. */
 function tellMergedAsker(card: MergedCard, keptId: number): void {
   const kept = getHumanApproval(keptId);
@@ -12694,10 +12718,10 @@ function tellMergedAsker(card: MergedCard, keptId: number): void {
   const from = { id: human?.id ?? "dashboard", alias: human ? (human.alias ?? human.id) : "Dashboard" };
   const text = kept.status === "cancelled"
     ? `🚫 [합친 승인 #${card.id}] ${card.title}\n같은 요청이라 #${kept.id}(으)로 합쳤는데, 그 요청이 답 없이 취소됐습니다. 아직 필요하면 다시 올려 주세요.`
-    : [
+    : kept.decided_at !== null && kept.decided_at < card.askedAt ? answeredBeforeNote(card, kept) : [
       `📌 [합친 승인 #${card.id}] ${card.title}`,
       `같은 요청 #${kept.id} '${kept.title}'에 답이 나왔습니다: ${answerOf(kept)}`,
-      `승인된 일의 실행은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 실행하거나 다시 여쭙지 말고, 이 답을 기다리던 나머지 일만 이어 가세요.`,
+      `이 답에 따르는 일은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 하거나 다시 여쭙지 말고, 이 답을 기다리던 나머지 일만 이어 가세요. 미루거나 고치라는 답이면 나머지 일도 멈추세요.`,
     ].join("\n");
   if (isHubBotTargetId(card.requesterId)) {
     const sent = handleHubBotSendMessage({ from_id: from.id, from_alias: from.alias, from_role: "human", text, attachments: [], reply_to_id: null });
@@ -25668,6 +25692,7 @@ const MCP_TOOLS = [
       properties: {
         title: { type: "string", description: "Short approval request title (required, max 200 chars)." },
         summary: { type: "string", description: "Optional context or decision details (max 2000 chars)." },
+        repeat_reason: { type: "string", description: "Only when the operator answered this very question within the last day: one sentence on what changed since, or why it has to be done anew (max 300 chars). Without it the hub closes the repeat and sends you the earlier answer." },
         source_room_id: { type: "string", description: "Optional originating chat room ID." },
         task_id: { type: "integer", minimum: 1, description: "Optional task ID to bind this approval to task:<task_id> room (never a 1:1 DM room)." },
         options: {
@@ -26105,7 +26130,7 @@ async function executeMcpTool(
         requester,
         targetHuman: resolvePrimaryHumanRecipient(),
         title,
-        summary,
+        summary: withReason(summary, args.repeat_reason, 2000),
         options: args.options,
         fields: args.fields,
         multiSelect: args.multi_select,
@@ -26877,17 +26902,20 @@ const settledCards: SettledCards = createSettledCards({
 const approvalMerge: ApprovalMerge = createApprovalMerge({
   db,
   // `PEERS_APPROVAL_MERGE=exact` compares word for word only, without a model.
+  // `PEERS_APPROVAL_MERGE=open` lets a bot ask again what was answered already.
   isReady: () => (process.env.PEERS_APPROVAL_MERGE ?? "").trim() !== "exact"
     && hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
-  askHubBot: async (asked, others) => {
+  keepsAnswers: () => (process.env.PEERS_APPROVAL_MERGE ?? "").trim() !== "open",
+  askHubBot: async (asked, others, waiting) => {
     const result = await callRustHubBot<{ ok?: unknown; same?: unknown }>("POST", "/internal/same-requests", {
       new: asked,
       others,
       config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(45_000) });
+    }, { timeoutMs: waiting ? hubBotRustTimeoutMs(45_000) : hubBotRustRoutineTimeoutMs() });
     if (!result.ok || result.status < 200 || result.status >= 300 || result.data?.ok !== true || !Array.isArray(result.data.same)) return null;
     return result.data.same.map(Number).filter(Number.isInteger);
   },
+  retryMs: parseNonNegativeEnvNumber("PEERS_APPROVAL_MERGE_RETRY_MS", 60_000),
   close: closeRepeatedApproval,
   redraw: (id) => broadcastCardMessage(getHumanApproval(id)?.relay_message_id ?? null),
   tellAsker: tellMergedAsker,

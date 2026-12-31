@@ -30,6 +30,8 @@ const DAY_MS = 24 * HOUR_MS;
 /** One tool answer. Longer ones are cut, and say so. */
 const TOOL_CHARS = 7_000;
 const MAX_ROUNDS = 8;
+/** How often a conclusion that cannot be used is sent back within one talk. */
+const MAX_FIXES = 2;
 const MAX_CALLS_PER_ROUND = 4;
 /** One case never holds up the review for longer than this. */
 const MAX_CASE_MS = 6 * MINUTE_MS;
@@ -563,7 +565,12 @@ export function createOrgCases(deps: OrgCasesDeps) {
    * Reads on with the read-only tools until `finish` is called. Never throws, and
    * changes nothing. What was read lands in `read`, so that quotes can be checked.
    */
-  async function talk(ask: { read: CaseStep; last: CaseStep; finish: string; tokensLeft: number; maxMs?: number },
+  /**
+   * `check` says what is wrong with a conclusion, or "". HubBot then hears it in the
+   * same talk and corrects it, instead of reading everything again another time.
+   * `callMs` is what one answer may take, also the last one.
+   */
+  async function talk(ask: { read: CaseStep; last: CaseStep; finish: string; tokensLeft: number; maxMs?: number; callMs?: number; check?: (args: Record<string, unknown>, botsRead: Set<string>) => string },
     open: (reading: (look: () => string | null) => string | null) => string, read: ReadLine[]): Promise<TalkResult> {
     const startMs = Date.now();
     const maxMs = ask.maxMs ?? MAX_CASE_MS;
@@ -583,10 +590,12 @@ export function createOrgCases(deps: OrgCasesDeps) {
     const end = (args: Record<string, unknown> | null, rounds: number, error?: string): TalkResult =>
       ({ args, botsRead, rounds, ...sum, seconds: Math.round((Date.now() - startMs) / 1000), ...(error ? { error: clip(error, 200) } : {}) });
     let retried = false;
-    for (let round = 1; round <= MAX_ROUNDS; round += 1) {
-      const last = round === MAX_ROUNDS || sum.input + sum.output >= ask.tokensLeft || Date.now() - startMs > maxMs;
+    let fixes = 0;
+    // Each correction leaves room to read once more and conclude.
+    for (let round = 1; round <= MAX_ROUNDS + fixes * 2; round += 1) {
+      const last = round === MAX_ROUNDS + fixes * 2 || sum.input + sum.output >= ask.tokensLeft || Date.now() - startMs > maxMs;
       // The conclusion still gets its minute when the time is up.
-      const answer = await deps.ask(last ? ask.last : ask.read, messages, Math.max(MINUTE_MS, maxMs - (Date.now() - startMs))).catch(() => null);
+      const answer = await deps.ask(last ? ask.last : ask.read, messages, ask.callMs ?? Math.max(MINUTE_MS, maxMs - (Date.now() - startMs))).catch(() => null);
       if (!answer?.ok) {
         // One hiccup does not throw away what was read so far.
         if (retried || Date.now() - startMs > maxMs) return end(null, round, answer?.error ?? "no answer");
@@ -595,7 +604,16 @@ export function createOrgCases(deps: OrgCasesDeps) {
       }
       sum.input += answer.input; sum.cached += answer.cached; sum.output += answer.output;
       const done = answer.toolCalls.find((call) => call.name === ask.finish);
-      if (done) return end(done.arguments ?? {}, round);
+      if (done) {
+        const wrong = ask.check?.(done.arguments ?? {}, botsRead) ?? "";
+        if (!wrong) return end(done.arguments ?? {}, round);
+        if (fixes === MAX_FIXES) return end(null, round, `refused: ${wrong}`);
+        fixes += 1;
+        messages.push({ role: "assistant", content: answer.text, tool_calls: answer.toolCalls });
+        messages.push({ role: "tool", content: "", tool_results: answer.toolCalls.map((call) => ({ call_id: call.id, tool_name: call.name, is_error: true,
+          content: call === done ? `받지 못했습니다. ${wrong}\n고쳐서 ${ask.finish}을(를) 다시 불러 주세요.` : "읽지 않았습니다. 필요하면 다시 부르세요." })) });
+        continue;
+      }
       if (last) return end(null, round, "no conclusion");
       if (!answer.toolCalls.length) {
         messages.push({ role: "assistant", content: answer.text || "(빈 답)" }, { role: "user", content: `결론은 ${ask.finish} 도구로 적어 주세요.` });
@@ -604,10 +622,10 @@ export function createOrgCases(deps: OrgCasesDeps) {
       messages.push({ role: "assistant", content: answer.text, tool_calls: answer.toolCalls });
       messages.push({ role: "tool", content: "", tool_results: answer.toolCalls.map((call, index) => {
         const out = index < MAX_CALLS_PER_ROUND ? reading(() => run(call, botsRead)) : "한 번에 네 개까지만 읽습니다. 필요하면 다음에 다시 부르세요.";
-        return { call_id: call.id, tool_name: call.name, content: `${out ?? "읽지 못했습니다."}${round === MAX_ROUNDS - 1 ? "\n(다음에는 결론만 적을 수 있습니다.)" : ""}`, is_error: out === null };
+        return { call_id: call.id, tool_name: call.name, content: `${out ?? "읽지 못했습니다."}${round === MAX_ROUNDS + fixes * 2 - 1 ? "\n(다음에는 결론만 적을 수 있습니다.)" : ""}`, is_error: out === null };
       }) });
     }
-    return end(null, MAX_ROUNDS, "no conclusion");
+    return end(null, MAX_ROUNDS + fixes * 2, "no conclusion");
   }
 
   /** One case, read by HubBot itself. Never throws, and changes nothing. */

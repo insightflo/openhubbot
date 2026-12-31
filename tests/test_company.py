@@ -98,7 +98,7 @@ class CompanyCase(OrgCasesCase):
     def answer(self, value: str, count: int = 1) -> None:
         asked, text = self.asked(count)
         self.assertIn(f"지표 {self.measure}", text)
-        self.say(self.other, "hubbot", f"지표 {self.measure} = {value}", ago(minutes=1), f"direct:{self.other}", asked)
+        self.say(self.other, "hubbot", f"지표 {self.measure} = {value}", ago(minutes=4), f"direct:{self.other}", asked)
 
     def cycle(self, **wants: Any) -> dict[str, Any]:
         def found() -> dict[str, Any] | None:
@@ -296,7 +296,143 @@ class RoundTests(CompanyCase):
         self.settle()
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_cycles"), [(0,)])
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks"), [(0,)])
-        self.assertEqual(len(self.sqlite_all("SELECT 1 FROM company_talks")), 1, "it does not try again at once")
+        [(error,)] = self.sqlite_all("SELECT error FROM company_talks")
+        self.assertTrue(error.startswith("refused: "), "it does not try again at once, and says why")
+
+    def test_a_plan_that_cannot_be_used_is_corrected_in_the_same_talk(self) -> None:
+        self.alone()
+        self.unit(target_by=self.day(60))
+        talks: list[list[dict[str, Any]]] = []
+
+        def step(kind: str, talk: list[dict[str, Any]]) -> dict[str, Any]:
+            if not kind.startswith("company_plan"):
+                return {"text": '{"readings":[]}'}
+            talks.append(talk)
+            if len(talk) == 1:
+                return plan(self.bet(expect=0))
+            if len(talk) == 3:
+                return read("read_bot", bot=self.worker)
+            return plan(self.bet(expect=0, shows_by=self.day(30)))
+        self.engine.step = step
+        self.begin()
+        self.answer("10")
+        [bet] = self.cycle(no=1, state="running")["bets"]
+        self.assertEqual((bet["kind"], bet["expect"], bet["shows_by"]), ("execute", 0, self.day(30)))
+        self.assertIn("read_bot으로 먼저 읽습니다", talks[1][-1]["tool_results"][0]["content"])
+        self.assertEqual(self.sqlite_all("SELECT error FROM company_talks"), [("",)], "one talk")
+        [(description,)] = self.sqlite_all("SELECT description FROM tasks")
+        self.assertIn(f"결과는 {self.day(30)}에 보임", description)
+
+        # Finished, and too early to say whether it worked. The next plan still hears of it.
+        self.sqlite_exec("UPDATE tasks SET status = 'done'")
+        self.sqlite_exec("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
+        self.sqlite_exec("UPDATE company_readings SET read_at = ?", (ago(days=7, minutes=5),))
+        self.engine.step = lambda kind, talk: judge("keep") if kind.startswith("company_judge") else step(kind, talk)
+        self.answer("10", 2)
+        [bet] = self.cycle(no=1, state="done")["bets"]
+        self.assertEqual((bet["outcome"], bet["outcome_label"]), ("answered", f"끝냄, 결과는 {self.day(30)}에 보임"))
+        self.cycle(no=2, state="running")
+        self.assertIn("[결과를 기다리는 일]\n1회차 단골에게 안부 묻기", talks[-1][0]["content"])
+
+    def test_a_late_result_needs_a_day_that_still_helps(self) -> None:
+        self.alone()
+        self.unit(target_by=self.day(60))
+        self.bets = [self.bet(expect=0), self.bet(expect=0, shows_by=self.day(2)), self.bet(expect=0, shows_by=self.day(90))]
+        self.begin()
+        self.answer("10")
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM company_talks WHERE step = 'plan'") or None, description="the talk")
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_cycles"), [(0,)])
+
+    @staticmethod
+    def day(days: int) -> str:
+        return ago(days=-days)[:10]
+
+    def write_draft(self, days: float) -> None:
+        bet = {**self.bet(), "title": "적어 둔 일"}
+        self.sqlite_exec("INSERT INTO company_cycles (unit_id, no, state, started_at, review_at, situation, bets_json) VALUES (?, 1, 'draft', ?, ?, '단골이 열 명입니다.', ?)",
+                         (self.unit_id, ago(days=days), ago(days=days - 7), json.dumps([bet])))
+
+    def test_a_plan_that_was_only_written_down_begins_when_rounds_are_carried_out(self) -> None:
+        self.alone()
+        self.unit(target_state="confirmed")
+        self.write_draft(1)
+        self.engine.clear = False
+        self.begin()
+        self.answer("10")
+        cycle = self.cycle(no=1, state="running")
+        self.assertEqual([(bet["title"], bet["held"]) for bet in cycle["bets"]], [("적어 둔 일", True)], "what needs a yes still waits")
+        self.assertGreater(cycle["started_at"], ago(minutes=5))
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_talks"), [(0,)], "nothing is thought through twice")
+        self.assertIsNone(self.company_now()["draft"])
+
+    def test_an_old_plan_is_made_anew(self) -> None:
+        self.alone()
+        self.unit()
+        self.write_draft(3)
+        self.bets = [self.bet()]
+        self.begin()
+        self.answer("10")
+        self.assertEqual(self.cycle(no=1, state="running")["bets"][0]["title"], "단골에게 안부 묻기")
+        self.assertIsNone(self.company_now()["draft"])
+
+    def test_a_round_is_judged_a_little_beyond_the_weekly_share_and_none_is_planned(self) -> None:
+        self.alone()
+        self.unit()
+        task_id = self.stalled_task("안부 글 준비")
+        self.save("rounds", {"unit_id": self.unit_id, "review_at": ago(days=-3), "bets": [{"task_id": task_id, "measure_id": self.measure, "expect": 4, "done_when": "글이 나감"}]})
+        self.sqlite_exec("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
+        self.sqlite_exec("INSERT INTO company_talks (unit_id, step, at, tokens) VALUES (?, 'plan', ?, 2100000)", (self.unit_id, ago(days=1)))
+        self.bets = [self.bet()]
+        self.begin()
+        self.answer("10")
+        self.cycle(no=1, state="done")
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT step FROM company_talks ORDER BY id"), [("plan",), ("judge",)])
+
+    def test_a_reader_may_correct_itself(self) -> None:
+        self.unit()
+
+        def step(kind: str, talk: list[dict[str, Any]]) -> dict[str, Any]:
+            if kind != "company_measure":
+                return plan()
+            words = json.loads(talk[0]["content"])["answers"][-1]
+            value = int(words["text"].split()[-1])
+            return {"text": json.dumps({"readings": [{"id": self.measure, "value": value, "message": words["message"], "quote": f"다시 온 손님 {value}"}]})}
+        self.engine.step = step
+        self.begin()
+        asked, _ = self.asked()
+        # Both are fresh, so a round that comes between the two does not take the first one as the whole answer.
+        self.say(self.other, "hubbot", f"지표 {self.measure} = 못 읽음 (장부가 잠김)", ago(seconds=40), f"direct:{self.other}", asked)
+        self.say(self.other, "hubbot", f"지표 {self.measure} 정정: 장부를 열었습니다. 다시 온 손님 26", ago(seconds=30), f"direct:{self.other}")
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_readings WHERE measure_id = ?", (self.measure,)), [(0,)], "it may still be writing")
+        self.sqlite_exec("UPDATE messages SET sent_at = CASE WHEN text LIKE '%정정%' THEN ? ELSE ? END WHERE text LIKE '%정정%' OR text LIKE '%= 못 읽음%'", (ago(minutes=9), ago(minutes=10)))
+        value = "SELECT value FROM company_readings WHERE measure_id = ? ORDER BY id"
+        _wait_for(lambda: self.sqlite_all(value, (self.measure,)) == [(26,)] or None, description="the corrected number")
+        # Also after the question was closed, once, and only when it speaks of that number.
+        self.say(self.other, "hubbot", "오늘 할 일을 정리했습니다. 7", ago(minutes=5), f"direct:{self.other}")
+        self.say(self.other, "hubbot", f"지표 {self.measure} 다시 보니 다시 온 손님 27", ago(minutes=4), f"direct:{self.other}")
+        _wait_for(lambda: self.sqlite_all(value, (self.measure,)) == [(26,), (27,)] or None, description="the later number")
+        looks = len([1 for kind, _ in self.engine.steps if kind == "company_measure"])
+        self.settle()
+        self.assertEqual(len([1 for kind, _ in self.engine.steps if kind == "company_measure"]), looks)
+
+
+    def test_a_number_found_in_plain_words_is_kept_while_another_is_missing(self) -> None:
+        unit = self.save("units", {"name": "단골 관리", "goal": GOAL, "measures": [
+            {"name": "다시 온 손님", "unit": "명", "reader_bot_id": self.other}, {"name": "단골 매출", "unit": "원", "reader_bot_id": self.other}]})["unit"]
+        first, second = (item["id"] for item in unit["measures"])
+        self.engine.step = lambda kind, talk: {"text": json.dumps({"readings": [
+            {"id": first, "value": 11, "message": json.loads(talk[0]["content"])["answers"][0]["message"], "quote": "다시 온 손님은 11명"}]})} if kind == "company_measure" else plan()
+        self.begin()
+        asked, _ = self.asked()
+        self.say(self.other, "hubbot", "다시 온 손님은 11명이고 매출은 아직 못 열었어요.", ago(minutes=10), f"direct:{self.other}", asked)
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM company_readings") or None, description="the first number")
+        self.say(self.other, "hubbot", f"지표 {second} = 52,000", ago(minutes=9), f"direct:{self.other}")
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM company_asks WHERE state = 'done'") or None, description="the end of the question")
+        self.assertEqual(self.sqlite_all("SELECT measure_id, value FROM company_readings ORDER BY id"), [(first, 11), (second, 52000)])
 
 
 class RecordingTests(CompanyCase):

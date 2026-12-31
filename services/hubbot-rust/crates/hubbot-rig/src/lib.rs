@@ -41,6 +41,7 @@ pub mod task_status_check;
 pub mod task_watch;
 pub mod tool_journal;
 pub mod tools;
+mod working_notes;
 
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};
 pub use compaction::{

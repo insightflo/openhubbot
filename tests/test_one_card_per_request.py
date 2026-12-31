@@ -68,7 +68,7 @@ class OneCardTestCase(HubBotOpsTestCase):
         self.engine = Engine()
         self.addCleanup(self.engine.close)
         self.addCleanup(self.engine.go.set)
-        self.env_overrides = {"HUBBOT_RUST_URL": self.engine.base_url, "HUBBOT_INPUT_COALESCE_MS": "0"}
+        self.env_overrides = {"HUBBOT_RUST_URL": self.engine.base_url, "HUBBOT_INPUT_COALESCE_MS": "0", "PEERS_APPROVAL_MERGE_RETRY_MS": "300"}
         super().setUp()
         self.human = self.create_peer("Owner", role="human")
         self.lead = self.create_peer("Lead")
@@ -226,7 +226,7 @@ class ApprovalMergeTest(OneCardTestCase):
         self.assertEqual(self.decide(second, note="밤 10시 이후에")[0], 200)
         told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the other bot to hear it")
         self.assertEqual(len(told), 1)
-        for part in (f"#{first['id']}", f"#{second['id']}", "승인 · 진행 — 밤 10시 이후에", "Chief", "또 실행하거나 다시 여쭙지"):
+        for part in (f"#{first['id']}", f"#{second['id']}", "승인 · 진행 — 밤 10시 이후에", "Chief", "또 하거나 다시 여쭙지"):
             self.assertIn(part, told[0])
         self.assertIn("거기서 답하셨어요: 승인 · 진행", self.shown(first["relay_message_id"]))
 
@@ -351,8 +351,68 @@ class ApprovalMergeTest(OneCardTestCase):
         self.assertEqual(self.pending(), [])
         status, payload = self.request("POST", "/api/approvals", {**body, "repeat_reason": "지표가 바뀌었습니다"})
         self.assertEqual(status, 201, payload)
-        # A bot is never turned away: only HubBot can read the answer and go on.
-        self.assertEqual(self.request("POST", "/api/approvals", {**body, "requester_id": self.chief})[0], 201)
+        self.assertTrue(payload["approval"]["summary"].endswith("\n\n다시 여쭙는 까닭: 지표가 바뀌었습니다"), payload)
+        self.assertEqual(self.request("POST", "/api/approvals", {**body, "summary": body["summary"] + "\n다시 여쭙는 까닭: 새 지표입니다"})[0], 201)
+
+    def answers_to(self, bot: str) -> list[str]:
+        return [m["text"] for m in self.said(f"direct:{bot}") if m["to_id"] == bot]
+
+    def test_what_was_answered_is_not_asked_again(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "v0.2.8 배포 승인", "운영 서버에 v0.2.8을 배포할까요?")
+        self.assertEqual(self.decide(first, note="밤 10시 이후에")[0], 200)
+        self.assertEqual(len(self.answers_to(self.lead)), 1)
+
+        # The bot itself again, then another one: each hears the answer, nothing is approved anew.
+        for bot, title, words in ((self.lead, "v0.2.8 운영 배포", "이미 했으면 또 하지 말고"), (self.chief, "v0.2.8을 올려도 될까요", "Lead이(가) 맡습니다")):
+            before = len(self.answers_to(bot))
+            again = self.raise_card(bot, title, "v0.2.8을 배포해도 될까요?")
+            _wait_for(lambda: self.pending() == [], description="the repeat to close")
+            seen = next(row for row in self.engine.compared[-1]["others"] if row["id"] == first["id"])
+            self.assertEqual(seen["answer"], "승인 · 진행 — 밤 10시 이후에")
+            self.assertTrue(seen["answered_at"])
+            closed = self.approval(again)
+            self.assertEqual((closed["status"], closed["replaced_by"]), ("cancelled", first["id"]))
+            told = _wait_for(lambda: self.answers_to(bot)[before:], description="the earlier answer")
+            self.assertEqual(len(told), 1)
+            for part in ("이미 답하신 승인", f"#{first['id']}", "승인 · 진행 — 밤 10시 이후에", words, "repeat_reason"):
+                self.assertIn(part, told[0])
+            self.assertIn("거기서 답하셨어요: 승인 · 진행", self.shown(again["relay_message_id"]))
+            self.assertEqual(self.decide(again)[0], 409, "a late press decides nothing")
+
+    def test_a_no_stays_a_no(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "v0.2.8 배포 승인", "운영 서버에 v0.2.8을 배포할까요?")
+        self.assertEqual(self.decide(first, decision="rejected", selected_option=None)[0], 200)
+        self.raise_card(self.lead, "v0.2.8 운영 배포", "v0.2.8을 배포해도 될까요?")
+        _wait_for(lambda: self.pending() == [], description="the repeat to close")
+        told = _wait_for(lambda: self.answers_to(self.lead)[1:], description="the earlier answer")
+        self.assertIn("실행하지 마세요", told[0])
+
+    def test_a_reason_a_change_or_a_day_puts_the_question_again(self) -> None:
+        self.engine.same = every
+        first = self.raise_card(self.lead, "v0.2.8 배포 승인", "운영 서버에 v0.2.8을 배포할까요?")
+        self.assertEqual(self.decide(first)[0], 200)
+        why = self.raise_card(self.lead, "v0.2.8 배포", "v0.2.8을 배포할까요?", repeat_reason="첫 배포가 되돌려졌습니다")
+        self.assertIn("다시 여쭙는 까닭: 첫 배포가 되돌려졌습니다", self.shown(why["relay_message_id"]))
+        written = self.raise_card(self.chief, "v0.2.8 배포", "v0.2.8을 배포할까요?\n다시 여쭙는 까닭: 새 서버입니다", fields=None)
+        other = self.raise_card(self.lead, "v0.2.9 배포 승인", "운영 서버에 v0.2.9를 배포할까요?")
+        time.sleep(0.5)
+        self.assertNotIn(first["id"], [row["id"] for body in self.engine.compared for row in body["others"]])
+        self.assertIn(other["id"], self.pending())
+        self.assertEqual(self.approval(why)["replaced_by"], written["id"], "two open ones are still one question")
+
+        self.sqlite_exec("UPDATE human_approvals SET decided_at = ? WHERE id = ?", (iso(ago(25)), first["id"]))
+        late = self.raise_card(self.lead, "v0.2.8 재배포 승인", "운영 서버에 v0.2.8을 배포할까요?")
+        time.sleep(0.5)
+        self.assertEqual(self.approval(late)["status"], "pending")
+
+    def test_a_comparison_without_an_answer_is_tried_once_more(self) -> None:
+        self.engine.same = lambda body: None if len(self.engine.compared) == 1 else every(body)
+        first = self.raise_card(self.lead, "A1 배포 승인", "검색 수정 배포할까요?")
+        second = self.raise_card(self.chief, "검색 수정 배포", "배포해도 될까요?")
+        _wait_for(lambda: self.pending() == [second["id"]], timeout=15, description="the second try to close the older card")
+        self.assertEqual(self.approval(first)["replaced_by"], second["id"])
 
 
 class SettledCardTest(OneCardTestCase):
