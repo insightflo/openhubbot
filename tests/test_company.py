@@ -403,11 +403,12 @@ class RoundTests(CompanyCase):
         self.engine.step = step
         self.begin()
         asked, _ = self.asked()
-        self.say(self.other, "hubbot", f"지표 {self.measure} = 못 읽음 (장부가 잠김)", ago(minutes=10), f"direct:{self.other}", asked)
+        # Both are fresh, so a round that comes between the two does not take the first one as the whole answer.
+        self.say(self.other, "hubbot", f"지표 {self.measure} = 못 읽음 (장부가 잠김)", ago(seconds=40), f"direct:{self.other}", asked)
         self.say(self.other, "hubbot", f"지표 {self.measure} 정정: 장부를 열었습니다. 다시 온 손님 26", ago(seconds=30), f"direct:{self.other}")
         self.settle()
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_readings WHERE measure_id = ?", (self.measure,)), [(0,)], "it may still be writing")
-        self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE text LIKE '%정정%'", (ago(minutes=9),))
+        self.sqlite_exec("UPDATE messages SET sent_at = CASE WHEN text LIKE '%정정%' THEN ? ELSE ? END WHERE text LIKE '%정정%' OR text LIKE '%= 못 읽음%'", (ago(minutes=9), ago(minutes=10)))
         value = "SELECT value FROM company_readings WHERE measure_id = ? ORDER BY id"
         _wait_for(lambda: self.sqlite_all(value, (self.measure,)) == [(26,)] or None, description="the corrected number")
         # Also after the question was closed, once, and only when it speaks of that number.
