@@ -53,6 +53,12 @@ class LedgerIntegrityTests(TaskScheduleSyncTestCase):
         self.sqlite_exec(
             "UPDATE tasks SET completed_at = ?, updated_at = ? WHERE id = ?", (stale, stale, int(old["task_id"]))
         )
+        # Due today, but closed days ago: not something finished today.
+        early = self.create_schedule(bot, title="미리 닫은 오늘 마감", scheduled_at=_iso(now))
+        self.patch_task(int(early["task_id"]), {"status": "done"})
+        closed = _iso(now - timedelta(days=3))
+        self.sqlite_exec("UPDATE bot_schedules SET updated_at = ? WHERE id = ?", (closed, early["id"]))
+        self.sqlite_exec("UPDATE tasks SET completed_at = ?, updated_at = ? WHERE id = ?", (closed, closed, int(early["task_id"])))
         # Enough open work to push done rows out of the capped `tasks` snapshot.
         for index in range(160):
             self.post("/api/tasks", {"title": f"부하 업무 {index}", "description": "긴 설명 " * 80})

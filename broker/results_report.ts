@@ -82,7 +82,11 @@ const STANDING_LABEL: Record<Standing, string> = {
 };
 
 /** A department of the hub, as `company.view()` tells it. Its goals and figures are the hub's own. */
+type Bet = { title: string; bot: string; bot_id?: string; task_id?: number | null };
+type Round = { no: number; started_at?: string; review_at: string; situation?: string; because?: string; bets: Bet[] };
+
 export type Department = {
+  id?: number;
   parent_id: number | null;
   name: string;
   goal: string;
@@ -95,7 +99,9 @@ export type Department = {
     before: { value: number | null; at: string } | null;
     readings: { value: number | null; note: string; read_at: string }[];
   }[];
-  cycle: { no: number; review_at: string; bets: { title: string; bot: string }[] } | null;
+  cycle: Round | null;
+  /** Written down, but not begun. */
+  draft?: Round | null;
   past: { learned: string }[];
 };
 
@@ -134,10 +140,11 @@ function departmentMeasures(unit: Department): Measure[] {
       better: m.better === "down" ? "down" : "up",
       now,
       last: now || !newest ? null : read({ value: newest.value, at: newest.read_at }),
-      before: read(m.before) ?? (m.window === "total" || !earlier ? null : read({ value: earlier.value, at: earlier.read_at })),
+      // A round's starting figure is no earlier reading while it is the only one.
+      before: worked.length < 2 ? null : read(m.before) ?? (m.window === "total" || !earlier ? null : read({ value: earlier.value, at: earlier.read_at })),
       target: m.target === null || m.target_state === "declined" ? null : { value: m.target, source: `measure:${m.id}`, at: "", dated: false, byPerson: m.target_state === "confirmed" },
       targetBy: m.target_by.replace(/^(\d{4})-0?(\d+)-0?(\d+)$/, (iso, year, month, date) => `${within11Months(iso) ? "" : `${year}/`}${month}/${date}`),
-      missing: last?.note || (last ? "까닭이 적혀 있지 않습니다." : "아직 잰 적이 없습니다."),
+      missing: last?.note.replace(/^못\s?읽음[\s:.,(]*/, "").replace(/[\s).]+$/, "") || (last ? "까닭이 적혀 있지 않습니다." : "아직 잰 적이 없습니다."),
       how: [m.reader, m.how].filter(Boolean).join(", ") || "잴 봇을 정해야 합니다.",
     };
   });
@@ -181,9 +188,21 @@ function line(raw: unknown, max: number): string {
 
 /** A sentence the person will read. One that is too long is sent back, not cut. */
 function sentence(raw: unknown, max: number, where: string, errors: string[]): string {
-  const full = line(raw, Number.MAX_SAFE_INTEGER);
+  const full = line(raw, Number.MAX_SAFE_INTEGER).replace(/\s*[—–]\s*/g, ", ");
   if (full.length > max) errors.push(`${where}: ${max}자 안으로 줄이세요(지금 ${full.length}자).`);
   return full;
+}
+
+/** The same, and written as a sentence to the person, not as a note. */
+function told(raw: unknown, max: number, where: string, errors: string[]): string {
+  const full = sentence(raw, max, where, errors);
+  if (/[가-힣]/.test(full) && !/(?:다|요|까)[.!?]?$/.test(full)) errors.push(`${where}: "…습니다"로 끝나는 문장으로 쓰세요. 메모처럼 끊지 말고 사내 약어도 풀어 쓰세요.`);
+  return full;
+}
+
+/** "2027-01-04" as the rest of the page writes days: "1/4". */
+function due(raw: unknown): string {
+  return line(raw, 30).replace(/(?<!\d)\d{4}-0?(\d{1,2})-0?(\d{1,2})(?!\d)/g, "$1/$2");
 }
 
 /** At most `max` rows. More are sent back, not dropped. */
@@ -372,14 +391,33 @@ function measure(db: Database, raw: Record<string, unknown>, where: string, erro
   };
 }
 
+const TASK_STATUS: Record<string, string> = { queued: "시작 전", in_progress: "진행 중으로 적힘", review: "확인 대기", done: "끝남" };
+
+/** What the records say about one piece of work, so that nobody has to guess whether it moves. */
+function workFacts(db: Database, bet: Bet, timeZone: string): string {
+  const task = bet.task_id ? (db.query("SELECT status, latest_update AS said, updated_at AS at FROM tasks WHERE id = ?").get(bet.task_id) as { status: string; said: string; at: string } | null) : null;
+  const bot = bet.bot_id ? (db.query("SELECT last_seen AS at FROM peers WHERE id = ?").get(bet.bot_id) as { at: string } | null) : null;
+  const quiet = bot && Date.now() - Date.parse(bot.at) > 86_400_000 ? `${bet.bot}은(는) ${day(bot.at, timeZone)}부터 접속이 없음` : "";
+  const work = task ? `task:${bet.task_id} ${TASK_STATUS[task.status] ?? task.status}, ${day(task.at, timeZone)} 갱신${task.said ? `, 마지막 글: ${line(task.said, 160)}` : ", 남긴 글 없음"}` : "";
+  return `${bet.title}(${[bet.bot, work, quiet].filter(Boolean).join("; ")})`;
+}
+
+/** The hub looked into this when it planned the round, so it may be said without a further source. */
+function roundText(unit: Department): string {
+  const learned = unit.past.find((cycle) => cycle.learned)?.learned;
+  return [unit.cycle, unit.draft].flatMap((round) => (round ? [round.situation, round.because] : [])).concat(learned).filter(Boolean).join("\n");
+}
+
 /** Where a department stands, for whoever writes about it: its figures, the round under way and what the last one taught. */
-function departmentFacts(unit: Department, timeZone: string): string {
-  const round = unit.cycle;
+function departmentFacts(db: Database, unit: Department, timeZone: string): string {
+  const round = unit.cycle ?? unit.draft;
   const learned = unit.past.find((cycle) => cycle.learned)?.learned;
   return [
     `- ${unit.name}${unit.goal ? `: ${unit.goal}` : ""}`,
     ...departmentMeasures(unit).map((m) => [measureLine(m), m.now ? [sinceText(m, timeZone), `${day(m.now.at, timeZone)} 기록`, m.targetBy && `${m.targetBy}까지`].filter(Boolean).join(", ") : `${unreadText(m, timeZone)} 잴 방법: ${m.how}`].join(". ")),
-    round ? `${round.no}회차 진행 중: ${round.bets.map((bet) => `${bet.title}(${bet.bot})`).join(", ")}, 평가 ${day(round.review_at, timeZone)}` : "",
+    round?.situation ? `조사한 상황${round.started_at ? `(${day(round.started_at, timeZone)}에 쓴 글)` : ""}: ${round.situation}` : "",
+    round?.because ? `까닭: ${round.because}` : "",
+    round ? `${unit.cycle ? `${round.no}회차 진행 중` : "계획만 있고 아직 시작하지 않음"}: ${round.bets.map((bet) => workFacts(db, bet, timeZone)).join(", ")}, 평가 ${day(round.review_at, timeZone)}` : "",
     learned ? `지난 회차에서 배운 것: ${learned}` : "",
   ].filter(Boolean).join(" | ");
 }
@@ -390,8 +428,10 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   const body = raw as Record<string, unknown>;
   const errors: string[] = [];
   const names = namesWithDigits(db);
-  const headline = sentence(body.headline, 160, "headline", errors);
+  const headline = told(body.headline, 90, "headline", errors);
   if (!headline) errors.push("headline: 결론 한 문장이 필요합니다.");
+  // "Every area is at 0 to 36%" hides the one that has reached its target.
+  if (/\d\s*%?\s*[~∼～–-]\s*\d+(?:\.\d+)?\s*%/.test(headline)) errors.push("headline: 서로 다른 지표를 한 범위로 묶지 마세요. 목표에 닿은 곳과 멀리 있는 곳을 나눠 말합니다.");
   // A unit that only groups bots has no result of its own to report on.
   const units = departments.filter((unit) => unit.parent_id !== null && unit.status === "active" && (unit.unit_kind !== "org" || unit.measures.some((m) => m.kind === "result")));
   const sources: string[] = [];
@@ -406,16 +446,16 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
     if (units.length && !unit) errors.push(`${where}: 회사에 없는 부서입니다. 부서 이름을 그대로 쓰고, 부서 밖의 일은 그 일이 닿는 부서의 activity에 적으세요.`);
     const measures = unit ? departmentMeasures(unit) : rows(row.measures, MAX_MEASURES, `${where}(measures)`, errors).map((entry) => measure(db, entry, where, errors));
     if (!measures.length) errors.push(`${where}: 결과 지표가 하나는 필요합니다. 발행 수 같은 활동 수는 activity에 적으세요.`);
-    const next = rows(row.next, MAX_NEXT, `${where}(next)`, errors).map((step) => ({ what: sentence(step.what, 200, `${where}(next)`, errors), owner: line(step.owner, 40), due: line(step.due, 30) })).filter((step) => step.what);
+    const next = rows(row.next, MAX_NEXT, `${where}(next)`, errors).map((step) => ({ what: sentence(step.what, 200, `${where}(next)`, errors), owner: line(step.owner, 40), due: due(step.due) })).filter((step) => step.what);
     if (!next.length) errors.push(`${where}: 다음 수(next)가 하나는 필요합니다.`);
     for (const step of next) if (!step.owner || !step.due) errors.push(`${where}: 다음 수 "${step.what.slice(0, 30)}"에 담당(owner)과 날짜(due)가 필요합니다.`);
     const said = {
-      meaning: sentence(row.meaning, 160, `${where}(meaning)`, errors),
-      worked: sentence(row.worked, 160, `${where}(worked)`, errors),
-      failed: sentence(row.failed, 160, `${where}(failed)`, errors),
-      activity: sentence(row.activity, 160, `${where}(activity)`, errors),
+      meaning: told(row.meaning, 120, `${where}(meaning)`, errors),
+      worked: told(row.worked, 120, `${where}(worked)`, errors),
+      failed: told(row.failed, 120, `${where}(failed)`, errors),
+      activity: told(row.activity, 120, `${where}(activity)`, errors),
     };
-    const records = sourceText(db, row.sources, where, errors);
+    const records = [unit ? roundText(unit) : "", sourceText(db, row.sources, where, errors)].join("\n");
     sources.push(records);
     const counted = [...measures.flatMap(countedFor), ...(unit?.measures ?? []).flatMap((m) => (m.now.value === null ? [] : [m.now.value]))];
     const goal = unit?.goal || sentence(row.goal, 200, `${where}(goal)`, errors);
@@ -434,16 +474,17 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   const counted = [0, ...areas.map((_, at) => at + 1), ...areas.flatMap((area) => area.measures.flatMap(countedFor))];
   backed(headline, "headline", counted, sources.join("\n"), errors, names);
   const decisions = rows(body.decisions, MAX_DECISIONS, "decisions", errors).map((row) => {
-    const question = sentence(row.question, 200, "decisions(question)", errors);
-    const recommend = sentence(row.recommend, 200, "decisions(recommend)", errors);
+    const question = sentence(row.question, 120, "decisions(question)", errors);
+    if (question && !question.endsWith("?")) errors.push(`decisions: "${question.slice(0, 30)}"을(를) 예나 아니요로 답할 수 있는 질문으로 쓰세요.`);
+    const recommend = sentence(row.recommend, 160, "decisions(recommend)", errors).replace(/^추천\s*[:：]\s*/, "");
     backed(`${question} ${recommend}`, "decisions", counted, sourceText(db, row.sources, "decisions", errors), errors, names);
-    return { question, recommend, by: line(row.by, 30) };
+    return { question, recommend, by: due(row.by) };
   }).filter((row) => row.question);
   const left = body.only_some === true && areas.length ? [] : units.filter((unit) => !areas.some((area) => sameName(area.name, unit.name)));
   if (left.length) {
     // The first call comes empty to ask how the departments stand; nothing else is wrong with it.
     if (!areas.length) errors.length = 0;
-    errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(unit, timeZone)).join("\n")}`);
+    errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(db, unit, timeZone)).join("\n")}\n여기 적힌 상황과 진행만 사실로 쓰세요. 더 필요한 것은 조회해서 확인하고, 시작했는지 모르는 일을 "진행 중"이라고 쓰거나, 어느 부서 일인지 기록에 없는 일을 그 부서의 성과로 쓰지 마세요. 글 속의 "오늘"은 그 글을 쓴 날이고, 마감이나 예정일은 끝낸 날이 아닙니다.`);
   }
   if (errors.length) throw new RequestValidationError(`results를 고쳐 다시 부르세요.\n- ${errors.slice(0, 20).join("\n- ")}`);
   return { headline, period: line(body.period, 60), areas, decisions };

@@ -3,6 +3,7 @@ and laid out with the conclusion first."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import urllib.request
 from typing import Any
@@ -37,11 +38,11 @@ class ResultsReportTests(HubBotReportsBrokerBase):
             "areas": [{
                 "name": "안내 페이지", "goal": "더 많은 사람이 찾는다",
                 "measures": list(measures) or [self._measure()],
-                "meaning": "지금 방법이 통합니다.", "worked": "검색 제목", "failed": "광고",
-                "activity": "글 3편을 올림", "sources": ["state:2"],
+                "meaning": "지금 방법이 통합니다.", "worked": "검색 제목이 통했습니다.", "failed": "광고는 통하지 않았습니다.",
+                "activity": "글 3편을 올렸습니다.", "sources": ["state:2"],
                 "next": [{"what": "제목을 더 고치기", "owner": "작성 봇", "due": "1/15"}],
             }],
-            "decisions": [{"question": "광고를 멈출까요?", "recommend": "멈추기", "by": "1/13"}],
+            "decisions": [{"question": "광고를 멈출까요?", "recommend": "추천: 멈추기", "by": "1/13"}],
             **over,
         }
 
@@ -59,6 +60,7 @@ class ResultsReportTests(HubBotReportsBrokerBase):
         self.assertIn("지금 속도면 약 10일 뒤 목표", md)
         for earlier, later in [("## 지금 어디인가", "## 정하실 일 1건"), ("## 정하실 일 1건", "## 안내 페이지"), ("## 안내 페이지", "## 그동안 한 일")]:
             self.assertLess(md.index(earlier), md.index(later))
+        self.assertNotIn("추천: 추천", md)
         html = report["body_html"]
         self.assertIn("75% · ", html)
         self.assertNotIn("<script", html)
@@ -260,7 +262,7 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         self._company("readings", {"measure_id": self.measures[name], "value": value, "note": "로그인이 풀림", "read_at": at, "source_ref": "장부"})
 
     def _report(self, *names: str, **over: Any) -> tuple[int, dict[str, Any]]:
-        areas = [{"name": name, "measures": [], "meaning": "뜻", "next": [{"what": "안부 묻기", "owner": "점원", "due": "1/20"}]} for name in names]
+        areas = [{"name": name, "measures": [], "meaning": "단골이 돌아오고 있습니다.", "next": [{"what": "안부 묻기", "owner": "점원", "due": "1/20"}]} for name in names]
         return self._req("POST", "/api/hubbot/reports", {"title": "성과", "results": {"headline": "단골이 늘었습니다.", "areas": areas, **over}})
 
     def test_goals_and_figures_come_from_the_hub(self) -> None:
@@ -287,6 +289,29 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         self.assertIn("오늘 한 일: 회사에 없는 부서", body["message"])
         status, body = self._report("단골 관리", only_some=True)
         self.assertEqual(status, 201, body)
+
+    def test_the_first_call_tells_how_the_work_really_stands(self) -> None:
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("INSERT INTO peers (id, pid, cwd, registered_at, last_seen, alias) VALUES ('p1', 1, '', '', '2026-01-09T00:00:00Z', '점원')")
+            db.execute("INSERT INTO tasks (id, title, status, latest_update, created_at, updated_at) VALUES (8, '안부', 'in_progress', '', '2026-01-10T00:00:00Z', '2026-01-10T00:00:00Z')")
+            unit = db.execute("SELECT id FROM company_units WHERE name = '단골 관리'").fetchone()[0]
+            bets = [{"kind": "execute", "title": "안부 묻기", "bot_id": "p1", "measure_id": self.measures["단골 관리"], "expect": 1, "days": 7, "message": "", "task_id": 8}]
+            db.execute("INSERT INTO company_cycles (unit_id, no, state, started_at, review_at, situation, bets_json) VALUES (?, 1, 'draft', '2026-01-11T00:00:00Z', '2026-01-18T00:00:00Z', '손님의 62%가 한 번만 옵니다.', ?)", (unit, json.dumps(bets)))
+        told = self._report("새 메뉴")[1]["message"]
+        for part in ("조사한 상황(1/11에 쓴 글): 손님의 62%가 한 번만 옵니다.", "계획만 있고 아직 시작하지 않음", "task:8 진행 중으로 적힘, 1/10 갱신, 남긴 글 없음", "1/9부터 접속이 없음"):
+            self.assertIn(part, told)
+        # What the hub looked into itself needs no further source.
+        self.assertEqual(self._report("단골 관리", only_some=True, headline="단골 관리가 늦습니다.")[0], 201)
+        area = {"name": "단골 관리", "measures": [], "meaning": "62%가 한 번만 옵니다.", "next": [{"what": "안부 묻기", "owner": "점원", "due": "2027-01-04"}]}
+        status, body = self._req("POST", "/api/hubbot/reports", {"title": "성과", "results": {"headline": "단골이 적습니다.", "areas": [area], "only_some": True}})
+        self.assertEqual(status, 201, body)
+        self.assertIn("(점원, 1/4)", body["report"]["body_md"])
+
+    def test_a_note_is_no_sentence(self) -> None:
+        for over, told in [({"headline": "방문 정체 — 발행 관문이 급함"}, "습니다"), ({"headline": "모든 부서가 0~36%입니다."}, "한 범위로"), ({"decisions": [{"question": "광고 처리"}]}, "질문으로")]:
+            status, body = self._report("단골 관리", only_some=True, **over)
+            self.assertEqual(status, 400, body)
+            self.assertIn(told, body["message"])
 
     def test_a_target_turned_down_is_none(self) -> None:
         with sqlite3.connect(self.db_path) as db:
