@@ -110,6 +110,14 @@ function execDwRenderQueueDetail(host) {
     void loadExecHumanUnread({ offset: 0 });
    }, { 'data-clear-room-filter': '1' }));
   }
+  if (hSt.ageBucket) {
+   const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(hSt.ageBucket) : hSt.ageBucket;
+   chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+    hSt.ageBucket = '';
+    execDwSyncHistory('replace');
+    void loadExecHumanUnread({ offset: 0 });
+   }, { 'data-clear-age-bucket': hSt.ageBucket }));
+  }
  } else if (tab === 'bot') {
   const bData = bSt.data || {};
   const stuckCnt = execNum(bData.online_bot_stuck_total);
@@ -132,6 +140,21 @@ function execDwRenderQueueDetail(host) {
     void loadExecBotDelivery({ offset: 0, orphanOffset: bSt.orphanOffset });
    }, { 'data-clear-bot-filter': '1' }));
   }
+  if (bSt.ageBucket) {
+   const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(bSt.ageBucket) : bSt.ageBucket;
+   chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+    bSt.ageBucket = '';
+    execDwSyncHistory('replace');
+    void loadExecBotDelivery({ offset: 0, orphanOffset: bSt.orphanOffset });
+   }, { 'data-clear-age-bucket': bSt.ageBucket }));
+  }
+ } else if (bSt.ageBucket) {
+  const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(bSt.ageBucket) : bSt.ageBucket;
+  chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+   bSt.ageBucket = '';
+   execDwSyncHistory('replace');
+   void loadExecBotDelivery({ offset: bSt.offset, orphanOffset: 0 });
+  }, { 'data-clear-age-bucket': bSt.ageBucket }));
  }
  cLeft.append(chipRow);
 

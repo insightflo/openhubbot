@@ -13,6 +13,11 @@
 
 import type { Database } from "bun:sqlite";
 import {
+  classifyQueueAgeBucket,
+  QUEUE_AGE_BUCKETS,
+  type QueueAgeBucketKey,
+} from "./message_queues";
+import {
   formatRangeLabelKst,
   normalizeActivityWindow,
   summarizePeerActivityWindow,
@@ -23,7 +28,35 @@ import {
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
+const KST_OFFSET_MS = 9 * HOUR_MS;
 const round1 = (value: number): number => Math.round(value * 10) / 10;
+
+function formatKstDateKey(epochMs: number): string {
+  const shifted = new Date(epochMs + KST_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function kstDateStartMs(dateKey: string): number {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  return Date.UTC(y, m - 1, d) - KST_OFFSET_MS;
+}
+
+function formatKstHourKey(epochMs: number): string {
+  const shifted = new Date(epochMs + KST_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  const h = String(shifted.getUTCHours()).padStart(2, "0");
+  return `${y}-${m}-${d} ${h}:00`;
+}
+
+function kstHourFloorMs(epochMs: number): number {
+  const shifted = epochMs + KST_OFFSET_MS;
+  return Math.floor(shifted / HOUR_MS) * HOUR_MS - KST_OFFSET_MS;
+}
 
 type OrgLinkSource = "explicit" | "unique_role" | "none";
 type BusinessLinkSource = "explicit" | "cycle_bet" | "none";
@@ -180,6 +213,8 @@ interface ClassifiedTask extends TaskRowLite {
   assignees: string[];
   isOverdue: boolean;
   isDoneInWindow: boolean;
+  effectiveCompletedAt: string | null;
+  hasCompletedAt: boolean;
   displayOrgId: number | null;
   displayOrgSource: OrgLinkSource;
   matrixOrgId: number | null;
@@ -188,6 +223,129 @@ interface ClassifiedTask extends TaskRowLite {
   matrixBizSource: BusinessLinkSource;
   resolvedBizId: number | null;
   resolvedBizSource: BusinessLinkSource;
+}
+
+interface CompletionSeriesBucket {
+  key: string;
+  label: string;
+  short_label: string;
+  date_kst: string;
+  range_start_iso: string;
+  range_end_iso: string;
+  count: number;
+  task_ids: number[];
+  is_partial: boolean;
+  measured: true;
+  has_completed_at: boolean;
+  _startMs: number;
+  _endMs: number;
+}
+
+function buildCompletionSeries(
+  windowKey: ActivityWindowKey,
+  winStartMs: number,
+  winEndMs: number,
+  doneWindowTasks: ClassifiedTask[],
+) {
+  const rawBuckets: CompletionSeriesBucket[] = [];
+
+  if (windowKey === "24h") {
+    const startFloor = kstHourFloorMs(winStartMs);
+    const endFloor = kstHourFloorMs(winEndMs);
+    const lastSlotStart = winEndMs === endFloor && endFloor > startFloor ? endFloor - HOUR_MS : endFloor;
+    for (let slotStart = startFloor; slotStart <= lastSlotStart; slotStart += HOUR_MS) {
+      const slotEnd = slotStart + HOUR_MS;
+      const bStart = Math.max(winStartMs, slotStart);
+      const bEnd = Math.min(winEndMs, slotEnd);
+      const isPartial = bStart > slotStart || bEnd < slotEnd;
+      const key = formatKstHourKey(slotStart);
+      const hourNum = key.slice(11, 13);
+      rawBuckets.push({
+        key,
+        label: `${hourNum}시${isPartial ? "*" : ""}`,
+        short_label: `${key.slice(5, 10)} ${hourNum}:00${isPartial ? "*" : ""}`,
+        date_kst: key.slice(0, 10),
+        range_start_iso: new Date(bStart).toISOString(),
+        range_end_iso: new Date(bEnd).toISOString(),
+        count: 0,
+        task_ids: [],
+        is_partial: isPartial,
+        measured: true,
+        has_completed_at: true,
+        _startMs: bStart,
+        _endMs: bEnd,
+      });
+    }
+  } else {
+    const startKey = formatKstDateKey(winStartMs);
+    const endKey = formatKstDateKey(winEndMs);
+    const startDayMs = kstDateStartMs(startKey);
+    const endDayMs = kstDateStartMs(endKey);
+    for (let dayStart = startDayMs; dayStart <= endDayMs; dayStart += DAY_MS) {
+      const dayEnd = dayStart + DAY_MS;
+      const bStart = Math.max(winStartMs, dayStart);
+      const bEnd = Math.min(winEndMs, dayEnd);
+      const isPartial = bStart > dayStart || bEnd < dayEnd;
+      const dKey = formatKstDateKey(dayStart);
+      const mNum = Number(dKey.slice(5, 7));
+      const dNum = Number(dKey.slice(8, 10));
+      rawBuckets.push({
+        key: dKey,
+        label: `${dNum}${isPartial ? "*" : ""}`,
+        short_label: `${mNum}/${dNum}${isPartial ? "*" : ""}`,
+        date_kst: dKey,
+        range_start_iso: new Date(bStart).toISOString(),
+        range_end_iso: new Date(bEnd).toISOString(),
+        count: 0,
+        task_ids: [],
+        is_partial: isPartial,
+        measured: true,
+        has_completed_at: true,
+        _startMs: bStart,
+        _endMs: bEnd,
+      });
+    }
+  }
+
+  let completedAtCount = 0;
+  let fallbackUpdatedAtCount = 0;
+
+  for (const task of doneWindowTasks) {
+    if (task.hasCompletedAt) completedAtCount += 1;
+    else fallbackUpdatedAtCount += 1;
+    const tsMs = task.effectiveCompletedAt ? Date.parse(task.effectiveCompletedAt) : NaN;
+    if (!Number.isFinite(tsMs) || rawBuckets.length === 0) continue;
+    let placed = false;
+    for (let i = 0; i < rawBuckets.length; i += 1) {
+      const b = rawBuckets[i]!;
+      const isLast = i === rawBuckets.length - 1;
+      if (tsMs >= b._startMs && (isLast ? tsMs <= b._endMs : tsMs < b._endMs)) {
+        b.count += 1;
+        b.task_ids.push(task.id);
+        if (!task.hasCompletedAt) b.has_completed_at = false;
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      const fallbackBucket = tsMs < rawBuckets[0]!._startMs ? rawBuckets[0]! : rawBuckets[rawBuckets.length - 1]!;
+      fallbackBucket.count += 1;
+      fallbackBucket.task_ids.push(task.id);
+      if (!task.hasCompletedAt) fallbackBucket.has_completed_at = false;
+    }
+  }
+
+  const totalInWindow = doneWindowTasks.length;
+  return {
+    granularity: windowKey === "24h" ? ("hour_kst" as const) : ("day_kst" as const),
+    time_zone: "Asia/Seoul",
+    total_in_window: totalInWindow,
+    completed_at_count: completedAtCount,
+    fallback_updated_at_count: fallbackUpdatedAtCount,
+    completed_at_coverage_pct: totalInWindow > 0 ? round1((completedAtCount / totalInWindow) * 100) : 100,
+    has_completed_at: fallbackUpdatedAtCount === 0,
+    buckets: rawBuckets.map(({ _startMs: _s, _endMs: _e, ...rest }) => rest),
+  };
 }
 
 interface OrgTaskBucket {
@@ -430,9 +588,11 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const parsedTasks: ClassifiedTask[] = allTasks.map((t) => {
       const assignees = parseAssignees(t.assignees_json);
       const isOverdue = t.status !== "done" && Boolean(t.due_at && Date.parse(t.due_at) < winEndMs);
+      const hasCompletedAt = Boolean(t.completed_at);
+      const effectiveCompletedAt = t.status === "done" ? (t.completed_at || t.updated_at || null) : null;
       const isDoneInWindow =
         t.status === "done" &&
-        Boolean(t.completed_at && t.completed_at >= rangeStartIso && t.completed_at <= rangeEndIso);
+        Boolean(effectiveCompletedAt && effectiveCompletedAt >= rangeStartIso && effectiveCompletedAt <= rangeEndIso);
 
       const displayOrg = resolveOrgLink(t.org_unit_id, assignees, displayOrgIdSet, botToDisplayOrgIds);
       const matrixOrg = resolveOrgLink(t.org_unit_id, assignees, explicitOrgIdSet, botToExplicitOrgIds);
@@ -468,6 +628,8 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         assignees,
         isOverdue,
         isDoneInWindow,
+        effectiveCompletedAt,
+        hasCompletedAt,
         displayOrgId: displayOrg.id,
         displayOrgSource: displayOrg.source,
         matrixOrgId: matrixOrg.id,
@@ -784,7 +946,9 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       const windowDoneTaskIds = bucket.windowDone.map((t) => t.id);
       const inProgressTaskIds = bucket.inProgress.map((t) => t.id);
       const reviewTaskIds = bucket.review.map((t) => t.id);
+      const queuedTaskIds = bucket.queued.map((t) => t.id);
       const overdueTaskIds = bucket.overdue.map((t) => t.id);
+      const displayTotal = windowDoneTaskIds.length + openTaskIds.length;
 
       const blockedBotIds = botIds.filter((bid) => blockedCaseBots.has(bid) || degradedBotIds.has(bid));
       const blocked = blockedBotIds.length;
@@ -807,8 +971,12 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         bot_count: botIds.length,
         window_done: windowDoneTaskIds.length,
         window_planned: taskIds.length,
+        open_count: openTaskIds.length,
+        display_total: displayTotal,
+        display_total_label: "기간 완료 + 현재 열린 (표시 합계)",
         in_progress: inProgressTaskIds.length,
         review: reviewTaskIds.length,
+        queued: queuedTaskIds.length,
         overdue: overdueTaskIds.length,
         blocked,
         blocked_bot_ids: blockedBotIds,
@@ -820,6 +988,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         window_done_task_ids: windowDoneTaskIds,
         in_progress_task_ids: inProgressTaskIds,
         review_task_ids: reviewTaskIds,
+        queued_task_ids: queuedTaskIds,
         overdue_task_ids: overdueTaskIds,
       };
     };
@@ -858,15 +1027,57 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     }
 
     // 4. Build Businesses list (preserving each measure's OWN native window!)
+    // Batched numeric reading count query (zero N+1) for Phase 2 >=3 readings Line gate.
+    const measureReadingCountMap = new Map<number, number>();
+    try {
+      const countRows = db.query(
+        "SELECT measure_id, COUNT(*) AS n FROM company_readings WHERE value IS NOT NULL GROUP BY measure_id",
+      ).all() as Array<{ measure_id: number; n: number }>;
+      for (const row of countRows) {
+        measureReadingCountMap.set(Number(row.measure_id), Number(row.n) || 0);
+      }
+    } catch {
+      /* company_readings may not exist in minimal schemas */
+    }
+
     let missingReviewsCount = 0;
     let missingMeasuresCount = 0;
     let bizOnTrack = 0;
     let bizWarning = 0;
     let bizUnmeasured = 0;
 
+    const serializeMeasure = (m: CompanyUnitView["measures"][number]) => {
+      const better: "up" | "down" = m.better === "down" ? "down" : "up";
+      const numericReadings = (m.readings ?? [])
+        .filter((r) => r.value !== null && Number.isFinite(Number(r.value)))
+        .map((r) => ({ value: Number(r.value), read_at: r.read_at }))
+        .sort((a, b) => a.read_at.localeCompare(b.read_at));
+      const readingCount = Math.max(numericReadings.length, measureReadingCountMap.get(m.id) ?? 0);
+      const recentReadings = readingCount >= 3 ? numericReadings.slice(-12) : [];
+      return {
+        id: m.id,
+        name: m.name,
+        window: m.window,
+        source: m.source,
+        unit_label: m.unit_label,
+        better,
+        current_value: m.now?.value ?? null,
+        target_value: m.target,
+        target_by: m.target_by || null,
+        target_state: m.target_state,
+        target_confirmed: m.target !== null && m.target_state === "confirmed",
+        read_at: m.now?.at || null,
+        self_read: m.self_read,
+        reading_count: readingCount,
+        recent_readings: recentReadings,
+      };
+    };
+
     const businessRows = bizUnitsToDisplay.map((unit) => {
       const resultMeasures = (unit.measures ?? []).filter((m) => m.kind === "result");
+      const serializedMeasures = resultMeasures.map(serializeMeasure);
       const primary = resultMeasures[0] ?? null;
+      const primarySer = serializedMeasures[0] ?? null;
       const latestReading = primary?.readings?.at(-1) ?? null;
       const currentValue = primary?.now?.value ?? null;
       const readAt = primary?.now?.at || latestReading?.read_at || null;
@@ -944,27 +1155,19 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         measure_source: primary?.source ?? null,
         // Preserves this measure's OWN native window (never overwritten by top-level ?window=!)
         measure_window: primary?.window ?? null,
+        better: primarySer?.better ?? "up",
         current_value: currentValue,
         target_value: primary?.target ?? null,
         unit_label: primary?.unit_label ?? null,
         target_by: primary?.target_by || null,
         target_state: primary?.target_state ?? null,
+        target_confirmed: primarySer?.target_confirmed ?? false,
+        reading_count: primarySer?.reading_count ?? 0,
+        recent_readings: primarySer?.recent_readings ?? [],
         read_at: readAt,
         unmeasured_reason: unmeasuredReason,
         self_read: primary?.self_read ?? false,
-        measures: resultMeasures.map((m) => ({
-          id: m.id,
-          name: m.name,
-          window: m.window,
-          source: m.source,
-          unit_label: m.unit_label,
-          current_value: m.now?.value ?? null,
-          target_value: m.target,
-          target_by: m.target_by || null,
-          target_state: m.target_state,
-          read_at: m.now?.at || null,
-          self_read: m.self_read,
-        })),
+        measures: serializedMeasures,
         task_steps: taskSteps,
         review_at: reviewAt,
         status,
@@ -1093,6 +1296,90 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const humanSilentTotal = Number(humanQueue.silent_routine_count ?? 0) || 0;
     const humanActionableTotal = humanQueue.actionable_total ?? Math.max(0, humanQueue.total - humanSilentTotal);
 
+    // Current-snapshot age(sent_at) 5-bucket histogram from live `messages WHERE delivered = 0`
+    // strictly separated into human / bot (with online/offline counts) / orphan.
+    const queueAgeHistogram = (() => {
+      const peerRows = db.query("SELECT id, role, status FROM peers").all() as Array<{
+        id: string;
+        role: string | null;
+        status: string;
+      }>;
+      const peerById = new Map<string, { role: string | null; status: string }>();
+      const humanPeerIds = new Set<string>();
+      for (const p of peerRows) {
+        peerById.set(p.id, { role: p.role, status: p.status });
+        if ((p.role ?? "").toLowerCase() === "human") humanPeerIds.add(p.id);
+      }
+      const undelivRows = db.query(
+        "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0",
+      ).all() as Array<{ id: number; to_id: string; sent_at: string }>;
+
+      const initCounts = () =>
+        Object.fromEntries(QUEUE_AGE_BUCKETS.map((b) => [b.key, 0])) as Record<QueueAgeBucketKey, number>;
+      const humanCounts = initCounts();
+      const botCounts = initCounts();
+      const botOnlineCounts = initCounts();
+      const botOfflineCounts = initCounts();
+      const orphanCounts = initCounts();
+      let hTotal = 0;
+      let bTotal = 0;
+      let bOnline = 0;
+      let bOffline = 0;
+      let oTotal = 0;
+
+      for (const row of undelivRows) {
+        const sentMs = Date.parse(row.sent_at);
+        const ageSec = Number.isFinite(sentMs) ? Math.max(0, Math.floor((winEndMs - sentMs) / 1000)) : 0;
+        const bKey = classifyQueueAgeBucket(ageSec);
+        if (humanPeerIds.has(row.to_id)) {
+          hTotal += 1;
+          humanCounts[bKey] += 1;
+        } else {
+          const peer = peerById.get(row.to_id);
+          if (!peer) {
+            oTotal += 1;
+            orphanCounts[bKey] += 1;
+          } else {
+            bTotal += 1;
+            botCounts[bKey] += 1;
+            if (peer.status === "online") {
+              bOnline += 1;
+              botOnlineCounts[bKey] += 1;
+            } else {
+              bOffline += 1;
+              botOfflineCounts[bKey] += 1;
+            }
+          }
+        }
+      }
+
+      return {
+        snapshot_at: snapshotAtIso,
+        total_undelivered: hTotal + bTotal + oTotal,
+        bucket_defs: QUEUE_AGE_BUCKETS.map((b) => ({ key: b.key, label: b.label })),
+        human: {
+          total: hTotal,
+          buckets: QUEUE_AGE_BUCKETS.map((b) => ({ key: b.key, label: b.label, count: humanCounts[b.key] })),
+        },
+        bot: {
+          total: bTotal,
+          online_count: bOnline,
+          offline_count: bOffline,
+          buckets: QUEUE_AGE_BUCKETS.map((b) => ({
+            key: b.key,
+            label: b.label,
+            count: botCounts[b.key],
+            online_count: botOnlineCounts[b.key],
+            offline_count: botOfflineCounts[b.key],
+          })),
+        },
+        orphan: {
+          total: oTotal,
+          buckets: QUEUE_AGE_BUCKETS.map((b) => ({ key: b.key, label: b.label, count: orphanCounts[b.key] })),
+        },
+      };
+    })();
+
     const operations = {
       snapshot: {
         at: snapshotAtIso,
@@ -1131,6 +1418,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
           total: Number(cycles7dRow?.total ?? 0) || 0,
         },
       },
+      queue_age_histogram: queueAgeHistogram,
     };
 
     // 7. Prioritized CEO Decisions (SSOT matching kpis.ceo_decisions!)
@@ -1322,6 +1610,12 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
 
     const completionDenom = doneInWindowTaskIds.length + openTaskIds.length;
     const completionRatePct = completionDenom > 0 ? round1((doneInWindowTaskIds.length / completionDenom) * 100) : null;
+    const completionSeries = buildCompletionSeries(
+      windowKey,
+      cls.winStartMs,
+      winEndMs,
+      kpiTaskBuckets.done_window,
+    );
 
     const kpis = {
       orgs: {
@@ -1352,6 +1646,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         queued_task_ids: queuedTaskIds,
         overdue_task_ids: overdueTaskIds,
         done_in_window_task_ids: doneInWindowTaskIds,
+        completion_series: completionSeries,
       },
       ceo_decisions: {
         total: decisions.length,
@@ -1449,6 +1744,40 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       }
     }
 
+    const rawBucketStart = (searchParams.get("bucket_start") ?? "").trim();
+    const rawBucketEnd = (searchParams.get("bucket_end") ?? "").trim();
+    const rawDateKst = (searchParams.get("date_kst") ?? "").trim();
+    let bucketStartMs: number | null = null;
+    let bucketEndMs: number | null = null;
+    if (rawDateKst) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDateKst)) {
+        throw new RequestValidationError("date_kst must be in YYYY-MM-DD format");
+      }
+      const dStart = kstDateStartMs(rawDateKst);
+      if (!Number.isFinite(dStart)) {
+        throw new RequestValidationError("date_kst must be a valid calendar date");
+      }
+      bucketStartMs = dStart;
+      bucketEndMs = dStart + DAY_MS;
+    }
+    if (rawBucketStart) {
+      const parsed = Date.parse(rawBucketStart);
+      if (!Number.isFinite(parsed)) {
+        throw new RequestValidationError("bucket_start must be a valid ISO timestamp");
+      }
+      bucketStartMs = parsed;
+    }
+    if (rawBucketEnd) {
+      const parsed = Date.parse(rawBucketEnd);
+      if (!Number.isFinite(parsed)) {
+        throw new RequestValidationError("bucket_end must be a valid ISO timestamp");
+      }
+      bucketEndMs = parsed;
+    }
+    if (bucketStartMs !== null && bucketEndMs !== null && bucketEndMs < bucketStartMs) {
+      throw new RequestValidationError("bucket_end must be >= bucket_start");
+    }
+
     const cls = computeExecutiveClassification(searchParams.get("window"), nowMs);
 
     let matchedTasks: ClassifiedTask[] = [];
@@ -1526,6 +1855,18 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       matchedTasks = cls.kpiTaskBuckets[taskFilter] ?? [];
     }
 
+    if (bucketStartMs !== null || bucketEndMs !== null) {
+      const effStart = bucketStartMs !== null ? Math.max(cls.winStartMs, bucketStartMs) : cls.winStartMs;
+      const effEnd = bucketEndMs !== null ? Math.min(cls.winEndMs, bucketEndMs) : cls.winEndMs;
+      const inclusiveEnd = effEnd >= cls.winEndMs || effEnd === effStart;
+      matchedTasks = matchedTasks.filter((t) => {
+        const tsIso = t.effectiveCompletedAt || t.completed_at || t.updated_at;
+        const tsMs = tsIso ? Date.parse(tsIso) : NaN;
+        if (!Number.isFinite(tsMs)) return false;
+        return tsMs >= effStart && (inclusiveEnd ? tsMs <= effEnd : tsMs < effEnd);
+      });
+    }
+
     const useMatrixResolution = rawScope === "matrix_cell" || rawScope === "matrix_unlinked";
     const taskIds = matchedTasks.map((t) => t.id);
     const pageSlice = matchedTasks.slice(offset, offset + limit);
@@ -1565,6 +1906,9 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       range_end_iso: cls.rangeEndIso,
       range_label_kst: cls.rangeLabelKst,
       scope: rawScope,
+      bucket_start: bucketStartMs !== null ? new Date(bucketStartMs).toISOString() : null,
+      bucket_end: bucketEndMs !== null ? new Date(bucketEndMs).toISOString() : null,
+      date_kst: rawDateKst || null,
       total: matchedTasks.length,
       offset,
       limit,

@@ -363,12 +363,29 @@ export interface OrgActivitySummary {
   utilization_delta_pp: number | null;
 }
 
+export interface ActivityHeatmapSlot {
+  hour_start: number;
+  state: "unmeasured" | "offline" | "idle" | "working_low" | "working_high";
+  working_ms: number;
+  observable_ms: number;
+}
+
+export interface ActivityHeatmapDay {
+  day_kst: string;
+  label: string;
+  slots: ActivityHeatmapSlot[];
+}
+
 export interface ActivityWindowSummary {
   window: ActivityWindowKey;
   range_start_iso: string;
   range_end_iso: string;
   range_label_kst: string;
   has_history: boolean;
+  bot_count: number;
+  wall_clock_observed_hours: number;
+  observed_bot_hours: number;
+  denominator_bot_hours: number;
   coverage_pct: number;
   utilization_pct: number | null;
   idle_pct: number | null;
@@ -388,6 +405,7 @@ export interface ActivityWindowSummary {
   by_org: OrgActivitySummary[];
   by_bot: BotActivitySummary[];
   long_idle_bots: BotActivitySummary[];
+  kst_heatmap_days: ActivityHeatmapDay[];
 }
 
 interface RawSpanRow {
@@ -527,6 +545,10 @@ export function summarizePeerActivityWindow(params: {
       range_end_iso: new Date(winEnd).toISOString(),
       range_label_kst: rangeLabelKst,
       has_history: false,
+      bot_count: 0,
+      wall_clock_observed_hours: 0,
+      observed_bot_hours: 0,
+      denominator_bot_hours: 0,
       coverage_pct: 0,
       utilization_pct: null,
       idle_pct: null,
@@ -546,6 +568,7 @@ export function summarizePeerActivityWindow(params: {
       by_org: [],
       by_bot: [],
       long_idle_bots: [],
+      kst_heatmap_days: [],
     };
   }
 
@@ -744,12 +767,97 @@ export function summarizePeerActivityWindow(params: {
     ? round1(overallCur.utilization_pct - overallPrior.utilization_pct)
     : null;
 
+  // True wall-clock observed span (union of non-unknown span intervals clipped to [winStart, winEnd])
+  // Strictly distinct from summed bot-hours!
+  const wallIntervals: Array<[number, number]> = [];
+  for (const peerId of uniquePeers) {
+    const regMs = registeredAtByPeer.get(peerId);
+    const effStart = regMs !== undefined && Number.isFinite(regMs)
+      ? Math.max(winStart, Math.min(winEnd, Math.trunc(regMs)))
+      : winStart;
+    for (const span of spansByPeer.get(peerId) ?? []) {
+      if (span.state === "unknown") continue;
+      const spanEnd = span.ended_at_ms === null ? nowMs : span.ended_at_ms;
+      const s = Math.max(span.started_at_ms, effStart);
+      const e = Math.min(spanEnd, winEnd);
+      if (e > s) wallIntervals.push([s, e]);
+    }
+  }
+  let wallClockObservedMs = 0;
+  if (wallIntervals.length > 0) {
+    wallIntervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let curS = wallIntervals[0]![0];
+    let curE = wallIntervals[0]![1];
+    for (let i = 1; i < wallIntervals.length; i += 1) {
+      const [s, e] = wallIntervals[i]!;
+      if (s <= curE) {
+        if (e > curE) curE = e;
+      } else {
+        wallClockObservedMs += curE - curS;
+        curS = s;
+        curE = e;
+      }
+    }
+    wallClockObservedMs += curE - curS;
+  }
+
+  // KST Date x 2-hour slot heatmap (last 3 KST calendar dates; unmeasured slots stay strictly unmeasured)
+  const endKstDayKey = kstDayKey(winEnd);
+  const endDayStartMs = kstDayStartMs(endKstDayKey);
+  const kstHeatmapDays: ActivityHeatmapDay[] = [];
+  for (let dayOffset = 2; dayOffset >= 0; dayOffset -= 1) {
+    const dStart = endDayStartMs - dayOffset * DAY_MS;
+    const dKey = kstDayKey(dStart);
+    const label = `${dKey.slice(5, 7)}/${dKey.slice(8, 10)}`;
+    const slots: ActivityHeatmapSlot[] = [];
+    for (let slotIdx = 0; slotIdx < 12; slotIdx += 1) {
+      const sStart = Math.max(winStart, dStart + slotIdx * 2 * HOUR_MS);
+      const sEnd = Math.min(winEnd, dStart + (slotIdx + 1) * 2 * HOUR_MS);
+      let workingMs = 0;
+      let onlineObsMs = 0;
+      let observableMs = 0;
+      if (sEnd > sStart) {
+        for (const peerId of uniquePeers) {
+          for (const span of spansByPeer.get(peerId) ?? []) {
+            if (span.state === "unknown") continue;
+            const spanEnd = span.ended_at_ms === null ? nowMs : span.ended_at_ms;
+            const os = Math.max(span.started_at_ms, sStart);
+            const oe = Math.min(spanEnd, sEnd);
+            if (oe <= os) continue;
+            const dur = oe - os;
+            observableMs += dur;
+            if (span.state !== "offline") onlineObsMs += dur;
+            if (span.state === "working") workingMs += dur;
+          }
+        }
+      }
+      let state: ActivityHeatmapSlot["state"] = "unmeasured";
+      if (observableMs > 0) {
+        if (onlineObsMs <= 0) state = "offline";
+        else if (workingMs <= 0) state = "idle";
+        else if (workingMs / onlineObsMs >= 0.35) state = "working_high";
+        else state = "working_low";
+      }
+      slots.push({
+        hour_start: slotIdx * 2,
+        state,
+        working_ms: workingMs,
+        observable_ms: observableMs,
+      });
+    }
+    kstHeatmapDays.push({ day_kst: dKey, label, slots });
+  }
+
   return {
     window,
     range_start_iso: new Date(winStart).toISOString(),
     range_end_iso: new Date(winEnd).toISOString(),
     range_label_kst: rangeLabelKst,
     has_history: byBot.some((bot) => bot.measured),
+    bot_count: uniquePeers.length,
+    wall_clock_observed_hours: round1(wallClockObservedMs / HOUR_MS),
+    observed_bot_hours: round1(overallCur.observable_ms / HOUR_MS),
+    denominator_bot_hours: round1(overallCur.eff_duration_ms / HOUR_MS),
     coverage_pct: overallCur.coverage_pct,
     utilization_pct: overallCur.utilization_pct,
     idle_pct: overallCur.idle_pct,
@@ -769,5 +877,6 @@ export function summarizePeerActivityWindow(params: {
     by_org: byOrg,
     by_bot: byBot,
     long_idle_bots: longIdleBots,
+    kst_heatmap_days: kstHeatmapDays,
   };
 }
