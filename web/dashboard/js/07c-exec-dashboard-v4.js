@@ -215,6 +215,9 @@ async function fetchExecutiveOverviewV4(opts) {
     execV4State.lastFetchWindow = win;
     execV4State.error = '';
     renderExecDashboardV4(true, { skipFetch: true });
+    if (typeof renderExecDetailWorkspace === 'function' && typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open) {
+     renderExecDetailWorkspace();
+    }
     return payload;
    }
    execV4State.error = execT('경영 대시보드 응답 형식이 올바르지 않습니다.', 'Invalid executive overview response.');

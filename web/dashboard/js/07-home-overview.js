@@ -430,14 +430,20 @@ function syncHomeLiveOpsStrip(overrideData) {
 function syncHomeSurfaceNav() {
  const inBoard = document.body && document.body.classList.contains('board-mode');
  const inSched = document.body && document.body.classList.contains('schedule-mode');
- const onHome = !inBoard && !inSched;
+ const inDetail = !inBoard && !inSched && Boolean(typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open);
+ const onHome = !inBoard && !inSched && !inDetail;
  const isOverview = onHome && homeSurfaceMode === 'overview';
  const isTopology = onHome && homeSurfaceMode === 'topology';
- if (document.body) document.body.classList.toggle('overview-mode', isOverview);
+ if (document.body) {
+  document.body.classList.toggle('overview-mode', isOverview);
+  document.body.classList.toggle('exec-detail-mode', inDetail);
+ }
+ const detailEl = $('execDetailSpace');
+ if (detailEl) detailEl.hidden = !inDetail;
  const ovBtn = $('homeViewOverviewBtn');
  const topoBtn = $('homeViewTopologyBtn');
- if (ovBtn) ovBtn.setAttribute('aria-pressed', String(onHome && homeSurfaceMode === 'overview'));
- if (topoBtn) topoBtn.setAttribute('aria-pressed', String(onHome && homeSurfaceMode === 'topology'));
+ if (ovBtn) ovBtn.setAttribute('aria-pressed', String(isOverview));
+ if (topoBtn) topoBtn.setAttribute('aria-pressed', String(isTopology));
  // Topology-only view switches MUST be hidden outside Topology view.
  const topoSwitches = $('topoViewSwitches') || (document.querySelector ? document.querySelector('#instrumentsBar .switches') : null);
  if (topoSwitches) topoSwitches.hidden = !isTopology;
@@ -445,8 +451,8 @@ function syncHomeSurfaceNav() {
  if (instBar && typeof instBar.querySelector === 'function') {
   const dialEl = instBar.querySelector('.dial');
   const deliveryEl = instBar.querySelector('.delivery');
-  if (dialEl) dialEl.hidden = isOverview;
-  if (deliveryEl) deliveryEl.hidden = isOverview;
+  if (dialEl) dialEl.hidden = isOverview || inDetail;
+  if (deliveryEl) deliveryEl.hidden = isOverview || inDetail;
  }
  syncHomeLiveOpsStrip();
 }
@@ -455,6 +461,14 @@ function setHomeSurface(mode, opts) {
  const next = mode === 'topology' ? 'topology' : 'overview';
  homeSurfaceMode = next;
  const options = opts || {};
+ if (typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open && typeof closeExecDetailWorkspace === 'function') {
+  closeExecDetailWorkspace({
+   restoreHome: next === 'overview',
+   syncHistory: options.pushUrl !== false ? 'replace' : 'none',
+   restoreFocus: false,
+   skipSurfaceSync: true,
+  });
+ }
  if (options.leaveSubModes !== false) {
   if (typeof boardOpen !== 'undefined' && boardOpen && typeof setBoardMode === 'function') setBoardMode(false, options.pushUrl !== false);
   if (typeof scheduleOpen !== 'undefined' && scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, options.pushUrl !== false);
@@ -1363,10 +1377,10 @@ function syncHomeOverviewLang() {
 }
 
 function initHomeOverviewModule() {
- // Default to overview mode unless a board/schedule/room/object hash or /board path is present.
+ // Default to overview mode unless a board/schedule/room/object/detail hash or /board path is present.
  const rawHash = typeof location !== 'undefined' ? String(location.hash || '') : '';
  const rawPath = typeof location !== 'undefined' ? String(location.pathname || '') : '';
- const hasSubRoute = rawPath === '/board' || /^#(board|schedule|room|object)\b/.test(rawHash);
+ const hasSubRoute = rawPath === '/board' || /^#(board|schedule|room|object|detail)\b/.test(rawHash);
  homeSurfaceMode = rawHash === '#topology' ? 'topology' : 'overview';
  if (!hasSubRoute) syncHomeSurfaceNav();
 
