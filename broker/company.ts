@@ -39,6 +39,15 @@ const MAX_BETS = 3;
 /** One talk of HubBot's about one department. */
 const TALK_TOKENS = 250_000;
 const TALK_MS = 10 * MINUTE_MS;
+const CALL_MS = 4 * MINUTE_MS;
+/** New plans stop at the weekly share of tokens. A round that has run is still read and judged a little beyond it. */
+const REVIEW_SHARE = 1.25;
+/** A written plan this old no longer fits how things stand, and is made anew. */
+const DRAFT_MS = 2 * DAY_MS;
+/** Work whose result shows later than this belongs to no plan. */
+const LATE_MS = 200 * DAY_MS;
+/** How long a result that was due stays in view for the next plan. */
+const AWAITED_MS = 21 * DAY_MS;
 /** After an answer that never came, or that was no use. */
 const RETRY_MS = 30 * MINUTE_MS;
 const MAX_FAILURES = 4;
@@ -89,6 +98,8 @@ export interface Bet {
   kind: BetKind; title: string; bot_id: string; message: string; measure_id: number;
   /** By how much the measure should change, in its own unit. Always towards the goal. */
   expect: number; done_when: string; days: number;
+  /** For work that cannot move its result within the round, like entering a contest: the day the result shows. */
+  shows_by?: string;
   task_id?: number;
   /** Waits for the owner's yes on the round's card. */
   held?: boolean;
@@ -259,6 +270,9 @@ export function createCompanyModule(deps: CompanyDeps) {
   /** Work moves its measure towards the goal. Only finding something out may leave it where it is. */
   const isTowards = (measure: MeasureRow, kind: BetKind, expect: number): boolean =>
     expect === 0 ? kind === "research" : expect > 0 === (measure.better === "up");
+  /** What a piece of work is for, in the terms of its measure. */
+  const aim = (bet: Bet, measure: MeasureRow): string => bet.expect !== 0 ? `"${measure.name}"을(를) ${bet.expect > 0 ? "+" : ""}${bet.expect}${unitLabel(measure)} 움직이기 위한 일`
+    : bet.shows_by ? `"${measure.name}"을(를) 움직이기 위한 일. 결과는 ${bet.shows_by}에 보임` : `"${measure.name}"을(를) 움직일 길을 알아보는 일`;
 
   /** What a task is for, for whoever works on it or looks into it. "" when it belongs to no goal. */
   function goalOf(taskId: number): string {
@@ -266,7 +280,7 @@ export function createCompanyModule(deps: CompanyDeps) {
       const bet = betsOf(cycle).find((item) => item.task_id === taskId);
       const unit = bet && unitOf(cycle.unit_id);
       const measure = bet && measureOf(bet.measure_id);
-      if (unit && measure) return `${unit.name}: ${unit.goal}. 이 일로 "${measure.name}"을(를) ${bet.expect > 0 ? "+" : ""}${bet.expect}${unitLabel(measure)} 움직이려는 것. 평가 ${day(cycle.review_at)}`;
+      if (unit && measure) return `${unit.name}: ${unit.goal}. ${aim(bet, measure)}. 평가 ${day(cycle.review_at)}`;
     }
     return "";
   }
@@ -448,52 +462,93 @@ export function createCompanyModule(deps: CompanyDeps) {
         db.run("UPDATE company_asks SET state = 'done' WHERE id = ?", [ask.id]);
         continue;
       }
-      const ids = parse<number[]>(ask.message_ids_json, []);
       const wanted = parse<number[]>(ask.measure_ids_json, []).map(measureOf).filter((item): item is MeasureRow => item !== null);
-      // Its own room with HubBot, or a reply to the question itself. What it tells others elsewhere is no answer.
-      const said_ = all("SELECT id, text, sent_at FROM messages WHERE from_id = ? AND id > ? AND COALESCE(from_kind, '') != 'system' AND (room_id = ? OR reply_to_id IN (SELECT value FROM json_each(?))) ORDER BY id DESC LIMIT 20",
-        ask.bot_id, ids[0] ?? 0, `direct:${ask.bot_id}`, JSON.stringify(ids)).reverse();
-      const found = new Map<number, { value: number | null; note: string; ref: string; at: string }>();
-      for (const row of said_) for (const item of wanted) {
-        const reading = readingIn(String(row.text ?? ""), item);
-        if (reading) found.set(item.id, { ...reading, ref: `message:${row.id}`, at: row.sent_at });
-      }
-      const settled = said_.length > 0 && Date.parse(said_.at(-1)!.sent_at) < nowMs - SETTLE_MS;
-      const missing = wanted.filter((item) => !found.has(item.id));
-      // The same words are looked at once.
-      if (missing.length && settled && said_.at(-1)!.id > ask.seen_id && spent() < deps.settings.tokensPerWeek) {
-        const looked = await loosely(unit, missing, said_);
-        for (const [id, reading] of looked ?? []) found.set(id, reading);
-        if (looked) db.run("UPDATE company_asks SET seen_id = ? WHERE id = ?", [said_.at(-1)!.id, ask.id]);
-      }
+      const { said_, found, settled, unclear } = await answersTo(ask, unit, wanted, nowMs);
       const quietFor = nowMs - Date.parse(ask.asked_at);
-      const over = quietFor > GIVE_UP_MS;
-      if (wanted.some((item) => !found.has(item.id)) && !over) {
-        if (ask.tries === 1 && quietFor > ASK_AGAIN_MS && (settled || !said_.length)) {
+      const missing = wanted.filter((item) => !found.has(item.id));
+      // A bot may still correct what it just wrote.
+      if (quietFor <= GIVE_UP_MS && (missing.length || !settled || unclear)) {
+        if (missing.length && ask.tries === 1 && quietFor > ASK_AGAIN_MS && (settled || !said_.length)) {
           if (!said_.length) deps.reconnect(ask.bot_id);
           const muted = deps.listBots().some((item) => item.id === ask.bot_id && item.muted);
-          const again = muted ? null : deps.sendToBot(ask.bot_id, question(unit, wanted.filter((item) => !found.has(item.id))));
-          db.run("UPDATE company_asks SET tries = 2, message_ids_json = ? WHERE id = ?", [JSON.stringify([...ids, ...(again ? [again] : [])]), ask.id]);
+          const again = muted ? null : deps.sendToBot(ask.bot_id, question(unit, missing));
+          db.run("UPDATE company_asks SET tries = 2, message_ids_json = ? WHERE id = ?", [JSON.stringify([...parse<number[]>(ask.message_ids_json, []), ...(again ? [again] : [])]), ask.id]);
         }
         continue;
       }
       db.transaction(() => {
         for (const item of wanted) {
           const reading = found.get(item.id);
-          record(item, reading ? { ...reading, by: ask.bot_id } : { value: null, note: said_.length ? "답에 이 지표가 없음" : `${who(ask.bot_id)}이(가) 하루 동안 답하지 않음`, by: deps.hubBotId });
+          if (reading) take(item, reading, ask);
+          else record(item, { value: null, note: said_.length ? "답에 이 지표가 없음" : `${who(ask.bot_id)}이(가) 하루 동안 답하지 않음`, by: deps.hubBotId });
         }
-        db.run("UPDATE company_asks SET state = 'done' WHERE id = ?", [ask.id]);
+        db.run("UPDATE company_asks SET state = 'done', seen_id = ? WHERE id = ?", [said_.at(-1)?.id ?? ask.seen_id, ask.id]);
       })();
+      deps.onChange();
+    }
+    // What a reader corrects later on the same day still counts.
+    for (const ask of all<AskRow>("SELECT * FROM company_asks WHERE hub_id = ? AND state = 'done' AND asked_at > ? ORDER BY id", HUB, iso(nowMs - GIVE_UP_MS))) {
+      const unit = unitOf(ask.unit_id);
+      if (!unit || unit.status === "closed") continue;
+      const wanted = parse<number[]>(ask.measure_ids_json, []).map(measureOf).filter((item): item is MeasureRow => item !== null);
+      const { said_, found, settled, unclear } = await answersTo(ask, unit, wanted, nowMs, true);
+      if (!settled || unclear) continue;
+      for (const item of wanted) {
+        const reading = found.get(item.id);
+        const newest = readings(item.id).at(-1);
+        if (reading && reading.value !== null && reading.value !== newest?.value && (!newest || reading.at > newest.read_at)) take(item, reading, ask);
+      }
+      db.run("UPDATE company_asks SET seen_id = ? WHERE id = ?", [said_.at(-1)!.id, ask.id]);
       deps.onChange();
     }
   }
 
+  type Heard = { value: number | null; note: string; ref: string; at: string };
+  type Found = Map<number, Heard>;
+  /** One message gives one reading of a measure, however often it is looked at. */
+  const take = (item: MeasureRow, heard: Heard, ask: AskRow): void => {
+    if (!one("SELECT 1 FROM company_readings WHERE measure_id = ? AND source_ref = ?", item.id, heard.ref)) record(item, { ...heard, by: ask.bot_id });
+  };
+  const refId = (ref: string): number => Number(ref.replace("message:", ""));
+
+  /** What the reader wrote back, and the numbers in it. `later`: only what came after the question was closed. `unclear`: words that nobody could look at yet. */
+  async function answersTo(ask: AskRow, unit: UnitRow, wanted: MeasureRow[], nowMs: number, later = false): Promise<{ said_: Row[]; found: Found; settled: boolean; unclear: boolean }> {
+    const ids = parse<number[]>(ask.message_ids_json, []);
+    const names = (row: Row, item: MeasureRow): boolean => new RegExp(`지표\\s*#?${item.id}(?!\\d)`, "u").test(String(row.text ?? ""));
+    // Its own room with HubBot, or a reply to the question itself. What it tells others elsewhere is no answer.
+    const said_ = all("SELECT id, text, sent_at FROM messages WHERE from_id = ? AND id > ? AND COALESCE(from_kind, '') != 'system' AND (room_id = ? OR reply_to_id IN (SELECT value FROM json_each(?))) ORDER BY id DESC LIMIT 20",
+      ask.bot_id, later ? Math.max(ask.seen_id, ids[0] ?? 0) : ids[0] ?? 0, `direct:${ask.bot_id}`, JSON.stringify(ids)).reverse().filter((row) => !later || wanted.some((item) => names(row, item)));
+    const found: Found = new Map();
+    // Taken already, while another number of the same question was still missing.
+    for (const item of wanted) for (const row of readings(item.id)) if (row.by_id === ask.bot_id && refId(row.source_ref) > (ids[0] ?? 0)) found.set(item.id, { value: row.value, note: row.note, ref: row.source_ref, at: row.read_at });
+    for (const row of said_) for (const item of wanted) {
+      const reading = readingIn(String(row.text ?? ""), item);
+      if (reading && row.id > refId(found.get(item.id)?.ref ?? "0")) found.set(item.id, { ...reading, ref: `message:${row.id}`, at: row.sent_at });
+    }
+    const settled = said_.length > 0 && Date.parse(said_.at(-1)!.sent_at) < nowMs - SETTLE_MS;
+    // Not said plainly yet, or spoken of again after it was.
+    const open_ = wanted.filter((item) => { const got = found.get(item.id); return got ? said_.some((row) => row.id > refId(got.ref) && names(row, item)) : !later || said_.some((row) => names(row, item)); });
+    // The same words are looked at once.
+    let unclear = open_.length > 0 && settled && said_.at(-1)!.id > ask.seen_id;
+    if (unclear && spent() < deps.settings.tokensPerWeek * REVIEW_SHARE) {
+      const looked = await loosely(unit, open_, said_);
+      unclear = !looked;
+      for (const [id, reading] of looked ?? []) if (refId(reading.ref) > refId(found.get(id)?.ref ?? "0")) found.set(id, reading);
+      // These words are not looked at again, so what was found in them is kept now.
+      if (looked && !later) db.transaction(() => {
+        for (const item of open_) { const heard = looked.get(item.id); if (heard && heard.value !== null && found.get(item.id) === heard) take(item, heard, ask); }
+        db.run("UPDATE company_asks SET seen_id = ? WHERE id = ?", [said_.at(-1)!.id, ask.id]);
+      })();
+    }
+    return { said_, found, settled, unclear };
+  }
+
   /** An answer in the bot's own words: HubBot finds the numbers, and code checks that they stand there. Null when no answer came. */
-  async function loosely(unit: UnitRow, items: MeasureRow[], said_: Row[]): Promise<Map<number, { value: number | null; note: string; ref: string; at: string }> | null> {
+  async function loosely(unit: UnitRow, items: MeasureRow[], said_: Row[]): Promise<Found | null> {
     const answer = await deps.ask("company_measure", JSON.stringify({ measures: items.map((item) => ({ id: item.id, name: item.name, unit: item.unit, window: item.window })), answers: said_.map((row) => ({ message: row.id, text: clip(row.text, 3000) })) })).catch(() => null);
     talked(unit, "measure", answer?.tokens ?? 0, answer ? "" : "no answer");
     if (!answer) return null;
-    const out = new Map<number, { value: number | null; note: string; ref: string; at: string }>();
+    const out: Found = new Map();
     const rows = jsonIn(answer.text).readings;
     for (const row of Array.isArray(rows) ? rows as Row[] : []) {
       const from = said_.find((item) => item.id === row?.message);
@@ -528,9 +583,10 @@ export function createCompanyModule(deps: CompanyDeps) {
   const failed = (bet: Bet): boolean => bet.outcome === "flat" || bet.outcome === "worse";
   const helped = (bet: Bet): boolean => bet.outcome === "moved";
 
+  const outcomeLabel = (bet: Bet): string => !bet.outcome ? "" : bet.outcome === "answered" && bet.shows_by ? `끝냄, 결과는 ${bet.shows_by}에 보임` : OUTCOME_LABEL[bet.outcome];
   const betLine = (bet: Bet): string => {
     const measure = measureOf(bet.measure_id);
-    return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.outcome ? `, 결과 ${OUTCOME_LABEL[bet.outcome]}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}`;
+    return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.shows_by && !bet.outcome ? ` (결과는 ${bet.shows_by}에 보임)` : ""}${bet.outcome ? `, 결과 ${outcomeLabel(bet)}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}`;
   };
   /** A window longer than the round still holds days from before it, so a change shows late. */
   const windowLine = (measure: MeasureRow): string => measure.window === "28d" ? ", 최근 28일 합계라 회차보다 앞선 날도 섞여 있음" : measure.window === "7d" ? ", 최근 7일" : measure.window === "day" ? ", 하루" : "";
@@ -551,26 +607,35 @@ export function createCompanyModule(deps: CompanyDeps) {
   }
   const past = (unit: UnitRow, limit: number): string => cyclesOf(unit.id, limit).filter((cycle) => cycle.state === "done").reverse()
     .map((cycle) => [`${cycle.no}회차 (${day(cycle.started_at)}~${day(cycle.done_at)}), 판단 ${cycle.verdict}`, ...betsOf(cycle).map(betLine), `배운 것: ${cycle.learned}`].join("\n")).join("\n\n");
+  /** Finished work whose result shows after its round. It stays in view until that day has passed for a while. */
+  const awaited = (unit: UnitRow): string => {
+    const since = day(iso(Date.now() - AWAITED_MS)), today = day(iso(Date.now()));
+    const lines = cyclesOf(unit.id, 30).filter((cycle) => cycle.state === "done").reverse().flatMap((cycle) => betsOf(cycle).filter((bet) => bet.outcome === "answered" && bet.shows_by && bet.shows_by >= since).map((bet) => {
+      const measure = measureOf(bet.measure_id);
+      return `${cycle.no}회차 ${bet.title}: 결과가 보일 날 ${bet.shows_by}${bet.shows_by! <= today ? " (지남)" : ""}${measure ? `, 그때 ${said(measure, bet.after ?? null)}, 지금 ${said(measure, standing(measure).value)}` : ""}`;
+    }));
+    return lines.length ? `[결과를 기다리는 일]\n${lines.join("\n")}` : "";
+  };
   /** Lines the code itself wrote are grounds too: they hold the numbers. */
   const grounds = (lines: string[]): ReadLine[] => lines.flatMap((block) => block.split("\n")).map((line) => ({ text: flat(line), at: "" })).filter((line) => line.text);
 
   const talked = (unit: UnitRow, step: string, tokens: number, error = ""): void => { db.run("INSERT INTO company_talks (unit_id, step, at, tokens, error) VALUES (?, ?, ?, ?, ?)", [unit.id, step, iso(Date.now()), tokens, error]); };
 
-  async function talkAbout(unit: UnitRow, step: "judge" | "plan", parts: string[], read: ReadLine[]) {
-    const talk = await deps.talk({ read: `company_${step}_read`, last: `company_${step}`, finish: step, tokensLeft: TALK_TOKENS, maxMs: TALK_MS }, () => parts.join("\n\n"), read);
+  async function talkAbout(unit: UnitRow, step: "judge" | "plan", parts: string[], read: ReadLine[], check: (args: Record<string, unknown>, botsRead: Set<string>) => string) {
+    const talk = await deps.talk({ read: `company_${step}_read`, last: `company_${step}`, finish: step, tokensLeft: TALK_TOKENS, maxMs: TALK_MS, callMs: CALL_MS, check }, () => parts.join("\n\n"), read);
     talked(unit, step, talk.input + talk.output, talk.error);
     return talk;
   }
 
   async function judge(unit: UnitRow, cycle: CycleRow): Promise<boolean> {
     const bets = weigh(cycle);
-    const parts = [...setting(unit), `[이번 회차] ${cycle.no}회차, ${day(cycle.started_at)} 시작\n상황: ${cycle.situation}\n왜 이렇게 했나: ${cycle.because}`, `[코드가 센 결과]\n${bets.map(betLine).join("\n") || "한 일이 없음"}`, past(unit, 4) ? `[지난 회차]\n${past(unit, 4)}` : ""].filter(Boolean);
+    const parts = [...setting(unit), `[이번 회차] ${cycle.no}회차, ${day(cycle.started_at)} 시작\n상황: ${cycle.situation}\n왜 이렇게 했나: ${cycle.because}`, `[코드가 센 결과]\n${bets.map(betLine).join("\n") || "한 일이 없음"}`, past(unit, 4) ? `[지난 회차]\n${past(unit, 4)}` : "", awaited(unit)].filter(Boolean);
     const read = grounds(parts);
-    const talk = await talkAbout(unit, "judge", parts, read);
-    const verdict = talk.args?.verdict;
-    const learned = clip(talk.args?.learned, 400);
-    if ((verdict !== "keep" && verdict !== "change" && verdict !== "stop") || !learned) return false;
-    const evidence = groundedEvidence(talk.args?.evidence, read);
+    const talk = await talkAbout(unit, "judge", parts, read, (args) => !["keep", "change", "stop"].includes(String(args.verdict)) ? "verdict는 keep, change, stop 가운데 하나입니다." : flat(args.learned) ? "" : "learned가 비어 있습니다.");
+    if (!talk.args) return false;
+    const verdict = talk.args.verdict as "keep" | "change" | "stop";
+    const learned = clip(talk.args.learned, 400);
+    const evidence = groundedEvidence(talk.args.evidence, read);
     // What was tried did not move, and nothing else did: then there is nothing to keep.
     const kept = verdict === "keep" && bets.some(failed) && !bets.some(helped) ? "change" : verdict;
     const card = cardOf(cycle);
@@ -597,56 +662,99 @@ export function createCompanyModule(deps: CompanyDeps) {
 
   // -- Plan ----------------------------------------------------------------
 
-  /** Keeps only work that names a result it should move, by how much, and a bot that HubBot looked at. */
-  function betsIn(unit: UnitRow, raw: unknown, botsRead: Set<string>, evidence: Evidence[]): Bet[] {
+  /** Keeps only work that names a result it should move, by how much, and a bot that HubBot looked at. `wrong` says why the rest cannot be used. */
+  function betsIn(unit: UnitRow, raw: unknown, botsRead: Set<string>, evidence: Evidence[]): { bets: Bet[]; wrong: string[] } {
     const bots = new Map(deps.listBots().filter((item) => !item.outside && !item.muted).map((item) => [item.id, item]));
     const titles = new Set<string>();
     const results = new Map(measuresOf(unit.id).filter((item) => item.kind === "result").map((item) => [item.id, item]));
-    return (Array.isArray(raw) ? raw as Row[] : []).flatMap((item): Bet[] => {
+    const wrong: string[] = [];
+    const review = day(iso(Date.now() + unit.review_days * DAY_MS)), far = day(iso(Date.now() + LATE_MS));
+    const bets = (Array.isArray(raw) ? raw as Row[] : []).flatMap((item): Bet[] => {
       const measure = results.get(Number(item?.measure_id));
       const expect = Number(item?.expect);
       const title = clip(item?.title, 100), message = clip(item?.message, 900), doneWhen = clip(item?.done_when, 200);
-      if (!measure || !bots.has(item.bot_id) || !botsRead.has(item.bot_id) || !Number.isFinite(expect) || !title || message.length < 10 || !doneWhen) return [];
+      const refuse_ = (why: string): Bet[] => { wrong.push(`"${title || "제목 없음"}": ${why}`); return []; };
+      if (!title || message.length < 10 || !doneWhen) return refuse_("title, message, done_when을 모두 적어야 합니다.");
+      if (titles.has(title)) return refuse_("같은 제목이 두 번 있습니다.");
+      if (!measure) return refuse_(`measure_id는 결과 지표 ${[...results.keys()].join(", ")} 가운데 하나여야 합니다.`);
+      if (!bots.has(item.bot_id)) return refuse_(`${clip(item.bot_id, 40)}은(는) 일을 맡길 수 있는 봇이 아닙니다(없거나, 밖의 봇이거나, 멈춰 둔 봇). [봇]에서 다시 고릅니다.`);
+      if (!botsRead.has(item.bot_id)) return refuse_(`${who(item.bot_id)}을(를) 아직 읽지 않았습니다. read_bot으로 먼저 읽습니다.`);
+      if (!Number.isFinite(expect)) return refuse_("expect는 숫자입니다.");
       const asked = item.kind === "research" || item.kind === "poc" ? item.kind as BetKind : "execute";
       // Without a record behind the plan it is a guess, and a guess is tried small.
       const kind: BetKind = asked === "execute" && !evidence.length ? "poc" : asked;
-      if (!isTowards(measure, kind, expect) || titles.has(title)) return [];
+      const shows = flat(item.shows_by);
+      const latest = measure.target_by && measure.target_by < far ? measure.target_by : far;
+      const later = expect === 0 && kind !== "research";
+      if (later && (!/^\d{4}-\d{2}-\d{2}$/.test(shows) || shows <= review || shows > latest)) return refuse_(`expect가 0이면 이번 회차에 결과가 보이지 않는 일입니다. 결과가 언제 보이는지 shows_by에 날짜로 적습니다(${review} 뒤, ${latest}까지). 이번 회차에 움직일 수 있으면 expect에 그 양을 적습니다.`);
+      if (!later && !isTowards(measure, kind, expect)) return refuse_(`expect는 목표 쪽으로 움직이는 양입니다. "${measure.name}"은(는) ${measure.better === "up" ? "늘어야 하니 양수" : "줄어야 하니 음수"}로 적습니다.`);
       titles.add(title);
-      return [{ kind, title, bot_id: item.bot_id, message, measure_id: measure.id, expect: round(expect), done_when: doneWhen, days: Math.min(unit.review_days, Math.max(1, Math.round(Number(item.days)) || 3)) }];
+      return [{ kind, title, bot_id: item.bot_id, message, measure_id: measure.id, expect: round(expect), done_when: doneWhen, days: Math.min(unit.review_days, Math.max(1, Math.round(Number(item.days)) || 3)), ...(later ? { shows_by: shows } : {}) }];
     }).slice(0, MAX_BETS);
+    return { bets, wrong: bets.length || wrong.length ? wrong : ["bets가 비어 있습니다. 목표에 가까워지게 하는 일을 하나 이상 적습니다."] };
   }
 
-  /** Asks HubBot for work, and settles what of it the owner has to decide. Null when nothing usable came. */
-  async function propose(unit: UnitRow, starts: boolean, extra: string[] = []) {
+  /** Asks HubBot for work. Null when nothing usable came. */
+  async function propose(unit: UnitRow, extra: string[] = []) {
     const last = cyclesOf(unit.id, 1).find((cycle) => cycle.state === "done") ?? null;
     const open_ = all("SELECT id, title, assignees_json FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY id DESC LIMIT 60").map((task) => `task:${task.id} ${clip(task.title, 70)} (${parse<string[]>(task.assignees_json, []).map(who).join(", ")})`);
-    const parts = [...setting(unit), past(unit, 4) ? `[지난 회차]\n${past(unit, 4)}` : "[지난 회차]\n없음. 이번이 첫 회차임", `[지금 열린 업무]\n${open_.join("\n") || "없음"}`, `[봇]\n${deps.botLines().join("\n")}`,
-      `[이번 회차] 평가까지 ${unit.review_days}일. 일은 많아야 ${MAX_BETS}개.${last?.verdict === "change" ? " 지난 판단이 change이므로 방법이 달라져야 함" : last?.verdict === "stop" ? " 지난 판단이 stop이므로 하던 방법은 그만두고 다른 길을 찾아야 함" : ""}`, ...extra];
+    const parts = [...setting(unit), past(unit, 4) ? `[지난 회차]\n${past(unit, 4)}` : "[지난 회차]\n없음. 이번이 첫 회차임", awaited(unit), `[지금 열린 업무]\n${open_.join("\n") || "없음"}`, `[봇]\n${deps.botLines().join("\n")}`,
+      `[이번 회차] 평가까지 ${unit.review_days}일. 일은 많아야 ${MAX_BETS}개.${last?.verdict === "change" ? " 지난 판단이 change이므로 방법이 달라져야 함" : last?.verdict === "stop" ? " 지난 판단이 stop이므로 하던 방법은 그만두고 다른 길을 찾아야 함" : ""}`, ...extra].filter(Boolean);
     const read = grounds(parts);
-    const talk = await talkAbout(unit, "plan", parts, read);
+    const talk = await talkAbout(unit, "plan", parts, read, (args, botsRead) => {
+      const { bets, wrong } = betsIn(unit, args.bets, botsRead, groundedEvidence(args.evidence, read));
+      if (!bets.length) return wrong.join("\n");
+      return last && last.verdict !== "keep" && !flat(args.changed) ? "changed에 지난 회차와 무엇이 달라졌는지 적습니다." : "";
+    });
     if (!talk.args) return null;
     const evidence = groundedEvidence(talk.args.evidence, read);
-    const bets = betsIn(unit, talk.args.bets, talk.botsRead, evidence);
-    const changed = clip(talk.args.changed, 400);
-    if (!bets.length || (last && last.verdict !== "keep" && !changed)) return null;
-    // Judged before anything is written, so that a round never starts half.
-    for (const bet of starts ? bets : []) {
-      const clear = await deps.mayGoAhead(`${unit.name} 목표를 위한 일: ${bet.title}`, `${bet.message}\n끝난 기준: ${bet.done_when}`);
-      if (clear === null) return null;
-      if (!clear) bet.held = true;
-    }
-    return { bets, evidence, changed, situation: clip(talk.args.situation, 400), because: clip(talk.args.because, 400) };
+    const { bets } = betsIn(unit, talk.args.bets, talk.botsRead, evidence);
+    return bets.length ? { bets, evidence, changed: clip(talk.args.changed, 400), situation: clip(talk.args.situation, 400), because: clip(talk.args.because, 400) } : null;
   }
 
-  async function plan(unit: UnitRow): Promise<boolean> {
-    const act = deps.mode === "act" && deps.mayAct();
-    const found = await propose(unit, act);
-    if (!found) return false;
-    const cycle = open(unit, { ...found, state: act ? "running" : "draft", reviewAt: iso(Date.now() + unit.review_days * DAY_MS) });
-    if (act) {
-      carryOut(unit, cycle);
-      deps.queueBriefing({ key: `round:${unit.id}`, decision: false, title: `${unit.name} ${cycle.no}회차`, summary: roundLine(unit, cycle) });
+  /** What of this work the owner has to decide first. Null while a judgement is missing. */
+  async function withHeld(unit: UnitRow, bets: Bet[]): Promise<Bet[] | null> {
+    const out: Bet[] = [];
+    for (const bet of bets) {
+      const clear = await deps.mayGoAhead(`${unit.name} 목표를 위한 일: ${bet.title}`, `${bet.message}\n끝난 기준: ${bet.done_when}`);
+      if (clear === null) return null;
+      out.push(clear ? bet : { ...bet, held: true });
     }
+    return out;
+  }
+
+  const carriesOut = (): boolean => deps.mode === "act" && deps.mayAct();
+
+  /** The plan is written down first. What comes after it can then be tried again without thinking it all through once more. */
+  async function plan(unit: UnitRow): Promise<boolean> {
+    const found = await propose(unit);
+    if (!found) return false;
+    const draft = open(unit, { ...found, state: "draft", reviewAt: iso(Date.now() + unit.review_days * DAY_MS) });
+    deps.onChange();
+    return carriesOut() ? await begin(unit, draft, draft.bets_json) : true;
+  }
+
+  /** The newest plan that was written for the coming round and not begun. */
+  function draftOf(unit: UnitRow): CycleRow | null {
+    const draft = one<CycleRow>("SELECT * FROM company_cycles WHERE unit_id = ? AND state = 'draft' ORDER BY id DESC LIMIT 1", unit.id);
+    return draft && !cyclesOf(unit.id, 1).some((cycle) => cycle.no >= draft.no) ? draft : null;
+  }
+  /** What of a written plan can still be done: its bots are there, and nobody closed its measure. */
+  function stillGood(unit: UnitRow, draft: CycleRow): Bet[] {
+    const bots = new Set(deps.listBots().filter((item) => !item.outside && !item.muted).map((item) => item.id));
+    const known = new Set(measuresOf(unit.id).filter((item) => item.kind === "result").map((item) => item.id));
+    return betsOf(draft).filter((bet) => bots.has(bet.bot_id) && known.has(bet.measure_id));
+  }
+
+  /** Turns a written plan into the running round. */
+  async function begin(unit: UnitRow, draft: CycleRow, betsJson: string): Promise<boolean> {
+    const bets = await withHeld(unit, parse<Bet[]>(betsJson, []));
+    if (!bets) return false;
+    db.run("UPDATE company_cycles SET state = 'running', started_at = ?, review_at = ?, bets_json = ? WHERE id = ? AND state = 'draft'", [iso(Date.now()), iso(Date.now() + unit.review_days * DAY_MS), JSON.stringify(bets), draft.id]);
+    const cycle = running_(unit.id);
+    if (cycle?.id !== draft.id) return false;
+    carryOut(unit, cycle);
+    deps.queueBriefing({ key: `round:${unit.id}`, decision: false, title: `${unit.name} ${cycle.no}회차`, summary: roundLine(unit, cycle) });
     deps.onChange();
     return true;
   }
@@ -666,7 +774,7 @@ export function createCompanyModule(deps: CompanyDeps) {
     const bets = betsOf(cycle);
     for (const bet of bets.filter(startable)) {
       const measure = measureOf(bet.measure_id)!;
-      const why = `${unit.name} 목표: ${unit.goal}. "${measure.name}"을(를) ${bet.expect > 0 ? "+" : ""}${bet.expect}${unitLabel(measure)} 움직이기 위한 일`;
+      const why = `${unit.name} 목표: ${unit.goal}. ${aim(bet, measure)}`;
       const id = (bet.tries ? taskMade(cycle, bet, bets) : null) ?? (() => {
         bet.tries = (bet.tries ?? 0) + 1;
         saveBets(cycle, bets);
@@ -722,13 +830,15 @@ export function createCompanyModule(deps: CompanyDeps) {
     // Work begins only while rounds are carried out. Until then the answer stays on the card.
     if (betsOf(cycle).some(isHeld) && deps.mode !== "act") return true;
     if (answer.status === "revised" && betsOf(cycle).some(isHeld)) {
-      if (spent() >= deps.settings.tokensPerWeek) return true;
+      if (spent() >= deps.settings.tokensPerWeek * REVIEW_SHARE) return true;
       const left = betsOf(cycle).filter((bet) => !isHeld(bet));
-      const redone = await propose(unit, true, [`[대표님이 고치라고 하신 것]\n${clip(answer.note, 600)}\n고칠 일:\n${betsOf(cycle).filter(isHeld).map(betLine).join("\n")}\n이 말씀대로 고친 일만 ${Math.max(1, MAX_BETS - left.length)}개까지 plan에 적습니다. 이번 회차의 다른 일은 그대로 두니 다시 적지 않습니다.`]);
+      const redone = await propose(unit, [`[대표님이 고치라고 하신 것]\n${clip(answer.note, 600)}\n고칠 일:\n${betsOf(cycle).filter(isHeld).map(betLine).join("\n")}\n이 말씀대로 고친 일만 ${Math.max(1, MAX_BETS - left.length)}개까지 plan에 적습니다. 이번 회차의 다른 일은 그대로 두니 다시 적지 않습니다.`]);
       if (!redone) return false;
+      // The owner is already looking at this one. Without a judgement it goes back to them.
+      const redoneBets = (await withHeld(unit, redone.bets)) ?? redone.bets.map((bet) => ({ ...bet, held: true }));
       const names = new Set(left.map((bet) => bet.title));
       db.transaction(() => {
-        saveBets(cycle, [...left, ...redone.bets.slice(0, Math.max(1, MAX_BETS - left.length)).map((bet) => names.has(bet.title) ? { ...bet, title: `${bet.title} (고친 일)` } : bet)]);
+        saveBets(cycle, [...left, ...redoneBets.slice(0, Math.max(1, MAX_BETS - left.length)).map((bet) => names.has(bet.title) ? { ...bet, title: `${bet.title} (고친 일)` } : bet)]);
         settleTargets(card, "declined");
         saveCard(cycle, null);
       })();
@@ -775,19 +885,22 @@ export function createCompanyModule(deps: CompanyDeps) {
       const close = due(cycle, nowMs);
       const ready = measure(unit, close ? iso(Math.max(Date.parse(cycle.started_at), Math.min(Date.parse(cycle.review_at), nowMs) - 12 * HOUR_MS)) : iso(nowMs - Math.min(...measuresOf(unit.id).map((item) => item.read_days)) * DAY_MS));
       if (!close || !ready) return true;
-      if (spent() >= deps.settings.tokensPerWeek) return true;
+      if (spent() >= deps.settings.tokensPerWeek * REVIEW_SHARE) return true;
       if (!(await judge(unit, cycle))) return false;
       cycle = null;
     }
-    const draft = one("SELECT MAX(started_at) AS at FROM company_cycles WHERE unit_id = ? AND state = 'draft'", unit.id)?.at;
-    if (draft && draft > iso(nowMs - unit.review_days * DAY_MS) && !(deps.mode === "act" && deps.mayAct())) return true;
+    const draft = draftOf(unit);
+    if (draft && !carriesOut() && draft.started_at > iso(nowMs - unit.review_days * DAY_MS)) return true;
     const results = measuresOf(unit.id).filter((item) => item.kind === "result");
     // Nothing left to move: only read on, as often as each measure wants it.
     if (results.every(isReached)) {
       measure(unit, iso(nowMs - Math.min(...results.map((item) => item.read_days)) * DAY_MS));
       return true;
     }
-    if (!measure(unit, iso(nowMs - FRESH_MS)) || spent() >= deps.settings.tokensPerWeek) return true;
+    if (!measure(unit, iso(nowMs - FRESH_MS))) return true;
+    const ready = draft && carriesOut() && draft.started_at > iso(nowMs - DRAFT_MS) ? stillGood(unit, draft) : [];
+    if (draft && ready.length) return await begin(unit, draft, JSON.stringify(ready));
+    if (spent() >= deps.settings.tokensPerWeek) return true;
     return await plan(unit);
   }
 
@@ -824,7 +937,7 @@ export function createCompanyModule(deps: CompanyDeps) {
     if (!cycle) return null;
     const { bets_json: _bets, evidence_json, card_json: _card, ...plain } = cycle;
     const bets = cycle.state === "running" ? weigh(cycle).map((bet) => ({ ...bet, outcome: bet.outcome === "dropped" ? bet.outcome : undefined })) : betsOf(cycle);
-    return { ...plain, evidence: parse(evidence_json, []), bets: bets.map((bet) => ({ ...bet, bot: who(bet.bot_id), kind_label: BET_LABEL[bet.kind], outcome_label: bet.outcome ? OUTCOME_LABEL[bet.outcome] : "",
+    return { ...plain, evidence: parse(evidence_json, []), bets: bets.map((bet) => ({ ...bet, bot: who(bet.bot_id), kind_label: BET_LABEL[bet.kind], outcome_label: outcomeLabel(bet),
       task_status: bet.task_id ? one("SELECT status FROM tasks WHERE id = ?", bet.task_id)?.status ?? null : null })) };
   }
 
@@ -849,7 +962,7 @@ export function createCompanyModule(deps: CompanyDeps) {
               readings: known.slice(-30).map(({ value, note, read_at, source_ref }) => ({ value, note, read_at, source_ref })),
             };
           }),
-          cycle: cycleView(cycles.find((item) => item.state === "running")), draft: cycleView(one<CycleRow>("SELECT * FROM company_cycles WHERE unit_id = ? AND state = 'draft' ORDER BY id DESC LIMIT 1", unit.id)),
+          cycle: cycleView(cycles.find((item) => item.state === "running")), draft: cycleView(draftOf(unit)),
           past: cycles.filter((item) => item.state === "done").map(cycleView),
         };
       }),
