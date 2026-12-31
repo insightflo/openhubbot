@@ -22,7 +22,7 @@ pub(crate) const SYSTEM_PROMPT: &str = r#"당신은 승인 요청 정리 담당�
 answered_at이 있는 요청은 사람이 그때 이미 답했습니다. 다른 쪽이 그 답에 따라 실행한 결과나 실패, 달라진 조건, 그다음에 할 일을 말하거나 그 답을 전제로 묻는다면 terms는 false입니다. answer가 고쳐 오라거나 더 알아보라는 답이면 그 뒤에 올라온 요청은 새 요청이니 terms는 false입니다. 매일이나 정해진 때마다 되풀이하는 일이고 answered_at 뒤로 날짜가 바뀌었으면 다른 회차이니 target은 false입니다. 이미 답한 것을 그대로 또 묻는 것만 같습니다.
 한쪽 글이 잘렸거나 짧아서 확인할 수 없는 항목은 false입니다. 애매하면 false입니다. 잘못 합치면 사람이 답하지 못한 일이 사라지지만, 둘 다 남으면 한 번 더 누르면 됩니다.
 
-[출력] 아래 모양의 JSON만 출력합니다. others마다 하나씩, difference에는 가장 중요한 차이를 짧게 적고 없으면 빈 문자열을 씁니다.
+[출력] 아래 모양의 JSON만 출력합니다. others마다 하나씩, difference에는 실행되는 내용의 가장 중요한 차이를 짧게 적고 없으면 빈 문자열을 씁니다. 이미 답이 있다거나 같은 것을 다시 묻는다는 사실, 올라온 시각, 요청한 봇은 차이가 아니니 적지 않습니다.
 {"results":[{"id":12,"new_does":"승인하면 하는 일","other_does":"승인하면 하는 일","difference":"","act":true,"target":true,"terms":true,"choices":true}]}"#;
 
 /// Outcome for the broker. `ok = false` means "no answer", never "the same".
