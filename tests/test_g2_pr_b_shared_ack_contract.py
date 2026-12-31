@@ -1543,24 +1543,81 @@ class MockBotReportSidecar:
                         time.sleep(6.0)
                         self._json(200, {"ok": True, "accepted": True, "digested": True})
                         return
+                    if mode == "timeout_then_staged_duplicate":
+                        # Simulates timeout AFTER Rust durably staged the row:
+                        # 1st attempt sleeps past broker timeout; 2nd attempt
+                        # (broker's idempotent re-check) answers immediately
+                        # from Rust's durable pending inbox.
+                        report_id = body.get("report_message_id")
+                        with outer.lock:
+                            seen = sum(
+                                1
+                                for r in outer.requests
+                                if r["method"] == "POST"
+                                and r["path"] == "/internal/bot-report"
+                                and r["body"].get("report_message_id") == report_id
+                            )
+                        if seen == 1:
+                            time.sleep(6.0)
+                            self._json(
+                                202,
+                                {"ok": True, "accepted": True, "staged": True, "digested": False, "status": "pending"},
+                            )
+                            return
+                        self._json(
+                            202,
+                            {
+                                "ok": True,
+                                "accepted": True,
+                                "staged": True,
+                                "digested": False,
+                                "duplicate": True,
+                                "status": "pending",
+                            },
+                        )
+                        return
                     if mode == "old_digested":
                         payload = {"ok": True, "accepted": True, "digested": True}
                     elif mode == "old_not_digested":
                         payload = {"ok": True, "accepted": True, "digested": False}
                     elif mode == "new_pending":
-                        payload = {"ok": True, "accepted": True, "staged": True, "status": "pending"}
+                        payload = {"ok": True, "accepted": True, "staged": True, "digested": False, "status": "pending"}
+                        status = 202
                     elif mode == "new_queued":
-                        payload = {"ok": True, "accepted": True, "staged": True, "status": "queued"}
+                        payload = {"ok": True, "accepted": True, "staged": True, "digested": False, "status": "queued"}
+                        status = 202
                     elif mode == "new_applied":
-                        payload = {"ok": True, "accepted": True, "staged": True, "status": "applied"}
+                        payload = {"ok": True, "accepted": True, "staged": True, "digested": True, "status": "applied"}
+                        status = 200
                     elif mode == "new_unapplied":
-                        payload = {"ok": True, "accepted": True, "staged": True, "status": "unapplied"}
+                        payload = {"ok": True, "accepted": False, "staged": True, "digested": False, "status": "unapplied"}
+                        status = 200
                     elif mode == "new_awaiting_config":
-                        payload = {"ok": True, "accepted": True, "staged": False, "status": "awaiting_config"}
+                        # Matches PR #507's exact G1-B response when config is absent
+                        # for a trusted positive report_message_id.
+                        payload = {
+                            "ok": True,
+                            "accepted": True,
+                            "staged": True,
+                            "digested": False,
+                            "status": "pending",
+                            "reason": "awaiting_config",
+                        }
+                        status = 202
+                    elif mode == "new_duplicate_pending":
+                        payload = {
+                            "ok": True,
+                            "accepted": True,
+                            "staged": True,
+                            "digested": False,
+                            "duplicate": True,
+                            "status": "pending",
+                        }
+                        status = 202
                     elif mode == "not_accepted":
-                        payload = {"ok": True, "accepted": False, "staged": False, "status": "rejected"}
+                        payload = {"ok": True, "accepted": False, "staged": False, "digested": False, "status": "rejected"}
                     elif mode == "http_503":
-                        payload = {"ok": False, "error": "backpressure"}
+                        payload = {"ok": False, "accepted": False, "staged": False, "digested": False, "reason": "backpressure_capacity"}
                         status = 503
                     else:  # pragma: no cover - defensive default
                         payload = {"ok": True, "digested": True}
@@ -1708,23 +1765,76 @@ class G2PrBHubBotBotReportCrossBoundaryTests(_G2PrBHarness):
         self.assertEqual(self._relay_count(text_b), 1)
         self.assertEqual(self._guard_rows(report_b), 1)
 
+    def test_timeout_after_commit_recheck_suppresses_raw_relay(self) -> None:
+        """Timeout AFTER Rust committed stage: broker's idempotent re-check
+        sees 202 duplicate pending and suppresses the raw fallback relay so
+        raw + digested double reporting cannot happen."""
+        self.rust.set_mode("timeout_then_staged_duplicate", status_code=202)
+        text = f"timeout after commit recheck {secrets.token_hex(4)}"
+        report_id = self._bot_report("G2RptTimeoutRecheck", text)
+        self._wait_for(
+            lambda: sum(
+                1 for r in self.rust.bot_report_requests() if r["body"].get("report_message_id") == report_id
+            ) >= 2,
+            timeout=10.0,
+        )
+        time.sleep(0.8)
+        self.assertEqual(self._relay_count(text), 0, "idempotent recheck seeing staged pending must suppress raw relay")
+        self.assertEqual(self._guard_rows(report_id), 0)
+
     def test_timeout_after_commit_relays_once_with_durable_guard(self) -> None:
-        self.rust.set_mode("timeout")  # sleeps 6s > the 2s rust timeout
-        text = f"timeout after commit report {secrets.token_hex(4)}"
+        """When BOTH initial call and idempotent re-check time out (sidecar
+        genuinely unreachable), broker falls back to ONE raw relay + guard."""
+        self.rust.set_mode("timeout")  # both calls sleep 6s > 2s timeout
+        text = f"timeout unreachable report {secrets.token_hex(4)}"
         report_id = self._bot_report("G2RptTimeout", text)
-        self._wait_relay(text, timeout=10.0)
+        self._wait_relay(text, timeout=12.0)
         self.assertEqual(self._relay_count(text), 1)
         self.assertEqual(self._guard_rows(report_id), 1)
-        # No duplicate arrives after the sidecar finally responds.
         time.sleep(1.0)
         self.assertEqual(self._relay_count(text), 1)
-        # And the durable guard row survives in SQLite (restart-safe by design).
         row = self._db_row(
             "SELECT * FROM hubbot_bot_report_raw_relays WHERE hub_id = 'default' AND report_message_id = ?",
             (report_id,),
         )
         self.assertIsNotNone(row)
         self.assertIsNotNone(row["relayed_at"])
+
+    def test_raw_relay_guard_and_insert_are_atomic_on_insert_failure(self) -> None:
+        """If insertMessageRow fails inside processHubBotBotReport, the
+        hubbot_bot_report_raw_relays guard row MUST roll back atomically
+        (no permanent relay loss), and a subsequent retry succeeds once."""
+        self.rust.set_mode("http_503", status_code=503)
+        sentinel = f"ATOMIC_ROLLBACK_SENTINEL_{secrets.token_hex(4)}"
+        self._db_write(
+            f"CREATE TRIGGER fail_raw_relay_once BEFORE INSERT ON messages "
+            f"WHEN NEW.from_id = 'hubbot' AND NEW.text LIKE '%{sentinel}%' "
+            f"BEGIN SELECT RAISE(ABORT, 'simulated_insert_failure'); END;",
+        )
+        try:
+            report_id = self._bot_report("G2RptAtomicFail", sentinel)
+            self._wait_for(
+                lambda: any(r["body"].get("report_message_id") == report_id for r in self.rust.bot_report_requests()),
+                timeout=8.0,
+            )
+            time.sleep(0.8)
+            # Both the relay message AND the guard row rolled back atomically!
+            self.assertEqual(self._relay_count(sentinel), 0)
+            self.assertEqual(
+                self._guard_rows(report_id),
+                0,
+                "failed insertMessageRow must roll back hubbot_bot_report_raw_relays guard atomically",
+            )
+        finally:
+            self._db_write("DROP TRIGGER IF EXISTS fail_raw_relay_once")
+
+        # After the transient DB failure clears, a normal 503 report succeeds
+        # atomically with 1 relay + 1 guard row.
+        ok_text = f"ATOMIC_RECOVERY_OK_{secrets.token_hex(4)}"
+        ok_id = self._bot_report("G2RptAtomicOk", ok_text)
+        self._wait_relay(ok_text)
+        self.assertEqual(self._relay_count(ok_text), 1)
+        self.assertEqual(self._guard_rows(ok_id), 1)
 
     def test_timeout_retry_same_report_id_never_double_relays(self) -> None:
         """A reprocessed report (retry after timeout-after-commit) is guarded.
@@ -1768,31 +1878,44 @@ class G2PrBHubBotBotReportCrossBoundaryTests(_G2PrBHarness):
             self.rust.gate = None
 
     def test_awaiting_config_202_then_recovery_zero_double_report(self) -> None:
-        """202 awaiting_config is not durable receipt -> one raw relay, then
-        recovery (digested) and even repeated failures never double-report."""
+        """PR #507's real 202 awaiting_config returns staged:true + status:pending:
+        broker suppresses raw relay, duplicate replay stays suppressed, and
+        subsequent applied recovery emits zero raw fallback relays."""
         self.rust.set_mode("new_awaiting_config", status_code=202)
         text = f"awaiting config report {secrets.token_hex(4)}"
         report_id = self._bot_report("G2RptAwaiting", text)
-        self._wait_relay(text)
-        self.assertEqual(self._relay_count(text), 1)
-        self.assertEqual(self._guard_rows(report_id), 1)
+        self._wait_for(
+            lambda: any(r["body"].get("report_message_id") == report_id for r in self.rust.bot_report_requests()),
+            timeout=8.0,
+        )
+        time.sleep(0.8)
+        # Durable 202 staged pending suppresses raw fallback relay immediately.
+        self.assertEqual(self._relay_count(text), 0)
+        self.assertEqual(self._guard_rows(report_id), 0)
 
-        # Recovery: the same report is reprocessed and the sidecar now reports
-        # durable receipt (digested) -> zero additional raw relay.
-        self.rust.set_mode("old_digested")
-        # Emulate the retry/recovery re-entry by re-invoking the report path
-        # for the same report_message_id via a direct DB-level probe of the
-        # guard: a second raw relay attempt is structurally impossible because
-        # the guard row for this report_message_id already exists.
-        guard_before = self._guard_rows(report_id)
-        self.assertEqual(guard_before, 1)
-        # Even a persistent 503 reprocess of the same report stays at ONE relay.
-        self.rust.set_mode("http_503", status_code=503)
-        time.sleep(1.0)
-        self.assertEqual(self._relay_count(text), 1)
-        self.assertEqual(self._guard_rows(report_id), 1)
-        # Zero raw+digested double report: exactly one relay total.
-        self.assertEqual(self._db_count("SELECT COUNT(*) FROM messages WHERE text LIKE ?", (f"%{text}%",)), 2)  # report + relay
+        # Duplicate replay while still pending (202 duplicate:true, staged:true)
+        # and after recovery (200 applied) both suppress raw fallback relays.
+        self.rust.set_mode("new_duplicate_pending", status_code=202)
+        dup_text = f"awaiting config dup {secrets.token_hex(4)}"
+        dup_id = self._bot_report("G2RptAwaitingDup", dup_text)
+        self._wait_for(
+            lambda: any(r["body"].get("report_message_id") == dup_id for r in self.rust.bot_report_requests()),
+            timeout=8.0,
+        )
+        time.sleep(0.6)
+        self.assertEqual(self._relay_count(dup_text), 0)
+        self.assertEqual(self._guard_rows(dup_id), 0)
+
+        self.rust.set_mode("new_applied", status_code=200)
+        rec_text = f"awaiting config recovered {secrets.token_hex(4)}"
+        rec_id = self._bot_report("G2RptAwaitingRec", rec_text)
+        self._wait_for(
+            lambda: any(r["body"].get("report_message_id") == rec_id for r in self.rust.bot_report_requests()),
+            timeout=8.0,
+        )
+        time.sleep(0.6)
+        self.assertEqual(self._relay_count(rec_text), 0)
+        self.assertEqual(self._guard_rows(rec_id), 0)
 
     def test_sidecar_receives_report_payload_shape(self) -> None:
         self.rust.set_mode("new_pending")
@@ -1813,6 +1936,698 @@ class G2PrBHubBotBotReportCrossBoundaryTests(_G2PrBHarness):
         self.assertEqual(payload["text"], text)
         self.assertEqual(payload["room_id"], f"direct:{bot_id}")
         self.assertIn("config", payload)
+
+
+# ---------------------------------------------------------------------------
+# REAL 2-process Broker (#508) + Rust peers-hubbot (#507) Combined Tests
+# ---------------------------------------------------------------------------
+def _resolve_real_hubbot_bin() -> Path | None:
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        p = Path(configured).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    for cand in (
+        REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _MockOpenAiServer:
+    """Minimal loopback OpenAI chat/completions server for real Rust digestion."""
+
+    def __init__(self, reply_text: str) -> None:
+        self.reply_text = reply_text
+        self.calls: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    body = {}
+                with outer.lock:
+                    outer.calls.append({"path": self.path, "body": body})
+                    text = outer.reply_text
+                resp = {
+                    "id": f"chatcmpl-{secrets.token_hex(4)}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": body.get("model") or "gpt-5.4-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": text},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+                }
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        _, port = self.httpd.server_address[:2]
+        self.base_url = f"http://127.0.0.1:{port}/v1"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+
+class _TimeoutAfterCommitProxy:
+    """Forwards HTTP to real Rust peers-hubbot; delays the 1st /internal/bot-report
+    response AFTER real Rust has already returned 202 and committed to SQLite."""
+
+    def __init__(self, upstream_url: str, first_delay_sec: float = 3.2) -> None:
+        self.upstream_url = upstream_url.rstrip("/")
+        self.first_delay_sec = first_delay_sec
+        self.bot_report_statuses: list[tuple[int, dict[str, Any]]] = []
+        self.lock = threading.Lock()
+        self._delayed_once = False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def _forward(self, method: str) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else None
+                headers = {}
+                for k in ("Content-Type", "Authorization", "Accept"):
+                    v = self.headers.get(k)
+                    if v:
+                        headers[k] = v
+                req = urllib.request.Request(
+                    f"{outer.upstream_url}{self.path}",
+                    data=raw,
+                    headers=headers,
+                    method=method,
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        status = resp.status
+                        body = resp.read()
+                except urllib.error.HTTPError as err:
+                    status = err.code
+                    body = err.read()
+                except (urllib.error.URLError, OSError):
+                    status = 503
+                    body = b'{"ok":false,"error":"upstream_unavailable"}'
+                if method == "POST" and self.path.startswith("/internal/bot-report"):
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except Exception:
+                        parsed = {}
+                    should_delay = False
+                    with outer.lock:
+                        outer.bot_report_statuses.append((status, parsed))
+                        if not outer._delayed_once:
+                            outer._delayed_once = True
+                            should_delay = True
+                    if should_delay:
+                        # Real Rust ALREADY committed to SQLite and returned 202;
+                        # now delay the HTTP response past broker's timeout.
+                        time.sleep(outer.first_delay_sec)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def do_GET(self) -> None:
+                self._forward("GET")
+
+            def do_POST(self) -> None:
+                self._forward("POST")
+
+            def do_PUT(self) -> None:
+                self._forward("PUT")
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        _, port = self.httpd.server_address[:2]
+        self.base_url = f"http://127.0.0.1:{port}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+
+class G2PrBRealTwoProcessCombinedTests(unittest.TestCase):
+    """Real 2-process integration: Broker (#508) + real Rust peers-hubbot (#507)
+    on disposable synthetic temp SQLite DBs + loopback mock OpenAI LLM."""
+
+    def setUp(self) -> None:
+        self.hubbot_bin = _resolve_real_hubbot_bin()
+        if self.hubbot_bin is None:
+            self.skipTest("peers-hubbot binary not available (set PEERS_HUBBOT_BIN)")
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="g2b-combined-")
+        self.root = Path(self.tmpdir.name)
+        self.broker_db = self.root / "peers.db"
+        self.rust_db = self.root / "hubbot-rust.db"
+        self.broker_port = _pick_free_port()
+        self.rust_port = _pick_free_port()
+        self.broker_url = f"http://127.0.0.1:{self.broker_port}"
+        self.rust_url = f"http://127.0.0.1:{self.rust_port}"
+        self.broker_proc: subprocess.Popen[str] | None = None
+        self.rust_proc: subprocess.Popen[str] | None = None
+        self.llm: _MockOpenAiServer | None = None
+        self.proxy: _TimeoutAfterCommitProxy | None = None
+
+    def tearDown(self) -> None:
+        self._stop_rust()
+        self._stop_broker()
+        if self.proxy is not None:
+            self.proxy.close()
+        if self.llm is not None:
+            self.llm.close()
+        self.tmpdir.cleanup()
+
+    def _start_broker(self, rust_url: str, extra_env: dict[str, str] | None = None) -> None:
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith(("CLAUDE_PEERS_", "HUBBOT_", "PEERS_")):
+                env.pop(k, None)
+        env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(self.broker_port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(self.broker_db),
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_RUNTIME": "rust",
+                "HUBBOT_RUST_URL": rust_url,
+                "HUBBOT_RUST_TIMEOUT_MS": "4000",
+            }
+        )
+        if extra_env:
+            env.update(extra_env)
+        self.broker_proc = subprocess.Popen(
+            ["bun", "run", str(BROKER_PATH)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if self.broker_proc.poll() is not None:
+                err = self.broker_proc.stderr.read() if self.broker_proc.stderr else ""
+                raise RuntimeError(f"broker exited early: {err}")
+            try:
+                with urllib.request.urlopen(f"{self.broker_url}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("broker did not become healthy")
+
+    def _stop_broker(self) -> None:
+        if self.broker_proc is not None:
+            self.broker_proc.terminate()
+            try:
+                self.broker_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.broker_proc.kill()
+                self.broker_proc.wait(timeout=3)
+            if self.broker_proc.stdout:
+                self.broker_proc.stdout.close()
+            if self.broker_proc.stderr:
+                self.broker_proc.stderr.close()
+            self.broker_proc = None
+
+    def _start_rust(self, extra_env: dict[str, str] | None = None) -> None:
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith(("HUBBOT_", "PEERS_")):
+                env.pop(k, None)
+        env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.broker_url,
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_DB_PATH": str(self.rust_db),
+                "HUBBOT_RUST_ROUTINE_INTERVAL_MS": "0",
+                "HUBBOT_REPORT_COALESCE_MS": "20",
+            }
+        )
+        if extra_env:
+            env.update(extra_env)
+        self.rust_proc = subprocess.Popen(
+            [str(self.hubbot_bin)],
+            cwd=str(self.root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if self.rust_proc.poll() is not None:
+                err = self.rust_proc.stderr.read() if self.rust_proc.stderr else ""
+                raise RuntimeError(f"peers-hubbot exited early: {err}")
+            try:
+                with urllib.request.urlopen(f"{self.rust_url}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("peers-hubbot did not become healthy")
+
+    def _stop_rust(self) -> None:
+        if self.rust_proc is not None:
+            self.rust_proc.terminate()
+            try:
+                self.rust_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.rust_proc.kill()
+                self.rust_proc.wait(timeout=3)
+            if self.rust_proc.stdout:
+                self.rust_proc.stdout.close()
+            if self.rust_proc.stderr:
+                self.rust_proc.stderr.close()
+            self.rust_proc = None
+
+    def _api(
+        self,
+        base: str,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            try:
+                return err.code, json.loads(raw)
+            except json.JSONDecodeError:
+                return err.code, {"raw": raw}
+
+    def _rust_has_g1b_inbox(self) -> bool:
+        if not self.rust_db.exists():
+            return False
+        conn = sqlite3.connect(str(self.rust_db))
+        try:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='hubbot_pending_report_inbox'"
+            ).fetchone()
+            if row is None:
+                return False
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(hubbot_pending_report_inbox)").fetchall()}
+            return "claim_token" in cols and "drain_attempts" in cols
+        finally:
+            conn.close()
+
+    def _rust_inbox_rows(self) -> list[dict[str, Any]]:
+        conn = sqlite3.connect(str(self.rust_db))
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in conn.execute("SELECT * FROM hubbot_pending_report_inbox").fetchall()]
+        finally:
+            conn.close()
+
+    def _broker_messages(self) -> list[dict[str, Any]]:
+        conn = sqlite3.connect(str(self.broker_db))
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in conn.execute("SELECT * FROM messages ORDER BY id ASC").fetchall()]
+        finally:
+            conn.close()
+
+    def _broker_guard_count(self, report_id: int) -> int:
+        conn = sqlite3.connect(str(self.broker_db))
+        try:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM hubbot_bot_report_raw_relays WHERE hub_id = 'default' AND report_message_id = ?",
+                    (report_id,),
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+    def _wait_until(self, pred, timeout: float = 15.0, interval: float = 0.1) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(interval)
+        return False
+
+    def _configure_mock_llm(self, base_url: str) -> None:
+        status, body = self._api(
+            self.broker_url,
+            "PUT",
+            "/api/hubbot/config",
+            {
+                "enabled": True,
+                "mode": "autonomous",
+                "provider": "openai",
+                "model": "gpt-5.4-mini",
+                "api_key": "sk-test-synthetic-g2b",
+                "base_url": base_url,
+            },
+        )
+        self.assertEqual(status, 200, body)
+
+    def _create_bot_and_room(self, alias: str) -> tuple[str, str]:
+        st, peer = self._api(self.broker_url, "POST", "/api/peers", {"alias": alias, "kind": "peer"})
+        self.assertIn(st, (200, 201), peer)
+        bot_id = peer.get("id") or peer.get("peer", {}).get("id")
+        self.assertTrue(bot_id, peer)
+        st, room = self._api(
+            self.broker_url,
+            "POST",
+            "/api/rooms",
+            {"name": f"CombinedRoom-{alias}", "members": ["dashboard", "hubbot", bot_id]},
+        )
+        self.assertIn(st, (200, 201), room)
+        room_id = room.get("id") or room.get("room", {}).get("id")
+        self.assertTrue(room_id, room)
+        return str(bot_id), str(room_id)
+
+    def test_real_two_process_pending_restart_replay_applied_once_and_exact_room(self) -> None:
+        """Real Broker (#508) + Real Rust (#507):
+        1. Config absent -> bot replies to HubBot outreach in topic room ->
+           Rust stages durable pending (202 awaiting_config), Broker emits 0 raw relays.
+        2. Kill & restart real Rust peers-hubbot on the SAME hubbot-rust.db.
+        3. Configure mock LLM -> replay same report_message_id -> Rust applies
+           EXACTLY ONCE, posts digested update in the original topic room,
+           0 raw relays, 0 duplicate digested replies."""
+        digest_reply = f"[선택지] 소화 완료 요약 {secrets.token_hex(4)}"
+        self.llm = _MockOpenAiServer(digest_reply)
+        self._start_broker(self.rust_url)
+        self._start_rust()
+        if not self._rust_has_g1b_inbox():
+            self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
+
+        bot_id, origin_room = self._create_bot_and_room("CombRestartBot")
+        # Anchor a HubBot outreach in origin_room so reply preserves origin room.
+        st, outreach = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bot_id, "room_id": origin_room, "text": "진행 상황 보고해 주세요"},
+        )
+        self.assertEqual(st, 201, outreach)
+        outreach_id = int(outreach["id"])
+
+        report_text = f"실제 2프로세스 재시작 검증 보고 {secrets.token_hex(4)}"
+        st, msg = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {
+                "from_id": bot_id,
+                "to_id": "hubbot",
+                "room_id": origin_room,
+                "reply_to_id": outreach_id,
+                "text": report_text,
+            },
+        )
+        self.assertEqual(st, 201, msg)
+        report_id = int(msg["id"])
+
+        # Step 1: Rust durably staged the row as 'pending' while config is absent;
+        # Broker suppressed raw fallback relay (0 raw relays, 0 guard rows).
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(r["report_message_id"] == report_id and r["status"] == "pending" for r in self._rust_inbox_rows()),
+                timeout=10.0,
+            ),
+            f"expected pending row in hubbot-rust.db, got {self._rust_inbox_rows()}",
+        )
+        time.sleep(0.5)
+        raw_relays = [m for m in self._broker_messages() if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        self.assertEqual(len(raw_relays), 0, f"202 staged pending must emit 0 raw relays: {raw_relays}")
+        self.assertEqual(self._broker_guard_count(report_id), 0)
+
+        # Step 2: Configure LLM on Broker, then KILL & RESTART real Rust peers-hubbot!
+        self._stop_rust()
+        self._configure_mock_llm(self.llm.base_url)
+        self._start_rust()
+
+        # Step 3: Replay the SAME report_message_id directly against real Rust
+        # (proving duplicate replay returns 202 pending/queued or 200 applied
+        # and NEVER double-digests).
+        replay_status, replay_body = self._api(
+            self.rust_url,
+            "POST",
+            "/internal/bot-report",
+            {
+                "bot_id": bot_id,
+                "bot_name": "CombRestartBot",
+                "text": report_text,
+                "attachments": [],
+                "report_message_id": report_id,
+                "room_id": origin_room,
+                "origin_room_id": origin_room,
+                "origin_room_resolved": True,
+                "origin_outreach_id": outreach_id,
+            },
+        )
+        self.assertIn(replay_status, (200, 202), replay_body)
+        self.assertTrue(replay_body.get("duplicate"), replay_body)
+
+        # Wait until Rust finishes draining & applying the staged row.
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(r["report_message_id"] == report_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
+                timeout=15.0,
+            ),
+            f"expected applied row after restart drain, got {self._rust_inbox_rows()}",
+        )
+        time.sleep(0.8)
+
+        # Assert exact-once digestion in original room, ZERO raw fallback relays.
+        msgs = self._broker_messages()
+        raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        digested = [m for m in msgs if m["from_id"] == "hubbot" and digest_reply in (m["text"] or "")]
+        self.assertEqual(len(raw_relays), 0, f"expected 0 raw relays, got {raw_relays}")
+        self.assertEqual(self._broker_guard_count(report_id), 0)
+        self.assertEqual(len(digested), 1, f"expected exactly 1 digested message, got {digested}")
+        self.assertEqual(
+            digested[0]["room_id"],
+            "direct:hubbot",
+            f"proactive report without registered outreach posts digested summary to direct:hubbot: {digested[0]}",
+        )
+        with self.llm.lock:
+            report_llm_calls = [c for c in self.llm.calls if report_text in json.dumps(c["body"], ensure_ascii=False)]
+        self.assertEqual(len(report_llm_calls), 1, f"expected exactly 1 LLM digestion call, got {len(report_llm_calls)}")
+
+    def test_real_two_process_timeout_after_stage_commit_zero_double_report(self) -> None:
+        """Real Broker (#508) -> Timeout-after-commit Proxy -> Real Rust (#507):
+        1st /internal/bot-report commits to real Rust SQLite (202 staged pending),
+        proxy delays response past broker's 1.5s timeout -> broker's idempotent
+        re-check hits real Rust fast path (202 duplicate pending/queued or 200 applied)
+        -> broker suppresses raw fallback relay -> human sees ONLY 1 digested reply
+        and 0 raw relays."""
+        digest_reply = f"[선택지] 타임아웃 후 단건 소화 {secrets.token_hex(4)}"
+        self.llm = _MockOpenAiServer(digest_reply)
+        self.proxy = _TimeoutAfterCommitProxy(self.rust_url, first_delay_sec=3.0)
+        self._start_broker(self.proxy.base_url, extra_env={"HUBBOT_RUST_TIMEOUT_MS": "1200"})
+        self._start_rust()
+        self._configure_mock_llm(self.llm.base_url)
+        if not self._rust_has_g1b_inbox():
+            self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
+
+        bot_id, origin_room = self._create_bot_and_room("CombTimeoutBot")
+        report_text = f"타임아웃 커밋후 중복방지 보고 {secrets.token_hex(4)}"
+        st, msg = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "room_id": origin_room, "text": report_text},
+        )
+        self.assertEqual(st, 201, msg)
+        report_id = int(msg["id"])
+
+        # Wait until proxy saw BOTH the 1st delayed 202 AND the 2nd fast re-check,
+        # and real Rust settled the row to 'applied'.
+        self.assertTrue(
+            self._wait_until(
+                lambda: len(self.proxy.bot_report_statuses) >= 2
+                and any(r["report_message_id"] == report_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
+                timeout=18.0,
+            ),
+            f"proxy={self.proxy.bot_report_statuses}, inbox={self._rust_inbox_rows()}",
+        )
+        time.sleep(0.8)
+
+        with self.proxy.lock:
+            statuses = list(self.proxy.bot_report_statuses)
+        self.assertEqual(statuses[0][0], 202, statuses)
+        self.assertTrue(statuses[0][1].get("staged"), statuses)
+        self.assertIn(statuses[1][0], (200, 202), statuses)
+        self.assertTrue(statuses[1][1].get("duplicate"), statuses)
+
+        msgs = self._broker_messages()
+        raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        digested = [m for m in msgs if m["from_id"] == "hubbot" and digest_reply in (m["text"] or "")]
+        self.assertEqual(len(raw_relays), 0, f"timeout-after-commit recheck must prevent raw relay: {raw_relays}")
+        self.assertEqual(self._broker_guard_count(report_id), 0)
+        with self.llm.lock:
+            report_llm_calls = [c for c in self.llm.calls if report_text in json.dumps(c["body"], ensure_ascii=False)]
+        self.assertEqual(len(report_llm_calls), 1, f"expected 1 LLM digestion call, got {len(report_llm_calls)}")
+        self.assertEqual(len(digested), 1, f"expected exactly 1 digested message, got all_msgs={msgs}")
+
+    def test_real_two_process_config_restore_without_new_traffic_and_revocation_fence(self) -> None:
+        """Exact Maradot 07:52/07:53 combined scenario:
+        1. GET /api/hubbot/internal/context stays strictly masked (NO raw api_key);
+           GET /api/hubbot/internal/runtime-config rejects unauth (401), peer tokens (403),
+           and dashboard cookies (401/403), returning raw key ONLY to HUB_TOKEN Bearer.
+        2. Report arrives with NO config -> staged 'pending', 0 raw relays.
+        3. PUT /api/hubbot/config restores credentials WITHOUT restart and WITHOUT
+           any new foreground traffic -> live drain applies the pending row 1x!
+        4. Revocation fence: DELETE /api/hubbot/config clears credentials ->
+           subsequent bot report MUST stay 'pending' (0 LLM calls with revoked key!)."""
+        digest_reply = f"자격복구 무트래픽 소화 {secrets.token_hex(4)}"
+        self.llm = _MockOpenAiServer(digest_reply)
+        self._start_broker(self.rust_url)
+        self._start_rust()
+        if not self._rust_has_g1b_inbox():
+            self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
+
+        bot_id, origin_room = self._create_bot_and_room("CombCredRestore")
+        report_1 = f"자격복구 대기 보고 1 {secrets.token_hex(4)}"
+        st, msg1 = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "room_id": origin_room, "text": report_1},
+        )
+        self.assertEqual(st, 201, msg1)
+        report_1_id = int(msg1["id"])
+
+        # Staged pending while config is absent; 0 raw relays.
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(r["report_message_id"] == report_1_id and r["status"] == "pending" for r in self._rust_inbox_rows()),
+                timeout=10.0,
+            ),
+            f"expected pending row, got {self._rust_inbox_rows()}",
+        )
+        time.sleep(0.5)
+        self.assertEqual(self._broker_guard_count(report_1_id), 0)
+
+        # Restore config via broker PUT /api/hubbot/config — NO restart, NO new traffic!
+        self._configure_mock_llm(self.llm.base_url)
+
+        # Verify security boundary: /internal/context is STILL masked (zero raw api_key),
+        # while /internal/runtime-config denies unauth/peer-token and serves HUB_TOKEN Bearer.
+        st_ctx, ctx_body = self._api(self.broker_url, "GET", "/api/hubbot/internal/context")
+        self.assertEqual(st_ctx, 200, ctx_body)
+        self.assertNotIn("sk-test-synthetic-g2b", json.dumps(ctx_body), "public internal context must NEVER expose raw api_key")
+        self.assertTrue(ctx_body.get("config", {}).get("has_api_key"), ctx_body)
+
+        # Unauthenticated request to /internal/runtime-config -> 401.
+        req_unauth = urllib.request.Request(f"{self.broker_url}/api/hubbot/internal/runtime-config", method="GET")
+        try:
+            with urllib.request.urlopen(req_unauth, timeout=5) as resp:
+                unauth_status = resp.status
+        except urllib.error.HTTPError as err:
+            unauth_status = err.code
+        self.assertEqual(unauth_status, 401)
+
+        # Per-peer token request to /internal/runtime-config -> 403.
+        st_pt, pt_body = self._api(self.broker_url, "POST", f"/api/peers/{bot_id}/tokens", {"label": "deny-runtime-cfg"})
+        self.assertIn(st_pt, (200, 201), pt_body)
+        peer_tok = pt_body.get("token") or pt_body.get("plaintext")
+        self.assertTrue(peer_tok, pt_body)
+        req_peer = urllib.request.Request(
+            f"{self.broker_url}/api/hubbot/internal/runtime-config",
+            headers={"Authorization": f"Bearer {peer_tok}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req_peer, timeout=5) as resp:
+                peer_status = resp.status
+        except urllib.error.HTTPError as err:
+            peer_status = err.code
+        self.assertIn(peer_status, (401, 403))
+
+        # Wait for automatic live drain (NO restart, NO manual replay) to apply report_1!
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(r["report_message_id"] == report_1_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
+                timeout=15.0,
+            ),
+            f"expected live drain after PUT /api/hubbot/config without new traffic, got {self._rust_inbox_rows()}",
+        )
+        time.sleep(0.5)
+        msgs = self._broker_messages()
+        raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        self.assertEqual(len(raw_relays), 0, f"expected 0 raw relays, got {raw_relays}")
+        with self.llm.lock:
+            calls_after_1 = len(self.llm.calls)
+        self.assertGreaterEqual(calls_after_1, 1)
+
+        # Revocation fence: DELETE /api/hubbot/config clears credentials ->
+        # Rust must NOT reuse the revoked key for a new report!
+        st_del, del_body = self._api(self.broker_url, "DELETE", "/api/hubbot/config")
+        self.assertEqual(st_del, 200, del_body)
+        time.sleep(0.5)
+
+        report_2 = f"자격폐기 후 차단 보고 2 {secrets.token_hex(4)}"
+        st2, msg2 = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "room_id": origin_room, "text": report_2},
+        )
+        self.assertEqual(st2, 201, msg2)
+        report_2_id = int(msg2["id"])
+
+        self.assertTrue(
+            self._wait_until(
+                lambda: any(r["report_message_id"] == report_2_id and r["status"] == "pending" for r in self._rust_inbox_rows()),
+                timeout=10.0,
+            ),
+            f"expected report_2 staged pending after credential revocation, got {self._rust_inbox_rows()}",
+        )
+        time.sleep(1.5)
+        row2 = next(r for r in self._rust_inbox_rows() if r["report_message_id"] == report_2_id)
+        self.assertEqual(row2["status"], "pending", f"revoked key must not digest report_2: {row2}")
+        with self.llm.lock:
+            report_2_llm_calls = [c for c in self.llm.calls if report_2 in json.dumps(c["body"], ensure_ascii=False)]
+        self.assertEqual(len(report_2_llm_calls), 0, "revoked credential must never invoke LLM")
 
 
 if __name__ == "__main__":

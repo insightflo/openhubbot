@@ -4603,6 +4603,16 @@ function handleHubBotRoomMessageSearchRoute(url: URL): Response {
  * `hubbot_bot_report_raw_relays` row so any retry of the SAME report message
  * never emits a duplicate fallback relay.
  */
+async function pushHubBotRuntimeConfigToRust(): Promise<void> {
+  if (hubBotRuntime() !== "rust") return;
+  try {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    await callRustHubBot("POST", "/internal/config", { config }, { timeoutMs: hubBotRustTimeoutMs(3_000) });
+  } catch {
+    /* non-blocking: Rust live reconciler also polls GET /api/hubbot/internal/runtime-config */
+  }
+}
+
 async function processHubBotBotReport(input: {
   botId: string;
   botName: string;
@@ -4622,12 +4632,7 @@ async function processHubBotBotReport(input: {
     const originRoomId = validateHubBotOriginRoomId(input.originRoomId);
     if (hubBotRuntime() === "rust") {
       const config = loadHubBotConfig(hubBotSettingStore);
-      const rustResult = await callRustHubBot<{
-        digested?: unknown;
-        accepted?: unknown;
-        staged?: unknown;
-        status?: unknown;
-      }>("POST", "/internal/bot-report", {
+      const reportPayload = {
         bot_id: input.botId,
         bot_name: input.botName,
         text: report,
@@ -4638,61 +4643,95 @@ async function processHubBotBotReport(input: {
         origin_room_resolved: true,
         origin_outreach_id: originRoomId ? input.originOutreachId ?? null : null,
         config,
-      }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
+      };
+      type RustBotReportAck = {
+        digested?: unknown;
+        accepted?: unknown;
+        staged?: unknown;
+        status?: unknown;
+        duplicate?: unknown;
+        reason?: unknown;
+      };
       // Durable-receipt decision (see the contract above). Older sidecars that
       // omit `staged`/`status` keep working: `digested === true` suppresses the
       // raw relay exactly as before, anything else still falls back.
-      const ackStatus = typeof rustResult.data?.status === "string"
-        ? rustResult.data.status.trim().toLowerCase()
-        : "";
-      const durablyReceived = rustResult.ok
-        && rustResult.status >= 200
-        && rustResult.status < 300
-        && (
-          rustResult.data?.digested === true
-          || (
-            rustResult.data?.accepted === true
-            && rustResult.data?.staged === true
-            && (ackStatus === "pending" || ackStatus === "queued" || ackStatus === "applied")
-          )
+      const isDurablyReceived = (res: { ok: boolean; status: number; data?: RustBotReportAck | null }): boolean => {
+        const ackStatus = typeof res.data?.status === "string"
+          ? res.data.status.trim().toLowerCase()
+          : "";
+        return res.ok
+          && res.status >= 200
+          && res.status < 300
+          && (
+            res.data?.digested === true
+            || (
+              res.data?.accepted === true
+              && res.data?.staged === true
+              && (ackStatus === "pending" || ackStatus === "queued" || ackStatus === "applied")
+            )
+          );
+      };
+      const rustResult = await callRustHubBot<RustBotReportAck>(
+        "POST",
+        "/internal/bot-report",
+        reportPayload,
+        { timeoutMs: hubBotRustTimeoutMs(5_000) },
+      );
+      if (isDurablyReceived(rustResult)) return;
+      // Timeout-after-stage-commit guard: a transport timeout (status === 0)
+      // may occur AFTER Rust already committed the durable inbox row. Perform
+      // one idempotent status re-check with the same report_message_id — on
+      // G1-B sidecars an already-staged row answers immediately from the
+      // read-only inbox lookup (202 duplicate pending/queued or 200 applied),
+      // preventing raw + digested double reporting.
+      if (!rustResult.ok && rustResult.status === 0 && input.reportMessageId > 0) {
+        const recheck = await callRustHubBot<RustBotReportAck>(
+          "POST",
+          "/internal/bot-report",
+          reportPayload,
+          { timeoutMs: hubBotRustTimeoutMs(5_000) },
         );
-      if (durablyReceived) return;
+        if (isDurablyReceived(recheck)) return;
+      }
     }
     // `owedAnswers` passes this answer on, in the bot's own words if need be. Files go out here.
     if (originRoomId && !input.attachments.length && owedAnswers.tellsAnswerOf(input.originOutreachId ?? 0)) return;
     const recipient = resolvePrimaryHumanRecipient();
     if (recipient.id === input.botId) return;
-    // Durable once-only guard: a fallback relay for this report message may
-    // already have been emitted (timeout-after-commit, 503, unapplied, or a
-    // retry re-processing the same report_message_id). INSERT-or-ignore wins
-    // the race atomically — the loser silently skips so the human NEVER sees
-    // a duplicate raw fallback relay, across broker restarts too.
-    const guard = db.query(
-      `INSERT INTO hubbot_bot_report_raw_relays (hub_id, report_message_id, relayed_at)
-         VALUES ('default', ?, ?)
-         ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
-    ).run(input.reportMessageId, new Date().toISOString());
-    if (Number(guard.changes ?? 0) === 0) return;
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
-    const id = insertMessageRow(
-      HUBBOT_ID,
-      recipient.id,
-      text,
-      HUBBOT_NAME,
-      "peer",
-      input.attachments,
-      originRoomId || HUBBOT_ROOM_ID,
-      null,
-      null,
-      null,
-      null,
-      { delivered: recipient.id === "dashboard" || !isHumanPeerId(recipient.id) },
-    );
+    // Single atomic SQLite transaction: durable once-only raw-relay guard +
+    // raw fallback message insert commit together or roll back together. A
+    // crash or insert failure never leaves an orphan guard row that would
+    // permanently drop retries, and SSE/snapshot broadcasts fire ONLY after
+    // the transaction commits.
+    const relayedMessageId = db.transaction((): number | null => {
+      const guard = db.query(
+        `INSERT INTO hubbot_bot_report_raw_relays (hub_id, report_message_id, relayed_at)
+           VALUES ('default', ?, ?)
+           ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
+      ).run(input.reportMessageId, new Date().toISOString());
+      if (Number(guard.changes ?? 0) === 0) return null;
+      return insertMessageRow(
+        HUBBOT_ID,
+        recipient.id,
+        text,
+        HUBBOT_NAME,
+        "peer",
+        input.attachments,
+        originRoomId || HUBBOT_ROOM_ID,
+        null,
+        null,
+        null,
+        null,
+        { delivered: recipient.id === "dashboard" || !isHumanPeerId(recipient.id) },
+      );
+    }).immediate();
+    if (relayedMessageId == null) return;
     // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
     // until POST /api/messages/read.
-    broadcastDashboardMessage(id);
+    broadcastDashboardMessage(relayedMessageId);
     broadcastSnapshot();
   } catch { /* a relay failure must never break the bot's message path */ }
 }
@@ -5175,6 +5214,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       );
     }
     broadcastSnapshot();
+    void pushHubBotRuntimeConfigToRust();
     const config = loadHubBotConfig(hubBotSettingStore);
     return Response.json({
       ok: true,
@@ -5219,6 +5259,26 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   }
   if (method === "GET" && sub === "/internal/context") {
     return Response.json(buildHubBotInternalContext(), { headers: { "Cache-Control": "no-store" } });
+  }
+  if (method === "GET" && sub === "/internal/runtime-config") {
+    // Trusted sidecar-only runtime credential fetch: NEVER accepts dashboard
+    // session cookies or per-peer tokens — requires exact HUB_TOKEN Bearer
+    // (defense-in-depth on top of the /api/hubbot/internal/ route gate).
+    // Public `/internal/context` stays strictly masked.
+    if (HUB_TOKEN) {
+      const auth = req.headers.get("Authorization") ?? "";
+      const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+      if (!bearer || !isHubToken(bearer)) {
+        return Response.json(
+          { ok: false, error: "unauthorized" },
+          { status: 401, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+    }
+    return Response.json(
+      { ok: true, config: loadHubBotConfig(hubBotSettingStore) },
+      { headers: { "Cache-Control": "no-store, no-cache", Pragma: "no-cache" } },
+    );
   }
   if (method === "POST" && sub === "/internal/web-fetch") {
     const body = await readJsonObject(req);
@@ -5786,11 +5846,13 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
     });
     broadcastSnapshot();
+    void pushHubBotRuntimeConfigToRust();
     return Response.json(await hubBotConfigResponse());
   }
   if (method === "DELETE" && sub === "/config") {
     deleteHubBotConfig(hubBotSettingStore);
     broadcastSnapshot();
+    void pushHubBotRuntimeConfigToRust();
     return Response.json(await hubBotConfigResponse());
   }
   if (method === "POST" && sub === "/test") {
@@ -28506,6 +28568,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     ((method === "GET" || method === "POST") && path === "/hubbot/jobs") ||
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
+    (method === "GET" && path === "/hubbot/internal/runtime-config") ||
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/share-files") ||
