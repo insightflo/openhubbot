@@ -442,37 +442,41 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.assertIn("28일", biz_text_30d)
         self.assertIn("7일", biz_text_30d)
 
-        # 5. Drilldown & Back state preservation (Org row, Business row, Matrix cell keep 30d!)
+        # 5. Full-width Detail Workspace & Back state preservation (Org row, Business row, Matrix cell keep 30d!)
         self.js(f"document.querySelector('button[data-exec-key=\"org-row:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden")
-        self.assertIn("제품개발", self.js("document.getElementById('execDrilldownDrawer').textContent"))
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden")
+        org_width = float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width"))
+        self.assertGreaterEqual(org_width, 1440 * 0.85, f"Expected full-width #execDetailSpace, got {org_width}")
+        self.assertIsNone(self.js("document.querySelector('.exec-drawer:not([hidden])')"))
+        self.assertIn("제품개발", self.js("document.getElementById('execDetailSpace').textContent"))
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
         self.assertEqual(self.js("window.execV4State.window"), "30d")
 
         self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_dev']}:{ctx['biz_prod']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden")
-        mat_txt = self.js("document.getElementById('execDrilldownDrawer').textContent")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')")
+        mat_txt = self.js("document.getElementById('execDetailSpace').textContent")
         self.assertIn("제품개발", mat_txt)
         self.assertIn("AI 협업 제품", mat_txt)
         self.assertIn("v4 대시보드 출시 검증", mat_txt)
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
         self.assertEqual(self.js("window.execV4State.window"), "30d")
 
-        # 6. Human Unread Drawer: confirmation-gated ack does NOT mutate on 1st click, preserves bot queue & approvals
+        # 6. Human Unread Full-Width Detail: confirmation modal does NOT mutate on 1st click, preserves bot queue & approvals
         before_human = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (ctx["human_id"],))[0][0])
         before_bot = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id IN (?, ?)", (ctx["bot_dev"], ctx["bot_off"]))[0][0])
         self.assertGreaterEqual(before_human, 11)
         self.assertEqual(before_bot, 4)
 
         self.js("document.getElementById('execKpiHumanUnread').click()")
-        self._wait_js_cls("!document.getElementById('execHumanUnreadDrawer').hidden && document.getElementById('execHumanUnreadDrawer').textContent.includes('출시 공지방')")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.getElementById('execDetailSpace').textContent.includes('출시 공지방')")
+        self.assertGreaterEqual(float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width")), 1440 * 0.85)
         self.shot("v4-drilldown-human-queue-1440x900.png")
 
-        # 1st click opens confirmation panel -> ZERO DB mutation yet!
-        self.js(f"document.querySelector('#execHumanUnreadDrawer button[data-ack-room-id=\"{ctx['room_info']}\"]').click()")
-        self._wait_js_cls("!!document.getElementById('execHumanAckConfirmBox')")
+        # 1st click opens short confirmation modal -> ZERO DB mutation yet!
+        self.js(f"document.querySelector('#execDetailSpace button[data-ack-room-id=\"{ctx['room_info']}\"]').click()")
+        self._wait_js_cls("!!document.getElementById('execConfirmModal')?.open && !!document.getElementById('execHumanAckConfirmBox')")
         mid_human = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (ctx["human_id"],))[0][0])
         self.assertEqual(mid_human, before_human, "1st click must NOT mutate server state!")
 
@@ -483,22 +487,22 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         after_bot = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id IN (?, ?)", (ctx["bot_dev"], ctx["bot_off"]))[0][0])
         self.assertLess(after_human, before_human)
         self.assertEqual(after_bot, before_bot, "Human ack must NEVER touch bot delivery rows!")
-        self.js("document.getElementById('execHumanUnreadClose').click()")
-        self._wait_js_cls("document.getElementById('execHumanUnreadDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
-        # 7. Bot Delivery Drawer: strictly separated from humans & orphans, confirmation-gated retry
+        # 7. Bot Delivery Full-Width Detail: strictly separated from humans & orphans, confirmation modal retry
         self.js("document.getElementById('execOpsBotDelivery').click()")
-        self._wait_js_cls("!document.getElementById('execBotDeliveryDrawer').hidden && document.getElementById('execBotDeliveryDrawer').textContent.includes('대기봇')")
-        bot_drawer_txt = self.js("document.getElementById('execBotDeliveryDrawer').textContent")
-        self.assertIn("레거시", bot_drawer_txt)
-        self.js(f"document.querySelector('#execBotDeliveryDrawer button[data-retry-bot-id=\"{ctx['bot_off']}\"]').click()")
-        self._wait_js_cls("!!document.getElementById('execBotRetryConfirmBox')")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.getElementById('execDetailSpace').textContent.includes('대기봇')")
+        bot_detail_txt = self.js("document.getElementById('execDetailSpace').textContent")
+        self.assertIn("레거시", bot_detail_txt)
+        self.js(f"document.querySelector('#execDetailSpace button[data-retry-bot-id=\"{ctx['bot_off']}\"]').click()")
+        self._wait_js_cls("!!document.getElementById('execConfirmModal')?.open && !!document.getElementById('execBotRetryConfirmBox')")
         self.js("document.getElementById('execBotRetryConfirmSubmit').click()")
         self._wait_js_cls("!!document.getElementById('execBotQueueStatus') && document.getElementById('execBotQueueStatus').textContent.includes('오프라인 보류')")
         after_retry_bot = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (ctx["bot_off"],))[0][0])
         self.assertEqual(after_retry_bot, 2, "Bot retry must NEVER force-mark delivered=1 or delete queued messages!")
-        self.js("document.getElementById('execBotDeliveryClose').click()")
-        self._wait_js_cls("document.getElementById('execBotDeliveryDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 8. Decision item click opens #reviewDecisionModal without mutating approval status
         self.js(f"document.querySelector('#ovCardDecisions button[data-ov-key=\"ap:{ctx['approval_id']}\"]').click()")

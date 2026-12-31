@@ -550,35 +550,38 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
 
     def _wait_drawer_tasks_loaded(self) -> None:
         self._wait_js_cls(
-            "!document.getElementById('execDrilldownDrawer').hidden"
-            " && !!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
+            "!document.getElementById('execDetailSpace').hidden"
+            " && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
         )
+        w = float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width"))
+        self.assertGreaterEqual(w, 1440 * 0.85, f"Expected full-width #execDetailSpace, got {w}")
+        self.assertIsNone(self.js("document.querySelector('.exec-drawer:not([hidden])')"))
 
     def _collect_all_drawer_task_ids(self, click_load_more: bool = True) -> list[int]:
         self._wait_drawer_tasks_loaded()
         clicks = 0
         while click_load_more:
-            has_more = bool(self.js("!!document.querySelector('#execDrilldownDrawer [data-exec-load-more=\"1\"]:not([disabled])')"))
+            has_more = bool(self.js("!!document.querySelector('#execDetailSpace [data-exec-load-more=\"1\"]:not([disabled])')"))
             if not has_more:
                 break
-            prev_count = int(self.js("document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]').length"))
-            self.js("document.querySelector('#execDrilldownDrawer [data-exec-load-more=\"1\"]').click()")
+            prev_count = int(self.js("document.querySelectorAll('#execDetailSpace [data-exec-task-id]').length"))
+            self.js("document.querySelector('#execDetailSpace [data-exec-load-more=\"1\"]').click()")
             self._wait_js_cls(
-                f"document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]').length > {prev_count}"
-                " && !!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
-                " && document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope]').getAttribute('aria-busy') === 'false'"
+                f"document.querySelectorAll('#execDetailSpace [data-exec-task-id]').length > {prev_count}"
+                " && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
+                " && document.querySelector('#execDetailSpace [data-exec-tasks-scope]').getAttribute('aria-busy') === 'false'"
             )
             clicks += 1
             self.assertLess(clicks, 20)
         return json.loads(
             self.js(
-                "JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))"
+                "JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))"
             )
         )
 
     def _close_drawer(self) -> None:
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
     def _assert_dom_ids(self, actual: list[int], expected: list[int] | set[int], label: str) -> None:
         self.assertEqual(len(actual), len(set(actual)), f"Duplicate DOM task IDs in {label}: {actual}")
@@ -622,7 +625,7 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.assertIn(ctx["T_explicit_A_assigned_B"], dom_org_a_7d)
         self.assertIn(ctx["T_done_inside_7d"], dom_org_a_7d)
         self.assertNotIn(ctx["T_done_outside_7d_inside_30d"], dom_org_a_7d)
-        drawer_txt = self.js("document.getElementById('execDrilldownDrawer').textContent")
+        drawer_txt = self.js("document.getElementById('execDetailSpace').textContent")
         self.assertIn("T_outside_snapshot_1", drawer_txt, "Full server title must be rendered for outside-snapshot tasks!")
         for tf, field in (
             ("in_progress", "in_progress_task_ids"),
@@ -630,10 +633,10 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
             ("overdue", "overdue_task_ids"),
             ("done_window", "window_done_task_ids"),
         ):
-            self.js(f"document.querySelector('#execDrilldownDrawer button[data-exec-task-filter=\"{tf}\"]').click()")
+            self.js(f"document.querySelector('#execDetailSpace button[data-exec-task-filter=\"{tf}\"]').click()")
             self._wait_js_cls(
-                f"document.querySelector('#execDrilldownDrawer button[data-exec-task-filter=\"{tf}\"]').getAttribute('aria-pressed') === 'true'"
-                " && !!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
+                f"document.querySelector('#execDetailSpace button[data-exec-task-filter=\"{tf}\"]').getAttribute('aria-pressed') === 'true'"
+                " && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
             )
             self._assert_dom_ids(self._collect_all_drawer_task_ids(), orgs7[ctx["org_a"]][field], f"DOM orgA 7d {tf}")
         self._close_drawer()
@@ -666,10 +669,10 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_a']}:{ctx['biz_x']}\"]').click()")
         self._wait_drawer_tasks_loaded()
         first_page_ids = json.loads(
-            self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))")
+            self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))")
         )
         self.assertEqual(len(first_page_ids), 2, f"Expected first page size 2, got {first_page_ids}")
-        self.assertTrue(bool(self.js("!!document.querySelector('#execDrilldownDrawer [data-exec-load-more=\"1\"]')")))
+        self.assertTrue(bool(self.js("!!document.querySelector('#execDetailSpace [data-exec-load-more=\"1\"]')")))
         dom_cell_a_x = self._collect_all_drawer_task_ids(click_load_more=True)
         self._assert_dom_ids(dom_cell_a_x, cells7[(ctx["org_a"], ctx["biz_x"])], "DOM cell(OrgA,BizX) paginated")
         self.assertEqual(len(dom_cell_a_x), 4)
@@ -697,10 +700,10 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
             ("missing_org", "missing_org_task_ids"),
             ("missing_both", "missing_both_task_ids"),
         ):
-            self.js(f"document.querySelector('#execDrilldownDrawer button[data-exec-unlinked-cat=\"{cat}\"]').click()")
+            self.js(f"document.querySelector('#execDetailSpace button[data-exec-unlinked-cat=\"{cat}\"]').click()")
             self._wait_js_cls(
-                f"document.querySelector('#execDrilldownDrawer button[data-exec-unlinked-cat=\"{cat}\"]').getAttribute('aria-pressed') === 'true'"
-                " && !!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
+                f"document.querySelector('#execDetailSpace button[data-exec-unlinked-cat=\"{cat}\"]').getAttribute('aria-pressed') === 'true'"
+                " && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
             )
             dom_cat = self._collect_all_drawer_task_ids()
             self._assert_dom_ids(dom_cat, u7[field], f"DOM unlinked {cat}")
@@ -718,10 +721,10 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
             ("overdue", "overdue_task_ids"),
             ("done_window", "done_in_window_task_ids"),
         ):
-            self.js(f"document.querySelector('#execDrilldownDrawer button[data-exec-task-filter=\"{tf}\"]').click()")
+            self.js(f"document.querySelector('#execDetailSpace button[data-exec-task-filter=\"{tf}\"]').click()")
             self._wait_js_cls(
-                f"document.querySelector('#execDrilldownDrawer button[data-exec-task-filter=\"{tf}\"]').getAttribute('aria-pressed') === 'true'"
-                " && !!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
+                f"document.querySelector('#execDetailSpace button[data-exec-task-filter=\"{tf}\"]').getAttribute('aria-pressed') === 'true'"
+                " && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
             )
             dom_tf = self._collect_all_drawer_task_ids()
             self._assert_dom_ids(dom_tf, kt7[field], f"DOM kpi_tasks {tf} 7d")
@@ -742,10 +745,10 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
         kt30 = ov30["kpis"]["tasks"]
         self.js("document.getElementById('execKpiTasks').click()")
         self._wait_drawer_tasks_loaded()
-        self.js("document.querySelector('#execDrilldownDrawer button[data-exec-task-filter=\"done_window\"]').click()")
+        self.js("document.querySelector('#execDetailSpace button[data-exec-task-filter=\"done_window\"]').click()")
         self._wait_js_cls(
-            "document.querySelector('#execDrilldownDrawer button[data-exec-task-filter=\"done_window\"]').getAttribute('aria-pressed') === 'true'"
-            " && !!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
+            "document.querySelector('#execDetailSpace button[data-exec-task-filter=\"done_window\"]').getAttribute('aria-pressed') === 'true'"
+            " && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
         )
         dom_kpi_done_30d = self._collect_all_drawer_task_ids()
         self._assert_dom_ids(dom_kpi_done_30d, kt30["done_in_window_task_ids"], "DOM kpi_tasks done_window 30d")
@@ -773,7 +776,7 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_a']}:{ctx['biz_x']}\"]').click()")
         self._wait_drawer_tasks_loaded()
         before_ids = json.loads(
-            self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))")
+            self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(el => Number(el.dataset.execTaskId)))")
         )
         expected_initial_cell = sorted(cells7[(ctx["org_a"], ctx["biz_x"])])
         self.assertEqual(before_ids, expected_initial_cell[:2])
@@ -785,11 +788,11 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
             (_iso(datetime.now(timezone.utc)), removed_id),
         )
         # Click "더 보기" -> triggers drift detection & automatic offset=0 reset
-        self.js("document.querySelector('#execDrilldownDrawer [data-exec-load-more=\"1\"]').click()")
+        self.js("document.querySelector('#execDetailSpace [data-exec-load-more=\"1\"]').click()")
         self._wait_js_cls(
-            "!!document.querySelector('#execDrilldownDrawer [data-exec-tasks-loaded=\"true\"]')"
-            " && document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope]').getAttribute('aria-busy') === 'false'"
-            f" && ![...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].some(el => Number(el.dataset.execTaskId) === {removed_id})"
+            "!!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')"
+            " && document.querySelector('#execDetailSpace [data-exec-tasks-scope]').getAttribute('aria-busy') === 'false'"
+            f" && ![...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].some(el => Number(el.dataset.execTaskId) === {removed_id})"
         )
         after_drift_dom_ids = self._collect_all_drawer_task_ids(click_load_more=True)
         self.assertEqual(after_drift_dom_ids, expected_after_ids)

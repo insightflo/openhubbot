@@ -1140,48 +1140,50 @@ class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
             self.assertEqual(c["type"], "button")
             self.assertTrue(len(c["aria"].strip()) > 3, f"Missing aria-label on {c}")
 
-        # 1a. Org 봇 수 via keyboard activation
+        # 1a. Org 봇 수 via keyboard activation -> opens full-width #execDetailSpace (NOT narrow drawer!)
         self.js(f"""(() => {{
             const b = document.querySelector('button[data-exec-key="org-bots:{ctx["org_dev"]}"]');
             b.focus(); b.click();
         }})()""")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden && !!document.querySelector('#execDrilldownDrawer [data-exec-section=\"bots\"].is-focused')")
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"bots\"].is-focused')")
+        self.assertGreaterEqual(float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width")), 1440 * 0.85)
+        self.assertIsNone(self.js("document.querySelector('.exec-drawer:not([hidden])')"))
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 1b. Org 기간 완료/계획 -> done_window exact SSOT parity
         self.js(f"document.querySelector('button[data-exec-key=\"org-done:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden && document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
-        done_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
+        done_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
         self.assertEqual(done_ids, [ctx["t_done"]])
         self.assertEqual(self.js("window.execDrawersState.drilldown.taskFilter"), "done_window")
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 1c. Org 진행 -> in_progress exact SSOT parity
         self.js(f"document.querySelector('button[data-exec-key=\"org-inprog:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden && document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
-        inprog_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
+        inprog_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
         self.assertEqual(inprog_ids, [ctx["t_inprog"]])
         self.assertEqual(self.js("window.execDrawersState.drilldown.taskFilter"), "in_progress")
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 1d. Org 검토 -> review exact SSOT parity
         self.js(f"document.querySelector('button[data-exec-key=\"org-review:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden && document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
-        rev_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
+        rev_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
         self.assertEqual(rev_ids, [ctx["t_review"]])
         self.assertEqual(self.js("window.execDrawersState.drilldown.taskFilter"), "review")
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 1e. Org 상태 태그 -> status cause + action section focused
         self.js(f"document.querySelector('button[data-exec-key=\"org-status:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden && !!document.querySelector('#execDrilldownDrawer [data-exec-section=\"status\"].is-focused')")
-        self.assertIn("상태 원인", self.js("document.getElementById('execDrilldownDrawer').textContent"))
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"status\"].is-focused')")
+        self.assertIn("상태 원인", self.js("document.getElementById('execDetailSpace').textContent"))
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 1f. Business 결과 / 작업 단계 / 기한 / 상태 cells
         for cell_key, expected_sec in (
@@ -1192,13 +1194,13 @@ class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
             (f"biz-steps:{ctx['biz_unlinked']}", "steps"),
         ):
             self.js(f"document.querySelector('button[data-exec-key=\"{cell_key}\"]').click()")
-            self._wait_js_cls(f"!document.getElementById('execDrilldownDrawer').hidden && !!document.querySelector('#execDrilldownDrawer [data-exec-section=\"{expected_sec}\"].is-focused')")
+            self._wait_js_cls(f"!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"{expected_sec}\"].is-focused')")
             if cell_key == f"biz-steps:{ctx['biz_prod']}":
-                self._wait_js_cls("document.querySelector('#execDrilldownDrawer [data-exec-tasks-scope=\"business\"]')?.dataset.execTasksLoaded === 'true'")
-                biz_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDrilldownDrawer [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
+                self._wait_js_cls("document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"business\"]')?.dataset.execTasksLoaded === 'true'")
+                biz_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
                 self.assertEqual(sorted(biz_ids), sorted([ctx["t_inprog"], ctx["t_review"], ctx["t_done"]]))
-            self.js("document.getElementById('execDrilldownClose').click()")
-            self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+            self.js("document.getElementById('execDetailBackBtn').click()")
+            self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # --- Requirement 4 + CEO/Maradot Queue Scope: ZERO DB mutations across all read-only clicks ---
         before_undelivered = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0")[0][0])
@@ -1217,76 +1219,88 @@ class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         )
         self.shot("issue-494-queue-popover-1440x900.png")
 
-        # Click '상세' on heavy 55-msg bot -> MUST open #execBotDeliveryDrawer (NEVER bot inspector!)
+        # Click '상세' on heavy 55-msg bot -> MUST open full-width #execDetailSpace (NEVER bot inspector or narrow drawer!)
         self.js(f"document.querySelector('#queueBreakdownPopover button[data-qp-bot-detail=\"{ctx['bot_heavy']}\"]').click()")
         self._wait_js_cls(
-            "!document.getElementById('execBotDeliveryDrawer').hidden"
-            " && document.querySelectorAll('#execBotDeliveryDrawer [data-exec-bot-msg-id]').length === 50"
+            "!document.getElementById('execDetailSpace').hidden"
+            " && document.querySelectorAll('#execDetailSpace [data-exec-bot-msg-id]').length === 50"
         )
+        self.assertGreaterEqual(float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width")), 1440 * 0.85)
+        self.assertIsNone(self.js("document.querySelector('.exec-drawer:not([hidden])')"))
         self.assertTrue(
             bool(self.js("document.getElementById('workspace').classList.contains('inspector-collapsed')")),
-            "Clicking '상세' must open the bot undelivered message drawer, NEVER the bot inspector!",
+            "Clicking '상세' must open the full-width bot undelivered workspace, NEVER the bot inspector!",
         )
-        self.assertIn("50 / 전체 55", self.js("document.getElementById('execBotDeliveryDrawer').textContent"))
+        self.assertIn("1-50 / 전체 55", self.js("document.getElementById('execDetailSpace').textContent"))
         self.shot("issue-494-bot-delivery-drawer-1440x900.png")
 
-        # Paginate bot messages past 50 -> exact 55 IDs matching DB + original grp/peer/task room_ids preserved!
-        self.js("document.querySelector('#execBotDeliveryDrawer button[data-exec-bot-load-more=\"1\"]').click()")
-        self._wait_js_cls("document.querySelectorAll('#execBotDeliveryDrawer [data-exec-bot-msg-id]').length === 55")
-        bot_ui_info = json.loads(self.js("""JSON.stringify({
-            ids: [...document.querySelectorAll('#execBotDeliveryDrawer [data-exec-bot-msg-id]')].map(e => Number(e.dataset.execBotMsgId)),
-            rooms: [...new Set([...document.querySelectorAll('#execBotDeliveryDrawer [data-exec-bot-msg-id] [data-open-room-id]')].map(e => e.dataset.openRoomId))],
+        # Paginate bot messages across pages 1 -> 2 -> exact 55 IDs matching DB + original grp/peer/task room_ids preserved!
+        bot_p1 = json.loads(self.js("""JSON.stringify({
+            ids: [...document.querySelectorAll('#execDetailSpace [data-exec-bot-msg-id]')].map(e => Number(e.dataset.execBotMsgId)),
+            rooms: [...new Set([...document.querySelectorAll('#execDetailSpace [data-exec-bot-msg-id] [data-open-room-id]')].map(e => e.dataset.openRoomId))],
         })"""))
-        self.assertEqual(sorted(bot_ui_info["ids"]), sorted(ctx["heavy_ids"]))
-        self.assertIn(ctx["room_grp"], bot_ui_info["rooms"])
-        self.assertIn(ctx["room_peer"], bot_ui_info["rooms"])
-        self.assertIn(ctx["room_task"], bot_ui_info["rooms"])
+        self.js("document.querySelector('#execDetailSpace button[data-exec-page-next=\"1\"]').click()")
+        self._wait_js_cls("document.querySelectorAll('#execDetailSpace [data-exec-bot-msg-id]').length === 5 && document.getElementById('execDetailSpace').textContent.includes('51-55 / 전체 55')")
+        bot_p2 = json.loads(self.js("""JSON.stringify({
+            ids: [...document.querySelectorAll('#execDetailSpace [data-exec-bot-msg-id]')].map(e => Number(e.dataset.execBotMsgId)),
+            rooms: [...new Set([...document.querySelectorAll('#execDetailSpace [data-exec-bot-msg-id] [data-open-room-id]')].map(e => e.dataset.openRoomId))],
+        })"""))
+        all_bot_ids = bot_p1["ids"] + bot_p2["ids"]
+        all_bot_rooms = set(bot_p1["rooms"]) | set(bot_p2["rooms"])
+        self.assertEqual(sorted(all_bot_ids), sorted(ctx["heavy_ids"]))
+        self.assertIn(ctx["room_grp"], all_bot_rooms)
+        self.assertIn(ctx["room_peer"], all_bot_rooms)
+        self.assertIn(ctx["room_task"], all_bot_rooms)
 
-        # Orphan pagination past 15 -> exact 20 orphan IDs matching DB!
-        self.assertEqual(
-            int(self.js("document.querySelectorAll('#execBotDeliveryDrawer [data-exec-orphan-msg-id]').length")),
-            15,
-        )
-        self.js("document.querySelector('#execBotDeliveryDrawer details.exec-orphan-details').open = true")
-        self.js("document.querySelector('#execBotDeliveryDrawer button[data-exec-orphan-load-more=\"1\"]').click()")
-        self._wait_js_cls("document.querySelectorAll('#execBotDeliveryDrawer [data-exec-orphan-msg-id]').length === 20")
-        orphan_ui_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execBotDeliveryDrawer [data-exec-orphan-msg-id]')].map(e => Number(e.dataset.execOrphanMsgId)))"))
-        self.assertEqual(sorted(orphan_ui_ids), sorted(ctx["orphan_ids"]))
-
-        # Human unread drawer: exact total 55 + pagination 50 -> 55 + original grp/task room links
-        self.js("document.getElementById('execBotDeliveryClose').click()")
-        self._wait_js_cls("document.getElementById('execBotDeliveryDrawer').hidden")
-        self.js("document.getElementById('queueLight').click()")
-        self._wait_js_cls("!document.getElementById('queueBreakdownPopover').hidden")
-        self.js("document.querySelector('#queueBreakdownPopover button[data-qp-action=\"human-queue\"]').click()")
+        # Orphan tab pagination past 15 -> exact 20 orphan IDs matching DB!
+        self.js("document.querySelector('#execDetailSpace button[data-exec-queue-tab=\"orphan\"]').click()")
         self._wait_js_cls(
-            "!document.getElementById('execHumanUnreadDrawer').hidden"
-            " && document.querySelectorAll('#execHumanUnreadDrawer [data-exec-human-msg-id]').length === 50"
+            "document.querySelectorAll('#execDetailSpace [data-exec-orphan-msg-id]').length === 15"
+            " && !!document.querySelector('#execDetailSpace button[data-exec-page-next=\"1\"]:not([disabled])')"
         )
-        self.js("document.querySelector('#execHumanUnreadDrawer button[data-exec-human-load-more=\"1\"]').click()")
-        self._wait_js_cls("document.querySelectorAll('#execHumanUnreadDrawer [data-exec-human-msg-id]').length === 55")
-        human_ui_info = json.loads(self.js("""JSON.stringify({
-            ids: [...document.querySelectorAll('#execHumanUnreadDrawer [data-exec-human-msg-id]')].map(e => Number(e.dataset.execHumanMsgId)),
-            rooms: [...new Set([...document.querySelectorAll('#execHumanUnreadDrawer [data-exec-human-msg-id] [data-open-room-id]')].map(e => e.dataset.openRoomId))],
+        orphan_p1 = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-orphan-msg-id]')].map(e => Number(e.dataset.execOrphanMsgId)))"))
+        self.js("document.querySelector('#execDetailSpace button[data-exec-page-next=\"1\"]').click()")
+        self._wait_js_cls("document.querySelectorAll('#execDetailSpace [data-exec-orphan-msg-id]').length === 5")
+        orphan_p2 = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-orphan-msg-id]')].map(e => Number(e.dataset.execOrphanMsgId)))"))
+        self.assertEqual(sorted(orphan_p1 + orphan_p2), sorted(ctx["orphan_ids"]))
+
+        # Human unread tab: exact total 55 + pagination 1-50 -> 51-55 + original grp/task room links
+        self.js("document.querySelector('#execDetailSpace button[data-exec-queue-tab=\"human\"]').click()")
+        self._wait_js_cls(
+            "document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id]').length === 50"
+            " && !!document.querySelector('#execDetailSpace button[data-exec-page-next=\"1\"]:not([disabled])')"
+        )
+        human_p1 = json.loads(self.js("""JSON.stringify({
+            ids: [...document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id]')].map(e => Number(e.dataset.execHumanMsgId)),
+            rooms: [...new Set([...document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id] [data-open-room-id]')].map(e => e.dataset.openRoomId))],
         })"""))
-        self.assertEqual(sorted(human_ui_info["ids"]), sorted(ctx["human_ids"]))
-        self.assertIn(ctx["room_grp"], human_ui_info["rooms"])
-        self.assertIn(ctx["room_task"], human_ui_info["rooms"])
-        self.js("document.getElementById('execHumanUnreadClose').click()")
-        self._wait_js_cls("document.getElementById('execHumanUnreadDrawer').hidden")
+        self.js("document.querySelector('#execDetailSpace button[data-exec-page-next=\"1\"]').click()")
+        self._wait_js_cls("document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id]').length === 5")
+        human_p2 = json.loads(self.js("""JSON.stringify({
+            ids: [...document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id]')].map(e => Number(e.dataset.execHumanMsgId)),
+            rooms: [...new Set([...document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id] [data-open-room-id]')].map(e => e.dataset.openRoomId))],
+        })"""))
+        self.assertEqual(sorted(human_p1["ids"] + human_p2["ids"]), sorted(ctx["human_ids"]))
+        all_human_rooms = set(human_p1["rooms"]) | set(human_p2["rooms"])
+        self.assertIn(ctx["room_grp"], all_human_rooms)
+        self.assertIn(ctx["room_task"], all_human_rooms)
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # ZERO DB mutations across all read-only queue inspection & pagination clicks!
         after_undelivered = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0")[0][0])
         self.assertEqual(after_undelivered, before_undelivered, "Read-only queue navigation must NOT mutate DB!")
 
-        # Clicking original room link from Bot Delivery drawer navigates to actual group room (not hardcoded direct:bot)
+        # Clicking original room link from Bot Delivery full-width detail navigates to actual group room (not hardcoded direct:bot)
         self.js(f"window.openExecBotDeliveryDrawer({{ botId: {json.dumps(ctx['bot_heavy'])} }})")
-        self._wait_js_cls("!document.getElementById('execBotDeliveryDrawer').hidden && !!document.querySelector('#execBotDeliveryDrawer [data-open-room-id]')")
-        self.js(f"document.querySelector('#execBotDeliveryDrawer [data-open-room-id=\"{ctx['room_grp']}\"]').click()")
-        self._wait_js_cls("document.getElementById('execBotDeliveryDrawer').hidden && !!document.getElementById('messengerDialog')?.open")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-open-room-id]')")
+        self.js(f"document.querySelector('#execDetailSpace [data-open-room-id=\"{ctx['room_grp']}\"]').click()")
+        self._wait_js_cls("!!document.getElementById('messengerDialog')?.open")
         opened_room = self.js("document.querySelector('.ktm-room-item.active')?.dataset?.roomId || ''")
         self.assertEqual(opened_room, ctx["room_grp"])
         self.js("const md = document.getElementById('messengerDialog'); if (md && md.open) md.close();")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # Mobile 390x844 capture + zero horizontal overflow
         self.viewport(390, 844, mobile=True)

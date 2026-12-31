@@ -64,6 +64,7 @@ function parseWorkspaceRouteHash(hashValue) {
  }
  if (hash === '#board') return { surface: 'board', simple: true, values: {} };
  if (hash === '#schedule') return { surface: 'schedule', simple: true, values: {} };
+ if (/^#detail(?:\/|\?|$)/.test(hash)) return { surface: 'exec_detail', hash };
  const surfaceMatch = /^#(board|schedule)\?([^#]*)$/.exec(hash);
  if (!surfaceMatch) return workspaceRouteInvalid('unknown');
  const surface = surfaceMatch[1], query = surfaceMatch[2];
@@ -390,7 +391,13 @@ async function dispatchWorkspaceRoute(source) {
  const generation = ++workspaceRouteState.navGen;
  let route = parseWorkspaceRouteHash(location.hash || '');
  if (!route && location.pathname === '/board') route = { surface: 'board', simple: true, values: {}, pathFallback: true };
- if (!route) return false;
+ if (!route) {
+  if (typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open && typeof closeExecDetailWorkspace === 'function') {
+   closeExecDetailWorkspace({ restoreHome: true, fromPopstate: true, syncHistory: 'none', restoreFocus: true });
+   return true;
+  }
+  return false;
+ }
  cancelWorkspaceAutoOpens();
  if (route.surface === 'invalid') {
   workspaceAccessibleNotice(t('공유 링크 형식이 올바르지 않습니다.', 'The shared link format is invalid.'));
@@ -398,10 +405,18 @@ async function dispatchWorkspaceRoute(source) {
  }
  workspaceRouteState.applying = true;
  try {
-  if (route.surface === 'board') {
+  if (route.surface === 'exec_detail') {
+   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
+   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   if (typeof openExecDetailFromHash === 'function') {
+    openExecDetailFromHash(route.hash, { fromHistory: true });
+   }
+  } else if (route.surface === 'board') {
+   if (typeof closeExecDetailWorkspace === 'function') closeExecDetailWorkspace({ restoreHome: false, syncHistory: 'none', restoreFocus: false, skipSurfaceSync: true });
    if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
    applyWorkspaceBoardRoute(route);
   } else if (route.surface === 'schedule') {
+   if (typeof closeExecDetailWorkspace === 'function') closeExecDetailWorkspace({ restoreHome: false, syncHistory: 'none', restoreFocus: false, skipSurfaceSync: true });
    if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
    applyWorkspaceScheduleRoute(route);
   } else if (route.surface === 'room') {

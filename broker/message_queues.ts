@@ -576,6 +576,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info" && rawKind !== "silent") {
       throw new RequestValidationError("kind must be one of all, action, info, silent");
     }
+    const rawSort = (searchParams.get("sort") ?? "newest").trim().toLowerCase() || "newest";
+    if (rawSort !== "newest" && rawSort !== "oldest") {
+      throw new RequestValidationError("sort must be one of newest, oldest");
+    }
+    const searchQuery = (searchParams.get("q") ?? "").trim().toLowerCase();
     const limit = parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError);
     const offset = parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError);
 
@@ -635,13 +640,37 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       if (entry.is_silent_routine) silentRoutineCount += 1;
     }
 
-    const filtered = rawKind === "all"
+    const kindFiltered = rawKind === "all"
       ? classified
       : rawKind === "action"
         ? classified.filter((entry) => entry.requires_action)
         : rawKind === "silent"
           ? classified.filter((entry) => entry.is_silent_routine)
           : classified.filter((entry) => !entry.requires_action);
+
+    const searchFiltered = searchQuery
+      ? kindFiltered.filter(({ row, action_reason, silent_reason }) => {
+        const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+        const roomName = resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels);
+        const hay = [
+          String(row.id),
+          `#${row.id}`,
+          row.from_id,
+          fromLabel,
+          row.to_id,
+          row.room_id ?? "",
+          roomName,
+          row.text,
+          action_reason ?? "",
+          silent_reason ?? "",
+        ].join(" ").toLowerCase();
+        return hay.includes(searchQuery);
+      })
+      : kindFiltered;
+
+    const filtered = rawSort === "oldest"
+      ? [...searchFiltered].sort((a, b) => a.row.sent_at.localeCompare(b.row.sent_at) || a.row.id - b.row.id)
+      : searchFiltered;
 
     const byRoomMap = new Map<string, {
       room_id: string;
@@ -934,10 +963,20 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   function getBotDelivery(searchParams?: URLSearchParams) {
     const nowMs = Date.now();
     const botIdFilter = (searchParams?.get("bot_id") ?? "").trim() || null;
-    const rawStatus = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
+    const rawStatusInput = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
+    const rawStatus = rawStatusInput === "online_stuck"
+      ? "online"
+      : rawStatusInput === "offline_queued"
+        ? "offline"
+        : rawStatusInput;
     if (rawStatus !== "all" && rawStatus !== "online" && rawStatus !== "offline") {
-      throw new RequestValidationError("status must be one of all, online, offline");
+      throw new RequestValidationError("status must be one of all, online, offline, online_stuck, offline_queued");
     }
+    const rawSort = (searchParams?.get("sort") ?? "newest").trim().toLowerCase() || "newest";
+    if (rawSort !== "newest" && rawSort !== "oldest") {
+      throw new RequestValidationError("sort must be one of newest, oldest");
+    }
+    const searchQuery = (searchParams?.get("q") ?? "").trim().toLowerCase();
     const limit = searchParams
       ? parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError)
       : 50;
@@ -1042,12 +1081,57 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       }
     }
 
-    const filteredBotRows = botRows.filter(({ peer }) => {
+    const baseFilteredBotRows = botRows.filter(({ row, peer }) => {
       if (botIdFilter && peer.id !== botIdFilter) return false;
       if (rawStatus === "online" && peer.status !== "online") return false;
       if (rawStatus === "offline" && peer.status === "online") return false;
+      if (searchQuery) {
+        const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+        const toLabel = (peer.alias ?? "").trim() || peer.id;
+        const roomName = row.room_id ? resolveRoomName(row.room_id, peer.id, roomNames, peerLabels) : "";
+        const hay = [
+          String(row.id),
+          `#${row.id}`,
+          row.from_id,
+          fromLabel,
+          row.to_id,
+          toLabel,
+          row.room_id ?? "",
+          roomName,
+          row.text,
+          peer.backend_error ?? "",
+          peer.status,
+        ].join(" ").toLowerCase();
+        if (!hay.includes(searchQuery)) return false;
+      }
       return true;
     });
+
+    const filteredBotRows = rawSort === "oldest"
+      ? [...baseFilteredBotRows].sort((a, b) => a.row.sent_at.localeCompare(b.row.sent_at) || a.row.id - b.row.id)
+      : baseFilteredBotRows;
+
+    const baseFilteredOrphanRows = searchQuery
+      ? orphanRows.filter((row) => {
+        const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+        const roomName = row.room_id ? resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels) : "";
+        const hay = [
+          String(row.id),
+          `#${row.id}`,
+          row.from_id,
+          fromLabel,
+          row.to_id,
+          row.room_id ?? "",
+          roomName,
+          row.text,
+        ].join(" ").toLowerCase();
+        return hay.includes(searchQuery);
+      })
+      : orphanRows;
+
+    const filteredOrphanRows = rawSort === "oldest"
+      ? [...baseFilteredOrphanRows].sort((a, b) => a.sent_at.localeCompare(b.sent_at) || a.id - b.id)
+      : baseFilteredOrphanRows;
 
     const by_bot = [...byBotMap.values()]
       .filter((entry) => {
@@ -1077,7 +1161,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       error: peer.backend_error ?? null,
     }));
 
-    const orphanSlice = orphanRows.slice(orphanOffset, orphanOffset + orphanLimit);
+    const orphanSlice = filteredOrphanRows.slice(orphanOffset, orphanOffset + orphanLimit);
     const orphans = orphanSlice.map((row) => ({
       message_id: row.id,
       to_id: row.to_id,
@@ -1105,10 +1189,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       offline_bot_queued_total: offlineBotQueuedTotal,
       oldest_online_stuck_at: oldestOnlineStuckAt,
       orphan_total: orphanRows.length,
+      orphan_filtered_total: filteredOrphanRows.length,
       orphan_limit: orphanLimit,
       orphan_offset: orphanOffset,
-      orphan_has_more: orphanOffset + orphans.length < orphanRows.length,
-      orphan_ids: orphanRows.map((row) => row.id),
+      orphan_has_more: orphanOffset + orphans.length < filteredOrphanRows.length,
+      orphan_ids: filteredOrphanRows.map((row) => row.id),
       by_bot,
       items,
       orphans,
