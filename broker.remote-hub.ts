@@ -4116,15 +4116,19 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const explicitNotify = body.notify === true;
   const incidentMarker = parseIncidentMarker(text);
   const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
-  const isSilentRoutinePost = isSilentRoutineCompletionPayload(body as Record<string, unknown>, text);
+  const isSilentRoutinePost = isSilentRoutineCompletionPayload(db, body as Record<string, unknown>, text, {
+    senderId: HUBBOT_ID,
+    isInternalHubBot: true,
+  });
   // Issue #213: only outbound hubbot -> human messages stay unread until
   // POST /api/messages/read. Virtual targets ('dashboard'), non-human targets,
-  // and quiet changes_only/no-change routine completions are born settled
-  // atomically inside insertMessageRow so concurrent WAL readers never observe
-  // a transient delivered=0 row.
+  // and server-verified quiet changes_only/no-change routine completions are
+  // born settled atomically inside insertMessageRow so concurrent WAL readers
+  // never observe a transient delivered=0 row.
   const bornSettled = toId === "dashboard" || !isHumanPeerId(toId) || isSilentRoutinePost;
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace, {
     delivered: bornSettled,
+    silentRoutineVerified: isSilentRoutinePost,
   });
   if (questionsNote) personQuestions.noteWasShown();
   broadcastDashboardMessage(id);
@@ -18965,15 +18969,19 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
   provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null; person_waits?: boolean } | null = null,
   trace?: Record<string, unknown> | null,
-  opts?: { delivered?: boolean }): number {
+  opts?: { delivered?: boolean; silentRoutineVerified?: boolean }): number {
   ensureLazyTaskRoomForMessage(roomId);
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   const initialDelivered = opts?.delivered === true ? 1 : 0;
   // Every write path funnels traces through the shared sanitizer (32 KiB cap,
   // span caps, KPI allow-list) before persistence; invalid traces store NULL.
+  // Only the server itself may stamp `silent_routine_verified: true` after DB verification.
   const sanitizedTrace = trace ? sanitizeTracePayload(trace) : null;
-  const traceJson = sanitizedTrace ? JSON.stringify(sanitizedTrace) : null;
+  const persistedTrace = opts?.silentRoutineVerified === true
+    ? { ...(sanitizedTrace ?? {}), silent_routine_verified: true }
+    : sanitizedTrace;
+  const traceJson = persistedTrace ? JSON.stringify(persistedTrace) : null;
   const messageId = db.transaction(() => {
     const inserted = insertMessage.run(fromId, toId, normalizedText, now, initialDelivered, fromAlias, fromKind,
       attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt, traceJson);
@@ -21694,10 +21702,14 @@ function handleSendMessage(
   }
   assertPeerRoomParticipant(roomId, body.from_id, sender);
   const isSilentRoutineSend = !isSystemNote && Boolean(sender) && senderRole !== "human" && targetIsHuman
-    && isSilentRoutineCompletionPayload(rawBody, body.text);
+    && isSilentRoutineCompletionPayload(db, rawBody, body.text, {
+      senderId: body.from_id,
+      isInternalHubBot: false,
+    });
   const id = insertMessageRow(body.from_id, target.id, body.text, sender?.alias ?? null,
     sender ? "peer" : "system", attachments, roomId, replyToId, null, null, body.trace ?? undefined, {
       delivered: isSilentRoutineSend || target.id === HUBBOT_ID,
+      silentRoutineVerified: isSilentRoutineSend,
     });
   if (shouldClearRecentOutreach && sender) notifyRustOutreachCleared(sender.id);
   // A bot posting into a not-yet-registered `grp:*` room registers it on the fly so
@@ -29726,9 +29738,13 @@ async function route(req: Request, url: URL): Promise<Response> {
           const isBotToHumanApi =
             ((singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human") || fromId === HUBBOT_ID)
             && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard");
-          const isSilentRoutineApi = isBotToHumanApi && isSilentRoutineCompletionPayload(rawApiBody, body.text);
+          const isSilentRoutineApi = isBotToHumanApi && isSilentRoutineCompletionPayload(db, rawApiBody, body.text, {
+            senderId: fromId,
+            isInternalHubBot: false,
+          });
           const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, hubBotProvenance, bodyTrace, {
             delivered: isSilentRoutineApi || target.id === HUBBOT_ID,
+            silentRoutineVerified: isSilentRoutineApi,
           });
           if (shouldClearRecentOutreach && singleSenderPeer) notifyRustOutreachCleared(singleSenderPeer.id);
           // Mirror a settled summary back into the source room so the human sees

@@ -78,7 +78,7 @@ const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
 const TASK_ROOM_CUE_RE = /(승인|확인|검토|결정)/;
 const SILENT_ROUTINE_ACTION_GUARD_RE = /\[(승인요청|승인\s*필요|결정\s*필요|확인\s*필요|업무\s*검토|검토\s*요청|장애)\]/;
 const SILENT_ROUTINE_NEGATIVE_GUARD_RE =
-  /실패|오류|에러|장애|복구|누락|경고|주의|만료|초과|중단|확인\s*필요|조치|승인|결정|긴급|문제|이상\s*발견|비정상|⚠️|⚠|❌|🚨|\b(?:error|fail(?:ed|ure)?|exception|timeout|incident|recover(?:y)?|missing|alert|critical|warning|urgent)\b/i;
+  /실패|오류|에러|장애|복구|누락|경고|주의|만료|초과|중단|확인\s*필요|확인해\s*주|확인\s*부탁|검토해\s*주|처리해\s*주|조치|승인|결정|긴급|문제|이상\s*발견|비정상|⚠️|⚠|❌|🚨|\b(?:error|fail(?:ed|ure)?|exception|timeout|incident|recover(?:y)?|missing|alert|critical|warning|urgent)\b/i;
 const STRICT_ROUTINE_HEADER_RE = /^⏰\s*\[루틴\s*완료\s*·\s*[^\]\r\n]{1,120}\]$/;
 const STRICT_SILENT_BODY_QUIET_RE =
   /^(?:\(\s*(?:이상\s*없음|변화\s*없음|변동\s*없음|변경\s*없음)\s*[·•]\s*조용히\s*완료\s*\)|(?:이상\s*없음|변화\s*없음|변동\s*없음|변경\s*없음)\s*[·•]\s*조용히\s*완료)$/;
@@ -96,6 +96,12 @@ const ALLOWED_NON_ERROR_ROUTINE_STATUSES = new Set([
   "success",
   "unchanged",
 ]);
+const DISALLOWED_SCHEDULE_STATUSES = new Set([
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+]);
 const ACK_CHUNK_SIZE = 100;
 const MAX_ACK_IDS = 10_000;
 const RETRY_COOLDOWN_MS = 15_000;
@@ -104,10 +110,72 @@ function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return raw !== null && typeof raw === "object" && !Array.isArray(raw);
 }
 
-function hasNonEmptyRoutineId(value: unknown): boolean {
+function parsePositiveIntId(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function hasRawIdField(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
   if (typeof value === "string") return value.trim().length > 0;
-  if (typeof value === "number") return Number.isFinite(value) && value > 0;
-  return false;
+  return true;
+}
+
+interface SilentRoutineClaim {
+  scheduleId: number | null;
+  routineRunId: number | null;
+  routineId: number | null;
+  hasMalformedId: boolean;
+}
+
+function extractSilentRoutineClaim(rawMeta: Record<string, unknown> | null | undefined): SilentRoutineClaim | null {
+  if (!isPlainRecord(rawMeta)) return null;
+  const nestedRoutine = isPlainRecord(rawMeta.routine) ? rawMeta.routine : null;
+  const merged: Record<string, unknown> = nestedRoutine ? { ...nestedRoutine, ...rawMeta } : rawMeta;
+
+  for (const src of nestedRoutine ? [rawMeta, nestedRoutine] : [rawMeta]) {
+    if (src.decision_needed === true || src.daily_briefing === true || src.notify === true) return null;
+    const srcKind = typeof src.kind === "string" ? src.kind.trim().toLowerCase() : "";
+    if (srcKind === "daily_briefing" || srcKind === "decision") return null;
+    const srcRoutineKind = typeof src.routine_kind === "string" ? src.routine_kind.trim().toLowerCase() : "";
+    if (srcRoutineKind === "daily_briefing") return null;
+  }
+
+  const policy = typeof merged.notify_policy === "string" ? merged.notify_policy.trim().toLowerCase() : "";
+  if (policy !== "changes_only") return null;
+
+  const routineStatus = typeof merged.routine_status === "string" ? merged.routine_status.trim().toLowerCase() : "";
+  const rawStatus = typeof merged.status === "string" ? merged.status.trim().toLowerCase() : "";
+  if (routineStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(routineStatus)) return null;
+  if (rawStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(rawStatus)) return null;
+
+  if (merged.changed === true || merged.no_change === false) return null;
+  const isNoChange =
+    merged.changed === false
+    || merged.no_change === true
+    || routineStatus === "no_change"
+    || routineStatus === "silent";
+  if (!isNoChange) return null;
+
+  const scheduleId = parsePositiveIntId(merged.schedule_id);
+  const routineRunId = parsePositiveIntId(merged.routine_run_id);
+  const routineId = parsePositiveIntId(merged.routine_id);
+  const hasMalformedId =
+    (hasRawIdField(merged.schedule_id) && scheduleId === null)
+    || (hasRawIdField(merged.routine_run_id) && routineRunId === null)
+    || (hasRawIdField(merged.routine_id) && routineId === null);
+
+  // Bare `routine_kind` strings are NEVER accepted as a trust credential.
+  if (scheduleId === null && routineRunId === null && routineId === null) return null;
+  return { scheduleId, routineRunId, routineId, hasMalformedId };
 }
 
 /**
@@ -123,46 +191,119 @@ export function hasSilentRoutineNegativeCue(text: string): boolean {
   return false;
 }
 
-/**
- * Validates explicit, trusted structured routine metadata for a no-change
- * `changes_only` routine execution. Bare `silent: true` is NEVER accepted.
- */
-export function hasTrustedSilentRoutineMetadata(rawMeta: Record<string, unknown> | null | undefined): boolean {
-  if (!isPlainRecord(rawMeta)) return false;
-  const nestedRoutine = isPlainRecord(rawMeta.routine) ? rawMeta.routine : null;
-  const merged: Record<string, unknown> = nestedRoutine ? { ...nestedRoutine, ...rawMeta } : rawMeta;
+export interface VerifySilentRoutineInput {
+  senderId: string;
+  isInternalHubBot: boolean;
+  rawBody: Record<string, unknown> | null | undefined;
+}
 
-  for (const src of nestedRoutine ? [rawMeta, nestedRoutine] : [rawMeta]) {
-    if (src.decision_needed === true || src.daily_briefing === true || src.notify === true) return false;
-    const srcKind = typeof src.kind === "string" ? src.kind.trim().toLowerCase() : "";
-    if (srcKind === "daily_briefing" || srcKind === "decision") return false;
-    const srcRoutineKind = typeof src.routine_kind === "string" ? src.routine_kind.trim().toLowerCase() : "";
-    if (srcRoutineKind === "daily_briefing") return false;
+/**
+ * Server-verified trust boundary for silent `changes_only` no-change routine
+ * completions. NEVER trusts bare `routine_kind` strings or unverified IDs.
+ *
+ * Returns `true` ONLY when:
+ *   - Path A (Verified Schedule Ownership): `schedule_id` matches an existing
+ *     non-failed/non-cancelled `bot_schedules` row owned by `senderId` (or any
+ *     non-failed schedule when `isInternalHubBot === true`).
+ *   - Path B (Verified Internal Routine / Run): `isInternalHubBot === true` AND
+ *     either `routine_run_id` matches a real non-failed `hubbot_routine_runs`
+ *     row (joined to a non-briefing `hubbot_routines` row, matching `routine_id`
+ *     when also given), or `routine_id` matches a real non-briefing, non-error
+ *     `hubbot_routines` row.
+ */
+export function verifyServerRoutineExecutionForSilentCompletion(
+  db: Database,
+  input: VerifySilentRoutineInput,
+): boolean {
+  const claim = extractSilentRoutineClaim(input.rawBody);
+  if (!claim || claim.hasMalformedId) return false;
+
+  const senderId = String(input.senderId ?? "").trim();
+  const hasRoutineRef = claim.routineRunId !== null || claim.routineId !== null;
+
+  if (hasRoutineRef) {
+    if (!input.isInternalHubBot) return false;
+    try {
+      if (claim.routineRunId !== null) {
+        const runRow = db.query(
+          `SELECT r.id, r.routine_id, r.status, rt.is_daily_briefing
+           FROM hubbot_routine_runs r
+           JOIN hubbot_routines rt ON rt.id = r.routine_id
+           WHERE r.id = ?`,
+        ).get(claim.routineRunId) as {
+          id: number;
+          routine_id: number;
+          status: string | null;
+          is_daily_briefing: number | null;
+        } | null;
+        if (!runRow) return false;
+        if (claim.routineId !== null && Number(runRow.routine_id) !== claim.routineId) return false;
+        if (Number(runRow.is_daily_briefing ?? 0) === 1) return false;
+        const runStatus = String(runRow.status ?? "").trim().toLowerCase();
+        if (!ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(runStatus)) return false;
+        if (claim.scheduleId === null) return true;
+      } else if (claim.routineId !== null) {
+        const routineRow = db.query(
+          "SELECT id, is_daily_briefing, last_status FROM hubbot_routines WHERE id = ?",
+        ).get(claim.routineId) as {
+          id: number;
+          is_daily_briefing: number | null;
+          last_status: string | null;
+        } | null;
+        if (!routineRow) return false;
+        if (Number(routineRow.is_daily_briefing ?? 0) === 1) return false;
+        const lastStatus = String(routineRow.last_status ?? "").trim().toLowerCase();
+        if (lastStatus === "error" || lastStatus === "failed") return false;
+        if (claim.scheduleId === null) return true;
+      }
+    } catch {
+      return false;
+    }
   }
 
-  const routineKind = typeof merged.routine_kind === "string" ? merged.routine_kind.trim().toLowerCase() : "";
-  const hasRoutineContext =
-    hasNonEmptyRoutineId(merged.routine_id)
-    || hasNonEmptyRoutineId(merged.routine_run_id)
-    || hasNonEmptyRoutineId(merged.schedule_id)
-    || (routineKind.length > 0 && routineKind !== "daily_briefing");
-  if (!hasRoutineContext) return false;
+  if (claim.scheduleId !== null) {
+    try {
+      const schedRow = db.query(
+        "SELECT id, bot_id, status FROM bot_schedules WHERE id = ?",
+      ).get(claim.scheduleId) as {
+        id: number;
+        bot_id: string | null;
+        status: string | null;
+      } | null;
+      if (!schedRow) return false;
+      const schedStatus = String(schedRow.status ?? "").trim().toLowerCase();
+      if (DISALLOWED_SCHEDULE_STATUSES.has(schedStatus)) return false;
+      if (!input.isInternalHubBot) {
+        if (!senderId || String(schedRow.bot_id ?? "").trim() !== senderId) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-  const policy = typeof merged.notify_policy === "string" ? merged.notify_policy.trim().toLowerCase() : "";
-  if (policy !== "changes_only") return false;
+  return false;
+}
 
-  const routineStatus = typeof merged.routine_status === "string" ? merged.routine_status.trim().toLowerCase() : "";
-  const rawStatus = typeof merged.status === "string" ? merged.status.trim().toLowerCase() : "";
-  if (routineStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(routineStatus)) return false;
-  if (rawStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(rawStatus)) return false;
-
-  if (merged.changed === true || merged.no_change === false) return false;
-  return (
-    merged.changed === false
-    || merged.no_change === true
-    || routineStatus === "no_change"
-    || routineStatus === "silent"
-  );
+/**
+ * Validates server-verified routine provenance stored in `messages.trace_json`:
+ *   - Trusts `silent_routine_verified === true` (which `sanitizeTracePayload`
+ *     strips from all client inputs and ONLY the broker stamps after DB verification), OR
+ *   - Verifies directly against server DB tables (`bot_schedules` / `hubbot_routine_runs`
+ *     / `hubbot_routines`).
+ */
+export function hasTrustedSilentRoutineMetadata(
+  db: Database,
+  rawMeta: Record<string, unknown> | null | undefined,
+  ctx: { senderId: string; isInternalHubBot: boolean },
+): boolean {
+  if (!isPlainRecord(rawMeta)) return false;
+  if (rawMeta.silent_routine_verified === true) return true;
+  return verifyServerRoutineExecutionForSilentCompletion(db, {
+    senderId: ctx.senderId,
+    isInternalHubBot: ctx.isInternalHubBot,
+    rawBody: rawMeta,
+  });
 }
 
 /**
@@ -192,12 +333,20 @@ export function isStrictHistoricalSilentRoutineText(text: string): boolean {
 /**
  * Shared outbound payload gate for auto-settling no-change `changes_only`
  * routine completions. Requires BOTH a clean text pass against the negative
- * guard AND explicit structured routine execution context + policy + no-change
- * outcome. Bare `{text, silent: true}` ALWAYS returns `false`.
+ * guard AND server-verified DB routine/schedule ownership & non-error status.
  */
-export function isSilentRoutineCompletionPayload(rawBody: Record<string, unknown>, text: string): boolean {
+export function isSilentRoutineCompletionPayload(
+  db: Database,
+  rawBody: Record<string, unknown>,
+  text: string,
+  ctx: { senderId: string; isInternalHubBot: boolean },
+): boolean {
   if (hasSilentRoutineNegativeCue(text)) return false;
-  return hasTrustedSilentRoutineMetadata(rawBody);
+  return verifyServerRoutineExecutionForSilentCompletion(db, {
+    senderId: ctx.senderId,
+    isInternalHubBot: ctx.isInternalHubBot,
+    rawBody,
+  });
 }
 
 function parseStoredTraceMeta(raw: string | null | undefined): Record<string, unknown> | null {
@@ -387,7 +536,13 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     const storedMeta = parseStoredTraceMeta(row.trace_json);
-    if (storedMeta && hasTrustedSilentRoutineMetadata(storedMeta)) {
+    if (
+      storedMeta
+      && hasTrustedSilentRoutineMetadata(db, storedMeta, {
+        senderId: row.from_id,
+        isInternalHubBot: row.from_id === deps.hubBotId,
+      })
+    ) {
       return {
         requires_action: false,
         action_reason: null,

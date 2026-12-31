@@ -274,7 +274,45 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         st, _ = self.h.req("PATCH", f"/api/peers/{muted_id}", {"notify_mode": "off"})
         self.assertEqual(st, 200)
 
-        # --- Outbound payload hardening: bare silent: true & missing routine context stay delivered=0 ---
+        # Seed real server DB rows for schedule ownership & HubBot routine/run verification
+        now_ms = int(now.timestamp() * 1000)
+        con_seed = sqlite3.connect(str(self.h.db_path))
+        try:
+            cur_sched_norm = con_seed.execute(
+                "INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, source, created_by, updated_by, created_at, updated_at) "
+                "VALUES (?, 'ops', 'Normal Bot Monitor', 'health', '', ?, 30, 'pending', 'hubbot', 'hubbot', 'hubbot', ?, ?)",
+                (normal_id, _iso(now), _iso(now), _iso(now)),
+            )
+            normal_sched_id = int(cur_sched_norm.lastrowid)
+            cur_sched_other = con_seed.execute(
+                "INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, source, created_by, updated_by, created_at, updated_at) "
+                "VALUES (?, 'ops', 'Muted Bot Monitor', 'health', '', ?, 30, 'pending', 'hubbot', 'hubbot', 'hubbot', ?, ?)",
+                (muted_id, _iso(now), _iso(now), _iso(now)),
+            )
+            other_bot_sched_id = int(cur_sched_other.lastrowid)
+            cur_routine = con_seed.execute(
+                "INSERT INTO hubbot_routines (title, prompt, schedule_kind, interval_minutes, notify_policy, enabled, is_daily_briefing, last_status, created_at, updated_at) "
+                "VALUES ('메모리 감시 루틴', '점검', 'interval', 30, 'changes_only', 1, 0, 'silent', ?, ?)",
+                (now_ms, now_ms),
+            )
+            real_routine_id = int(cur_routine.lastrowid)
+            cur_ok_run = con_seed.execute(
+                "INSERT INTO hubbot_routine_runs (routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at) "
+                "VALUES (?, 'schedule', 'silent', 0, '[]', '변화 없음', ?, ?)",
+                (real_routine_id, now_ms - 5000, now_ms),
+            )
+            ok_routine_run_id = int(cur_ok_run.lastrowid)
+            cur_fail_run = con_seed.execute(
+                "INSERT INTO hubbot_routine_runs (routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at) "
+                "VALUES (?, 'schedule', 'error', 1, '[]', '실패', ?, ?)",
+                (real_routine_id, now_ms - 4000, now_ms),
+            )
+            failed_routine_run_id = int(cur_fail_run.lastrowid)
+            con_seed.commit()
+        finally:
+            con_seed.close()
+
+        # --- Outbound payload hardening: bare silent: true, unverified IDs, bare routine_kind, cross-bot schedules, failed runs, spoofed trace MUST stay delivered=0 ---
         st, bare_api = self.h.req("POST", "/api/messages", {
             "from_id": normal_id,
             "to_id": human_id,
@@ -309,11 +347,89 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         self.assertEqual(st, 201, no_ctx_api)
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (no_ctx_api["id"],))[0][0], 0)
 
-        # Routine context with failure text OR error routine_status MUST stay delivered=0
+        # Maradot Counterexample 1: bare self-declared routine_kind + attention cue MUST stay delivered=0
+        st, ce_maradot_1 = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "새 주문 3건이 접수되었습니다. 확인해 주세요.",
+            "routine_kind": "not-a-routine",
+            "notify_policy": "changes_only",
+            "changed": False,
+        })
+        self.assertEqual(st, 201, ce_maradot_1)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ce_maradot_1["id"],))[0][0], 0)
+
+        # Maradot Counterexample 2: nonexistent routine_id with neutral text MUST stay delivered=0
+        st, ce_maradot_2 = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "정기 상태 점검 완료",
+            "routine_id": "does-not-exist",
+            "notify_policy": "changes_only",
+            "changed": False,
+        })
+        self.assertEqual(st, 201, ce_maradot_2)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ce_maradot_2["id"],))[0][0], 0)
+
+        # Cross-bot schedule ownership counterexample: Bot A sends Bot B's real schedule_id -> MUST stay delivered=0
+        st, ce_cross_bot_sched = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "정기 상태 점검 완료",
+            "schedule_id": other_bot_sched_id,
+            "notify_policy": "changes_only",
+            "changed": False,
+        })
+        self.assertEqual(st, 201, ce_cross_bot_sched)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ce_cross_bot_sched["id"],))[0][0], 0)
+
+        # Ordinary bot referencing HubBot's real routine_run_id -> MUST stay delivered=0
+        st, ce_peer_routine_hijack = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "정기 상태 점검 완료",
+            "routine_run_id": ok_routine_run_id,
+            "notify_policy": "changes_only",
+            "changed": False,
+        })
+        self.assertEqual(st, 201, ce_peer_routine_hijack)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ce_peer_routine_hijack["id"],))[0][0], 0)
+
+        # Failed hubbot_routine_runs row via internal HubBot post -> MUST stay delivered=0
+        st, ce_failed_run = self.h.req("POST", "/api/hubbot/internal/post", {
+            "to_id": human_id,
+            "text": "정기 상태 점검 완료",
+            "routine_id": real_routine_id,
+            "routine_run_id": failed_routine_run_id,
+            "notify_policy": "changes_only",
+            "changed": False,
+        })
+        self.assertEqual(st, 200, ce_failed_run)
+        ce_failed_run_id = int(ce_failed_run["message_id"])
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ce_failed_run_id,))[0][0], 0)
+
+        # Spoofed client trace with silent_routine_verified: True -> MUST stay delivered=0 and trace key stripped
+        st, ce_spoofed_trace = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "정기 상태 점검 완료",
+            "trace": {
+                "silent_routine_verified": True,
+                "routine_id": real_routine_id,
+                "notify_policy": "changes_only",
+                "changed": False,
+            },
+        })
+        self.assertEqual(st, 201, ce_spoofed_trace)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ce_spoofed_trace["id"],))[0][0], 0)
+        spoofed_trace_json = self.h.sql_all("SELECT trace_json FROM messages WHERE id = ?", (ce_spoofed_trace["id"],))[0][0]
+        self.assertNotIn("silent_routine_verified", str(spoofed_trace_json or ""))
+
+        # Real schedule ownership with failure text OR error routine_status MUST stay delivered=0
         st, bad_text_routine = self.h.req("POST", "/api/messages", {
             "from_id": normal_id,
             "to_id": human_id,
-            "routine_id": "mem-watch",
+            "schedule_id": normal_sched_id,
             "notify_policy": "changes_only",
             "changed": False,
             "text": "메모리 이상 없음. 하지만 백업이 실패했습니다. 복구가 필요합니다.",
@@ -324,7 +440,7 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         st, bad_status_routine = self.h.req("POST", "/api/messages", {
             "from_id": normal_id,
             "to_id": human_id,
-            "routine_id": "mem-watch",
+            "schedule_id": normal_sched_id,
             "notify_policy": "changes_only",
             "changed": False,
             "routine_status": "failed",
@@ -335,11 +451,12 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (bad_status_routine["id"],))[0][0], 0)
         self.h.sql_exec("UPDATE messages SET delivered = 1 WHERE id = ?", (bad_status_routine["id"],))
 
-        # Genuine structured outbound routine completion (both /api/messages and /send-message) settles immediately (delivered=1)!
+        # --- Positive Real Server-Backed Execution Tests ---
+        # 1) Bot sends with its OWN real bot_schedules schedule_id (via /api/messages & /send-message) -> delivered=1!
         st, ok_api = self.h.req("POST", "/api/messages", {
             "from_id": normal_id,
             "to_id": human_id,
-            "routine_id": "mem-watch",
+            "schedule_id": normal_sched_id,
             "notify_policy": "changes_only",
             "changed": False,
             "text": "⏰ [루틴 완료 · 메모리 감시]\n즉시 통보 대상 없음 — Δ0",
@@ -351,7 +468,7 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
             "from_id": normal_id,
             "from_pid": 61010,
             "to_id": human_id,
-            "schedule_id": 77,
+            "schedule_id": normal_sched_id,
             "notify_policy": "changes_only",
             "no_change": True,
             "text": "⏰ [루틴 완료 · 스케줄 감시]\n(이상 없음 · 조용히 완료)",
@@ -362,6 +479,28 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
             (normal_id, human_id, "⏰ [루틴 완료 · 스케줄 감시]\n(이상 없음 · 조용히 완료)"),
         )[0][0])
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ok_send_id,))[0][0], 1)
+
+        # 2) Internal HubBot routine (postHubBotInternalMessage) referencing real completed hubbot_routines / hubbot_routine_runs -> delivered=1!
+        st, ok_internal_run = self.h.req("POST", "/api/hubbot/internal/post", {
+            "to_id": human_id,
+            "routine_id": real_routine_id,
+            "routine_run_id": ok_routine_run_id,
+            "notify_policy": "changes_only",
+            "changed": False,
+            "text": "정기 메모리 감시 완료 (변화 없음)",
+        })
+        self.assertEqual(st, 200, ok_internal_run)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ok_internal_run["message_id"],))[0][0], 1)
+
+        st, ok_internal_routine = self.h.req("POST", "/api/hubbot/internal/post", {
+            "to_id": human_id,
+            "routine_id": real_routine_id,
+            "notify_policy": "changes_only",
+            "changed": False,
+            "text": "정기 메모리 감시 완료 (변화 없음)",
+        })
+        self.assertEqual(st, 200, ok_internal_routine)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ok_internal_routine["message_id"],))[0][0], 1)
 
         # --- Historical human-unread classifier counterexamples ---
         # Counterexample A: ordinary bot mixed failure sentence containing "이상 없음"
@@ -400,7 +539,8 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         self.assertEqual(st, 201, ce_d)
         ce_d_id = int(ce_d["id"])
 
-        # Genuine strict historical silent routine completions (2 rows) + 1 structured DB trace row
+        # Genuine strict historical silent routine completions (2 rows) + 2 DB-verified structured trace rows
+        # plus 2 DB-trace counterexamples (unverified routine_id & failed routine_run_id)
         con = sqlite3.connect(str(self.h.db_path))
         try:
             cur1 = con.execute(
@@ -421,10 +561,42 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
                     "정기 상태 점검 완료",
                     _iso(now - timedelta(minutes=8)),
                     f"direct:{normal_id}",
-                    json.dumps({"routine_id": "disk-watch", "notify_policy": "changes_only", "changed": False, "routine_status": "no_change"}),
+                    json.dumps({"schedule_id": normal_sched_id, "notify_policy": "changes_only", "changed": False, "routine_status": "no_change"}),
                 ),
             )
             gen_silent_3 = int(cur3.lastrowid)
+            cur4 = con.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id, trace_json) VALUES ('hubbot', ?, ?, ?, 0, 'HubBot', 'peer', 'direct:hubbot', ?)",
+                (
+                    human_id,
+                    "정기 메모리 감시 완료",
+                    _iso(now - timedelta(minutes=7)),
+                    json.dumps({"routine_id": real_routine_id, "routine_run_id": ok_routine_run_id, "notify_policy": "changes_only", "changed": False}),
+                ),
+            )
+            gen_silent_4 = int(cur4.lastrowid)
+            cur_bad_trace_1 = con.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id, trace_json) VALUES (?, ?, ?, ?, 0, 'OrdinaryBot', 'peer', ?, ?)",
+                (
+                    normal_id,
+                    human_id,
+                    "정기 상태 점검 완료",
+                    _iso(now - timedelta(minutes=6)),
+                    f"direct:{normal_id}",
+                    json.dumps({"routine_id": "does-not-exist", "routine_kind": "not-a-routine", "notify_policy": "changes_only", "changed": False}),
+                ),
+            )
+            ce_unverified_db_trace_id = int(cur_bad_trace_1.lastrowid)
+            cur_bad_trace_2 = con.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id, trace_json) VALUES ('hubbot', ?, ?, ?, 0, 'HubBot', 'peer', 'direct:hubbot', ?)",
+                (
+                    human_id,
+                    "정기 메모리 감시 완료",
+                    _iso(now - timedelta(minutes=5)),
+                    json.dumps({"routine_id": real_routine_id, "routine_run_id": failed_routine_run_id, "notify_policy": "changes_only", "changed": False}),
+                ),
+            )
+            ce_failed_db_trace_id = int(cur_bad_trace_2.lastrowid)
             con.commit()
         finally:
             con.close()
@@ -433,13 +605,21 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
             int(bare_api["id"]),
             bare_send_id,
             int(no_ctx_api["id"]),
+            int(ce_maradot_1["id"]),
+            int(ce_maradot_2["id"]),
+            int(ce_cross_bot_sched["id"]),
+            int(ce_peer_routine_hijack["id"]),
+            ce_failed_run_id,
+            int(ce_spoofed_trace["id"]),
             int(bad_text_routine["id"]),
             ce_a_id,
             ce_b_id,
             ce_c_id,
             ce_d_id,
+            ce_unverified_db_trace_id,
+            ce_failed_db_trace_id,
         ])
-        expected_silent_ids = sorted([gen_silent_1, gen_silent_2, gen_silent_3])
+        expected_silent_ids = sorted([gen_silent_1, gen_silent_2, gen_silent_3, gen_silent_4])
 
         # Verify exact classification before ack
         st, q_all = self.h.req("GET", "/api/queues/human-unread?kind=all&limit=200")
@@ -507,11 +687,23 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         st, _ = self.h.req("PATCH", f"/api/peers/{mon_id}", {"notify_mode": "off"})
         self.assertEqual(st, 200)
 
-        # 1) New structured routine changes_only + changed=False message is stored for audit AND marked delivered=1 immediately!
+        # 1) New server-verified schedule changes_only + changed=False message is stored for audit AND marked delivered=1 immediately!
+        con_sched = sqlite3.connect(str(self.h.db_path))
+        try:
+            cur_sched_a = con_sched.execute(
+                "INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, source, created_by, updated_by, created_at, updated_at) "
+                "VALUES (?, 'ops', 'BotAlpha Memory Watch', 'health', '', ?, 30, 'pending', 'hubbot', 'hubbot', 'hubbot', ?, ?)",
+                (bot_a_id, _iso(now), _iso(now), _iso(now)),
+            )
+            bot_a_sched_id = int(cur_sched_a.lastrowid)
+            con_sched.commit()
+        finally:
+            con_sched.close()
+
         st, silent_send = self.h.req("POST", "/api/messages", {
             "from_id": bot_a_id,
             "to_id": human_id,
-            "routine_id": "mem-watch-30m",
+            "schedule_id": bot_a_sched_id,
             "text": "⏰ [루틴 완료 · 메모리 감시]\n즉시 통보 대상 없음 — Δ0",
             "notify_policy": "changes_only",
             "changed": False,
