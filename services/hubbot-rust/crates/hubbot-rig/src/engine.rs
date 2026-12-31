@@ -6812,6 +6812,32 @@ impl HubBotEngine {
         *lock_mutex(&self.last_auth_config) = None;
     }
 
+    /// Authoritatively apply a runtime LLM config pushed from the broker
+    /// (`POST /internal/config`) after a committed config save/rotation/delete.
+    ///
+    /// Unlike `cache_auth_config`, a cleared/revoked/disabled config ALWAYS
+    /// clears `last_auth_config` (revocation fence), while a usable config
+    /// replaces it (rotation fence) and immediately triggers live inbox drain
+    /// when pending rows exist or credentials just became usable.
+    pub fn apply_synced_runtime_config(&self, cfg: &HubBotConfig) -> bool {
+        let mut guard = lock_mutex(&self.last_auth_config);
+        let was_usable = guard.as_ref().is_some_and(config_has_credentials);
+        let provider = cfg.canonical_provider();
+        let usable = provider != "none" && config_has_credentials(cfg);
+        if usable || (provider != "none" && is_keyless_config(cfg)) {
+            *guard = Some(cfg.clone());
+            self.config_ready.notify_waiters();
+        } else {
+            // Revocation / clear / disable fence: never retain stale secrets.
+            *guard = None;
+        }
+        drop(guard);
+        if usable && (!was_usable || self.pool.has_pending_inbox_rows().unwrap_or(false)) {
+            self.trigger_live_drain();
+        }
+        usable
+    }
+
     fn cached_auth_config(&self) -> Option<HubBotConfig> {
         lock_mutex(&self.last_auth_config).clone()
     }
@@ -8462,11 +8488,27 @@ impl HubBotEngine {
 
     /// Resolve an LLM configuration usable for background digestion.
     ///
-    /// Prefers the credential cache populated by authenticated foreground
-    /// turns; otherwise falls back to a bounded broker context fetch. Returns
-    /// `None` when no usable configuration exists (provider `none` or missing
-    /// credentials) so the broker can fall back to its raw relay.
+    /// Queries the broker's trusted Bearer-only `/api/hubbot/internal/runtime-config`
+    /// endpoint first so startup restore (after SIGKILL), live credential
+    /// recovery (without new foreground turns), key rotation, and credential
+    /// revocation are all authoritative. Falls back cleanly to the in-memory
+    /// cache and legacy `/api/hubbot/internal/context` when talking to an
+    /// older broker (404) or during transient broker unavailability.
     async fn resolve_digestion_config(&self) -> Option<HubBotConfig> {
+        if let Some(authoritative) = fetch_broker_runtime_config_authoritative(&self.broker).await {
+            let usable = authoritative.canonical_provider() != "none"
+                && (config_has_credentials(&authoritative) || is_keyless_config(&authoritative));
+            let mut guard = lock_mutex(&self.last_auth_config);
+            if usable {
+                *guard = Some(authoritative.clone());
+                self.config_ready.notify_waiters();
+                return Some(authoritative);
+            }
+            // Authoritative revocation/clear fence: broker confirmed no usable
+            // credentials are configured, so drop any stale cached key.
+            *guard = None;
+            return None;
+        }
         if let Some(cached) = self.cached_auth_config() {
             return Some(cached);
         }
@@ -14600,36 +14642,58 @@ fn is_keyless_config(cfg: &HubBotConfig) -> bool {
     keyless && HubBotLlmClient::from_config(cfg).is_ok()
 }
 
-/// The broker's config if restart recovery can run a job with it.
-async fn fetch_broker_resume_config(broker: &BrokerClient) -> Option<HubBotConfig> {
-    let context = tokio::time::timeout(
+/// Authoritatively fetch the broker's unmasked runtime config from the
+/// trusted Bearer-only `/api/hubbot/internal/runtime-config` route.
+/// Returns `None` when the broker is older (`404`) or unreachable.
+async fn fetch_broker_runtime_config_authoritative(broker: &BrokerClient) -> Option<HubBotConfig> {
+    tokio::time::timeout(
         Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
-        broker.fetch_context(),
+        broker.fetch_runtime_config(),
     )
     .await
     .ok()?
-    .ok()?;
-    let config = context.config;
+    .ok()?
+}
+
+/// The broker's config if restart recovery can run a job with it.
+async fn fetch_broker_resume_config(broker: &BrokerClient) -> Option<HubBotConfig> {
+    let config = if let Some(runtime_cfg) = fetch_broker_runtime_config_authoritative(broker).await
+    {
+        runtime_cfg
+    } else {
+        let context = tokio::time::timeout(
+            Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
+            broker.fetch_context(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        context.config
+    };
     let usable = config.canonical_provider() != "none"
         && (config_has_credentials(&config) || is_keyless_config(&config));
     usable.then_some(config)
 }
 
 async fn fetch_broker_digestion_config(broker: &BrokerClient) -> Option<HubBotConfig> {
-    let context = tokio::time::timeout(
-        Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
-        broker.fetch_context(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let config = context.config;
+    let config = if let Some(runtime_cfg) = fetch_broker_runtime_config_authoritative(broker).await
+    {
+        runtime_cfg
+    } else {
+        let context = tokio::time::timeout(
+            Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
+            broker.fetch_context(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        context.config
+    };
     if config.canonical_provider() == "none" {
         return None;
     }
-    let has_credentials =
-        !config.api_key.trim().is_empty() || !config.oauth_token.trim().is_empty();
-    has_credentials.then_some(config)
+    let usable = config_has_credentials(&config) || is_keyless_config(&config);
+    usable.then_some(config)
 }
 
 /// Build the bounded LLM-authored outreach follow-up verification job input.
@@ -17860,5 +17924,103 @@ mod activation_gate_turn_exit_tests {
             "a silent drop must leave the source open (unanswered ledger)"
         );
         assert_eq!(rows[0].closed_reason, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_digestion_config_uses_authoritative_runtime_config_and_enforces_revocation_fence()
+     {
+        use std::sync::atomic::AtomicBool;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let active_flag = Arc::clone(&active);
+        let broker = MockHttpServer::start(move |req| match req.path.as_str() {
+            "/api/hubbot/internal/context" => (
+                200,
+                json!({
+                    "config": {
+                        "provider": "openai",
+                        "model": "gpt-4o-mini",
+                        "base_url": "http://127.0.0.1:9999/v1",
+                        "api_key": "",
+                        "oauth_token": "",
+                        "has_api_key": true
+                    }
+                }),
+            ),
+            "/api/hubbot/internal/runtime-config" => {
+                if active_flag.load(Ordering::SeqCst) {
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "config": {
+                                "provider": "openai",
+                                "model": "gpt-4o-mini",
+                                "base_url": "http://127.0.0.1:9999/v1",
+                                "api_key": "sk-authoritative-live",
+                                "oauth_token": ""
+                            }
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "config": {
+                                "provider": "none",
+                                "model": "",
+                                "base_url": "",
+                                "api_key": "",
+                                "oauth_token": ""
+                            }
+                        }),
+                    )
+                }
+            }
+            _ => (200, json!({ "ok": true })),
+        })
+        .await;
+        let (engine, _dir) = ag_engine(broker.base_url.clone()).await;
+
+        let resolved = engine
+            .resolve_digestion_config()
+            .await
+            .expect("must recover unmasked key from /api/hubbot/internal/runtime-config even when /context is masked");
+        assert_eq!(resolved.api_key, "sk-authoritative-live");
+        assert_eq!(
+            engine.cached_auth_config().map(|c| c.api_key),
+            Some("sk-authoritative-live".to_owned())
+        );
+
+        // Rotation via push replaces cached key immediately.
+        let mut rotated = resolved.clone();
+        rotated.api_key = "sk-rotated-2".to_owned();
+        assert!(engine.apply_synced_runtime_config(&rotated));
+        assert_eq!(
+            engine.cached_auth_config().map(|c| c.api_key),
+            Some("sk-rotated-2".to_owned())
+        );
+
+        // Authoritative revocation clears stale cache on next resolve AND on push.
+        active.store(false, Ordering::SeqCst);
+        assert!(
+            engine.resolve_digestion_config().await.is_none(),
+            "revoked runtime-config must fail closed and drop stale cache"
+        );
+        assert!(
+            engine.cached_auth_config().is_none(),
+            "stale cached key must be evicted by revocation fence"
+        );
+
+        // Re-populate via push, then revoke via push.
+        assert!(engine.apply_synced_runtime_config(&rotated));
+        assert!(engine.cached_auth_config().is_some());
+        let revoked = HubBotConfig {
+            provider: "none".to_owned(),
+            ..Default::default()
+        };
+        assert!(!engine.apply_synced_runtime_config(&revoked));
+        assert!(engine.cached_auth_config().is_none());
     }
 }

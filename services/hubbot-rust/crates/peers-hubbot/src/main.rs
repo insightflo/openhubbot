@@ -192,6 +192,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     let internal = Router::new()
         .route("/turn", post(handle_turn))
+        .route("/config", post(handle_sync_config))
         .route("/bot-report", post(handle_bot_report))
         .route("/routine-run", post(handle_routine_run))
         .route("/watchdog-triage", post(handle_watchdog_triage))
@@ -308,6 +309,19 @@ async fn handle_turn(
     Json(request): Json<HubBotTurnRequest>,
 ) -> Json<hubbot_rig::HubBotTurnResponse> {
     Json(state.engine.handle_turn(request).await)
+}
+
+#[derive(serde::Deserialize)]
+struct SyncConfigPayload {
+    config: hubbot_rig::HubBotConfig,
+}
+
+async fn handle_sync_config(
+    State(state): State<AppState>,
+    Json(payload): Json<SyncConfigPayload>,
+) -> Json<Value> {
+    let usable = state.engine.apply_synced_runtime_config(&payload.config);
+    Json(json!({ "ok": true, "usable": usable }))
 }
 
 async fn handle_bot_report(
@@ -2204,5 +2218,63 @@ mod tests {
             seen_tokens.iter().any(|token| token == "claim-token-61"),
             "a renewal heartbeat must carry routine 61's claim token while it executes: {seen_tokens:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn internal_config_sync_requires_bearer_and_enforces_revocation_fence() {
+        let dir = TestTempDir::new();
+        let state = test_state("http://127.0.0.1:9".to_owned(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        let payload = json!({
+            "config": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": "http://127.0.0.1:9999/v1",
+                "api_key": "sk-push-sync-test"
+            }
+        });
+
+        let unauth = http
+            .post(format!("{base}/internal/config"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("unauth request");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let authed = http
+            .post(format!("{base}/internal/config"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&payload)
+            .send()
+            .await
+            .expect("authed request");
+        assert_eq!(authed.status(), reqwest::StatusCode::OK);
+        let body: Value = authed.json().await.expect("authed json");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["usable"], json!(true));
+
+        let revoked_payload = json!({
+            "config": {
+                "provider": "none",
+                "model": "",
+                "base_url": "",
+                "api_key": ""
+            }
+        });
+        let revoked = http
+            .post(format!("{base}/internal/config"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&revoked_payload)
+            .send()
+            .await
+            .expect("revoked request");
+        assert_eq!(revoked.status(), reqwest::StatusCode::OK);
+        let revoked_body: Value = revoked.json().await.expect("revoked json");
+        assert_eq!(revoked_body["ok"], json!(true));
+        assert_eq!(revoked_body["usable"], json!(false));
+        task.abort();
     }
 }

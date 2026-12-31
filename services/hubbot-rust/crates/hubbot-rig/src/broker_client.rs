@@ -889,10 +889,45 @@ impl BrokerClient {
         &self.base_url
     }
 
-    /// Fetch the full internal HubBot context bundle.
+    /// Fetch the full internal HubBot context bundle (public masked config).
     pub async fn fetch_context(&self) -> Result<BrokerContext, BrokerError> {
         self.send_json::<BrokerContext>(self.request(Method::GET, "/api/hubbot/internal/context"))
             .await
+    }
+
+    /// Fetch the authoritative unmasked runtime LLM config over the trusted
+    /// HUB_TOKEN Bearer-only sidecar endpoint.
+    ///
+    /// Returns `Ok(None)` when talking to an older broker that returns `404`
+    /// so callers can cleanly fall back to `fetch_context()`.
+    pub async fn fetch_runtime_config(&self) -> Result<Option<HubBotConfig>, BrokerError> {
+        #[derive(serde::Deserialize)]
+        struct RuntimeConfigEnvelope {
+            config: HubBotConfig,
+        }
+
+        let response = self
+            .request(Method::GET, "/api/hubbot/internal/runtime-config")
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "runtime_config_request_failed".to_owned(),
+            });
+        }
+        let decoded: RuntimeConfigEnvelope = serde_json::from_slice(&bytes)
+            .map_err(|_| BrokerError::Decode("runtime_config_response_malformed".to_owned()))?;
+        Ok(Some(decoded.config))
     }
 
     /// Fetch the live field note for one canonical manual topic.
