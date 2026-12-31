@@ -296,6 +296,23 @@
         assert_eq!(engine.order_is_clear(request).await, None);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a real model"]
+    async fn probe_work_clearance() {
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap()).unwrap();
+        let config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let mut out = Vec::new();
+        for case in input["cases"].as_array().unwrap() {
+            let started = std::time::Instant::now();
+            let text = |key: &str| case[key].as_str().unwrap().to_owned();
+            let request = OrderCheckRequest { what: text("what"), text: text("text"), asks_first: true, config: Some(config.clone()) };
+            let clear = engine.order_is_clear(request).await;
+            out.push(json!({"case": case["id"], "clear": clear, "ms": u64::try_from(started.elapsed().as_millis()).unwrap()}));
+        }
+        std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+    }
+
     // Work whose bot asks the person itself is read with its own question. What
     // is always the person's stops at the words, before any model.
     #[tokio::test]
