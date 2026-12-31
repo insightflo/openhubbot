@@ -35,10 +35,11 @@ use crate::handoff::{
 };
 use crate::job_progress::DETACHED_JOB_PREFIX;
 use crate::jobs::{
-    BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
-    HubBotJobRecord, HubBotJobStatus, JobsError, OwnActRow, PendingOutreachRow,
-    RESUME_FLAG_BOT_REPORT, RESUME_FLAG_OUTREACH_FOLLOWUP, ReportPlanBinding, TurnDigestInput,
-    WorkSessionPool, WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
+    BotReportTurnContext, DEFAULT_INBOX_CLAIM_LEASE_MS, HubBotCompactionInput, HubBotHandoffInput,
+    HubBotJobInput, HubBotJobKind, HubBotJobRecord, HubBotJobStatus, JobsError,
+    MAX_INBOX_DRAIN_BATCH, OwnActRow, PendingOutreachRow, RESUME_FLAG_BOT_REPORT,
+    RESUME_FLAG_OUTREACH_FOLLOWUP, ReportPlanBinding, TurnDigestInput, WorkSessionPool,
+    WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
     format_jobs_context_block_with_live, render_working_plan_block, validate_scope_key,
 };
 use crate::live_turn::{
@@ -976,10 +977,48 @@ pub struct BotReportInput {
 /// `accepted` means the report was stored for foreground context; `digested`
 /// means it was queued for coalesced background LLM digestion. When
 /// `digested` is false the broker safely falls back to its raw relay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// G1-B additive fields (backward-compatible, defaulted in serde so old
+/// payloads still deserialize): `staged` — the report payload was durably
+/// persisted into the pending inbox BEFORE this acknowledgement;
+/// `duplicate` — the report id was already durably known; `status` — the
+/// inbox row's exact current status when known; `reason` — a machine
+/// readable refusal cause; `status_code` — the HTTP status the sidecar
+/// router should return (`200` / `202` / `503` / `400`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotReportAck {
     pub accepted: bool,
     pub digested: bool,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub duplicate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default = "default_bot_report_ack_status_code")]
+    pub status_code: u16,
+}
+
+fn default_bot_report_ack_status_code() -> u16 {
+    200
+}
+
+impl BotReportAck {
+    /// Fail-closed ingress refusal: the report was NOT accepted and nothing
+    /// was durably claimed, so the broker must fall back / retry later.
+    fn refused(reason: &str, status_code: u16) -> Self {
+        Self {
+            accepted: false,
+            digested: false,
+            staged: false,
+            duplicate: false,
+            status: None,
+            reason: Some(reason.to_owned()),
+            status_code,
+        }
+    }
 }
 
 fn default_routine_trigger() -> String {
@@ -1175,8 +1214,34 @@ const WATCHDOG_TRIAGE_SYSTEM_PROMPT: &str = "당신은 HubBot의 백그라운드
 /// Per-bot coalescing state for bot-report digestion.
 #[derive(Debug, Default)]
 struct BotReportCoalesce {
-    reports: Vec<BotReportInput>,
+    reports: Vec<CoalescedReport>,
     timer_active: bool,
+}
+
+/// One buffered report paired with the durable pending-inbox key staged at
+/// ingress (when the report carries a trusted positive id). The flush later
+/// claims exactly that key via CAS instead of re-staging the report.
+#[derive(Debug)]
+struct CoalescedReport {
+    report: BotReportInput,
+    staged_report_key: Option<String>,
+}
+
+/// One durable pending-inbox row a dispatch owns via its CAS claim token.
+/// The exact `(report_key, claim_token)` pair is the binding used both by
+/// the atomic attach (`queued`) and by release on dispatch failure.
+#[derive(Clone, Debug)]
+struct InboxDispatchClaim {
+    report_key: String,
+    claim_token: String,
+}
+
+/// A dispatch that failed before any job consumed its claimed rows, together
+/// with the claims the caller must release.
+#[derive(Debug)]
+struct InboxDispatchFailure {
+    claims: Vec<InboxDispatchClaim>,
+    error: String,
 }
 
 type BotReportCoalesceMap = HashMap<(String, Option<String>), BotReportCoalesce>;
@@ -6112,6 +6177,11 @@ pub struct HubBotEngine {
     /// Shared provider failure cooldown circuit breaker across foreground
     /// rounds, routines, and background jobs in this engine instance.
     llm_cooldowns: Arc<ProviderCooldownRegistry>,
+    /// Whether a triggered live pending-inbox drain is currently in flight.
+    /// Coalesces config-recovery triggers so at most one drain task runs at
+    /// a time (the CAS claim already makes concurrent drains safe; this only
+    /// avoids spawning redundant tasks).
+    live_drain_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// How long after a turn HubBot may propose a rule or a skill by itself.
     /// `None`: never.
     propose_after_turn: Option<Duration>,
@@ -6435,6 +6505,7 @@ impl HubBotEngine {
             llm_cooldowns: Arc::new(ProviderCooldownRegistry::new(
                 llm_failure_cooldown_from_env(),
             )),
+            live_drain_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             propose_after_turn: None,
             proposing: Arc::default(),
             digest_origins: Arc::new(Mutex::new(HashMap::new())),
@@ -6663,6 +6734,7 @@ impl HubBotEngine {
 
     fn record_turn_config(&self, cfg: &HubBotConfig) {
         let mut guard = lock_mutex(&self.last_auth_config);
+        let was_usable = guard.as_ref().is_some_and(config_has_credentials);
         let provider = cfg.canonical_provider();
         if provider == "none" {
             *guard = None;
@@ -6681,6 +6753,18 @@ impl HubBotEngine {
             self.config_ready.notify_waiters();
         } else if other_provider {
             *guard = None;
+        }
+        let now_usable = guard.as_ref().is_some_and(config_has_credentials);
+        drop(guard);
+        // G1-B live recovery: a config that only NOW becomes usable
+        // (None -> Some, or credential recovery on the same provider)
+        // triggers the automatic live drain so durably staged
+        // `awaiting_config` rows are dispatched without any restart. A
+        // same-provider refresh that was already usable does not re-trigger
+        // (the periodic reconciler covers those); this keeps the trigger
+        // deterministic instead of firing on every report ingress.
+        if now_usable && !was_usable {
+            self.trigger_live_drain();
         }
     }
 
@@ -7245,20 +7329,41 @@ impl HubBotEngine {
 
     /// Ingest one bot report.
     ///
-    /// The report is always stored for bounded foreground context. When an LLM
-    /// configuration is available (cached from an authenticated turn or a
-    /// non-`none` broker config) and the coalescing buffer has capacity, the
-    /// report is queued for bounded coalesced background digestion and a
-    /// single flush timer is spawned per bot. The acknowledgement returns
-    /// immediately so the broker's five-second HTTP budget never waits for the
-    /// coalescing window or any LLM call.
+    /// The report is always stored for bounded foreground context. Reports
+    /// carrying a trusted positive `report_message_id` are FIRST durably
+    /// staged into the pending inbox (one transaction with the dedupe
+    /// ledger) — BEFORE any `accepted: true` acknowledgement, before the RAM
+    /// coalesce buffer, and before the broker's five-second HTTP budget can
+    /// observe the report — so a crash anywhere after ingress can never
+    /// silently lose the payload.
+    ///
+    /// Fail-closed backpressure: when the coalescing buffer is at capacity
+    /// (`MAX_BUFFERED_PER_BOT` / `MAX_COALESCE_BOTS`, checked BEFORE staging),
+    /// when the durable stage itself fails on a trusted id, or when no
+    /// configuration exists AND the report cannot be durably staged, the
+    /// acknowledgement is `503 { accepted: false, digested: false, reason }`
+    /// — the broker cleanly falls back to its raw relay and may retry.
+    ///
+    /// Exact duplicate-replay semantics (never a false `digested: true` for
+    /// unsettled rows): `Duplicate{applied}` → `200 digested:true` (no
+    /// re-enqueue); `Duplicate{pending|queued}` → `202 digested:false`
+    /// (already durably staged/in-flight, no RAM re-enqueue);
+    /// `Duplicate{unapplied}` → `200 accepted:false digested:false` (the
+    /// broker never assumes terminal digestion of a dead-lettered row).
+    ///
+    /// `Inserted` + config absent → `202 { accepted: true, digested: false,
+    /// staged: true, reason: "awaiting_config" }`: the row stays durably
+    /// `'pending'` and the live drain picks it up automatically once
+    /// config/credentials return (never consuming `drain_attempts` while
+    /// absent). `Inserted` + config present → the report enters the bounded
+    /// coalesce buffer carrying its `staged_report_key` and the ack is
+    /// `202 { accepted: true, staged: true, digested: false, status:
+    /// "pending" }` — `digested: true` is reserved for a settled `applied`
+    /// row (or the legacy id-less immediate digestion).
     pub async fn handle_bot_report(&self, mut input: BotReportInput) -> BotReportAck {
         let incoming_config = input.config.take();
         if input.text.trim().is_empty() {
-            return BotReportAck {
-                accepted: false,
-                digested: false,
-            };
+            return BotReportAck::refused("empty_text", 400);
         }
 
         // The reporting bot just answered: cancel every pending outreach
@@ -7308,13 +7413,6 @@ impl HubBotEngine {
             }
         }
 
-        if self.resolve_digestion_config().await.is_none() {
-            return BotReportAck {
-                accepted: true,
-                digested: false,
-            };
-        }
-
         let bot_id = if input.bot_id.trim().is_empty() {
             "unknown".to_owned()
         } else {
@@ -7322,31 +7420,143 @@ impl HubBotEngine {
         };
         let origin_room_key = input.origin_room_id.clone();
         let coalesce_key = (bot_id.clone(), origin_room_key.clone());
-        let (digested, spawn_timer) = {
-            let mut buffers = lock_mutex(&self.bot_report_coalesce);
-            let at_per_bot_capacity = buffers
-                .get(&coalesce_key)
-                .is_some_and(|state| state.reports.len() >= MAX_BUFFERED_PER_BOT);
-            let at_global_capacity =
-                !buffers.contains_key(&coalesce_key) && buffers.len() >= MAX_COALESCE_BOTS;
-            if at_per_bot_capacity || at_global_capacity {
-                (false, false)
-            } else {
-                let state = buffers.entry(coalesce_key.clone()).or_default();
-                state.reports.push(input);
-                if state.timer_active {
-                    (true, false)
-                } else {
-                    state.timer_active = true;
-                    (true, true)
+        let config = self.resolve_digestion_config().await;
+
+        // Backpressure is checked BEFORE staging (and only matters when the
+        // report would enter the RAM coalesce buffer): a full buffer must
+        // never produce a false `accepted: true` nor un-flushed staged state.
+        if config.is_some() {
+            let at_capacity = {
+                let buffers = lock_mutex(&self.bot_report_coalesce);
+                buffers
+                    .get(&coalesce_key)
+                    .is_some_and(|state| state.reports.len() >= MAX_BUFFERED_PER_BOT)
+                    || (!buffers.contains_key(&coalesce_key) && buffers.len() >= MAX_COALESCE_BOTS)
+            };
+            if at_capacity {
+                tracing::warn!(
+                    bot = %bot_id,
+                    "bot-report ingress refused: coalescing buffer at capacity"
+                );
+                return BotReportAck::refused("backpressure_capacity", 503);
+            }
+        }
+
+        // Durable stage BEFORE the acknowledgement: reports with a trusted
+        // positive id are persisted into the pending inbox synchronously —
+        // a DB failure here is fail-closed (503), never a silent digest
+        // without a durable claim.
+        let staged_outcome: Option<crate::jobs::StagePendingOutcome> = match input.report_message_id
+        {
+            Some(report_id) if report_id > 0 => {
+                let binding = self.single_report_plan_binding(&bot_id);
+                let row = pending_report_inbox_row(&bot_id, &input, binding.as_ref());
+                match self.pool.stage_pending_report(&row) {
+                    Ok(outcome) => Some(outcome),
+                    Err(error) => {
+                        tracing::warn!(
+                            bot = %bot_id,
+                            report_id,
+                            error = %error,
+                            "bot-report durable inbox staging failed; refusing ingress fail-closed"
+                        );
+                        return BotReportAck::refused("inbox_stage_failed", 503);
+                    }
                 }
             }
+            _ => None,
         };
 
+        // Config absent and unstageable: the report can neither be digested
+        // now nor durably recovered later — fail closed instead of falsely
+        // acknowledging it.
+        if config.is_none() && staged_outcome.is_none() {
+            tracing::warn!(
+                bot = %bot_id,
+                "bot-report ingress refused: no usable LLM configuration and no trusted report id to stage"
+            );
+            return BotReportAck::refused("unstageable_config_absent", 503);
+        }
+
+        let Some(outcome) = staged_outcome else {
+            // No trusted id (so nothing to stage) but a usable config: digest
+            // without a durable claim exactly as before — reconciliation is
+            // unsafe, so plan writes stay disabled for this batch.
+            return self.buffer_staged_report(input, coalesce_key, None).await;
+        };
+        match outcome {
+            crate::jobs::StagePendingOutcome::Inserted(report_key) => match config {
+                None => BotReportAck {
+                    accepted: true,
+                    digested: false,
+                    staged: true,
+                    duplicate: false,
+                    status: Some("pending".to_owned()),
+                    reason: Some("awaiting_config".to_owned()),
+                    status_code: 202,
+                },
+                Some(_) => {
+                    self.buffer_staged_report(input, coalesce_key, Some(report_key))
+                        .await
+                }
+            },
+            crate::jobs::StagePendingOutcome::Duplicate { status } => {
+                let digested = status == "applied";
+                let accepted = status != "unapplied";
+                let status_code = if status == "pending" || status == "queued" {
+                    202
+                } else {
+                    200
+                };
+                tracing::info!(
+                    bot = %bot_id,
+                    status = %status,
+                    "bot-report redelivery acknowledged as an already-known inbox row"
+                );
+                BotReportAck {
+                    accepted,
+                    digested,
+                    staged: true,
+                    duplicate: true,
+                    status: Some(status),
+                    reason: None,
+                    status_code,
+                }
+            }
+        }
+    }
+
+    /// Push one accepted report into the bounded coalesce buffer (spawning
+    /// the flush timer when this is the bot's first buffered report) and
+    /// acknowledge it as queued for digestion. `staged_report_key` carries
+    /// the ingress-staged durable key so the flush later claims exactly that
+    /// row instead of re-staging it.
+    async fn buffer_staged_report(
+        &self,
+        input: BotReportInput,
+        coalesce_key: (String, Option<String>),
+        staged_report_key: Option<String>,
+    ) -> BotReportAck {
+        let staged = staged_report_key.is_some();
+        let status = staged.then(|| "pending".to_owned());
+        let spawn_timer = {
+            let mut buffers = lock_mutex(&self.bot_report_coalesce);
+            let state = buffers.entry(coalesce_key.clone()).or_default();
+            state.reports.push(CoalescedReport {
+                report: input,
+                staged_report_key,
+            });
+            if state.timer_active {
+                false
+            } else {
+                state.timer_active = true;
+                true
+            }
+        };
         if spawn_timer {
             let engine = self.clone();
-            let timer_bot_id = bot_id;
-            let timer_origin_room_id = origin_room_key;
+            let timer_bot_id = coalesce_key.0;
+            let timer_origin_room_id = coalesce_key.1;
             tokio::spawn(async move {
                 if engine.report_coalesce_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(engine.report_coalesce_ms)).await;
@@ -7356,19 +7566,39 @@ impl HubBotEngine {
                     .await;
             });
         }
-
+        // Exact ACK semantics (Maradot 04:16 contract): a row staged at
+        // ingress is `pending`, NOT digested — the acknowledgement is
+        // HTTP 202 `digested: false, status: "pending"` and only turns into
+        // `digested: true` when the consuming job settles it `applied`.
+        // Only the legacy id-less path (nothing durable to stage) keeps the
+        // backward-compatible HTTP 200 `digested: true`.
         BotReportAck {
             accepted: true,
-            digested,
+            digested: !staged,
+            staged,
+            duplicate: false,
+            status,
+            reason: None,
+            status_code: if staged { 202 } else { 200 },
         }
     }
 
     /// Drain one bot's coalesced reports and enqueue a single digestion job.
     ///
     /// Reports are merged chronologically so later corrections supersede
-    /// earlier claims inside one background job. When no LLM configuration is
-    /// available at flush time the buffer is dropped silently instead of
-    /// failing a job.
+    /// earlier claims inside one background job. The usable LLM
+    /// configuration is resolved FIRST: when none exists the buffer is
+    /// dropped from RAM without claiming anything and WITHOUT consuming
+    /// `drain_attempts` — every staged row is already durable `'pending'`
+    /// in SQLite and the automatic live drain picks the batch up once the
+    /// config/credentials return.
+    ///
+    /// Ingress-staged rows (`staged_report_key`) are re-claimed through
+    /// [`WorkSessionPool::claim_specific_pending_reports`] with the same
+    /// CAS predicate as the background drainer. Partial-claim handling: a
+    /// background live drainer that already claimed some buffered keys
+    /// means this flusher dispatches ONLY the subset it won and silently
+    /// skips the already-claimed ones (zero duplicate dispatch).
     async fn flush_bot_reports(&self, bot_id: &str, origin_room_id: Option<&str>) {
         let key = (bot_id.to_owned(), origin_room_id.map(str::to_owned));
         let reports = {
@@ -7384,113 +7614,160 @@ impl HubBotEngine {
         if reports.is_empty() {
             return;
         }
+        // Config check FIRST: never claim or consume drain_attempts while
+        // no usable LLM configuration exists (the rows are already durable).
         let Some(config) = self.resolve_digestion_config().await else {
             tracing::debug!(
                 bot = %bot_id,
                 count = reports.len(),
-                "bot-report digestion skipped: no usable LLM configuration"
+                "bot-report flush deferred: rows stay durably pending until a usable LLM configuration returns"
             );
             return;
         };
 
-        // Resolve the unique server-side plan assignment before claiming. Zero
-        // or multiple matches deliberately carry no binding, so the report job
-        // can digest text/schedules but cannot write any room's plan.
-        let bindings = self
-            .pool
-            .matching_report_plan_bindings(bot_id)
-            .unwrap_or_else(|error| {
-                tracing::warn!(bot = %bot_id, error = %error, "bot-report plan binding lookup failed");
-                Vec::new()
-            });
-        let binding = if bindings.len() == 1 {
-            bindings.into_iter().next()
-        } else {
-            if bindings.len() > 1 {
-                tracing::warn!(
-                    bot = %bot_id,
-                    matches = bindings.len(),
-                    "ambiguous bot-report plan bindings; plan injection and writes disabled"
-                );
+        // Split ingress-staged rows (claim by key) from unstageable reports
+        // (trusted-id-less, digested without a durable claim exactly as
+        // before; their batch is forbidden from writing a plan).
+        let mut unstaged_reports: Vec<BotReportInput> = Vec::new();
+        let mut staged: Vec<(BotReportInput, String)> = Vec::new();
+        for entry in reports {
+            match entry.staged_report_key {
+                Some(report_key) => staged.push((entry.report, report_key)),
+                None => unstaged_reports.push(entry.report),
             }
-            None
-        };
-
-        // Stage (claim) every trusted numeric report id durably BEFORE
-        // dispatching. The claim and the full report payload land in the
-        // pending inbox in one transaction: duplicates are dropped from a
-        // mixed batch, reports without a trusted positive id can still be
-        // digested (but their batch is forbidden from writing a plan because
-        // reconciliation is unsafe), and a crash between claim and dispatch
-        // leaves the payload `pending` for the startup drain instead of
-        // silently losing it.
-        let mut reports_to_digest = Vec::with_capacity(reports.len());
-        let mut inbox_report_keys = Vec::new();
-        let mut duplicate_count = 0_usize;
-        for report in reports {
-            match report.report_message_id {
-                Some(report_id) if report_id > 0 => {
-                    let row = pending_report_inbox_row(bot_id, &report, binding.as_ref());
-                    match self.pool.stage_pending_report(&row) {
-                        Ok(true) => {
-                            inbox_report_keys.push(row.report_key);
-                            reports_to_digest.push(report);
-                        }
-                        Ok(false) => {
-                            duplicate_count = duplicate_count.saturating_add(1);
-                        }
-                        Err(error) => {
-                            // The claim failed (for example a transient SQLite
-                            // error), not a replay. Keep the report in the
-                            // in-memory batch so one durable-store hiccup never
-                            // silently drops a live report; redelivery safety
-                            // is unchanged because nothing was claimed.
-                            tracing::warn!(
-                                bot = %bot_id,
-                                report_id,
-                                error = %error,
-                                "bot-report durable inbox staging failed; digesting report without durable claim"
-                            );
-                            reports_to_digest.push(report);
+        }
+        let mut reports_to_digest = unstaged_reports;
+        let mut inbox_claims: Vec<InboxDispatchClaim> = Vec::new();
+        let mut skipped_claimed = 0_usize;
+        if !staged.is_empty() {
+            let keys = staged
+                .iter()
+                .map(|(_, key)| key.clone())
+                .collect::<Vec<_>>();
+            let now_ms = Utc::now().timestamp_millis();
+            match self.pool.claim_specific_pending_reports(
+                &keys,
+                DEFAULT_INBOX_CLAIM_LEASE_MS,
+                now_ms,
+            ) {
+                Ok(claimed) => {
+                    let mut won: HashMap<String, String> = claimed
+                        .into_iter()
+                        .map(|claim| (claim.row.report_key.clone(), claim.claim_token.clone()))
+                        .collect();
+                    for (report, report_key) in staged {
+                        match won.remove(&report_key) {
+                            Some(claim_token) => {
+                                reports_to_digest.push(report);
+                                inbox_claims.push(InboxDispatchClaim {
+                                    report_key,
+                                    claim_token,
+                                });
+                            }
+                            None => {
+                                // A background live drainer won this row: it
+                                // owns the dispatch, so silently skip it.
+                                skipped_claimed = skipped_claimed.saturating_add(1);
+                            }
                         }
                     }
                 }
-                _ => {
-                    reports_to_digest.push(report);
+                Err(error) => {
+                    tracing::warn!(
+                        bot = %bot_id,
+                        error = %error,
+                        "bot-report flush claim failed; staged rows stay pending for the live drain"
+                    );
+                    return;
                 }
             }
+        }
+        if skipped_claimed > 0 {
+            tracing::info!(
+                bot = %bot_id,
+                skipped = skipped_claimed,
+                "bot-report flush skipped inbox rows already claimed by a concurrent live drainer"
+            );
         }
         if reports_to_digest.is_empty() {
             tracing::info!(
                 bot = %bot_id,
-                duplicates = duplicate_count,
-                "bot-report digestion skipped: every report was an already-claimed replay"
+                skipped = skipped_claimed,
+                "bot-report digestion skipped: every buffered row was an already-claimed replay"
             );
             return;
         }
 
-        self.dispatch_claimed_bot_reports(
-            bot_id,
-            reports_to_digest,
-            inbox_report_keys,
-            duplicate_count,
-            config,
-        )
-        .await;
+        if let Err(failure) = self
+            .dispatch_claimed_bot_reports(
+                bot_id,
+                reports_to_digest,
+                inbox_claims,
+                skipped_claimed,
+                config,
+            )
+            .await
+        {
+            // The dispatch failed before any job consumed the claimed rows:
+            // release the claims (the dispatch attempt was consumed) so the
+            // live drain retries them within the bounded budget.
+            tracing::warn!(
+                bot = %bot_id,
+                error = %failure.error,
+                "bot-report flush dispatch failed; releasing claimed inbox rows"
+            );
+            self.release_failed_dispatch_claims(failure, true);
+        }
+    }
+
+    /// Release the drain claims a failed dispatch still holds. The exact
+    /// `(report_key, claim_token)` binding means a superseded or expired
+    /// claim is simply a no-op. `consume_attempt` is `true` for real
+    /// dispatch attempts (including expired stalled leases) and `false`
+    /// when the configuration vanished between the check and the dispatch
+    /// — the budget rollback then guarantees `awaiting_config` rows can
+    /// never be dead-lettered by config-absent ticks.
+    fn release_failed_dispatch_claims(&self, failure: InboxDispatchFailure, consume_attempt: bool) {
+        if failure.claims.is_empty() {
+            return;
+        }
+        let claims = failure
+            .claims
+            .iter()
+            .map(|claim| (claim.report_key.clone(), claim.claim_token.clone()))
+            .collect::<Vec<_>>();
+        if let Err(error) =
+            self.pool
+                .release_pending_report_claim(&claims, Some(&failure.error), consume_attempt)
+        {
+            tracing::warn!(
+                error = %error,
+                "failed to release pending report inbox claims; rows keep their leases"
+            );
+        }
     }
 
     /// Dispatch one batch of durably claimed bot reports: resolve the plan
     /// binding and open job, build the digestion input (carrying the claimed
     /// inbox keys so the consuming job marks them applied on settle), and
     /// route it onto the open job or a fresh background job.
+    /// Dispatch one batch of durably claimed bot reports: resolve the plan
+    /// binding and open job, build the digestion input (carrying the claimed
+    /// inbox keys AND their exact-binding claim tokens so the consuming job
+    /// marks exactly those rows applied on settle), and route it onto the
+    /// open job or a fresh background job.
+    ///
+    /// On failure the still-held claims are returned to the caller for
+    /// release; on success the rows are `queued` on the dispatched job and
+    /// settlement owns them from there.
     async fn dispatch_claimed_bot_reports(
         &self,
         bot_id: &str,
         reports_to_digest: Vec<BotReportInput>,
-        inbox_report_keys: Vec<String>,
-        duplicate_count: usize,
+        inbox_claims: Vec<InboxDispatchClaim>,
+        skipped_count: usize,
         config: HubBotConfig,
-    ) {
+    ) -> Result<(), InboxDispatchFailure> {
         let active_schedules = tokio::time::timeout(
             Duration::from_secs(3),
             self.broker
@@ -7560,7 +7837,18 @@ impl HubBotEngine {
             active_schedules.as_ref(),
         )
         .for_request(request_anchor)
-        .with_inbox_report_keys(inbox_report_keys)
+        .with_inbox_report_keys(
+            inbox_claims
+                .iter()
+                .map(|claim| claim.report_key.clone())
+                .collect(),
+        )
+        .with_inbox_claim_tokens(
+            inbox_claims
+                .iter()
+                .map(|claim| (claim.report_key.clone(), claim.claim_token.clone()))
+                .collect(),
+        )
         .with_report_context(BotReportTurnContext {
             stable_bot_id: bot_id.to_owned(),
             binding,
@@ -7591,39 +7879,130 @@ impl HubBotEngine {
                 .map(|job| (job, false))
         };
         match dispatch_result {
-            Ok((job, attached_to_existing)) => tracing::info!(
-                job_id = job.id,
-                resumed = attached_to_existing,
-                bot = %bot_id,
-                reports = reports_to_digest.len(),
-                duplicate_reports = duplicate_count,
-                missing_report_ids = missing_id_count,
-                plan_write_allowed,
-                "queued coalesced bot-report digestion job"
-            ),
-            Err(error) => tracing::warn!(
-                error = %error,
-                bot = %bot_id,
-                "failed to queue bot-report digestion job"
-            ),
+            Ok((job, attached_to_existing)) => {
+                tracing::info!(
+                    job_id = job.id,
+                    resumed = attached_to_existing,
+                    bot = %bot_id,
+                    reports = reports_to_digest.len(),
+                    skipped_claimed = skipped_count,
+                    missing_report_ids = missing_id_count,
+                    plan_write_allowed,
+                    "queued coalesced bot-report digestion job"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    bot = %bot_id,
+                    "failed to queue bot-report digestion job"
+                );
+                Err(InboxDispatchFailure {
+                    claims: inbox_claims,
+                    error: error.to_string(),
+                })
+            }
         }
     }
 
-    /// Startup drain of the durable pending report inbox.
+    /// Trigger the automatic live drain asynchronously (coalesced: at most
+    /// one drain task runs at a time — a trigger arriving while a drain is
+    /// in flight is a no-op; the periodic reconciler is the safety net for
+    /// rows staged during a running drain). Safe from any context: outside
+    /// a tokio runtime the trigger is simply dropped.
+    fn trigger_live_drain(&self) {
+        if self
+            .live_drain_in_flight
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.live_drain_in_flight
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        };
+        let engine = self.clone();
+        handle.spawn(async move {
+            engine.drain_pending_report_inbox().await;
+            engine
+                .live_drain_in_flight
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    /// One live reconciler tick (the sidecar's periodic loop): close
+    /// stranded `queued` inbox rows strictly by their target job's outcome,
+    /// then drain durably `pending` rows when a usable LLM configuration
+    /// exists. Quiet no-op when the inbox has no actionable rows and no
+    /// configuration — it never claims rows nor consumes `drain_attempts`
+    /// while the config is absent.
+    pub async fn run_live_reconcile_tick(&self) {
+        if let Err(error) = self.pool.reconcile_stranded_queued_reports() {
+            tracing::warn!(
+                error = %error,
+                "live reconciler stranded-row sweep failed; rows keep their state"
+            );
+        }
+        self.drain_pending_report_inbox().await;
+    }
+
+    /// Resolve the unique server-side plan assignment for one reporting bot,
+    /// if exactly one match exists. Zero or multiple matches deliberately
+    /// carry no binding, so the report job can digest text/schedules but
+    /// cannot write any room's plan.
+    fn single_report_plan_binding(&self, bot_id: &str) -> Option<ReportPlanBinding> {
+        let bindings = self
+            .pool
+            .matching_report_plan_bindings(bot_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(bot = %bot_id, error = %error, "bot-report plan binding lookup failed");
+                Vec::new()
+            });
+        if bindings.len() == 1 {
+            bindings.into_iter().next()
+        } else {
+            if bindings.len() > 1 {
+                tracing::warn!(
+                    bot = %bot_id,
+                    matches = bindings.len(),
+                    "ambiguous bot-report plan bindings; plan injection and writes disabled"
+                );
+            }
+            None
+        }
+    }
+
+    /// Drain of the durable pending report inbox — startup reopen AND the
+    /// live reconciler both run this.
     ///
     /// Reports claimed right before a crash (crash between claim and
-    /// dispatch), or stranded while waiting on an open job whose dispatch
-    /// gave up after bounded backoff, sit in `hubbot_pending_report_inbox`
-    /// with `status = 'pending'`. On every reopen this drains them through
-    /// the normal dispatch path so each report is applied exactly once:
-    /// the rows go `pending -> queued` only when a job actually consumes
-    /// them, and `applied` only when that job settles in confirmed success
-    /// (a failed/cancelled/force-completed turn leaves them `unapplied`,
-    /// never silently applied). Without a usable LLM configuration the rows
-    /// stay durably `pending` (never dropped) and drain on the next reopen.
+    /// dispatch), staged while awaiting a config, or stranded while waiting
+    /// on an open job whose dispatch gave up after bounded backoff, sit in
+    /// `hubbot_pending_report_inbox` with `status = 'pending'`. This drains
+    /// them through the normal dispatch path so each report is applied
+    /// exactly once: the rows go `pending -> queued` only when a job
+    /// actually consumes them, and `applied` only when that job settles in
+    /// confirmed success (a failed/cancelled/force-completed turn leaves
+    /// them `unapplied`, never silently applied).
+    ///
+    /// Config check FIRST — the critical G1-B invariant: when
+    /// `resolve_digestion_config()` is `None` this returns immediately
+    /// WITHOUT touching SQLite, WITHOUT claiming rows, and WITHOUT
+    /// incrementing `drain_attempts`, so `awaiting_config` rows can never
+    /// be dead-lettered by config-absent ticks.
+    ///
+    /// Concurrency safety: rows are claimed through the single-transaction
+    /// CAS `claim_pending_reports_for_drain`, so two concurrently running
+    /// drains claim and dispatch disjoint sets (zero duplicates).
     async fn drain_pending_report_inbox(&self) {
-        let rows = match self.pool.drainable_pending_reports() {
-            Ok(rows) => rows,
+        // Quiet-tick fast path: no actionable rows at all means no config
+        // fetch, no claim, no HTTP — the reconciler stays a true no-op on
+        // an empty inbox.
+        match self.pool.has_pending_inbox_rows() {
+            Ok(true) => {}
+            Ok(false) => return,
             Err(error) => {
                 tracing::warn!(
                     error = %error,
@@ -7631,56 +8010,81 @@ impl HubBotEngine {
                 );
                 return;
             }
+        }
+        // NEVER consume drain_attempts while the config is absent: the
+        // usable-configuration check happens BEFORE any claim.
+        let Some(config) = self.resolve_digestion_config().await else {
+            tracing::debug!("pending report inbox drain deferred: no usable LLM configuration yet");
+            return;
         };
-        if rows.is_empty() {
+        let now_ms = Utc::now().timestamp_millis();
+        let claimed = match self.pool.claim_pending_reports_for_drain(
+            MAX_INBOX_DRAIN_BATCH,
+            DEFAULT_INBOX_CLAIM_LEASE_MS,
+            now_ms,
+        ) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to claim durable pending report inbox rows; rows stay pending"
+                );
+                return;
+            }
+        };
+        if claimed.is_empty() {
             return;
         }
-        let Some(config) = self.resolve_digestion_config().await else {
-            tracing::info!(
-                rows = rows.len(),
-                "pending report inbox drain deferred: no usable LLM configuration yet"
-            );
-            return;
-        };
+        let claimed_count = claimed.len();
         // Group by the coalesce key so reports from the same bot for different
         // origin rooms still never merge (Issue #239).
         let mut by_coalesce: HashMap<
             (String, Option<String>),
-            Vec<crate::jobs::PendingReportInboxRow>,
+            Vec<crate::jobs::ClaimedPendingReport>,
         > = HashMap::new();
         let mut order: Vec<(String, Option<String>)> = Vec::new();
-        for row in rows {
-            let key = (row.bot_id.clone(), row.origin_room_id.clone());
+        for claim in claimed {
+            let key = (claim.row.bot_id.clone(), claim.row.origin_room_id.clone());
             if !by_coalesce.contains_key(&key) {
                 order.push(key.clone());
             }
-            by_coalesce.entry(key).or_default().push(row);
+            by_coalesce.entry(key).or_default().push(claim);
         }
+        tracing::info!(rows = claimed_count, "draining durable pending bot reports");
         for (bot_id, origin_room_id) in order {
             let Some(group) = by_coalesce.remove(&(bot_id.clone(), origin_room_id)) else {
                 continue;
             };
             let reports: Vec<BotReportInput> = group
                 .iter()
-                .map(pending_report_inbox_row_to_input)
+                .map(|claim| pending_report_inbox_row_to_input(&claim.row))
                 .collect();
-            let inbox_report_keys = group
-                .iter()
-                .map(|row| row.report_key.clone())
+            let inbox_claims = group
+                .into_iter()
+                .map(|claim| InboxDispatchClaim {
+                    report_key: claim.row.report_key.clone(),
+                    claim_token: claim.claim_token,
+                })
                 .collect::<Vec<_>>();
             tracing::info!(
                 bot = %bot_id,
                 reports = reports.len(),
-                "draining durable pending bot reports after reopen"
+                "draining durable pending bot reports"
             );
-            self.dispatch_claimed_bot_reports(
-                &bot_id,
-                reports,
-                inbox_report_keys,
-                0,
-                config.clone(),
-            )
-            .await;
+            if let Err(failure) = self
+                .dispatch_claimed_bot_reports(&bot_id, reports, inbox_claims, 0, config.clone())
+                .await
+            {
+                // Dispatch failure: release this group's claims with the
+                // attempt consumed so the bounded retry budget eventually
+                // dead-letters a permanently failing row as `unapplied`.
+                tracing::warn!(
+                    bot = %bot_id,
+                    error = %failure.error,
+                    "pending report drain dispatch failed; releasing claimed rows"
+                );
+                self.release_failed_dispatch_claims(failure, true);
+            }
         }
     }
 
@@ -9284,6 +9688,7 @@ impl HubBotEngine {
             request_anchor: followup.request_anchor.clone(),
             plan_scope_override: plan_scope_override.clone(),
             inbox_report_keys: followup.inbox_report_keys.clone(),
+            inbox_claim_tokens: followup.inbox_claim_tokens.clone(),
         };
         let extras = BackgroundJobExtras {
             report_context: followup.report_context.clone(),

@@ -4656,8 +4656,8 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
 
     assert!(ack.accepted);
     assert!(
-        ack.digested,
-        "cold-start bot-report carrying valid config must be digested"
+        ack.staged && !ack.digested,
+        "cold-start bot-report carrying valid config must be durably staged, digested only after settlement"
     );
 
     let cached = engine
@@ -4774,7 +4774,7 @@ async fn handle_bot_report_with_redacted_config_preserves_cached_credentials() {
             })
             .await;
         assert!(ack.accepted);
-        assert!(ack.digested);
+        assert!(ack.staged && !ack.digested);
 
         let cached = engine
             .cached_auth_config()
@@ -6537,7 +6537,7 @@ async fn bot_report_digest_exact_silent_length_makes_one_llm_request_and_zero_po
         })
         .await;
     assert!(ack.accepted);
-    assert!(ack.digested);
+    assert!(ack.staged && !ack.digested);
 
     timeout(Duration::from_secs(3), async {
         loop {
@@ -12503,6 +12503,7 @@ async fn empty_ok_text_after_meter_strip_uses_silent_fallback() {
 
 include!("engine_handoff_tests.rs");
 include!("engine_job_card_tests.rs");
+include!("engine_inbox_drain_tests.rs");
 include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
@@ -13287,7 +13288,10 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
                 config: Some(test_config(&llm_url)),
             })
             .await;
-        assert!(ack.accepted && ack.digested, "unexpected ack: {ack:?}");
+        assert!(
+            ack.accepted && ack.staged && !ack.digested,
+            "unexpected ack: {ack:?}"
+        );
 
         timeout(Duration::from_secs(3), async {
             loop {
@@ -15035,7 +15039,7 @@ async fn bot_report_coalescing_partitions_by_origin_room() {
             })
             .await;
         assert!(
-            ack.accepted && ack.digested,
+            ack.accepted && ack.staged && !ack.digested,
             "unexpected ack for {origin}: {ack:?}"
         );
     }
@@ -15132,7 +15136,10 @@ async fn resolved_roomless_origin_does_not_resurrect_pending_outreach_room() {
             config: Some(test_config(&llm_url)),
         })
         .await;
-    assert!(ack.accepted && ack.digested, "unexpected ack: {ack:?}");
+    assert!(
+        ack.accepted && ack.staged && !ack.digested,
+        "unexpected ack: {ack:?}"
+    );
     assert!(
         engine
             .pool()

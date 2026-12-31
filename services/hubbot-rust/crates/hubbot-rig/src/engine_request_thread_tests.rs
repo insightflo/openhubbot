@@ -127,7 +127,7 @@ async fn digest_report(
         .with_outreach_followup_ms(60_000);
     leave_open_card(&engine);
     engine.record_turn_config(&test_config(&llm.url("/v1")));
-    assert!(engine.handle_bot_report(report).await.digested);
+    assert!(engine.handle_bot_report(report).await.staged);
     let job_id = timeout(Duration::from_secs(3), async {
         loop {
             if let Some(job) = engine.pool().list_jobs(None, 5).expect("jobs").first() {

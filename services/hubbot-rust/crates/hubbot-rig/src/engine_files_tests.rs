@@ -69,7 +69,7 @@ async fn files_the_person_waits_for_do_not_queue_behind_the_conversation() {
         .last_human_direct_activity_ms
         .store(now_ms() as i64, Ordering::SeqCst);
     let report = report_with_files(Some(HUBBOT_ROOM_ID));
-    assert!(engine.handle_bot_report(report).await.digested);
+    assert!(engine.handle_bot_report(report).await.staged);
     wait_for_posts(&broker).await;
     assert_eq!(
         paths_and_bodies(&broker, "/api/hubbot/internal/share-files").len(),
