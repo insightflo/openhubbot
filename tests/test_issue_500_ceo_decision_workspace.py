@@ -1087,22 +1087,53 @@ const authRes = await fetch(base + "/api/auth/session", {{
 }});
 if (!authRes.ok) throw new Error("session mint failed: " + authRes.status);
 
-// --- Direction 1: Workspace -> Flow B re_brief -> Room UI explicit decision -> Home reload ---
+// Start from real Home dashboard UI and read actual rendered Home KPI decision count!
+if (typeof window.fetchExecutiveOverviewV4 === 'function') {{
+  await window.fetchExecutiveOverviewV4({{ window: '7d', force: true }});
+}}
+await waitFor(() => document.querySelector('#execV4cDecisionsCard .v4c-big-val-btn'));
+function readHomeDecisionKpiCount() {{
+  const btn = document.querySelector('#execV4cDecisionsCard .v4c-big-val-btn');
+  if (!btn) return null;
+  const m = String(btn.textContent || '').match(/\d+/);
+  return m ? Number(m[0]) : null;
+}}
+out.beforeHomeKpiCount = readHomeDecisionKpiCount();
+
+// Instrument GET /api/executive-overview/decisions/<qRoomId> count to verify zero polling storm on repeated renders
+let qRoomDetailGets = 0;
+const origFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {{
+  const u = typeof input === 'string' ? input : String(input && input.url || '');
+  if (u.includes('/api/executive-overview/decisions/' + encodeURIComponent(qRoomId)) && (!init || !init.method || init.method === 'GET')) {{
+    qRoomDetailGets += 1;
+  }}
+  return origFetch(input, init);
+}};
+
+// --- Direction 1: Workspace -> Flow B re_brief -> REAL LIVE SSE bot reply (ZERO manual sync call!) -> Room UI decision -> Home UI KPI -1 ---
 window.openExecDecisionDetail(qRoomId);
 await waitFor(() => document.querySelector('[data-dec-rebrief-btn="1"]'));
 document.querySelector('[data-dec-rebrief-btn="1"]').click();
 await waitFor(() => document.querySelector('[data-dec-confirm-submit="1"]'));
 document.querySelector('[data-dec-confirm-submit="1"]').click();
 
-// Wait for #messengerDialog & #ktmDecisionBar to open for qRoomId
-await waitFor(() => document.getElementById('messengerDialog')?.open && document.querySelector('#ktmDecisionBar[data-ktm-decision-id="' + qRoomId + '"]'));
+// Wait for #messengerDialog & #ktmDecisionBar to open in pending_reply state
+await waitFor(() => document.getElementById('messengerDialog')?.open && document.querySelector('#ktmDecisionBar[data-ktm-decision-id="' + qRoomId + '"] [data-ktm-dec-rebrief-status="pending_reply"]'));
 const reqMsgId = window.execDecisionState.detailData?.re_brief_status?.request_message_id;
 const rbRoomId = window.execDecisionState.detailData?.re_brief_status?.room_id;
 out.rebriefOpenedDialog = Boolean(document.getElementById('messengerDialog')?.open);
 out.rebriefRoomId = rbRoomId;
 out.rebriefReqMsgId = reqMsgId;
 
-// Simulate bot replying to the re-brief request in that exact room
+// User selects an option and types a draft memo BEFORE the bot reply arrives -> live refresh MUST preserve both!
+document.querySelector('#ktmDecisionBar [data-ktm-dec-opt="6시간 단위 적용"]').click();
+const draftInput = document.querySelector('#ktmDecisionBar .ktm-dec-input');
+draftInput.focus();
+draftInput.value = '운영 메모 유지 확인';
+draftInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+// Simulate bot replying to the re-brief request in that exact room (NO manual window.syncKtmDecisionBarForRoom call!)
 const repRes = await fetch(base + "/api/messages", {{
   method: "POST",
   headers: {{ Authorization: "Bearer " + token, "Content-Type": "application/json" }},
@@ -1117,13 +1148,20 @@ const repRes = await fetch(base + "/api/messages", {{
 }});
 if (repRes.status !== 201) throw new Error("bot reply failed: " + repRes.status);
 
-// Sync in-room bar so it reflects the arrived bot re-brief reply while still OPEN (re-brief != closure)
-await window.syncKtmDecisionBarForRoom(rbRoomId, qRoomId);
-await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-opt]') && document.querySelector('#ktmDecisionBar [data-ktm-dec-rebrief-status="replied"]'));
+// Wait for AUTOMATIC live room message arrival -> #ktmDecisionBar flips pending_reply -> replied WITHOUT manual sync!
+await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-rebrief-status="replied"]'));
+out.roomBarAutoUpdatedToReplied = true;
 out.roomBarStillOpenAfterRebrief = document.getElementById('ktmDecisionBar').dataset.ktmDecisionState === 'open';
+out.draftNotePreserved = document.querySelector('#ktmDecisionBar .ktm-dec-input')?.value === '운영 메모 유지 확인';
+out.selectedOptPreserved = window.ktmDecisionState.selectedOption === '6시간 단위 적용';
+
+// Verify repeated calls with same room messages do NOT trigger redundant GETs (dedup)
+const getsAfterAutoRefresh = qRoomDetailGets;
+window.maybeRefreshKtmDecisionBarOnRoomMessages(rbRoomId, [{{ id: reqMsgId + 1, reply_to_id: reqMsgId, from_id: hunterId }}]);
+window.maybeRefreshKtmDecisionBarOnRoomMessages(rbRoomId, [{{ id: reqMsgId + 1, reply_to_id: reqMsgId, from_id: hunterId }}]);
+out.extraGetsOnDuplicateSignal = qRoomDetailGets - getsAfterAutoRefresh;
 
 // Decide EXPLICITLY inside #messengerDialog #ktmDecisionBar UI!
-document.querySelector('#ktmDecisionBar [data-ktm-dec-opt="6시간 단위 적용"]').click();
 document.querySelector('#ktmDecisionBar [data-ktm-dec-submit="1"]').click();
 await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-confirm="1"]'));
 document.querySelector('#ktmDecisionBar [data-ktm-dec-confirm="1"]').click();
@@ -1133,11 +1171,17 @@ out.roomBarAfterSubmitState = document.getElementById('ktmDecisionBar').dataset.
 out.roomBarReadonlyAfterSubmit = Boolean(document.querySelector('#ktmDecisionBar [data-ktm-dec-readonly="1"]'));
 out.roomBarActionBtnsAfterSubmit = document.querySelectorAll('#ktmDecisionBar [data-ktm-dec-submit], #ktmDecisionBar [data-ktm-dec-cancel]').length;
 
-// Close chat & reload decisions list -> verify exact -1 decrement!
+// Close chat & return to REAL Home screen UI -> verify visible Home KPI count decremented by exact -1!
 document.getElementById('messengerDialog').close();
-const afterDir1Res = await fetch(base + "/api/executive-overview/decisions?status=open&limit=50", {{ credentials: "include" }});
-const afterDir1 = await afterDir1Res.json();
-out.afterDir1OpenTotal = afterDir1.total;
+document.getElementById('execDetailBackBtn')?.click();
+await waitFor(() => document.getElementById('execDetailSpace').hidden && readHomeDecisionKpiCount() === out.beforeHomeKpiCount - 1);
+out.afterDir1HomeKpiCount = readHomeDecisionKpiCount();
+
+// Also verify open list UI no longer shows qRoomId
+window.openExecDecisionList({{ status: 'open' }});
+await waitFor(() => !window.execDecisionState.listLoading && window.execDecisionState.listData);
+out.afterDir1OpenTotal = window.execDecisionState.listData.total;
+out.qRoomStillInOpenListDom = Boolean(document.querySelector('[data-decision-id="' + qRoomId + '"]'));
 
 // --- Direction 2: Home/Workspace explicit cancel -> Open Room -> Resolved Read-Only (0 action btns) ---
 window.openExecDecisionDetail(qHomeToRoomId);
@@ -1201,7 +1245,7 @@ return out;
             self.assertIsNotNone(ws_url, "Chrome CDP target unavailable")
 
             runner = """
-const [wsUrl, expr] = process.argv.slice(1);
+const [wsUrl, expr, baseUrl, hubTok] = process.argv.slice(1);
 const ws = new WebSocket(wsUrl);
 let seq = 1;
 const pending = new Map();
@@ -1210,8 +1254,12 @@ const send = (method, params = {}) => new Promise((resolve, reject) => {
   pending.set(id, { resolve, reject });
   ws.send(JSON.stringify({ id, method, params }));
 });
+let loadResolve = null;
 ws.onmessage = (ev) => {
   const msg = JSON.parse(String(ev.data));
+  if (msg.method === "Page.loadEventFired" && loadResolve) {
+    const r = loadResolve; loadResolve = null; r();
+  }
   if (msg.id && pending.has(msg.id)) {
     const p = pending.get(msg.id);
     pending.delete(msg.id);
@@ -1222,8 +1270,26 @@ ws.onmessage = (ev) => {
 ws.onopen = async () => {
   try {
     await send("Runtime.enable");
+    await send("Page.enable");
+    // Wait for initial dashboard scripts to mount so location.origin is the real broker origin,
+    // then sign in via real dashboard bootstrap cookie migration (HttpOnly ohb_sse cookie + live SSE!).
     for (let i = 0; i < 60; i++) {
       const r = await send("Runtime.evaluate", { expression: "typeof window.syncKtmDecisionBarForRoom === 'function'", returnByValue: true });
+      if (r.result && r.result.value === true) break;
+      await new Promise(res => setTimeout(res, 100));
+    }
+    await send("Runtime.evaluate", {
+      expression: `localStorage.setItem('peers_bridge.token', ${JSON.stringify(hubTok)})`,
+      returnByValue: true,
+    });
+    const loadedP = new Promise(r => { loadResolve = r; });
+    await send("Page.reload", { ignoreCache: true });
+    await loadedP;
+    for (let i = 0; i < 100; i++) {
+      const r = await send("Runtime.evaluate", {
+        expression: "typeof window.syncKtmDecisionBarForRoom === 'function' && Boolean(document.querySelector('#execV4cDecisionsCard .v4c-big-val-btn')) && /LIVE/i.test(document.getElementById('connection')?.textContent || '')",
+        returnByValue: true,
+      });
       if (r.result && r.result.value === true) break;
       await new Promise(res => setTimeout(res, 100));
     }
@@ -1247,7 +1313,7 @@ ws.onopen = async () => {
 ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
 """
             res = subprocess.run(
-                ["bun", "-e", runner, ws_url, script],
+                ["bun", "-e", runner, ws_url, script, self.base, self.hub_token],
                 capture_output=True,
                 text=True,
                 timeout=35,
@@ -1255,11 +1321,17 @@ ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
             self.assertEqual(res.returncode, 0, f"Chrome CDP failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
             data = json.loads(res.stdout.strip())
             self.assertTrue(data["rebriefOpenedDialog"])
+            self.assertTrue(data["roomBarAutoUpdatedToReplied"])
             self.assertTrue(data["roomBarStillOpenAfterRebrief"])
+            self.assertTrue(data["draftNotePreserved"])
+            self.assertTrue(data["selectedOptPreserved"])
+            self.assertEqual(data["extraGetsOnDuplicateSignal"], 0)
             self.assertEqual(data["roomBarAfterSubmitState"], "answered")
             self.assertTrue(data["roomBarReadonlyAfterSubmit"])
             self.assertEqual(data["roomBarActionBtnsAfterSubmit"], 0)
+            self.assertEqual(data["afterDir1HomeKpiCount"], data["beforeHomeKpiCount"] - 1)
             self.assertEqual(data["afterDir1OpenTotal"], before_open_total - 1)
+            self.assertFalse(data["qRoomStillInOpenListDom"])
             self.assertEqual(data["homeToRoomState"], "settled")
             self.assertTrue(data["homeToRoomReadonly"])
             self.assertEqual(data["homeToRoomActionBtns"], 0)

@@ -848,6 +848,8 @@ var ktmDecisionState = {
  pendingConfirm: null,
  busy: false,
  inFlightDecisions: {},
+ lastRefreshMsgId: 0,
+ refreshInFlightKey: '',
  feedback: null,
  dismissedId: '',
 };
@@ -880,6 +882,8 @@ async function syncKtmDecisionBarForRoom(roomId, focusDecisionId) {
  ktmDecisionState.selectedOption = '';
  ktmDecisionState.busy = false;
  ktmDecisionState.loading = false;
+ ktmDecisionState.lastRefreshMsgId = 0;
+ ktmDecisionState.refreshInFlightKey = '';
  if (cleanFocus) ktmDecisionState.dismissedId = '';
  clearKtmDecisionBarDom(bar);
 
@@ -928,6 +932,95 @@ async function syncKtmDecisionBarForRoom(roomId, focusDecisionId) {
  }
  if (!isCurrentSync()) return;
  renderKtmDecisionBar();
+}
+
+function maybeRefreshKtmDecisionBarOnRoomMessages(roomId, rawMessages) {
+ const cleanRoom = execStr(roomId).trim();
+ const d = ktmDecisionState.detail;
+ if (
+  !cleanRoom ||
+  cleanRoom !== ktmDecisionState.roomId ||
+  !ktmDecisionState.decisionId ||
+  !d ||
+  d.id !== ktmDecisionState.decisionId ||
+  ktmDecisionState.loading ||
+  ktmDecisionState.busy ||
+  !Array.isArray(rawMessages) ||
+  !rawMessages.length
+ ) {
+  return;
+ }
+ const rb = d.re_brief_status || {};
+ const reqId = Number(rb.request_message_id) || 0;
+ const knownReplyId = Number(rb.reply_message_id) || 0;
+ const targetBot = execStr(rb.target_bot_id).trim();
+ const floorId = Math.max(reqId, knownReplyId, Number(ktmDecisionState.lastRefreshMsgId) || 0);
+ let maxQualifyingId = 0;
+ for (let i = 0; i < rawMessages.length; i++) {
+  const m = rawMessages[i];
+  if (!m) continue;
+  const mid = Number(m.id) || 0;
+  if (mid <= floorId) continue;
+  const isDirectReply = reqId > 0 && Number(m.reply_to_id) === reqId;
+  const isBotFollowup = reqId > 0 && (!targetBot || execStr(m.from_id) === targetBot);
+  if (isDirectReply || isBotFollowup) {
+   if (mid > maxQualifyingId) maxQualifyingId = mid;
+  }
+ }
+ if (maxQualifyingId <= 0) return;
+
+ const snapSeq = ktmDecisionState.seq;
+ const snapDecisionId = ktmDecisionState.decisionId;
+ const dedupKey = snapSeq + ':' + snapDecisionId + ':' + maxQualifyingId;
+ if (ktmDecisionState.refreshInFlightKey === dedupKey) return;
+ ktmDecisionState.lastRefreshMsgId = maxQualifyingId;
+ ktmDecisionState.refreshInFlightKey = dedupKey;
+
+ void (async () => {
+  try {
+   const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(snapDecisionId));
+   if (ktmDecisionState.refreshInFlightKey === dedupKey) ktmDecisionState.refreshInFlightKey = '';
+   if (
+    ktmDecisionState.seq !== snapSeq ||
+    ktmDecisionState.roomId !== cleanRoom ||
+    ktmDecisionState.decisionId !== snapDecisionId
+   ) {
+    return;
+   }
+   if (!fresh || !fresh.ok || fresh.id !== snapDecisionId) return;
+   const prev = ktmDecisionState.detail || {};
+   const prevRb = prev.re_brief_status || {};
+   const nextRb = fresh.re_brief_status || {};
+   const prevFence = prev.fence || {};
+   const nextFence = fresh.fence || {};
+   const changed = (
+    prevRb.status !== nextRb.status ||
+    prevRb.reply_message_id !== nextRb.reply_message_id ||
+    prevFence.state !== nextFence.state ||
+    prevFence.revision_token !== nextFence.revision_token
+   );
+   if (!changed) return;
+   // Preserve user's draft selectedOption, note, pendingConfirm, and focused input caret!
+   const bar = $('ktmDecisionBar');
+   const activeEl = document.activeElement;
+   const hadInputFocus = Boolean(bar && activeEl && bar.contains(activeEl) && activeEl.classList && activeEl.classList.contains('ktm-dec-input'));
+   const selStart = hadInputFocus && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+   const selEnd = hadInputFocus && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+   ktmDecisionState.detail = fresh;
+   renderKtmDecisionBar();
+   if (hadInputFocus && bar) {
+    const newInput = bar.querySelector('.ktm-dec-input');
+    if (newInput && typeof newInput.focus === 'function') {
+     newInput.focus();
+     if (selStart !== null && selEnd !== null && typeof newInput.setSelectionRange === 'function') {
+      try { newInput.setSelectionRange(selStart, selEnd); } catch {}
+     }
+    }
+   }
+  } catch {
+   if (ktmDecisionState.refreshInFlightKey === dedupKey) ktmDecisionState.refreshInFlightKey = '';
+  }
+ })();
 }
 
 async function ktmDecSubmitAction(decisionId, cfg) {
@@ -1227,6 +1320,7 @@ if (typeof window !== 'undefined') {
  window.execDwRenderDecisionWorkspace = execDwRenderDecisionWorkspace;
  window.execDecBuildHash = execDecBuildHash;
  window.syncKtmDecisionBarForRoom = syncKtmDecisionBarForRoom;
+ window.maybeRefreshKtmDecisionBarOnRoomMessages = maybeRefreshKtmDecisionBarOnRoomMessages;
  window.renderKtmDecisionBar = renderKtmDecisionBar;
  window.ktmDecSubmitAction = ktmDecSubmitAction;
 }

@@ -70,6 +70,9 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   : 'none';
  const roomIdx = buildRoomIndex(messengerMessagePool(cfg.id));
  const raw = roomRawMessages(cfg,roomIdx);
+ if (typeof maybeRefreshKtmDecisionBarOnRoomMessages === 'function') {
+  maybeRefreshKtmDecisionBarOnRoomMessages(cfg.id, raw);
+ }
  if (directPeer && online(directPeer) && directPeer.backend_status === 'ok') {
   roomDeliveryFailState.delete(cfg.id);
  } else if (directPeer && directPeer.backend_status !== 'ok' && !roomDeliveryFailState.has(cfg.id) && Array.isArray(raw) && raw.length) {
