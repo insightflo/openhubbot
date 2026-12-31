@@ -73,6 +73,7 @@ import {
 } from "./broker/peer_activity_spans";
 import { createMessageQueuesModule, isSilentRoutineCompletionPayload } from "./broker/message_queues";
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
+import { createCeoDecisionsModule } from "./broker/ceo_decisions";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
 import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema, withReason } from "./broker/approval_merge";
@@ -27510,6 +27511,67 @@ const executiveOverview = createExecutiveOverviewModule({
   RequestValidationError,
 });
 
+const ceoDecisions = createCeoDecisionsModule({
+  db,
+  hubId: "default",
+  hubBotId: HUBBOT_ID,
+  peerLabel: (peerId) => {
+    if (peerId === HUBBOT_ID) return HUBBOT_NAME;
+    const p = getPeer(peerId);
+    return p?.alias || peerId;
+  },
+  isValidBot: (peerId) => {
+    if (peerId === HUBBOT_ID) return true;
+    const p = getPeer(peerId);
+    return Boolean(p && (p.role ?? "").toLowerCase() !== "human");
+  },
+  sendClarificationMessage: ({ targetBotId, text, roomId }) => {
+    const human = db.query("SELECT id, alias FROM peers WHERE lower(role) = 'human' ORDER BY registered_at LIMIT 1")
+      .get() as { id: string; alias: string | null } | null;
+    const fromId = human?.id ?? "dashboard";
+    const fromAlias = human?.alias ?? (human?.id ?? "Dashboard");
+    const fromKind = human ? "peer" : "system";
+    if (targetBotId === HUBBOT_ID) {
+      const r = handleHubBotSendMessage({
+        from_id: fromId,
+        from_alias: fromAlias,
+        from_role: "human",
+        text,
+        attachments: [],
+        reply_to_id: null,
+        source_room_id: roomId ?? `direct:${HUBBOT_ID}`,
+      });
+      return { ok: r.ok, message_id: r.message_id, room_id: r.room_id ?? `direct:${HUBBOT_ID}`, error: r.error };
+    }
+    const effectiveRoom = roomId || `direct:${targetBotId}`;
+    const msgId = insertMessageRow(fromId, targetBotId, text, fromAlias, fromKind, [], effectiveRoom, null);
+    notifyMessage(targetBotId, msgId);
+    broadcastSnapshot();
+    return { ok: true, message_id: msgId, room_id: effectiveRoom };
+  },
+  cancelCard: (approvalId, reason) => {
+    try {
+      withdrawHubBotCard(approvalId, reason);
+    } catch { /* ignore if already decided */ }
+  },
+  notifyBotDecision: (botId, text) => {
+    if (!botId || botId === HUBBOT_ID) return;
+    const human = db.query("SELECT id, alias FROM peers WHERE lower(role) = 'human' ORDER BY registered_at LIMIT 1")
+      .get() as { id: string; alias: string | null } | null;
+    const fromId = human?.id ?? "dashboard";
+    const fromAlias = human?.alias ?? (human?.id ?? "Dashboard");
+    const fromKind = human ? "peer" : "system";
+    const msgId = insertMessageRow(fromId, botId, text, fromAlias, fromKind, [], `direct:${botId}`, null);
+    notifyMessage(botId, msgId);
+  },
+  clearBriefingByKey: (key) => {
+    try {
+      db.run("DELETE FROM hubbot_briefing_items WHERE dedup_key = ?", [key]);
+    } catch { /* ignore */ }
+  },
+  onStateChanged: () => broadcastSnapshot(),
+});
+
 const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -28674,6 +28736,14 @@ async function route(req: Request, url: URL): Promise<Response> {
             { headers: { "Cache-Control": "no-store" } },
           );
         }
+        case "/api/executive-overview/decisions": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          cleanStalePeersIfDue();
+          return Response.json(
+            ceoDecisions.listDecisions(url.searchParams),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
         case "/api/queues/human-unread": {
           if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
           const caller = requestCaller(req);
@@ -28951,6 +29021,22 @@ async function route(req: Request, url: URL): Promise<Response> {
     const peerTokensRoute = /^\/api\/peers\/([^/]+)\/tokens(?:\/(\d+))?$/.exec(path);
     if (peerTokensRoute) {
       return handlePeerTokensRoute(req, method, decodeURIComponent(peerTokensRoute[1]), peerTokensRoute[2]);
+    }
+    const decisionActRoute = /^\/api\/executive-overview\/decisions\/([^/]+)\/act$/.exec(path);
+    if (method === "POST" && decisionActRoute) {
+      if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+      const dBody = await readJsonObject(req);
+      const caller = requestCaller(req);
+      const actorId = caller?.kind === "peer" ? caller.peerId : "operator";
+      const res = ceoDecisions.actOnDecision(decodeURIComponent(decisionActRoute[1]), dBody, actorId);
+      return Response.json(res.body, { status: res.status, headers: { "Cache-Control": "no-store" } });
+    }
+    const decisionDetailRoute = /^\/api\/executive-overview\/decisions\/([^/]+)$/.exec(path);
+    if (method === "GET" && decisionDetailRoute) {
+      if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+      cleanStalePeersIfDue();
+      const res = ceoDecisions.getDecisionDetail(decodeURIComponent(decisionDetailRoute[1]));
+      return Response.json(res.body, { status: res.status, headers: { "Cache-Control": "no-store" } });
     }
     const peerBootstrapRoute = /^\/api\/peers\/([^/]+)\/cloud-bootstrap$/.exec(path);
     if (method === "POST" && peerBootstrapRoute) {

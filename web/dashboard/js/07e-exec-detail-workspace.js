@@ -106,6 +106,9 @@ function execDwBuildHash() {
   if (dd.sortKey && dd.sortKey !== 'default') qs.set('sort', dd.sortKey);
   return '#detail/tasks?' + qs.toString();
  }
+ if (execDetailState.routeType === 'decisions' && typeof execDecBuildHash === 'function') {
+  return execDecBuildHash();
+ }
  const qs = new URLSearchParams();
  qs.set('window', activeWin);
  if (execStr(dd.searchQuery).trim()) qs.set('q', execStr(dd.searchQuery).trim());
@@ -192,6 +195,23 @@ function parseExecDetailRouteHash(hashValue) {
   };
   return { mode: 'drilldown', window: qs.get('window') || '', params: { kind, payload, q: qs.get('q') || '', sort: qs.get('sort') || 'default' } };
  }
+ if (sub === 'decisions') {
+  const rawId = segs.length > 2 ? decodeURIComponent(segs.slice(2).join('/')) : '';
+  return {
+   mode: 'decisions',
+   params: {
+    mode: rawId ? 'detail' : 'list',
+    id: rawId,
+    lane: qs.get('lane') || 'all',
+    kind: qs.get('kind') || 'all',
+    status: qs.get('status') || 'open',
+    q: qs.get('q') || '',
+    sort: qs.get('sort') || 'priority',
+    dedup: qs.get('dedup') === '1',
+    page: Math.max(1, parseInt(qs.get('page') || '1', 10) || 1),
+   },
+  };
+ }
  const overviewKind = decodeURIComponent(segs[2] || 'ops_failures');
  return { mode: 'drilldown', window: qs.get('window') || '', params: { kind: overviewKind, payload: {}, q: qs.get('q') || '', sort: qs.get('sort') || 'default' } };
 }
@@ -263,7 +283,25 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
   setInspectorCollapsed(true);
  }
 
- if (mode === 'queues') {
+ if (mode === 'decisions') {
+  execDetailState.routeType = 'decisions';
+  if (typeof execDecisionState !== 'undefined') {
+   if (p.mode === 'detail' && p.id) {
+    execDecisionState.mode = 'detail';
+    execDecisionState.selectedId = execStr(p.id);
+   } else {
+    execDecisionState.mode = 'list';
+    if (p.kind !== undefined) execDecisionState.kind = execStr(p.kind || 'all');
+    if (p.status !== undefined) execDecisionState.status = execStr(p.status || 'open');
+    if (p.q !== undefined) execDecisionState.q = execStr(p.q || '');
+    if (p.sort !== undefined) execDecisionState.sort = execStr(p.sort || 'priority');
+    if (p.dedup !== undefined) execDecisionState.dedup = Boolean(p.dedup);
+    if (p.page !== undefined) {
+     execDecisionState.offset = (Math.max(1, Number(p.page) || 1) - 1) * (execDecisionState.limit || 25);
+    }
+   }
+  }
+ } else if (mode === 'queues') {
   execDetailState.routeType = 'queues';
   execDetailState.queueTab = (p.tab === 'human' || p.tab === 'orphan') ? p.tab : 'bot';
   const page = Math.max(1, Number(p.page) || 1);
@@ -345,7 +383,15 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
  if (host) host.scrollTop = 0;
  renderExecDetailWorkspace();
 
- if (mode === 'queues') {
+ if (mode === 'decisions') {
+  if (!p.skipFetch) {
+   if (execDecisionState.mode === 'detail' && execDecisionState.selectedId && typeof fetchExecDecisionDetail === 'function') {
+    void fetchExecDecisionDetail(execDecisionState.selectedId);
+   } else if (typeof fetchExecDecisionList === 'function') {
+    void fetchExecDecisionList();
+   }
+  }
+ } else if (mode === 'queues') {
   if (execDetailState.queueTab === 'human') {
    void loadExecHumanUnread({ offset: execDrawersState.human.offset });
    if (!execDrawersState.bot.data) void loadExecBotDelivery({ offset: 0, orphanOffset: 0 });
@@ -1281,36 +1327,7 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }
   table.append(thead, tbody); wrap.append(table); card.append(wrap); shell.append(card);
  } else if (kind === 'kpi_decisions') {
-  const decisions = Array.isArray(data.decisions) ? data.decisions : [];
-  title = execT('대표님이 지금 결정할 일', 'Pending CEO Decisions');
-  badgeText = execT(decisions.length + '건', String(decisions.length));
-  badgeCls = decisions.length > 0 ? 'is-amber' : 'is-teal';
-  const card = execEl('section', 'exec-dw-card');
-  if (!decisions.length) {
-   card.append(execDwEmptyBox(execT('현재 결정 대기 중인 항목이 없습니다.', 'No pending decisions.')));
-  } else {
-   const wrap = execEl('div', 'exec-dw-table-wrap');
-   const table = execEl('table', 'exec-dw-table');
-   const thead = document.createElement('thead');
-   const hr = document.createElement('tr');
-   for (const c of [execT('분류', 'Category'), execT('제목', 'Title'), execT('내용', 'Detail'), execT('조치', 'Action')]) {
-    const th = execEl('th', '', c); th.scope = 'col'; hr.append(th);
-   }
-   thead.append(hr);
-   const tbody = document.createElement('tbody');
-   for (const dec of decisions) {
-    const tr = document.createElement('tr');
-    tr.append(
-     execDwCell(execT('분류', 'Category'), execEl('span', 'exec-tag ' + execDecisionTagTone(dec), execStr(dec.category_label || dec.category))),
-     execDwCell(execT('제목', 'Title'), execEl('strong', '', execStr(dec.title))),
-     execDwCell(execT('내용', 'Detail'), execEl('p', 'exec-dw-body-text', execStr(dec.detail || '-')), 'exec-dw-col-body'),
-     execDwCell(execT('조치', 'Action'), execBtn('exec-cta-btn', execDecisionActionLabel(dec), ev => execHandleDecisionAction(dec, ev.currentTarget)), 'exec-dw-col-acts'),
-    );
-    tbody.append(tr);
-   }
-   table.append(thead, tbody); wrap.append(table); card.append(wrap);
-  }
-  shell.append(card);
+  if (typeof openExecDecisionList === 'function') { openExecDecisionList({ fromHistory: true }); return; }
  } else if (kind === 'kpi_bots' || kind === 'activity_org' || kind === 'activity_bot') {
   const act = data.activity_time || {};
   let botsList = Array.isArray(act.by_bot) ? act.by_bot : [];
@@ -1358,15 +1375,11 @@ function execDwRenderTasksOrOverviewDetail(host) {
   table.append(thead, tbody); wrap.append(table); card.append(wrap); shell.append(card);
  } else if (kind === 'decision_detail') {
   const dec = (payload && payload.decision) || {};
+  if (dec.id && typeof openExecDecisionDetail === 'function') { openExecDecisionDetail(dec.id, null, { fromHistory: true }); return; }
   title = execStr(dec.title || execT('결정 상세', 'Decision Detail'));
   badgeText = execStr(dec.category_label || '');
   const card = execEl('section', 'exec-dw-card');
   card.append(execEl('p', 'exec-dw-card-sub', execStr(dec.detail || execT('세부 내용이 없습니다.', 'No additional details.'))));
-  const acts = execEl('div', 'exec-dw-row-acts');
-  const roomTarget = dec.room_id || (dec.bot_id ? 'direct:' + dec.bot_id : 'direct:hubbot');
-  acts.append(execBtn('exec-cta-btn', execT('원본 대화방 열기', 'Open Room'), () => execOpenRoomSafe(roomTarget)));
-  if (dec.task_id) acts.append(execBtn('exec-mini-btn', execT('업무 상세 열기', 'Open Task'), ev => execOpenTaskSafe(dec.task_id, ev.currentTarget)));
-  card.append(acts);
   shell.append(card);
  } else {
   const ops = data.operations || {};
@@ -1407,11 +1420,12 @@ function renderExecDetailWorkspace() {
 
  const active = document.activeElement;
  let focusSnap = null;
- if (active && host.contains(active) && (active.id === 'execDetailSearchInput' || active.id === 'execDetailTaskSearchInput')) {
+ if (active && host.contains(active) && (active.id === 'execDetailSearchInput' || active.id === 'execDetailTaskSearchInput' || active.id === 'execDecisionSearchInput')) {
   focusSnap = { id: active.id, start: active.selectionStart, end: active.selectionEnd };
  }
 
- if (execDetailState.routeType === 'queues') execDwRenderQueueDetail(host);
+ if (execDetailState.routeType === 'decisions' && typeof execDwRenderDecisionWorkspace === 'function') execDwRenderDecisionWorkspace(host);
+ else if (execDetailState.routeType === 'queues') execDwRenderQueueDetail(host);
  else if (execDetailState.routeType === 'org') execDwRenderOrgDetail(host);
  else if (execDetailState.routeType === 'business') execDwRenderBusinessDetail(host);
  else execDwRenderTasksOrOverviewDetail(host);
