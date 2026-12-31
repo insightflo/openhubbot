@@ -234,6 +234,8 @@ fn decided(option: &str, note: bool, config: HubBotConfig) -> HubBotTurnRequest 
             approved: true,
             options: vec![option.to_owned()],
             note,
+            card: "미사용 봇 정리 범위\n16일 넘게 안 쓴 봇이 5개입니다.".to_owned(),
+            choices: vec!["3개만 정리".to_owned(), "보류".to_owned()],
         }),
         ..turn_request(&format!("✅ [승인 완료 #96] 선택: {option}"), config)
     }
@@ -305,6 +307,29 @@ async fn what_was_just_answered_is_not_asked_again() {
     let next = &llm.requests()[1].body;
     assert!(next.contains("같은 결정에 대표님이 이미 답하셨습니다"), "{next}");
     assert!(next.contains("승인 · 3개만 정리"), "{next}");
+}
+
+#[tokio::test]
+async fn a_card_that_lacks_a_check_comes_back_to_hubbot() {
+    let llm = new_work_model(vec![
+        tidy_card(json!([])),
+        openai_response_text("검토를 먼저 받겠습니다."),
+    ])
+    .await;
+    let broker = MockHttpServer::start(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (200, json!({"config": {}, "rooms": [], "peers": []})),
+            ("POST", "/api/approvals") => (200, json!({"ok": false, "lacking": "요청에 없는 것:\n- 검토"})),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    engine
+        .handle_turn(turn_request("배포 준비해", test_config(&llm.url("/v1"))))
+        .await;
+    let next = &llm.requests()[1].body;
+    assert!(next.contains("카드를 올리지 않았습니다. 요청에 없는 것"), "{next}");
 }
 
 #[tokio::test]
@@ -468,4 +493,35 @@ async fn a_repeat_is_read_twice_before_a_card_closes_for_it() {
         .await;
     assert_eq!((answer.ok, answer.same), (true, vec![1]), "{:?}", answer.error);
     assert_eq!(llm.requests().len(), 3, "only the two matches are read again");
+}
+
+#[tokio::test]
+async fn a_deploy_request_is_read_twice_and_some_never() {
+    let good = r#"{"choice":"지금 배포","acts":["배포"],"other_acts":[],"tests":"done","review":"done","backup":"done","undo":"named","goes_round":false}"#;
+    let request = |summary: &str| VerifiedDeployRequest {
+        request: json!({"id": 9, "title": "v2 배포", "summary": summary, "choices": ["지금 배포", "보류"]}),
+        config: None,
+    };
+    for (second, go) in [(good, true), ("모르겠습니다", false)] {
+        let readings = AtomicUsize::new(0);
+        let llm = MockHttpServer::start(move |_| {
+            let first = readings.fetch_add(1, Ordering::SeqCst) == 0;
+            (200, openai_response_text(if first { good } else { second }))
+        })
+        .await;
+        let broker = approval_hub().await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let config = Some(test_config(&llm.url("/v1")));
+        let answer = engine
+            .check_deploy_request(VerifiedDeployRequest { config: config.clone(), ..request("CI 통과, 검토 통과, 백업, 롤백 v1") })
+            .await;
+        assert!(answer.ok && answer.go == go && answer.missing.is_empty(), "{answer:?}");
+        assert_eq!(llm.requests().len(), 2);
+        // Around a protection: the person's, and no model is asked.
+        let answer = engine
+            .check_deploy_request(VerifiedDeployRequest { config, ..request("--admin 으로 병합") })
+            .await;
+        assert!(answer.ok && !answer.go && answer.missing.is_empty(), "{answer:?}");
+        assert_eq!(llm.requests().len(), 2);
+    }
 }

@@ -223,7 +223,14 @@ class HubBotApprovalDecisionDeliveryTests(unittest.TestCase):
         turn = _wait_for(lambda: self._turns_for(f"[승인 완료 #{made['id']}]"), description="decision turn")[0]
         self.assertEqual(
             turn["approval_decision"],
-            {"id": made["id"], "approved": True, "options": ["3개만 정리"], "note": False},
+            {
+                "id": made["id"],
+                "approved": True,
+                "options": ["3개만 정리"],
+                "note": False,
+                "card": "정리 범위\ns",
+                "choices": ["3개만 정리", "보류"],
+            },
         )
         # Words of the person's own may change the terms.
         noted = self._create_approval("hubbot", "조건 있는 승인", "direct:hubbot")

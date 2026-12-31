@@ -235,6 +235,11 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
       return Promise.race([running, new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); })]).finally(() => clearTimeout(timer));
     },
 
+    /** Until the look at this card has ended, if one is under way. */
+    async compared(id: number): Promise<void> {
+      await looks.get(id);
+    },
+
     /**
      * The person pressed this card. A look that is under way may finish first,
      * but the person never waits long, and the card they pressed is the one
@@ -443,7 +448,7 @@ function parseOptions(raw: string | null): string[] {
   }
 }
 
-function alike(a: string, b: string): number {
+export function alike(a: string, b: string): number {
   const pairs = (text: string) => {
     const letters = [...text.toLowerCase()].filter((ch) => /[\p{L}\p{N}]/u.test(ch));
     return new Set(letters.slice(1).map((ch, at) => letters[at] + ch));

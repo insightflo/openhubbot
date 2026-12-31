@@ -110,6 +110,7 @@ import {
 } from "./broker/hubbot_files";
 import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
+import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
 import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
@@ -1796,6 +1797,9 @@ interface HubBotApprovalDecision {
   options: string[];
   /** The person added words of their own, which may change the terms. */
   note: boolean;
+  /** What the card said, title first, and every choice it offered. */
+  card: string;
+  choices: string[];
 }
 
 /** The HubBot message a person answers: a button press quotes the card it is on. */
@@ -4067,6 +4071,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
       .filter((rule) => rule.enabled)
       .map(({ id, tool, words, bots }) => ({ id, tool, words, bot_ids: bots.map((bot) => bot.id) })),
     company: company.brief(),
+    verified_deploys: verifiedDeploys.lately(),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
@@ -5387,7 +5392,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     // Only a person widens what HubBot does without asking. HubBot has no tool
     // for it, and a bot that says who it is gets no further here either.
     if (
-      patch.action_autonomy === "operator" &&
+      (patch.action_autonomy === "operator" || patch.deploy_autonomy === "verified") &&
       isBotActor(botActorIdsForCompletionGuard(patch, peerActorIdFromRequest(req)), completionGuardActorRole(patch))
     ) {
       return Response.json(
@@ -5552,6 +5557,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.oauth_refresh_url === "string" ? { oauth_refresh_url: patch.oauth_refresh_url } : {}),
       ...(typeof patch.confirm_before_action === "boolean" ? { confirm_before_action: patch.confirm_before_action } : {}),
       ...(typeof patch.action_autonomy === "string" ? { action_autonomy: patch.action_autonomy } : {}),
+      ...(typeof patch.deploy_autonomy === "string" ? { deploy_autonomy: patch.deploy_autonomy } : {}),
       ...(typeof patch.auto_welcome === "boolean" ? { auto_welcome: patch.auto_welcome } : {}),
       ...(typeof patch.proactive_watchdog === "boolean" ? { proactive_watchdog: patch.proactive_watchdog } : {}),
       ...(typeof patch.stall_threshold_minutes === "number" ? { stall_threshold_minutes: patch.stall_threshold_minutes } : {}),
@@ -9375,6 +9381,7 @@ if (!hasColumn("human_approvals", "vault_lease_meta_json")) {
 }
 
 ensureApprovalMergeSchema(db);
+ensureVerifiedDeploysSchema(db);
 ensureSettledCardsSchema(db);
 
 db.run(`
@@ -11734,8 +11741,9 @@ function createHumanApprovalWithRelay(input: {
     }
   };
   // What the person may have answered already does not ring before that is clear.
-  const answering = approvalMerge.answering(approval.id);
-  if (answering) void answering.then(() => { if (getHumanApproval(approval.id)?.status === "pending") ring(); });
+  // Nor does a deploy that may go under the owner's setting.
+  const looking = [approvalMerge.answering(approval.id), verifiedDeploys.reading(approval.id)].filter((look) => look !== null);
+  if (looking.length) void Promise.all(looking).then(() => { if (getHumanApproval(approval.id)?.status === "pending") ring(); });
   else ring();
   return { approval, message_id: msgId };
 }
@@ -11793,21 +11801,30 @@ function hubBotVirtualApprovalRequester(): PeerWithAlias {
   };
 }
 
-/** What the person already answered to the very question HubBot is about to ask, unless it says why it asks again. */
-async function alreadyAnsweredForHubBot(body: Record<string, unknown>): Promise<Response | null> {
+/**
+ * Why a card HubBot is about to make does not come: the person already answered
+ * that very question, or it is a deploy that lacks a check (verified_deploys.ts).
+ * Not when HubBot says why it asks again.
+ */
+async function refusalForHubBot(body: Record<string, unknown>): Promise<Response | null> {
   if (typeof body.requester_id !== "string" || body.requester_id.trim().toLowerCase() !== HUBBOT_ID) return null;
   if (typeof body.repeat_reason === "string" && body.repeat_reason.trim()) return null;
   if (Array.isArray(body.fields) && body.fields.length) return null;
   const { title, summary } = validateApprovalTextFields(body.title, body.summary);
+  const options = normalizeApprovalOptions(body.options !== undefined ? body.options : body.choices, title, summary);
+  const lacking = verifiedDeploys.beforeCard({ requesterId: HUBBOT_ID, title, summary, options, multiSelect: body.multi_select === true });
   const answered = await approvalMerge.answeredBefore({
     title,
     summary,
-    options: normalizeApprovalOptions(body.options !== undefined ? body.options : body.choices, title, summary),
+    options,
     targetHumanId: resolveApprovalTargetHuman(body.target_human_id).id,
     roomId: resolveApprovalTaskBinding(body.task_id, normalizeRoomId(body.source_room_id)).roomId,
     multiSelect: body.multi_select === true,
   });
-  return answered ? Response.json({ ok: false, already_answered: answered }, { headers: { "Cache-Control": "no-store" } }) : null;
+  const refusal = answered ? { already_answered: answered } : { lacking: await lacking };
+  return answered || "lacking" in refusal && refusal.lacking
+    ? Response.json({ ok: false, ...refusal }, { headers: { "Cache-Control": "no-store" } })
+    : null;
 }
 
 function handleCreateHumanApproval(body: Record<string, unknown>): { approval: HumanApprovalPublic; message_id: number } {
@@ -12468,6 +12485,8 @@ function applyHumanApprovalDecision(
       source_approval_id: number;
     }>;
     vaultLeaseMetaRaw?: string | null;
+    /** A setting of the owner answered, not a press: `decidedById` is HubBot, and the bot hears it from the hub. */
+    bySetting?: string;
   },
 ): { ok: boolean; status: number; error?: string; message?: string; approval?: HumanApprovalPublic | null; message_id?: number } {
   const existing = getHumanApproval(id);
@@ -12492,9 +12511,9 @@ function applyHumanApprovalDecision(
       // Step 1: update human_approvals FIRST (one-way pending transition).
       const updated = db.run(
         `UPDATE human_approvals
-         SET status = ?, decision_note = ?, selected_option = ?, answers_json = ?, decided_by = ?, decided_at = ?, revision = ?
+         SET status = ?, decision_note = ?, selected_option = ?, answers_json = ?, decided_by = ?, decided_at = ?, revision = ?, by_setting = ?
          WHERE id = ? AND status = 'pending'`,
-        [input.decision, storedNote, selectedOption || null, answersJson, storedDecidedBy, decidedAt, nextRevision, id],
+        [input.decision, storedNote, selectedOption || null, answersJson, storedDecidedBy, decidedAt, nextRevision, input.bySetting ?? null, id],
       );
       const changes = Number(updated.changes) || 0;
       if (changes !== 1) return changes;
@@ -12565,7 +12584,7 @@ function applyHumanApprovalDecision(
   if (humanSender && (humanSender.role ?? "").toLowerCase() !== "human" && humanSender.id !== "dashboard") {
     humanSender = null;
   }
-  if (!humanSender && approval.target_human_id !== "dashboard") {
+  if (!humanSender && !input.bySetting && approval.target_human_id !== "dashboard") {
     const targetPeer = getPeer(approval.target_human_id);
     if (targetPeer && (targetPeer.role ?? "").toLowerCase() === "human") humanSender = targetPeer;
   }
@@ -12654,9 +12673,11 @@ function applyHumanApprovalDecision(
         id: approval.id,
         approved: input.decision === "approved",
         options: approvedOptions(approval, selectedOption),
-        note: Boolean(input.note)
+        note: Boolean(input.note && !input.bySetting)
           || Boolean(typeof approval.answers?.other_text === "string" && approval.answers.other_text.trim())
           || approval.fields.length > 0,
+        card: `${approval.title}\n${approval.summary}`.trim(),
+        choices: approval.options,
       },
     });
     if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {
@@ -12687,15 +12708,15 @@ function applyHumanApprovalDecision(
   return { ok: true, status: 200, approval, message_id: replyId };
 }
 
-/** Takes back a card HubBot laid down itself, because its question is over. */
-function withdrawHubBotCard(id: number, reason: string): void {
+/** Takes back an open card whose question is over: HubBot's own, or one a setting of the owner sends back. */
+function withdrawHubBotCard(id: number, reason: string, bySetting: string | null = null): boolean {
   const card = getHumanApproval(id);
-  if (card?.status !== "pending") return;
+  if (card?.status !== "pending") return false;
   const at = new Date().toISOString();
   const changed = db.transaction(() => {
     const updated = db.run(
-      "UPDATE human_approvals SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ? WHERE id = ? AND status = 'pending'",
-      [reason, HUBBOT_ID, at, card.revision + 1, id],
+      "UPDATE human_approvals SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ?, by_setting = ? WHERE id = ? AND status = 'pending'",
+      [reason, HUBBOT_ID, at, card.revision + 1, bySetting, id],
     );
     if (Number(updated.changes) !== 1) return false;
     insertActivityEvent({
@@ -12709,11 +12730,26 @@ function withdrawHubBotCard(id: number, reason: string): void {
     });
     return true;
   })();
-  if (!changed) return;
+  if (!changed) return false;
+  clearUnansweredForApprovals([card], at);
   markApprovalRelayMessagesDelivered([card.relay_message_id], { virtualOnly: true });
   approvalMerge.settled(id);
   broadcastCardMessage(card.relay_message_id);
   broadcastSnapshot();
+  return true;
+}
+
+/** The hub's word to whoever raised a card, in their own room. */
+function tellRequester(requesterId: string, text: string, from = { id: "dashboard", alias: "Dashboard", human: false }): void {
+  if (isHubBotTargetId(requesterId)) {
+    const sent = handleHubBotSendMessage({ from_id: from.id, from_alias: from.alias, from_role: "human", text, attachments: [], reply_to_id: null });
+    if (sent.ok && typeof sent.message_id === "number") {
+      db.run("UPDATE messages SET unanswered_cleared_at = ? WHERE id = ? AND unanswered_cleared_at IS NULL", [new Date().toISOString(), sent.message_id]);
+    }
+    return;
+  }
+  const messageId = insertMessageRow(from.id, requesterId, text, from.alias, from.human ? "peer" : "system", [], `direct:${requesterId}`, null, new Date().toISOString());
+  notifyMessage(requesterId, messageId);
 }
 
 /** Close a request that came up again. It is neither approved nor declined, and never closes for a card that is closed itself. */
@@ -12772,7 +12808,7 @@ function tellMergedAsker(card: MergedCard, keptId: number): void {
   if (!kept || kept.status === "pending") return;
   const decider = kept.decided_by ? getPeer(kept.decided_by) : null;
   const human = decider && (decider.role ?? "").toLowerCase() === "human" ? decider : null;
-  const from = { id: human?.id ?? "dashboard", alias: human ? (human.alias ?? human.id) : "Dashboard" };
+  const from = { id: human?.id ?? "dashboard", alias: human ? (human.alias ?? human.id) : "Dashboard", human: Boolean(human) };
   const text = kept.status === "cancelled"
     ? `🚫 [합친 승인 #${card.id}] ${card.title}\n같은 요청이라 #${kept.id}(으)로 합쳤는데, 그 요청이 답 없이 취소됐습니다. 아직 필요하면 다시 올려 주세요.`
     : kept.decided_at !== null && kept.decided_at < card.askedAt ? answeredBeforeNote(card, kept) : [
@@ -12780,15 +12816,7 @@ function tellMergedAsker(card: MergedCard, keptId: number): void {
       `같은 요청 #${kept.id} '${kept.title}'에 답이 나왔습니다: ${answerOf(kept)}`,
       `이 답에 따르는 일은 ${kept.requester_alias || kept.requester_id}이(가) 맡습니다. 같은 일을 또 하거나 다시 여쭙지 말고, 이 답을 기다리던 나머지 일만 이어 가세요. 미루거나 고치라는 답이면 나머지 일도 멈추세요.`,
     ].join("\n");
-  if (isHubBotTargetId(card.requesterId)) {
-    const sent = handleHubBotSendMessage({ from_id: from.id, from_alias: from.alias, from_role: "human", text, attachments: [], reply_to_id: null });
-    if (sent.ok && typeof sent.message_id === "number") {
-      db.run("UPDATE messages SET unanswered_cleared_at = ? WHERE id = ? AND unanswered_cleared_at IS NULL", [new Date().toISOString(), sent.message_id]);
-    }
-    return;
-  }
-  const messageId = insertMessageRow(from.id, card.requesterId, text, from.alias, human ? "peer" : "system", [], `direct:${card.requesterId}`, null, new Date().toISOString());
-  notifyMessage(card.requesterId, messageId);
+  tellRequester(card.requesterId, text, from);
 }
 
 /** The choices the person picked on a card, in the card's own words. */
@@ -27086,6 +27114,49 @@ const approvalMerge: ApprovalMerge = createApprovalMerge({
   localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
 });
 
+const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
+  db,
+  isOn: () => {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    return config.deploy_autonomy === "verified" && hubBotRuntime() === "rust" && deriveHubBotMode(config) === "autonomous";
+  },
+  askHubBot: async (request) => {
+    const result = await callRustHubBot<{ ok?: unknown; go?: unknown; choice?: unknown; missing?: unknown }>("POST", "/internal/verified-deploy", {
+      request,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: Math.min(hubBotRustTimeoutMs(60_000), 60_000) });
+    const { data } = result;
+    if (!result.ok || result.status < 200 || result.status >= 300 || data?.ok !== true) return null;
+    return {
+      go: data.go === true,
+      choice: typeof data.choice === "string" ? data.choice : "",
+      missing: Array.isArray(data.missing) ? data.missing.filter((name): name is string => typeof name === "string") : [],
+    };
+  },
+  compared: (id) => approvalMerge.compared(id),
+  isHubBot: isHubBotTargetId,
+  approve: (id, choice) => {
+    const card = getHumanApproval(id);
+    const picks = Boolean(card && card.options.length >= APPROVAL_OPTION_MIN_COUNT);
+    if (!card || (picks ? !card.options.includes(choice) : choice !== "")) return false;
+    return applyHumanApprovalDecision(id, {
+      decision: "approved",
+      note: `${APPROVED_NOTE}. ${RUN_NOTE}`,
+      selectedOption: choice,
+      decidedById: HUBBOT_ID,
+      bySetting: VERIFIED_DEPLOY,
+    }).ok;
+  },
+  giveBack: (id, text) => {
+    const card = getHumanApproval(id);
+    if (!card || !withdrawHubBotCard(id, "배포에 필요한 확인이 빠져 봇에게 돌려보냈습니다", VERIFIED_DEPLOY)) return false;
+    tellRequester(card.requester_id, text);
+    return true;
+  },
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
+});
+
 const owedAnswers = createOwedAnswers({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -29212,8 +29283,8 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/approvals": {
           // A bot asks for approval only as itself (never as hubbot / another bot).
           bindPeerIdentity(req, body, ["requester_id"]);
-          const answered = await alreadyAnsweredForHubBot(body);
-          if (answered) return answered;
+          const refusal = await refusalForHubBot(body);
+          if (refusal) return refusal;
           // HubBot gave up waiting: it would never hear of this card and make another one.
           if (req.signal.aborted) return Response.json({ error: "request_aborted" }, { status: 499 });
           const result = handleCreateHumanApproval(body);

@@ -1767,6 +1767,9 @@ class DemoHubApiClient extends HubApiClient {
       worksAlone: body['action_autonomy'] == null
           ? _hubBotConfig.worksAlone
           : body['action_autonomy'] == 'operator',
+      deploysAlone: body['deploy_autonomy'] == null
+          ? _hubBotConfig.deploysAlone
+          : body['deploy_autonomy'] == 'verified',
       autoWelcome: body['auto_welcome'] == null
           ? _hubBotConfig.autoWelcome
           : body['auto_welcome'] == true,

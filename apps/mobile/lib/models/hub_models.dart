@@ -3556,6 +3556,7 @@ class HubBotConfig {
     this.oauthRefreshUrl = '',
     this.confirmBeforeAction = true,
     this.worksAlone,
+    this.deploysAlone,
     this.autoWelcome = true,
     this.systemPrompt = '',
     this.updateMode = '',
@@ -3621,6 +3622,10 @@ class HubBotConfig {
   /// Whether HubBot finishes reversible work without a card. `null`: this hub
   /// does not know the setting yet.
   final bool? worksAlone;
+
+  /// Whether a deploy that was tested, reviewed and backed up goes ahead
+  /// without a card. `null`: this hub does not know the setting yet.
+  final bool? deploysAlone;
   final bool autoWelcome;
   final String systemPrompt;
   final String updateMode;
@@ -3951,6 +3956,7 @@ class HubBotConfig {
       oauthRefreshUrl: oauthRefreshUrl,
       confirmBeforeAction: confirmBeforeAction,
       worksAlone: worksAlone,
+      deploysAlone: deploysAlone,
       autoWelcome: autoWelcome,
       systemPrompt: systemPrompt,
       updateMode: updateMode,
@@ -4034,6 +4040,7 @@ class HubBotConfig {
       oauthRefreshUrl: oauthRefreshUrl,
       confirmBeforeAction: confirmBeforeAction,
       worksAlone: worksAlone,
+      deploysAlone: deploysAlone,
       autoWelcome: autoWelcome,
       systemPrompt: systemPrompt,
       updateMode: updateMode,
@@ -4195,6 +4202,9 @@ class HubBotConfig {
       confirmBeforeAction: raw['confirm_before_action'] != false,
       worksAlone: raw['action_autonomy'] is String
           ? raw['action_autonomy'] == 'operator'
+          : null,
+      deploysAlone: raw['deploy_autonomy'] is String
+          ? raw['deploy_autonomy'] == 'verified'
           : null,
       autoWelcome: raw['auto_welcome'] != false,
       systemPrompt:

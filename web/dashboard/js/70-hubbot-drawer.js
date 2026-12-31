@@ -241,6 +241,7 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
   user_timezone: text(v.userTimezone).trim(),
  };
  if (typeof v.worksAlone === 'boolean') payload.action_autonomy = v.worksAlone ? 'operator' : 'ask_each';
+ if (typeof v.deploysAlone === 'boolean') payload.deploy_autonomy = v.deploysAlone ? 'verified' : 'ask';
  if (saveIntent === 'preserve') {
   // Preserve mode never touches provider/model/base/auth or OAuth fields.
   payload.reasoning_effort = hubBotNormalizeReasoningEffort(v.reasoningEffort, hubBotReasoningLevelsFor(ex, text(ex.provider).trim(), text(ex.model).trim()));
@@ -1179,6 +1180,11 @@ function syncHubBotDialog() {
  if ($('hubbotOauthRefreshToken')) $('hubbotOauthRefreshToken').value = '';
  if ($('hubbotConfirmBeforeAction')) $('hubbotConfirmBeforeAction').checked = cfg.confirm_before_action !== false;
  if ($('hubbotActionAutonomy')) $('hubbotActionAutonomy').checked = cfg.action_autonomy === 'operator';
+ if ($('hubbotDeployAutonomyRow')) {
+  // An older hub does not know this setting.
+  $('hubbotDeployAutonomyRow').hidden = typeof cfg.deploy_autonomy !== 'string';
+  $('hubbotDeployAutonomy').checked = cfg.deploy_autonomy === 'verified';
+ }
  syncHubBotAutonomyToggle();
  if ($('hubbotAutoWelcome')) $('hubbotAutoWelcome').checked = cfg.auto_welcome !== false;
  if ($('hubbotProactiveWatchdog')) $('hubbotProactiveWatchdog').checked = hubBotWatchdogEnabled(cfg);
@@ -1395,6 +1401,7 @@ function collectHubBotConfigFormValues() {
   oauthRefreshToken: $('hubbotOauthRefreshToken') ? $('hubbotOauthRefreshToken').value : '',
   confirmBeforeAction: Boolean($('hubbotConfirmBeforeAction') && $('hubbotConfirmBeforeAction').checked),
   worksAlone: $('hubbotActionAutonomy') ? Boolean($('hubbotActionAutonomy').checked) : undefined,
+  deploysAlone: $('hubbotDeployAutonomyRow') && !$('hubbotDeployAutonomyRow').hidden ? Boolean($('hubbotDeployAutonomy').checked) : undefined,
   autoWelcome: Boolean($('hubbotAutoWelcome') && $('hubbotAutoWelcome').checked),
   proactiveWatchdog: $('hubbotProactiveWatchdog') ? Boolean($('hubbotProactiveWatchdog').checked) : true,
   stallThresholdMinutes: $('hubbotStallMinutes') ? $('hubbotStallMinutes').value : 15,

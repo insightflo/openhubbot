@@ -54,6 +54,8 @@ interface ApprovalRow {
   decision_note: string | null;
   decided_at: string | null;
   replaced_by: number | null;
+  /** The owner's setting that answered it instead of a press. */
+  by_setting: string | null;
 }
 
 export interface CardMessage {
@@ -182,6 +184,8 @@ export function createSettledCards(deps: SettledCardsDeps) {
     const at = approval.decided_at ? `${when(Date.parse(approval.decided_at))}에 ` : "";
     const words = (approval.decision_note ?? approval.selected_option ?? "").trim();
     const tail = words ? `: ${words}` : "";
+    if (approval.by_setting && approval.status === "approved") return `✅ ${at}묻지 않고 승인했어요. 켜 두신 '확인이 끝난 배포는 묻지 않기' 설정이에요.`;
+    if (approval.by_setting && approval.status === "cancelled") return `↩️ ${at}봇에게 돌려보냈어요. 시험, 검토, 백업 가운데 빠진 것을 채워 다시 올려요.`;
     if (approval.status === "approved") return `✅ ${at}승인하셨어요${tail || "."}`;
     if (approval.status === "rejected") return `❌ ${at}거절하셨어요${tail || "."}`;
     if (approval.status === "revised") return `💬 ${at}수정을 요청하셨어요${tail || "."}`;

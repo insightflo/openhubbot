@@ -1194,6 +1194,43 @@ void main() {
       );
     }
 
+    for (final known in <bool>[true, false]) {
+      testWidgets(
+        known
+            ? 'deploying without asking is off until chosen'
+            : 'deploying without asking is absent on an older hub',
+        (tester) async {
+          const key = ValueKey('hubbot-deploys-alone-switch');
+          final fake = _FakeHub(
+            configPayload: <String, dynamic>{
+              ..._configPayload(),
+              if (known) 'deploy_autonomy': 'ask',
+            },
+          );
+          final controller = await _createController(fake);
+          addTearDown(() async {
+            controller.dispose();
+            await fake.dispose();
+          });
+          await _pumpSheet(tester, controller);
+          await _openTab(tester, 'ops');
+          if (known) {
+            expect(tester.widget<SwitchListTile>(find.byKey(key)).value, isFalse);
+            await _tapVisible(tester, key);
+          } else {
+            expect(find.byKey(key), findsNothing);
+            await _tapVisible(tester, const ValueKey('hubbot-auto-welcome-switch'));
+          }
+          await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+          expect(
+            fake.configPuts.single['deploy_autonomy'],
+            known ? 'verified' : isNull,
+          );
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
     testWidgets('accepted rules are listed, switched off and deleted', (
       tester,
     ) async {

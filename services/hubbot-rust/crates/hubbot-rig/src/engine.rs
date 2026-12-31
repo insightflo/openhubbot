@@ -97,6 +97,7 @@ use crate::tools::{
     routine_base_tool_names, routine_outreach_opt_in_tool_names,
     routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
+use crate::verified_deploy::{self, VerifiedDeployResponse};
 use crate::working_notes::{self, is_working_notes};
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -767,6 +768,10 @@ pub struct ApprovalDecision {
     pub options: Vec<String>,
     /// The person added words of their own, which may change the terms.
     pub note: bool,
+    /// What the card said, title first. Blank from a hub that does not tell.
+    pub card: String,
+    /// Every choice the card offered.
+    pub choices: Vec<String>,
 }
 
 /// What became of one approved card.
@@ -1092,6 +1097,14 @@ pub struct SameRequestsRequest {
     pub new: Value,
     /// The ones it may repeat, each with its `id`.
     pub others: Vec<Value>,
+    pub config: Option<HubBotConfig>,
+}
+
+/// A new approval request that may be a deploy the owner need not press for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerifiedDeployRequest {
+    pub request: Value,
     pub config: Option<HubBotConfig>,
 }
 
@@ -7644,6 +7657,42 @@ impl HubBotEngine {
         }
     }
 
+    /// Whether an approval request is a deploy that the owner's setting covers
+    /// (see `verified_deploy`).
+    pub async fn check_deploy_request(
+        &self,
+        request: VerifiedDeployRequest,
+    ) -> VerifiedDeployResponse {
+        let VerifiedDeployRequest { request, config } = request;
+        if !request.is_object() || verified_deploy::plainly_the_persons(&request) {
+            return VerifiedDeployResponse::for_the_person("its words");
+        }
+        let llm = match self.background_llm_client(config).await {
+            Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
+            Err(error) => return VerifiedDeployResponse::failed(error),
+        };
+        let started = Instant::now();
+        let messages = [
+            LlmMessage::system(verified_deploy::SYSTEM_PROMPT),
+            LlmMessage::user(verified_deploy::user_prompt(&request)),
+        ];
+        let read = || llm.complete(&messages, &[], None, CancellationToken::new());
+        let answer = match tokio::try_join!(read(), read()) {
+            Ok((first, second)) => verified_deploy::verdict(&first.text, &second.text, &request),
+            Err(error) => return VerifiedDeployResponse::failed(error.to_string()),
+        };
+        tracing::info!(
+            request = same_request::id_of(&request),
+            go = answer.go,
+            missing = ?answer.missing,
+            // Which part, and none of the request's own words.
+            reason = answer.reason.as_deref().and_then(|reason| reason.split(':').next()),
+            ms = started.elapsed().as_millis() as u64,
+            "deploy request read"
+        );
+        answer
+    }
+
     /// Returns when a confirmation card may have changed.
     pub async fn confirm_card_changed(&self) {
         self.pool.confirm_card_changed().await;
@@ -8041,7 +8090,8 @@ impl HubBotEngine {
                         let now = now_ms();
                         let cards =
                             waiting_cards_block(&Cards(&self.pool).waiting(now, CARD_LEFT_MS), now);
-                        [items, cards, own_acts_block(&self.pool, now)]
+                        let deploys = verified_deploy::briefing_block(&context.verified_deploys);
+                        [items, cards, own_acts_block(&self.pool, now), deploys]
                             .into_iter()
                             .filter(|block| !block.is_empty())
                             .collect::<Vec<_>>()
@@ -10743,6 +10793,11 @@ impl HubBotEngine {
                     person: &request.sender_id,
                     said: person_said(request),
                     answered: request.answered_text.as_deref(),
+                    // Work bound to the card has run by itself already.
+                    decided: request
+                        .approval_decision
+                        .as_ref()
+                        .filter(|_| request.carried_on.is_none()),
                     job_id: None,
                     reporter: None,
                 };
@@ -14520,6 +14575,7 @@ async fn run_background_job_inner(
                 person: "",
                 said: None,
                 answered: None,
+                decided: None,
                 job_id: Some(job.id),
                 // A follow-up reads what bots wrote back, from any of them.
                 reporter: match &report_context {
@@ -14545,7 +14601,10 @@ async fn run_background_job_inner(
                     )
                     .await
                 }
-                Clearance::Person => None,
+                Clearance::Person => errand
+                    .needless_card(&action, &peers)
+                    .await
+                    .map(str::to_owned),
             };
             if let Some(held) = held {
                 non_duplicate_count = non_duplicate_count.saturating_add(1);

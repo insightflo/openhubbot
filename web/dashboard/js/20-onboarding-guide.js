@@ -1628,6 +1628,8 @@ function applyStaticLang() {
  setTxt('#hubbotConfirmBeforeActionLabel', '실행 전 확인 받기', 'Confirm before actions');
  setTxt('#hubbotActionAutonomyLabel', '되돌릴 수 있는 일은 알아서 하기', 'Finish reversible work without asking');
  setTxt('#hubbotActionAutonomyHint', '봇에게 일 시키기, 업무 정리처럼 되돌릴 수 있는 일은 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.', 'Reversible work, such as instructing your bots or tidying tasks, is done without a card. Money, deletion, publishing or sending outside, deploys and secrets still ask.');
+ setTxt('#hubbotDeployAutonomyLabel', '확인이 끝난 배포는 묻지 않기', 'Do not ask about checked deploys');
+ setTxt('#hubbotDeployAutonomyHint', '시험, 검토, 백업이 끝났고 되돌릴 수 있는 배포는 묻지 않고 하고 결과만 브리핑에서 알려 드립니다. 빠진 것이 있으면 봇에게 돌려보냅니다. 돈, 삭제, 글 발행, 권한이 걸린 일은 계속 묻습니다.', 'A deploy that was tested, reviewed and backed up, and that can be undone, goes ahead and you read the result in the briefing. If one of these is missing, it goes back to its bot. Money, deletion, publishing posts and permissions still ask.');
  setTxt('#hubbotAskRulesTitle', '앞으로 묻지 않는 일', 'No longer asked');
  setTxt('#hubbotAskRulesHint', '카드에서 수락하신 일은 묻지 않고 하고 결과만 알려 드립니다. 끄면 바로 다시 묻습니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 규칙이 있어도 묻습니다.', 'What you accepted on a card is done without asking, and you only see the result. Switch one off and HubBot asks again at once. Money, deletion, publishing or sending outside, deploys and secrets still ask.');
  setTxt('#hubbotAutoWelcomeLabel', '첫 진입 자동 환영 안내', 'Automatic welcome on first visit');
