@@ -415,7 +415,7 @@ function departmentFacts(db: Database, unit: Department, timeZone: string): stri
   return [
     `- ${unit.name}${unit.goal ? `: ${unit.goal}` : ""}`,
     ...departmentMeasures(unit).map((m) => [measureLine(m), m.now ? [sinceText(m, timeZone), `${day(m.now.at, timeZone)} 기록`, m.targetBy && `${m.targetBy}까지`].filter(Boolean).join(", ") : `${unreadText(m, timeZone)} 잴 방법: ${m.how}`].join(". ")),
-    round?.situation ? `조사한 상황${round.started_at ? `(${day(round.started_at, timeZone)})` : ""}: ${round.situation}` : "",
+    round?.situation ? `조사한 상황${round.started_at ? `(${day(round.started_at, timeZone)}에 쓴 글)` : ""}: ${round.situation}` : "",
     round?.because ? `까닭: ${round.because}` : "",
     round ? `${unit.cycle ? `${round.no}회차 진행 중` : "계획만 있고 아직 시작하지 않음"}: ${round.bets.map((bet) => workFacts(db, bet, timeZone)).join(", ")}, 평가 ${day(round.review_at, timeZone)}` : "",
     learned ? `지난 회차에서 배운 것: ${learned}` : "",
@@ -482,7 +482,7 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   if (left.length) {
     // The first call comes empty to ask how the departments stand; nothing else is wrong with it.
     if (!areas.length) errors.length = 0;
-    errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(db, unit, timeZone)).join("\n")}\n여기 적힌 상황과 진행만 사실로 쓰세요. 더 필요한 것은 조회해서 확인하고, 시작했는지 모르는 일을 "진행 중"이라고 쓰거나, 어느 부서 일인지 기록에 없는 일을 그 부서의 성과로 쓰지 마세요.`);
+    errors.unshift(`areas: 빠진 부서가 있습니다: ${left.map((unit) => unit.name).join(", ")}. 사용자가 일부만 물었을 때만 only_some을 true로 둡니다. 부서마다 지금 이렇습니다.\n${left.map((unit) => departmentFacts(db, unit, timeZone)).join("\n")}\n여기 적힌 상황과 진행만 사실로 쓰세요. 더 필요한 것은 조회해서 확인하고, 시작했는지 모르는 일을 "진행 중"이라고 쓰거나, 어느 부서 일인지 기록에 없는 일을 그 부서의 성과로 쓰지 마세요. 글 속의 "오늘"은 그 글을 쓴 날이고, 마감이나 예정일은 끝낸 날이 아닙니다.`);
   }
   if (errors.length) throw new RequestValidationError(`results를 고쳐 다시 부르세요.\n- ${errors.slice(0, 20).join("\n- ")}`);
   return { headline, period: line(body.period, 60), areas, decisions };

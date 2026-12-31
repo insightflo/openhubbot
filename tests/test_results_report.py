@@ -298,7 +298,7 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
             bets = [{"kind": "execute", "title": "안부 묻기", "bot_id": "p1", "measure_id": self.measures["단골 관리"], "expect": 1, "days": 7, "message": "", "task_id": 8}]
             db.execute("INSERT INTO company_cycles (unit_id, no, state, started_at, review_at, situation, bets_json) VALUES (?, 1, 'draft', '2026-01-11T00:00:00Z', '2026-01-18T00:00:00Z', '손님의 62%가 한 번만 옵니다.', ?)", (unit, json.dumps(bets)))
         told = self._report("새 메뉴")[1]["message"]
-        for part in ("손님의 62%가 한 번만 옵니다.", "계획만 있고 아직 시작하지 않음", "task:8 진행 중으로 적힘, 1/10 갱신, 남긴 글 없음", "1/9부터 접속이 없음"):
+        for part in ("조사한 상황(1/11에 쓴 글): 손님의 62%가 한 번만 옵니다.", "계획만 있고 아직 시작하지 않음", "task:8 진행 중으로 적힘, 1/10 갱신, 남긴 글 없음", "1/9부터 접속이 없음"):
             self.assertIn(part, told)
         # What the hub looked into itself needs no further source.
         self.assertEqual(self._report("단골 관리", only_some=True, headline="단골 관리가 늦습니다.")[0], 201)
