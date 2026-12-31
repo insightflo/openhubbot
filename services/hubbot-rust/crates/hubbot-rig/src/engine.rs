@@ -7665,10 +7665,7 @@ impl HubBotEngine {
     ) -> VerifiedDeployResponse {
         let VerifiedDeployRequest { request, config } = request;
         if !request.is_object() || verified_deploy::plainly_the_persons(&request) {
-            return VerifiedDeployResponse {
-                ok: true,
-                ..VerifiedDeployResponse::default()
-            };
+            return VerifiedDeployResponse::for_the_person("its words");
         }
         let llm = match self.background_llm_client(config).await {
             Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
@@ -7688,6 +7685,8 @@ impl HubBotEngine {
             request = same_request::id_of(&request),
             go = answer.go,
             missing = ?answer.missing,
+            // Which part, and none of the request's own words.
+            reason = answer.reason.as_deref().and_then(|reason| reason.split(':').next()),
             ms = started.elapsed().as_millis() as u64,
             "deploy request read"
         );
