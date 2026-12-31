@@ -1196,6 +1196,8 @@ pub enum JobsError {
     StaleRevision(String),
     #[error("not_found: {0}")]
     MissingData(String),
+    #[error("stale inbox claim token: {0}")]
+    StaleInboxClaimToken(String),
 }
 
 struct QueuedJob {
@@ -2528,6 +2530,102 @@ impl WorkSessionPool {
             "UPDATE hubbot_jobs SET steering_notes_json = ? WHERE id = ?",
             params![serde_json::to_string(&notes)?, id],
         )?;
+        Ok(())
+    }
+
+    /// Steer a live job AND atomically attach the claimed inbox rows this
+    /// dispatch still holds: the steering note is recorded and the rows
+    /// transition `pending -> queued` bound to `id` in ONE transaction
+    /// ([`attach_pending_reports_tx`] runs inside the same commit as the
+    /// note append), so steered rows settle with exactly this job and the
+    /// periodic live reconciler can never re-claim and re-dispatch them
+    /// after the steer.
+    ///
+    /// The live steering channel is verified first (it must exist and
+    /// still accept instructions), then the note append and the inbox
+    /// attach commit atomically, and only the committed note is handed to
+    /// the live channel. Ordering the transaction BEFORE the send means a
+    /// stale claim token fails closed with
+    /// [`JobsError::StaleInboxClaimToken`] and rolls the whole transaction
+    /// back WITHOUT ever delivering a spurious steering note to the
+    /// running job — the newer claimant keeps the row. A channel that
+    /// closes in the narrow window between the pre-flight check and the
+    /// send fails after the commit: the durable note and the attached
+    /// rows simply ride the job's next settle/resume instead of the live
+    /// turn.
+    pub(crate) fn steer_job_with_pending_reports(
+        &self,
+        id: i64,
+        message: &str,
+        attach: &PendingReportAttach,
+    ) -> Result<(), JobsError> {
+        if attach.report_keys.is_empty() {
+            return self.steer_job(id, message);
+        }
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(JobsError::Validation(
+                "steering message must not be empty".to_owned(),
+            ));
+        }
+        if self.inner.require_job(id)?.is_terminal() {
+            return Err(JobsError::NotActive(id));
+        }
+
+        let sender = self
+            .inner
+            .lock_running()
+            .get(&id)
+            .map(|running| running.steering_tx.clone())
+            .or_else(|| {
+                self.inner
+                    .lock_queue()
+                    .iter()
+                    .find(|queued| queued.id == id)
+                    .map(|queued| queued.steering_tx.clone())
+            });
+        let Some(sender) = sender else {
+            return Err(JobsError::SteeringUnavailable(format!(
+                "job {id} has no live steering channel"
+            )));
+        };
+        // Pre-flight: refuse early (nothing recorded, nothing attached)
+        // when the live end is already gone, preserving the guarantee that
+        // an instruction the job can no longer take is never recorded.
+        sender.can_accept().map_err(|refused| {
+            JobsError::SteeringUnavailable(match refused {
+                SteeringRefused::Full => format!("job {id} has too many waiting instructions"),
+                SteeringRefused::Closed => format!("job {id} no longer takes instructions"),
+            })
+        })?;
+
+        // ONE transaction, BEFORE the live send: the durable steering note
+        // and the `pending -> queued` inbox attach (bound to this job)
+        // commit together, or not at all — a stale claim token rolls both
+        // back and the running job never sees the note.
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let current = query_optional_record(&tx, id)?.ok_or(JobsError::NotFound(id))?;
+        let mut notes = current.steering_notes();
+        notes.push(message.to_owned());
+        tx.execute(
+            "UPDATE hubbot_jobs SET steering_notes_json = ? WHERE id = ?",
+            params![serde_json::to_string(&notes)?, id],
+        )?;
+        attach_pending_reports_tx(&tx, id, attach)?;
+        tx.commit()?;
+        drop(conn);
+
+        // The committed note reaches the live turn last: a channel that
+        // raced closed here keeps the durable note and the attached rows
+        // bound to the job (settling with its next resume), and the caller
+        // falls back to the event-driven wait path.
+        sender.send(message).map_err(|refused| {
+            JobsError::SteeringUnavailable(match refused {
+                SteeringRefused::Full => format!("job {id} has too many waiting instructions"),
+                SteeringRefused::Closed => format!("job {id} no longer takes instructions"),
+            })
+        })?;
         Ok(())
     }
 
@@ -3870,6 +3968,66 @@ impl WorkSessionPool {
         }
         tx.commit()?;
         Ok(released)
+    }
+
+    /// Renew the drain leases of claims a dispatcher still holds on
+    /// `'pending'` rows — the guard for an unbounded open-job wait
+    /// (`dispatch_bot_report_for_open_job` can loop on a running LLM turn
+    /// far past the 30s default lease). Each `(report_key, claim_token)`
+    /// pair must match exactly (`WHERE status = 'pending' AND
+    /// claim_token = ?`), so:
+    ///
+    /// * a row still owned by this dispatcher gets
+    ///   `claim_lease_until_ms = now_ms + lease_ms` (the periodic live
+    ///   reconciler can never re-claim and double-dispatch it);
+    /// * a row settled, attached, or re-claimed under a newer token is NOT
+    ///   renewed — the returned count stays below `claims.len()` and the
+    ///   caller must abort the dispatch instead of double-dispatching.
+    ///
+    /// Returns how many claims were actually renewed. Zero claims renews
+    /// zero rows (the legacy id-less dispatch path carries no lease).
+    pub fn renew_pending_report_lease(
+        &self,
+        claims: &[(String, String)],
+        lease_ms: i64,
+        now_ms: i64,
+    ) -> Result<usize, JobsError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let lease_ms = lease_ms.max(1);
+        let conn = self.inner.lock_db();
+        let mut renewed = 0;
+        for (report_key, claim_token) in claims {
+            renewed += conn.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET claim_lease_until_ms = ?1, updated_at_ms = ?2
+                 WHERE report_key = ?3 AND status = 'pending' AND claim_token = ?4",
+                params![now_ms + lease_ms, now_ms, report_key, claim_token],
+            )?;
+        }
+        Ok(renewed)
+    }
+
+    /// Read-only current status of one durable inbox row — the ingress
+    /// duplicate-replay fast path. NEVER claims and NEVER writes: a known
+    /// row's current status is the authoritative replay answer
+    /// (`pending`/`queued` → 202 not digested, `applied` → 200 digested,
+    /// `unapplied` → 200 not accepted) even while the RAM coalesce buffer
+    /// is at capacity, because a duplicate never enters the buffer.
+    pub fn lookup_pending_report_status(
+        &self,
+        report_key: &str,
+    ) -> Result<Option<String>, JobsError> {
+        let conn = self.inner.lock_db();
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![report_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(status)
     }
 
     /// Close `queued` inbox rows whose target job can no longer consume
@@ -5873,10 +6031,6 @@ fn close_stranded_row_tx(
 /// transition that consumes them) so settlement can later mark exactly these
 /// rows `applied`, and a crash before execution still recovers them through
 /// the job's `pending_resume_json`.
-/// Mark the claimed inbox rows `queued` on `job_id` (atomically with the job
-/// transition that consumes them) so settlement can later mark exactly these
-/// rows `applied`, and a crash before execution still recovers them through
-/// the job's `pending_resume_json`.
 ///
 /// Exact binding (G1-B): when `attach.claim_tokens` carries a token for a
 /// key, the update additionally requires `AND claim_token = ?` — so a stale
@@ -5884,6 +6038,14 @@ fn close_stranded_row_tx(
 /// NEVER overwrite the row. The lease deadline is cleared on the transition
 /// to `queued` (the claim token itself is kept so the idempotent re-attach
 /// on resume still binds).
+///
+/// Fail-closed (G1-B verdict): when an expected token no longer owns the
+/// row (`rows_affected == 0` — the row is missing, settled, or re-claimed
+/// under a newer token) this returns
+/// [`JobsError::StaleInboxClaimToken`] instead of a warning, so the
+/// enclosing enqueue/resume/steer transaction ROLLS BACK and can never
+/// commit a job whose inbox rows belong to a newer claimant. Token-less
+/// attaches (legacy resume payloads) keep the benign skip-and-warn path.
 fn attach_pending_reports_tx(
     tx: &Connection,
     job_id: i64,
@@ -5927,10 +6089,18 @@ fn attach_pending_reports_tx(
             )?,
         };
         if updated == 0 {
+            if let Some(token) = attach.claim_tokens.get(key) {
+                // Fail closed: the whole enclosing transaction rolls back, so
+                // a stale drainer can never commit a job (enqueue/resume/
+                // steer) whose inbox rows belong to a newer claimant.
+                return Err(JobsError::StaleInboxClaimToken(format!(
+                    "report {key} is no longer owned by claim token {token}"
+                )));
+            }
             tracing::warn!(
                 job_id,
                 report_key = %key,
-                "pending report inbox attach skipped: row missing, settled, or claim token superseded"
+                "pending report inbox attach skipped: row missing or settled"
             );
         }
     }
@@ -11681,16 +11851,18 @@ mod tests {
     }
 
     /// Attach one claimed inbox row to a job through the REAL attach path
-    /// with an exact-binding claim token.
+    /// with an exact-binding claim token. Returns the attach result so
+    /// tests can assert the fail-closed `StaleInboxClaimToken` error (the
+    /// transaction must roll back — nothing is committed).
     fn attach_inbox_row_with_token(
         pool: &WorkSessionPool,
         report_key: &str,
         job_id: i64,
         claim_token: &str,
-    ) {
+    ) -> Result<(), JobsError> {
         let mut conn = pool.lock_db();
         let tx = conn.transaction().expect("attach transaction");
-        attach_pending_reports_tx(
+        let result = attach_pending_reports_tx(
             &tx,
             job_id,
             &PendingReportAttach {
@@ -11699,9 +11871,24 @@ mod tests {
                 followup_prompt: None,
                 report_context_json: None,
             },
-        )
-        .expect("attach inbox row");
-        tx.commit().expect("commit attach");
+        );
+        match result {
+            Ok(()) => tx.commit().expect("commit attach"),
+            Err(error) => {
+                // Roll back so the failed attach leaves NOTHING behind.
+                tx.rollback().expect("rollback failed attach");
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Count of `hubbot_jobs` rows — the duplicate-job guard for the
+    /// fail-closed attach regression tests.
+    fn jobs_row_count(pool: &WorkSessionPool) -> i64 {
+        pool.lock_db()
+            .query_row("SELECT COUNT(*) FROM hubbot_jobs", [], |row| row.get(0))
+            .expect("count jobs")
     }
 
     /// A permanently parked background job to attach claimed rows to.
@@ -11774,9 +11961,17 @@ mod tests {
         assert_ne!(stale_token, fresh_token);
 
         let job = parked_job(&pool, "stale-token attach");
-        // The STALE drainer's attach must be rejected: the row keeps its
-        // `pending` status and stays owned by the newer token.
-        attach_inbox_row_with_token(&pool, &stale_key, job.id, &stale_token);
+        let jobs_before = jobs_row_count(&pool);
+        // The STALE drainer's attach must FAIL CLOSED: the error is
+        // `StaleInboxClaimToken`, the transaction rolls back, the row keeps
+        // its `pending` status owned by the newer token, and zero duplicate
+        // job rows were inserted.
+        let stale_error = attach_inbox_row_with_token(&pool, &stale_key, job.id, &stale_token)
+            .expect_err("stale claim token attach must fail closed");
+        assert!(
+            matches!(&stale_error, JobsError::StaleInboxClaimToken(reason) if reason.contains(&stale_key)),
+            "stale attach must fail with StaleInboxClaimToken naming the row: {stale_error}"
+        );
         let (status, _, token, lease, _) = inbox_claim_state(&pool, &stale_key);
         assert_eq!(
             status, "pending",
@@ -11784,8 +11979,14 @@ mod tests {
         );
         assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
         assert!(lease.is_some());
+        assert_eq!(
+            jobs_row_count(&pool),
+            jobs_before,
+            "the rolled-back attach must not insert any duplicate job row"
+        );
         // The NEWER drainer's attach binds exactly: `queued`, lease cleared.
-        attach_inbox_row_with_token(&pool, &stale_key, job.id, &fresh_token);
+        attach_inbox_row_with_token(&pool, &stale_key, job.id, &fresh_token)
+            .expect("fresh token attaches");
         let (status, _, token, lease, _) = inbox_claim_state(&pool, &stale_key);
         assert_eq!(status, "queued");
         assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
@@ -11793,6 +11994,279 @@ mod tests {
             lease.is_none(),
             "the lease deadline is cleared on the queued transition"
         );
+    }
+
+    /// G1-B — a stale `claim_token` fails closed through the REAL enqueue
+    /// path too: `enqueue` returns `StaleInboxClaimToken`, the whole insert
+    /// transaction rolls back, and ZERO duplicate `hubbot_jobs` rows are
+    /// committed for the superseded report.
+    #[tokio::test]
+    async fn stale_claim_token_enqueue_fails_closed_without_duplicate_job_row() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-stale-enqueue", 9821);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+
+        // The stale drainer claims, then a newer drainer re-claims after the
+        // lease expires — the stale token is permanently superseded.
+        let t0 = 7_000_000_i64;
+        let stale = pool
+            .claim_pending_reports_for_drain(32, 100, t0)
+            .expect("stale claim");
+        assert_eq!(stale.len(), 1);
+        let stale_token = stale[0].claim_token.clone();
+        let reclaimed = pool
+            .claim_pending_reports_for_drain(32, 30_000, t0 + 1_000)
+            .expect("reclaim");
+        assert_eq!(reclaimed.len(), 1);
+        let fresh_token = reclaimed[0].claim_token.clone();
+        assert_ne!(stale_token, fresh_token);
+        let jobs_before = jobs_row_count(&pool);
+
+        // The stale drainer tries to spawn a digestion job for the row it no
+        // longer owns: enqueue must fail closed and roll the insert back.
+        let error = pool
+            .enqueue(
+                background_input_claiming("stale enqueue", "prompt", &key)
+                    .with_inbox_claim_tokens(HashMap::from([(key.clone(), stale_token.clone())])),
+                |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| async {
+                    Ok("done".to_owned())
+                },
+            )
+            .expect_err("stale claim token enqueue must fail closed");
+        assert!(
+            matches!(&error, JobsError::StaleInboxClaimToken(reason) if reason.contains(&key)),
+            "enqueue must fail with StaleInboxClaimToken naming the row: {error}"
+        );
+        assert_eq!(
+            jobs_row_count(&pool),
+            jobs_before,
+            "the rolled-back enqueue must commit ZERO duplicate job rows"
+        );
+        let (status, _, token, _, _) = inbox_claim_state(&pool, &key);
+        assert_eq!(
+            status, "pending",
+            "the superseded row stays pending for the newer claimant's dispatch"
+        );
+        assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
+    }
+
+    /// G1-B — lease renewal: `renew_pending_report_lease` extends only the
+    /// claims the dispatcher still owns. A renewed lease blocks the live
+    /// reconciler's re-claim (no double dispatch during an unbounded
+    /// open-job wait), while a superseded or settled row renews ZERO rows
+    /// so the caller aborts the dispatch.
+    #[test]
+    fn renew_pending_report_lease_extends_owned_claims_and_rejects_superseded_ones() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-renew", 9831);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+        let t0 = 8_000_000_i64;
+
+        // Short (500ms) lease, then renewal with the 30s default.
+        let claimed = pool
+            .claim_specific_pending_reports(std::slice::from_ref(&key), 500, t0)
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        let token = claimed[0].claim_token.clone();
+        let now = t0 + 400;
+        assert_eq!(
+            pool.renew_pending_report_lease(&[(key.clone(), token.clone())], 30_000, now)
+                .expect("renew"),
+            1,
+            "the still-owned claim renews exactly one row"
+        );
+        let (_, _, _, lease, _) = inbox_claim_state(&pool, &key);
+        assert_eq!(lease, Some(now + 30_000), "the lease deadline is extended");
+        // The original (expired-at t0+500) lease no longer exists: the live
+        // reconciler CANNOT re-claim the row during the renewed window.
+        assert!(
+            pool.claim_pending_reports_for_drain(32, 30_000, t0 + 600)
+                .expect("reconciler claim")
+                .is_empty(),
+            "a renewed lease blocks the reconciler's re-claim"
+        );
+
+        // Superseded token: renewal returns 0 (the caller must abort).
+        assert_eq!(
+            pool.renew_pending_report_lease(&[(key.clone(), "superseded".to_owned())], 30_000, now)
+                .expect("superseded renew"),
+            0,
+            "a superseded claim token renews nothing"
+        );
+        // Empty claim list is an explicit no-op (legacy id-less dispatch).
+        assert_eq!(
+            pool.renew_pending_report_lease(&[], 30_000, now)
+                .expect("empty renew"),
+            0
+        );
+    }
+
+    /// G1-B — `steer_job_with_pending_reports` commits the steering note and
+    /// the `pending -> queued` inbox attach in ONE transaction: the row binds
+    /// to the steered job (settlement then owns it), and a stale claim token
+    /// rolls BOTH back — the steering note is never recorded without its
+    /// rows.
+    #[tokio::test]
+    async fn steer_with_pending_reports_attaches_rows_and_rolls_back_together() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-steer", 9841);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+        let t0 = 9_000_000_i64;
+        let claimed = pool
+            .claim_specific_pending_reports(std::slice::from_ref(&key), 30_000, t0)
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        let token = claimed[0].claim_token.clone();
+
+        // A running job whose executor polls the steering channel.
+        let record = pool
+            .enqueue(
+                HubBotJobInput::background("steerable report turn", "prompt"),
+                |_job: HubBotJobRecord,
+                 _token: CancellationToken,
+                 steering: SteeringReceiver| async move {
+                    loop {
+                        if let Some(note) = steering.take().pop() {
+                            return Ok(format!("steered: {note}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+            )
+            .expect("enqueue steerable job");
+        wait_until(|| pool.running_len() == 1).await;
+
+        // Steer WITH the claimed row: note recorded + row queued, atomically.
+        pool.steer_job_with_pending_reports(
+            record.id,
+            "스티어 보고 반영 지시",
+            &PendingReportAttach {
+                report_keys: vec![key.clone()],
+                claim_tokens: HashMap::from([(key.clone(), token.clone())]),
+                followup_prompt: None,
+                report_context_json: None,
+            },
+        )
+        .expect("steer with pending reports");
+        let (status, _, _, lease, _) = inbox_claim_state(&pool, &key);
+        let target = pool
+            .lock_db()
+            .query_row(
+                "SELECT target_job_id FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![&key],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .expect("target job");
+        assert_eq!(status, "queued");
+        assert_eq!(target, Some(record.id));
+        assert!(lease.is_none(), "the lease clears on the queued transition");
+        let job = pool.get_job(record.id).expect("get").expect("present");
+        assert_eq!(
+            job.steering_notes(),
+            vec!["스티어 보고 반영 지시".to_owned()],
+            "the steering note is recorded with the attach"
+        );
+
+        // The job settles from the steering note: the attached row settles
+        // `applied` WITH the steered job in the same commit.
+        wait_until(|| {
+            pool.get_job(record.id)
+                .expect("get")
+                .expect("present")
+                .is_terminal()
+        })
+        .await;
+        let (status, applied_at, _) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &key)
+        };
+        assert_eq!(status, "applied");
+        assert!(applied_at.is_some());
+
+        // Stale token steer: the note AND the attach roll back together.
+        let second = staged_inbox_row("bot-steer", 9842);
+        assert!(matches!(
+            pool.stage_pending_report(&second).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let second_key = second.report_key.clone();
+        let second_claim = pool
+            .claim_specific_pending_reports(std::slice::from_ref(&second_key), 100, t0)
+            .expect("second claim");
+        assert_eq!(second_claim.len(), 1);
+        let stale_token = second_claim[0].claim_token.clone();
+        // A newer drainer supersedes it after the short lease expires.
+        let reclaimed = pool
+            .claim_pending_reports_for_drain(32, 30_000, t0 + 1_000)
+            .expect("reclaim");
+        assert_eq!(reclaimed.len(), 1);
+        let fresh_token = reclaimed[0].claim_token.clone();
+
+        let steerable = pool
+            .enqueue(
+                HubBotJobInput::background("steerable two", "prompt"),
+                |_job: HubBotJobRecord,
+                 _token: CancellationToken,
+                 steering: SteeringReceiver| async move {
+                    loop {
+                        if let Some(note) = steering.take().pop() {
+                            return Ok(format!("steered: {note}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+            )
+            .expect("enqueue second steerable");
+        wait_until(|| pool.running_len() == 1).await;
+        let notes_before = pool
+            .get_job(steerable.id)
+            .expect("get")
+            .expect("present")
+            .steering_notes();
+        let error = pool
+            .steer_job_with_pending_reports(
+                steerable.id,
+                "스테일 토큰 스티어",
+                &PendingReportAttach {
+                    report_keys: vec![second_key.clone()],
+                    claim_tokens: HashMap::from([(second_key.clone(), stale_token)]),
+                    followup_prompt: None,
+                    report_context_json: None,
+                },
+            )
+            .expect_err("stale token steer must fail closed");
+        assert!(
+            matches!(&error, JobsError::StaleInboxClaimToken(reason) if reason.contains(&second_key)),
+            "steer must fail with StaleInboxClaimToken: {error}"
+        );
+        // The rollback removed BOTH sides: no note recorded, no attach.
+        assert_eq!(
+            pool.get_job(steerable.id)
+                .expect("get")
+                .expect("present")
+                .steering_notes(),
+            notes_before,
+            "the steering note rolled back with the failed attach"
+        );
+        let (status, _, token, _, _) = inbox_claim_state(&pool, &second_key);
+        assert_eq!(status, "pending");
+        assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
+        let _ = pool.cancel_job(steerable.id, None);
     }
 
     /// G1-B Test 5 — expired leases are reclaimed once and the bounded

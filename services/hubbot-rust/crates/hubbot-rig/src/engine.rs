@@ -718,6 +718,12 @@ const COMPACTED_TOOL_RESULT_PREFIX_CHARS: usize = 240;
 const MAX_COALESCE_BOTS: usize = 32;
 /// Maximum reports buffered per bot while coalescing.
 const MAX_BUFFERED_PER_BOT: usize = 10;
+/// Poll slice for one wait cycle while a claimed-report dispatch blocks on
+/// an open job (event-driven via `job_state_notified`; the timeout is only
+/// the safety heartbeat). Every cycle ALSO renews the inbox claim leases so
+/// the 15s live reconciler can never re-claim a row whose dispatch is still
+/// legitimately waiting on a long-running LLM turn.
+const OPEN_JOB_WAIT_POLL_MS: u64 = 5_000;
 /// Digestion jobs whose final model summary is exactly this marker produce no
 /// user-visible post.
 const BOT_DIGEST_SILENT_MARKER: &str = "[SILENT]";
@@ -1018,6 +1024,34 @@ impl BotReportAck {
             reason: Some(reason.to_owned()),
             status_code,
         }
+    }
+}
+
+/// Exact duplicate-replay ACK semantics from the durable row's CURRENT
+/// status (the authoritative replay answer — never a false `digested: true`):
+///
+/// * `pending`  → 202 `accepted: true, staged: true, digested: false`;
+/// * `queued`   → 202 `accepted: true, staged: true, digested: false`;
+/// * `applied`  → 200 `accepted: true, digested: true` (the ONLY
+///   `digested: true` duplicate);
+/// * `unapplied`→ 200 `accepted: false, digested: false` (terminal
+///   dead-letter, NOT accepted for digestion).
+fn duplicate_replay_ack(status: String) -> BotReportAck {
+    let digested = status == "applied";
+    let accepted = status != "unapplied";
+    let status_code = if status == "pending" || status == "queued" {
+        202
+    } else {
+        200
+    };
+    BotReportAck {
+        accepted,
+        digested,
+        staged: true,
+        duplicate: true,
+        status: Some(status),
+        reason: None,
+        status_code,
     }
 }
 
@@ -6122,6 +6156,11 @@ pub struct HubBotEngine {
     /// from the same bot for different rooms never merge (Issue #239).
     bot_report_coalesce: Arc<Mutex<BotReportCoalesceMap>>,
     report_coalesce_ms: u64,
+    /// Poll slice while a claimed-report dispatch waits for an open job to
+    /// leave `queued`/`running` (default 5s, event-driven via
+    /// `job_state_notified`). Shrinkable in tests so lease-renewal
+    /// regression coverage does not need wall-clock waits.
+    report_open_job_wait_ms: u64,
     /// Bounded auto-wakeup wait for unanswered outreach
     /// (`HUBBOT_OUTREACH_FOLLOWUP_MS`, default 120s, `0` disables).
     outreach_followup_ms: u64,
@@ -6480,6 +6519,7 @@ impl HubBotEngine {
             bot_reports: Arc::new(Mutex::new(VecDeque::new())),
             bot_report_coalesce: Arc::new(Mutex::new(HashMap::new())),
             report_coalesce_ms: report_coalesce_ms_from_env(),
+            report_open_job_wait_ms: OPEN_JOB_WAIT_POLL_MS,
             outreach_followup_ms: outreach_followup_ms_from_env(),
             pending_outreach_followups: Arc::new(Mutex::new(HashMap::new())),
             frontier_sticky_until_ms: Arc::new(Mutex::new(HashMap::new())),
@@ -7338,11 +7378,17 @@ impl HubBotEngine {
     /// silently lose the payload.
     ///
     /// Fail-closed backpressure: when the coalescing buffer is at capacity
-    /// (`MAX_BUFFERED_PER_BOT` / `MAX_COALESCE_BOTS`, checked BEFORE staging),
-    /// when the durable stage itself fails on a trusted id, or when no
-    /// configuration exists AND the report cannot be durably staged, the
-    /// acknowledgement is `503 { accepted: false, digested: false, reason }`
-    /// — the broker cleanly falls back to its raw relay and may retry.
+    /// (`MAX_BUFFERED_PER_BOT` / `MAX_COALESCE_BOTS`, checked BEFORE staging
+    /// and re-checked under the buffer lock at push time — a concurrent
+    /// ingress that filled the buffer in between defers a durably staged
+    /// row to the live drain instead of pushing past the cap), when the
+    /// durable stage itself fails on a trusted id, or when no configuration
+    /// exists AND the report cannot be durably staged, the acknowledgement
+    /// is `503 { accepted: false, digested: false, reason }` — the broker
+    /// cleanly falls back to its raw relay and may retry. Duplicate replays
+    /// are exempt: they are answered read-only from the durable row's exact
+    /// status BEFORE the capacity check, so an already-staged or settled
+    /// report never sees a false 503.
     ///
     /// Exact duplicate-replay semantics (never a false `digested: true` for
     /// unsettled rows): `Duplicate{applied}` → `200 digested:true` (no
@@ -7420,6 +7466,39 @@ impl HubBotEngine {
         };
         let origin_room_key = input.origin_room_id.clone();
         let coalesce_key = (bot_id.clone(), origin_room_key.clone());
+
+        // Duplicate replay FIRST, read-only (G1-B): a trusted id whose durable
+        // inbox row already exists answers with the row's exact current
+        // status BEFORE the coalesce capacity check (a duplicate never enters
+        // the RAM buffer, so a full buffer must never refuse it with a false
+        // 503 — the broker would fall back to its raw relay and produce a
+        // duplicate raw answer for an already-settled report) and before any
+        // config resolution or staging side effect.
+        if let Some(report_id) = input.report_message_id.filter(|id| *id > 0) {
+            let report_key = crate::jobs::PendingReportInboxRow::report_key(&bot_id, report_id);
+            match self.pool.lookup_pending_report_status(&report_key) {
+                Ok(Some(status)) => {
+                    tracing::info!(
+                        bot = %bot_id,
+                        status = %status,
+                        "bot-report redelivery acknowledged as an already-known inbox row"
+                    );
+                    return duplicate_replay_ack(status);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // Read-only lookup failure is NOT ingress-refusing: fall
+                    // through to the authoritative durable stage, which
+                    // re-runs the full dedupe inside its own transaction.
+                    tracing::warn!(
+                        bot = %bot_id,
+                        error = %error,
+                        "bot-report duplicate status lookup failed; continuing through the durable stage"
+                    );
+                }
+            }
+        }
+
         let config = self.resolve_digestion_config().await;
 
         // Backpressure is checked BEFORE staging (and only matters when the
@@ -7501,27 +7580,12 @@ impl HubBotEngine {
                 }
             },
             crate::jobs::StagePendingOutcome::Duplicate { status } => {
-                let digested = status == "applied";
-                let accepted = status != "unapplied";
-                let status_code = if status == "pending" || status == "queued" {
-                    202
-                } else {
-                    200
-                };
                 tracing::info!(
                     bot = %bot_id,
                     status = %status,
                     "bot-report redelivery acknowledged as an already-known inbox row"
                 );
-                BotReportAck {
-                    accepted,
-                    digested,
-                    staged: true,
-                    duplicate: true,
-                    status: Some(status),
-                    reason: None,
-                    status_code,
-                }
+                duplicate_replay_ack(status)
             }
         }
     }
@@ -7539,20 +7603,66 @@ impl HubBotEngine {
     ) -> BotReportAck {
         let staged = staged_report_key.is_some();
         let status = staged.then(|| "pending".to_owned());
+        let mut deferred_to_drain = false;
         let spawn_timer = {
             let mut buffers = lock_mutex(&self.bot_report_coalesce);
-            let state = buffers.entry(coalesce_key.clone()).or_default();
-            state.reports.push(CoalescedReport {
-                report: input,
-                staged_report_key,
-            });
-            if state.timer_active {
-                false
+            // HARD capacity bound under the SAME lock (no TOCTOU): the
+            // ingress capacity check and this push are two separate lock
+            // acquisitions, so a concurrent ingress may have filled the
+            // buffer in between. Re-checking here makes
+            // MAX_BUFFERED_PER_BOT / MAX_COALESCE_BOTS a hard invariant —
+            // nothing is ever pushed past the cap.
+            let at_capacity = buffers
+                .get(&coalesce_key)
+                .is_some_and(|state| state.reports.len() >= MAX_BUFFERED_PER_BOT)
+                || (!buffers.contains_key(&coalesce_key) && buffers.len() >= MAX_COALESCE_BOTS);
+            if at_capacity {
+                if staged {
+                    // The row is ALREADY durably staged (SQLite `pending`),
+                    // so refusing would be a false negative: defer it to the
+                    // live drainer instead of pushing past the cap.
+                    deferred_to_drain = true;
+                    false
+                } else {
+                    // Legacy id-less path: nothing durable backs this report,
+                    // so a full buffer stays a fail-closed 503 (the broker
+                    // retries / falls back to its raw relay).
+                    drop(buffers);
+                    return BotReportAck::refused("backpressure_capacity", 503);
+                }
             } else {
-                state.timer_active = true;
-                true
+                let state = buffers.entry(coalesce_key.clone()).or_default();
+                state.reports.push(CoalescedReport {
+                    report: input,
+                    staged_report_key,
+                });
+                if state.timer_active {
+                    false
+                } else {
+                    state.timer_active = true;
+                    true
+                }
             }
         };
+        if deferred_to_drain {
+            tracing::info!(
+                bot = %coalesce_key.0,
+                "coalesce buffer filled concurrently; deferring durably staged row to the live drain"
+            );
+            // The durable row is already `pending` in SQLite: hand it to the
+            // live drainer (the periodic 15s reconciler is the safety net)
+            // without violating the hard buffer cap.
+            self.trigger_live_drain();
+            return BotReportAck {
+                accepted: true,
+                digested: false,
+                staged: true,
+                duplicate: false,
+                status: Some("pending".to_owned()),
+                reason: Some("coalesce_deferred_to_drain".to_owned()),
+                status_code: 202,
+            };
+        }
         if spawn_timer {
             let engine = self.clone();
             let timer_bot_id = coalesce_key.0;
@@ -8091,6 +8201,15 @@ impl HubBotEngine {
     /// Route a plan-bound bot report onto an existing open (`waiting`,
     /// `queued`, or `running`) job for the same working plan instance so
     /// concurrent bot reports never fragment into duplicate job cards.
+    ///
+    /// Claim-lease discipline (G1-B): while this waits on a running LLM turn
+    /// (bounded only by the turn itself, easily past the 30s inbox claim
+    /// lease), every wait cycle renews the leases of the claimed rows this
+    /// dispatch holds; a claim superseded by a newer drainer aborts the
+    /// dispatch cleanly (no duplicate job, no release of someone else's
+    /// claim). The steer path attaches the claimed rows to the steered job
+    /// in the SAME transaction as the steering note, so steered rows settle
+    /// with that job and the 15s live reconciler can never re-dispatch them.
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_bot_report_for_open_job(
         &self,
@@ -8122,6 +8241,14 @@ impl HubBotEngine {
                 ctx.plan_write_allowed = false;
             }
         };
+        // The claimed rows this dispatch still holds: renewed on every wait
+        // cycle so an unbounded open-job wait can never let the periodic
+        // live reconciler re-claim (and double-dispatch) them.
+        let inbox_claims: Vec<(String, String)> = input
+            .inbox_claim_tokens
+            .iter()
+            .map(|(key, token)| (key.clone(), token.clone()))
+            .collect();
 
         let mut waited_for_active = false;
         let mut transient_resume_attempts = 0usize;
@@ -8152,6 +8279,22 @@ impl HubBotEngine {
                             // `target_id` out of `Waiting`; re-check immediately.
                             waited_for_active = true;
                             continue 'dispatch;
+                        }
+                        Err(EngineError::Jobs(JobsError::StaleInboxClaimToken(reason))) => {
+                            // Benign claim-superseded skip: a newer drainer
+                            // owns the row (the fail-closed attach rolled the
+                            // resume back, so no duplicate job was created).
+                            // Aborting is the only correct move — retrying
+                            // can never succeed with a permanently stale
+                            // token, and spawning a fresh job would
+                            // double-dispatch the newer claimant's row.
+                            tracing::info!(
+                                job_id = target_id,
+                                bot = %bot_id,
+                                reason = %reason,
+                                "bot-report resume skipped: inbox claim superseded"
+                            );
+                            return Err(EngineError::Jobs(JobsError::StaleInboxClaimToken(reason)));
                         }
                         Err(error) => {
                             // Any other error (transient SQLite/DB trouble,
@@ -8204,18 +8347,72 @@ impl HubBotEngine {
                     if can_steer_directly {
                         let steering_note =
                             format_bot_report_steering_note(bot_id, reports_to_digest);
-                        if self.pool.steer_job(target_id, &steering_note).is_ok() {
-                            tracing::info!(
-                                job_id = target_id,
-                                bot = %bot_id,
-                                reports = reports_to_digest.len(),
-                                "steered concurrent bot report into active goal job"
-                            );
-                            return Ok((current, true));
+                        // Same transaction as the steering note: the claimed
+                        // rows transition `pending -> queued` bound to the
+                        // steered job, so they settle with it and the 15s
+                        // live reconciler can never re-dispatch them after
+                        // the steer.
+                        let attach = crate::jobs::PendingReportAttach {
+                            report_keys: input.inbox_report_keys.clone(),
+                            claim_tokens: input.inbox_claim_tokens.clone(),
+                            followup_prompt: Some(input.prompt.clone()),
+                            report_context_json: input
+                                .report_context
+                                .as_ref()
+                                .and_then(|context| serde_json::to_string(context).ok()),
+                        };
+                        match self.pool.steer_job_with_pending_reports(
+                            target_id,
+                            &steering_note,
+                            &attach,
+                        ) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    job_id = target_id,
+                                    bot = %bot_id,
+                                    reports = reports_to_digest.len(),
+                                    "steered concurrent bot report into active goal job"
+                                );
+                                return Ok((current, true));
+                            }
+                            Err(JobsError::StaleInboxClaimToken(reason)) => {
+                                // Benign claim-superseded skip: the newer
+                                // claimant owns the dispatch. Abort without
+                                // a duplicate job and without releasing or
+                                // retrying someone else's claim.
+                                tracing::info!(
+                                    job_id = target_id,
+                                    bot = %bot_id,
+                                    reason = %reason,
+                                    "bot-report steer skipped: inbox claim superseded"
+                                );
+                                return Err(EngineError::Jobs(JobsError::StaleInboxClaimToken(
+                                    reason,
+                                )));
+                            }
+                            Err(_) => {
+                                // Steering channel raced the job's settle —
+                                // fall through to the event-driven wait below
+                                // exactly like a non-steerable target.
+                            }
                         }
                     }
                     waited_for_active = true;
-                    let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+                    // Renew the claim leases BEFORE parking on the wait so a
+                    // dispatch that outlives the 30s default lease (a normal
+                    // running LLM turn) never has its rows re-claimed by the
+                    // periodic reconciler. A claim that no longer renews is
+                    // superseded: abort cleanly, without a duplicate job.
+                    if !self.renew_inbox_dispatch_claims(&inbox_claims) {
+                        return Err(EngineError::Jobs(JobsError::StaleInboxClaimToken(
+                            "claim superseded while waiting for the open job".to_owned(),
+                        )));
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(self.report_open_job_wait_ms),
+                        notified,
+                    )
+                    .await;
                 }
                 HubBotJobStatus::Completed
                 | HubBotJobStatus::Failed
@@ -8227,6 +8424,40 @@ impl HubBotEngine {
         refresh_binding(&mut input);
         self.spawn_background_job_with_config(input, config)
             .map(|job| (job, false))
+    }
+
+    /// Renew the drain leases of the claimed inbox rows this dispatch still
+    /// holds. Returns `false` when any claim failed to renew (row settled,
+    /// attached elsewhere, or re-claimed under a newer token) or the renewal
+    /// itself errored — the caller must abort the dispatch without spawning
+    /// a duplicate job. An exact-token release later is a no-op for rows we
+    /// no longer own, so aborting never touches someone else's claim.
+    fn renew_inbox_dispatch_claims(&self, claims: &[(String, String)]) -> bool {
+        if claims.is_empty() {
+            return true;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        match self
+            .pool
+            .renew_pending_report_lease(claims, DEFAULT_INBOX_CLAIM_LEASE_MS, now_ms)
+        {
+            Ok(renewed) if renewed == claims.len() => true,
+            Ok(renewed) => {
+                tracing::info!(
+                    renewed,
+                    claims = claims.len(),
+                    "bot-report dispatch claim superseded during open-job wait; aborting dispatch"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to renew inbox claim lease during open-job wait; aborting dispatch"
+                );
+                false
+            }
+        }
     }
 
     /// Resolve an LLM configuration usable for background digestion.
