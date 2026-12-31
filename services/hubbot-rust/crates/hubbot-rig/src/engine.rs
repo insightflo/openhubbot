@@ -7595,7 +7595,12 @@ impl HubBotEngine {
         // A person may be looking at the card meanwhile, and the prompt leads
         // through the parts by itself.
         let llm = match self.background_llm_client(config).await {
-            Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
+            Ok(client) => client.with_reasoning_effort(ReasoningEffort::parse(
+                std::env::var("PROBE_EFFORT")
+                    .ok()
+                    .as_deref()
+                    .or(Some("low")),
+            )),
             Err(error) => return SameRequestsResponse::failed(error),
         };
         let started = Instant::now();

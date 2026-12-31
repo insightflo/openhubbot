@@ -446,7 +446,7 @@ async fn probe_same() {
             .unwrap();
     let config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
     let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(2));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
     let mut running = Vec::new();
     for case in input["cases"].as_array().unwrap().clone() {
         let (engine, config, gate) = (engine.clone(), config.clone(), gate.clone());
