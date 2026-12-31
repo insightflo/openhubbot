@@ -3978,10 +3978,11 @@ function buildHubBotTodaySummary(timeZone: string, nowMs = Date.now()): Record<s
   });
   const doneSchedules = (db.query(
     `SELECT ${slotColumns} FROM bot_schedules
-      WHERE status = 'done' AND (updated_at >= ? OR (scheduled_at >= ? AND scheduled_at < ?))
+      WHERE status = 'done' AND updated_at >= ?
       ORDER BY updated_at DESC, id DESC`,
-  ).all(since, since, until) as SlotRow[])
-    .filter((row) => localDay(row.scheduled_at) === today || localDay(row.updated_at) === today)
+  ).all(since) as SlotRow[])
+    // The day it was closed, not the day it was due: a deadline of today may have been closed days ago.
+    .filter((row) => localDay(row.updated_at) === today)
     .map(slot);
   // Newest slot first, so today's rows survive the cap ahead of older overdue ones.
   const openSchedules = (db.query(
