@@ -698,6 +698,16 @@ pub struct BotReportTurnContext {
 /// columns carry everything the startup drain needs to rebuild the exact
 /// digestion batch: text, attachments, provenance, and the resolved goal
 /// binding.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PendingReportDeliveryStatus {
+    pub report_message_id: i64,
+    pub status: String,
+    pub target_job_id: Option<i64>,
+    pub drain_attempts: i64,
+    pub reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingReportInboxRow {
     /// Unique dedupe key: `"{stable_bot_id}:{report_message_id}"`.
@@ -4028,6 +4038,36 @@ impl WorkSessionPool {
             )
             .optional()?;
         Ok(status)
+    }
+
+    /// Read-only status lookup by broker `report_message_id` for the
+    /// cross-process unknown-delivery reconciler (`GET /internal/bot-report/:id/status`).
+    pub fn lookup_pending_report_by_message_id(
+        &self,
+        report_message_id: i64,
+    ) -> Result<Option<PendingReportDeliveryStatus>, JobsError> {
+        let conn = self.inner.lock_db();
+        let row = conn
+            .query_row(
+                "SELECT report_message_id, status, target_job_id, drain_attempts, unapplied_reason, updated_at_ms
+                 FROM hubbot_pending_report_inbox
+                 WHERE report_message_id = ?
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 1",
+                params![report_message_id],
+                |row| {
+                    Ok(PendingReportDeliveryStatus {
+                        report_message_id: row.get(0)?,
+                        status: row.get(1)?,
+                        target_job_id: row.get(2)?,
+                        drain_attempts: row.get(3)?,
+                        reason: row.get(4)?,
+                        updated_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Close `queued` inbox rows whose target job can no longer consume

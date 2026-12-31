@@ -194,6 +194,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/turn", post(handle_turn))
         .route("/config", post(handle_sync_config))
         .route("/bot-report", post(handle_bot_report))
+        .route(
+            "/bot-report/{report_message_id}/status",
+            get(handle_bot_report_status),
+        )
         .route("/routine-run", post(handle_routine_run))
         .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/task-status-check", post(handle_task_status_check))
@@ -350,6 +354,44 @@ async fn handle_bot_report(
             "reason": ack.reason,
         })),
     )
+}
+
+async fn handle_bot_report_status(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<Value>, Response> {
+    let report_message_id = raw_id
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid report_message_id"))?;
+    let row = state
+        .engine
+        .pool()
+        .lookup_pending_report_by_message_id(report_message_id)
+        .map_err(|error| {
+            tracing::error!(error = %error, report_message_id, "failed to look up pending bot-report status");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "bot_report_status_lookup_failed")
+        })?;
+    match row {
+        Some(entry) => Ok(Json(json!({
+            "ok": true,
+            "found": true,
+            "report_message_id": entry.report_message_id,
+            "status": entry.status,
+            "target_job_id": entry.target_job_id,
+            "drain_attempts": entry.drain_attempts,
+            "reason": entry.reason,
+            "updated_at_ms": entry.updated_at_ms,
+        }))),
+        None => Ok(Json(json!({
+            "ok": true,
+            "found": false,
+            "report_message_id": report_message_id,
+            "status": "not_found",
+        }))),
+    }
 }
 
 async fn handle_routine_run(
@@ -2275,6 +2317,67 @@ mod tests {
         let revoked_body: Value = revoked.json().await.expect("revoked json");
         assert_eq!(revoked_body["ok"], json!(true));
         assert_eq!(revoked_body["usable"], json!(false));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn internal_bot_report_status_requires_bearer_and_reports_found_vs_not_found() {
+        let dir = TestTempDir::new();
+        let state = test_state("http://127.0.0.1:9".to_owned(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        // Unauthenticated status probe must be rejected (401).
+        let unauth = http
+            .get(format!("{base}/internal/bot-report/4242/status"))
+            .send()
+            .await
+            .expect("unauth status request");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Unknown message id -> confirmed not_found (found: false).
+        let missing = http
+            .get(format!("{base}/internal/bot-report/4242/status"))
+            .bearer_auth(HUB_TOKEN)
+            .send()
+            .await
+            .expect("missing status request");
+        assert_eq!(missing.status(), reqwest::StatusCode::OK);
+        let missing_body: Value = missing.json().await.expect("missing json");
+        assert_eq!(missing_body["ok"], json!(true));
+        assert_eq!(missing_body["found"], json!(false));
+        assert_eq!(missing_body["status"], json!("not_found"));
+
+        // Stage a report via POST /internal/bot-report (no LLM configured -> pending),
+        // then confirm GET /internal/bot-report/4242/status reports found=true, status=pending.
+        let stage = http
+            .post(format!("{base}/internal/bot-report"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({
+                "bot_id": "bot-status-probe",
+                "bot_name": "StatusBot",
+                "text": "probe durable status",
+                "attachments": [],
+                "report_message_id": 4242,
+                "room_id": "direct:bot-status-probe"
+            }))
+            .send()
+            .await
+            .expect("stage report");
+        assert_eq!(stage.status(), reqwest::StatusCode::ACCEPTED);
+
+        let found = http
+            .get(format!("{base}/internal/bot-report/4242/status"))
+            .bearer_auth(HUB_TOKEN)
+            .send()
+            .await
+            .expect("found status request");
+        assert_eq!(found.status(), reqwest::StatusCode::OK);
+        let found_body: Value = found.json().await.expect("found json");
+        assert_eq!(found_body["ok"], json!(true));
+        assert_eq!(found_body["found"], json!(true));
+        assert_eq!(found_body["report_message_id"], json!(4242));
+        assert_eq!(found_body["status"], json!("pending"));
         task.abort();
     }
 }
