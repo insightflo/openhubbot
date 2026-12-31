@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import unittest
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -353,6 +354,25 @@ class ApprovalMergeTest(OneCardTestCase):
         self.assertEqual(status, 201, payload)
         self.assertTrue(payload["approval"]["summary"].endswith("\n\n다시 여쭙는 까닭: 지표가 바뀌었습니다"), payload)
         self.assertEqual(self.request("POST", "/api/approvals", {**body, "summary": body["summary"] + "\n다시 여쭙는 까닭: 새 지표입니다"})[0], 201)
+
+    def test_no_card_stays_behind_when_hubbot_gave_up_waiting(self) -> None:
+        first = self.raise_card(self.lead, "주간 지표 목표값 정하기", "세 안 가운데 고를까요?")
+        self.assertEqual(self.decide(first)[0], 200)
+        self.engine.go.clear()
+        body = {"requester_id": "hubbot", "title": "주간 지표 목표값 지정", "summary": "세 안 가운데 하나를 골라 주세요.", "options": ["진행", "보류"]}
+        asked = len(self.engine.compared)
+        request = urllib.request.Request(
+            f"{self.base}/api/approvals", data=json.dumps(body).encode(), method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"})
+        with self.assertRaises(TimeoutError):
+            urllib.request.urlopen(request, timeout=1)
+        self.assertEqual(len(self.engine.compared), asked + 1)
+        self.engine.go.set()
+        time.sleep(1)
+        self.assertEqual(self.pending(), [])
+        # Asked again and waited for, the same question is one card.
+        self.assertEqual(self.request("POST", "/api/approvals", body)[0], 201)
+        self.assertEqual(len(self.pending()), 1)
 
     def answers_to(self, bot: str) -> list[str]:
         return [m["text"] for m in self.said(f"direct:{bot}") if m["to_id"] == bot]
