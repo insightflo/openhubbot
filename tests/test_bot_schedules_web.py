@@ -54,6 +54,24 @@ def _extract_scripts(html: str) -> list[str]:
     return [m.group(1) for m in re.finditer(r"<script\b[^>]*>([\s\S]*?)</script>", html, re.IGNORECASE)]
 
 
+SCHED_CSS_START = ":root{\n --sched-accent:"
+EXEC_V4C_CSS_MARKER = "/* --- Executive Dashboard v4c Phase 1 Semantic Charts"
+
+
+def _extract_schedule_css(html: str) -> str:
+    """Slice the exact Schedule CSS section inside generated dashboard.html.
+
+    Stops before later non-schedule chart CSS modules (e.g. 43-exec-v4c-charts.css)
+    so schedule GPU-banned checks cover 100% of schedule CSS without sweeping in
+    unrelated Executive v4c chart hatch patterns verified separately.
+    """
+    css_start = html.index(SCHED_CSS_START)
+    style_end = html.index("</style>", css_start)
+    v4c_pos = html.find(EXEC_V4C_CSS_MARKER, css_start, style_end)
+    css_end = v4c_pos if v4c_pos != -1 else style_end
+    return html[css_start:css_end]
+
+
 def _parse_hex(color_str: str) -> tuple[int, int, int]:
     h = color_str.strip().lstrip("#")
     if len(h) != 6:
@@ -183,9 +201,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
 
     def test_schedule_css_tokens_light_dark_and_zero_banned_styles(self) -> None:
         self.assertIn("body.schedule-mode #workspace", self.html)
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
 
         self.assertNotIn("transition: all", sched_css)
         self.assertNotIn("transition:all", sched_css)
@@ -200,9 +216,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("prefers-reduced-motion: reduce", sched_css)
 
     def test_schedule_filter_chips_semantic_status_colors_and_wcag_aa_contrast(self) -> None:
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
 
         m_sched_dark = re.search(r":root\{([^}]+)\}", sched_css)
         m_sched_light = re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css)
@@ -380,8 +394,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
                     )
 
         # Schedule KLIC accent parity & primary ink contrast
-        css_start = self.html.index(":root{\n --sched-accent:")
-        sched_css = self.html[css_start : self.html.index("</style>", css_start)]
+        sched_css = _extract_schedule_css(self.html)
         sched_dark = _parse_root_vars(re.search(r":root\{([^}]+)\}", sched_css).group(1))
         sched_light = _parse_root_vars(re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css).group(1))
         self.assertEqual(sched_dark["--sched-accent"], "#2dd4bf")
@@ -486,9 +499,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
             self.assertTrue(extracted.endswith("}"))
 
     def test_mobile_web_responsive_schedule_css_markup_and_wiring(self) -> None:
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
 
         # Zone C GPU banned checks inside schedule CSS
         self.assertNotIn("will-change", sched_css)
@@ -551,9 +562,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("if (!st.userPickedView && typeof window !== 'undefined' && window.innerWidth <= 760)", self.html)
 
     def test_mobile_schedule_header_diet_css_and_markup(self) -> None:
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
         mob_idx = sched_css.index("@media (max-width: 760px){")
         desktop_css = sched_css[:mob_idx]
         mob_css = sched_css[mob_idx:]
@@ -601,9 +610,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("syncScheduleMobileFiltersUi($('scheduleSpace'), $('schedMobileFilterBtn'), st)", self.html)
 
     def test_style02_chamfer_css_tokens_reduced_motion_and_zero_banned_styles(self) -> None:
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
 
         m_sched_dark = re.search(r":root\{([^}]+)\}", sched_css)
         m_sched_light = re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css)
@@ -2308,9 +2315,7 @@ console.log(JSON.stringify({
             space_html,
             r'id="schedAgendaRail"[^>]*></div>\s*<div id="schedAgendaView" class="sched-agenda-view"',
         )
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
         body_idx = sched_css.index(".schedule-body{")
         agenda_idx = sched_css.index(".sched-agenda-view{")
         rail_idx = sched_css.index(".sched-agenda-rail{")
@@ -2549,9 +2554,7 @@ console.log(JSON.stringify({
         )
 
     def test_agenda_upcoming_static_css_and_nested_helper_contracts(self) -> None:
-        css_start = self.html.index(":root{\n --sched-accent:")
-        css_end = self.html.index("</style>", css_start)
-        sched_css = self.html[css_start:css_end]
+        sched_css = _extract_schedule_css(self.html)
         body_idx = sched_css.index(".schedule-body{")
         agenda_idx = sched_css.index(".sched-agenda-view{")
         upcoming_idx = sched_css.index(".sched-agenda-upcoming{")

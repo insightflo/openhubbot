@@ -14,6 +14,48 @@
 import type { Database } from "bun:sqlite";
 import { parseIncidentMarker } from "./notify_policy";
 
+export type QueueAgeBucketKey = "lt1h" | "1_6h" | "6_24h" | "1_3d" | "gt3d";
+
+export interface QueueAgeBucketDef {
+  key: QueueAgeBucketKey;
+  label: string;
+  min_sec: number;
+  max_sec: number | null;
+}
+
+export const QUEUE_AGE_BUCKETS: readonly QueueAgeBucketDef[] = [
+  { key: "lt1h", label: "<1시간", min_sec: 0, max_sec: 3_600 },
+  { key: "1_6h", label: "1-6시간", min_sec: 3_600, max_sec: 21_600 },
+  { key: "6_24h", label: "6-24시간", min_sec: 21_600, max_sec: 86_400 },
+  { key: "1_3d", label: "1-3일", min_sec: 86_400, max_sec: 259_200 },
+  { key: "gt3d", label: "3일+", min_sec: 259_200, max_sec: null },
+] as const;
+
+const VALID_QUEUE_AGE_BUCKETS = new Set<QueueAgeBucketKey>(
+  QUEUE_AGE_BUCKETS.map((b) => b.key),
+);
+
+export function classifyQueueAgeBucket(ageSec: number): QueueAgeBucketKey {
+  const safe = Number.isFinite(ageSec) ? Math.max(0, ageSec) : 0;
+  if (safe < 3_600) return "lt1h";
+  if (safe < 21_600) return "1_6h";
+  if (safe < 86_400) return "6_24h";
+  if (safe < 259_200) return "1_3d";
+  return "gt3d";
+}
+
+function parseQueueAgeBucketParam(
+  raw: string | null,
+  ValidationError: new (m: string) => Error,
+): QueueAgeBucketKey | null {
+  if (raw === null || raw.trim() === "") return null;
+  const clean = raw.trim().toLowerCase() as QueueAgeBucketKey;
+  if (!VALID_QUEUE_AGE_BUCKETS.has(clean)) {
+    throw new ValidationError("age_bucket must be one of lt1h, 1_6h, 6_24h, 1_3d, gt3d");
+  }
+  return clean;
+}
+
 export interface QueuePeerRow {
   id: string;
   alias: string | null;
@@ -572,6 +614,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const roomFilter = (searchParams.get("room_id") ?? "").trim() || null;
     const sinceIso = parseIsoParam(searchParams.get("since"), "since", RequestValidationError);
     const untilIso = parseIsoParam(searchParams.get("until"), "until", RequestValidationError);
+    const ageBucket = parseQueueAgeBucketParam(searchParams.get("age_bucket"), RequestValidationError);
+    const ageAsOfIso = parseIsoParam(searchParams.get("age_as_of"), "age_as_of", RequestValidationError);
+    const ageRefMs = ageAsOfIso ? Date.parse(ageAsOfIso) : nowMs;
+    const effectiveAgeAsOfIso = new Date(ageRefMs).toISOString();
     const rawKind = (searchParams.get("kind") ?? "all").trim().toLowerCase() || "all";
     if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info" && rawKind !== "silent") {
       throw new RequestValidationError("kind must be one of all, action, info, silent");
@@ -594,6 +640,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         info_count: 0,
         silent_routine_count: 0,
         actionable_total: 0,
+        age_bucket: ageBucket,
+        age_as_of_iso: effectiveAgeAsOfIso,
         limit,
         offset,
         has_more: false,
@@ -623,6 +671,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       }
       if (sinceIso && row.sent_at < sinceIso) return false;
       if (untilIso && row.sent_at > untilIso) return false;
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
       return true;
     });
 
@@ -736,6 +785,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       info_count: infoCount,
       silent_routine_count: silentRoutineCount,
       actionable_total: Math.max(0, scoped.length - silentRoutineCount),
+      age_bucket: ageBucket,
+      age_as_of_iso: effectiveAgeAsOfIso,
       limit,
       offset,
       has_more: offset + items.length < filtered.length,
@@ -963,6 +1014,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   function getBotDelivery(searchParams?: URLSearchParams) {
     const nowMs = Date.now();
     const botIdFilter = (searchParams?.get("bot_id") ?? "").trim() || null;
+    const ageBucket = parseQueueAgeBucketParam(searchParams?.get("age_bucket") ?? null, RequestValidationError);
+    const ageAsOfIso = parseIsoParam(searchParams?.get("age_as_of") ?? null, "age_as_of", RequestValidationError);
+    const ageRefMs = ageAsOfIso ? Date.parse(ageAsOfIso) : nowMs;
+    const effectiveAgeAsOfIso = new Date(ageRefMs).toISOString();
     const rawStatusInput = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
     const rawStatus = rawStatusInput === "online_stuck"
       ? "online"
@@ -1085,6 +1140,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       if (botIdFilter && peer.id !== botIdFilter) return false;
       if (rawStatus === "online" && peer.status !== "online") return false;
       if (rawStatus === "offline" && peer.status === "online") return false;
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
       if (searchQuery) {
         const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
         const toLabel = (peer.alias ?? "").trim() || peer.id;
@@ -1111,23 +1167,23 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       ? [...baseFilteredBotRows].sort((a, b) => a.row.sent_at.localeCompare(b.row.sent_at) || a.row.id - b.row.id)
       : baseFilteredBotRows;
 
-    const baseFilteredOrphanRows = searchQuery
-      ? orphanRows.filter((row) => {
-        const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
-        const roomName = row.room_id ? resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels) : "";
-        const hay = [
-          String(row.id),
-          `#${row.id}`,
-          row.from_id,
-          fromLabel,
-          row.to_id,
-          row.room_id ?? "",
-          roomName,
-          row.text,
-        ].join(" ").toLowerCase();
-        return hay.includes(searchQuery);
-      })
-      : orphanRows;
+    const baseFilteredOrphanRows = orphanRows.filter((row) => {
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
+      if (!searchQuery) return true;
+      const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+      const roomName = row.room_id ? resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels) : "";
+      const hay = [
+        String(row.id),
+        `#${row.id}`,
+        row.from_id,
+        fromLabel,
+        row.to_id,
+        row.room_id ?? "",
+        roomName,
+        row.text,
+      ].join(" ").toLowerCase();
+      return hay.includes(searchQuery);
+    });
 
     const filteredOrphanRows = rawSort === "oldest"
       ? [...baseFilteredOrphanRows].sort((a, b) => a.sent_at.localeCompare(b.sent_at) || a.id - b.id)
@@ -1181,6 +1237,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       ok: true,
       total: botRows.length,
       filtered_total: filteredBotRows.length,
+      age_bucket: ageBucket,
+      age_as_of_iso: effectiveAgeAsOfIso,
       limit,
       offset,
       has_more: offset + items.length < filteredBotRows.length,

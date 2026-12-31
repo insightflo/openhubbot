@@ -63,7 +63,7 @@ class DashboardModulesTest(unittest.TestCase):
     """Test 2: modular sources exist, are non-empty, and stay under 2,500 lines."""
 
     def test_module_files_exist_nonempty_and_under_line_cap(self) -> None:
-        expected_counts = {"styles": 12, "markup": 3, "js": 49}
+        expected_counts = {"styles": 13, "markup": 3, "js": 50}
         modules: list[Path] = []
         for subdir in MODULE_DIRS:
             directory = DASHBOARD_DIR / subdir
@@ -76,13 +76,15 @@ class DashboardModulesTest(unittest.TestCase):
             )
             modules.extend(files)
 
-        # 64 modules: 12 styles + 3 markup + 49 js, including 07-home-overview.js
+        # 66 modules: 13 styles + 3 markup + 50 js, including 07-home-overview.js
         # with 40-home-overview.css (Wave 1 #460 executive overview & slim chrome),
         # 07b-review-decision-modal.js (Wave 3 #462 dedicated review/decision modal),
         # 07c-exec-dashboard-v4.js, 07d-exec-drilldown-queues.js & 41-exec-dashboard-v4.css
         # (Issue #478 Stage B Executive Company Dashboard v4, drilldown & separated queues),
         # 07e-exec-detail-workspace.js, 07f-exec-detail-queues.js & 42-exec-detail-workspace.css
         # (Issue #494 PR #496 full-width detail workspace & queue drilldowns),
+        # 07g-exec-v4c-charts.js & 43-exec-v4c-charts.css
+        # (PR #498 Executive Dashboard v4c Phase 1 semantic charts & Phase 2 honest gates),
         # 41-board-list-actions.js (Wave 4B #463 list column filters, multi-bot picker & inline challenge),
         # 08-home-axis.js,
         # 12-approval-forms.js interactive approval form module,
@@ -96,13 +98,13 @@ class DashboardModulesTest(unittest.TestCase):
         # 68-unified-search-inbox.js (unified search & inbox switcher tabs), and
         # 76-messenger-job-cards.js with 37-job-cards.css (job cards in chat), and
         # 75-hubbot-ask-rules.js (what HubBot no longer asks about).
-        self.assertEqual(len(modules), 64)
+        self.assertEqual(len(modules), 66)
         self.assertTrue(TEMPLATE_PATH.is_file(), "missing index.template.html")
         template_includes = re.findall(
             r"<!-- @include ([^\s]+?) -->",
             TEMPLATE_PATH.read_text(encoding="utf-8"),
         )
-        self.assertEqual(len(template_includes), 64)
+        self.assertEqual(len(template_includes), 66)
         self.assertEqual(
             sorted(template_includes),
             sorted(m.relative_to(DASHBOARD_DIR).as_posix() for m in modules),

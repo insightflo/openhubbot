@@ -379,14 +379,14 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
 
         summary = json.loads(self.js("""JSON.stringify({
             title: document.querySelector('.exec-title')?.textContent || '',
-            kpiCount: document.querySelectorAll('#execKpiStrip .exec-kpi-tile').length,
+            row1Count: document.querySelectorAll('#execKpiStrip .v4c-row1-card').length,
             text: document.getElementById('execDashboardV4Root')?.textContent || '',
             overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             unmeasuredBars: document.querySelectorAll('#execPanelActivity .exec-stack.is-unmeasured').length,
             measuredSegs: document.querySelectorAll('#execPanelActivity .exec-stack-seg.s-work').length,
         })"""))
         self.assertEqual(summary["title"], "회사 운영 현황")
-        self.assertEqual(summary["kpiCount"], 6)
+        self.assertEqual(summary["row1Count"], 4)
         self.assertIn("미측정", summary["text"])
         self.assertIn("미연결", summary["text"])
         self.assertEqual(summary["measuredSegs"], 0)
@@ -398,23 +398,26 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.viewport(1440, 900)
         self.navigate_home("light")
 
-        # 1. Shared grid alignment: every 2 KPI tiles align horizontally with 1 main panel column
+        # 1. Shared grid alignment: unified 4-card Row 1 aligns outer edges with 3-column Row 2 & Row 3
         geom = json.loads(self.js("""JSON.stringify((() => {
-            const kpis = [...document.querySelectorAll('#execKpiStrip .exec-kpi-tile')].map(e => e.getBoundingClientRect());
+            const row1 = [...document.querySelectorAll('#execKpiStrip .v4c-row1-card')].map(e => e.getBoundingClientRect());
             const panels = ['#execPanelOrg', '#execPanelBusiness', '#execPanelOps'].map(s => document.querySelector(s).getBoundingClientRect());
             const bottom = ['#execPanelMatrix', '#ovCardDecisions', '#execPanelActivity'].map(s => document.querySelector(s).getBoundingClientRect());
             return {
-                kpis: kpis.map(r => ({l: Math.round(r.left), r: Math.round(r.right)})),
+                row1: row1.map(r => ({l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom)})),
                 panels: panels.map(r => ({l: Math.round(r.left), r: Math.round(r.right), h: Math.round(r.height)})),
                 bottom: bottom.map(r => ({l: Math.round(r.left), r: Math.round(r.right), h: Math.round(r.height)})),
                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             };
         })())"""))
         self.assertFalse(geom["overflow"])
-        self.assertEqual(len(geom["kpis"]), 6)
+        self.assertEqual(len(geom["row1"]), 4)
+        self.assertAlmostEqual(geom["row1"][0]["l"], geom["panels"][0]["l"], delta=3)
+        self.assertAlmostEqual(geom["row1"][3]["r"], geom["panels"][2]["r"], delta=3)
+        for card in geom["row1"][1:]:
+            self.assertAlmostEqual(card["t"], geom["row1"][0]["t"], delta=2)
+            self.assertAlmostEqual(card["b"], geom["row1"][0]["b"], delta=2)
         for col in range(3):
-            self.assertAlmostEqual(geom["kpis"][col * 2]["l"], geom["panels"][col]["l"], delta=3)
-            self.assertAlmostEqual(geom["kpis"][col * 2 + 1]["r"], geom["panels"][col]["r"], delta=3)
             self.assertAlmostEqual(geom["panels"][col]["l"], geom["bottom"][col]["l"], delta=3)
             self.assertAlmostEqual(geom["panels"][col]["r"], geom["bottom"][col]["r"], delta=3)
 
