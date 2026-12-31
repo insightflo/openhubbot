@@ -23531,24 +23531,29 @@ function execDecOpenConfirm(cfg) {
 
 async function execDecSubmitAction(decisionId, payload) {
  if (execDecisionState.actionBusy) return;
+ const submitSeq = execDecisionState.detailSeq;
+ const submitId = execStr(decisionId);
  execDecisionState.actionBusy = true;
  execDecisionState.feedback = null;
  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ const isStillCurrent = () => execDecisionState.detailSeq === submitSeq && execDecisionState.selectedId === submitId;
  try {
-  const res = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId) + '/act', {
+  const res = await api('/api/executive-overview/decisions/' + encodeURIComponent(submitId) + '/act', {
    method: 'POST',
    body: JSON.stringify(payload),
   });
-  execDecisionState.actionBusy = false;
   if (res && res.ok) {
+   if (typeof fetchExecutiveOverviewV4 === 'function') void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
+   if (!isStillCurrent()) return;
+   execDecisionState.actionBusy = false;
    if (payload.action === 're_brief') {
     const rbMsg = res.duplicate
      ? execT('이미 진행 중인 재브리핑 요청으로 이동합니다 (중복 전송 차단됨).', 'Opening existing pending re-brief request (duplicate prevented).')
      : execT('담당 봇에게 대화방 재브리핑을 요청했습니다. 응답 대기 중입니다.', 'Re-briefing requested in chat (pending bot reply).');
     execDecisionState.feedback = { kind: 'ok', text: rbMsg };
-    await fetchExecDecisionDetail(decisionId);
+    await fetchExecDecisionDetail(submitId);
     if (res.room_id && typeof execOpenRoomAtMessageSafe === 'function') {
-     execOpenRoomAtMessageSafe(res.room_id, res.request_message_id || null, null, decisionId);
+     execOpenRoomAtMessageSafe(res.room_id, res.request_message_id || null, null, submitId);
     }
     return;
    }
@@ -23560,16 +23565,18 @@ async function execDecSubmitAction(decisionId, payload) {
       ? execT('결정을 24시간 보류했습니다 (열림 유지).', 'Decision deferred for 24 hours (stays open).')
       : execT('결정이 공식 기록에 반영되어 카드가 닫혔습니다.', 'Decision recorded and closed in SSOT.');
    execDecisionState.feedback = { kind: 'ok', text: msg };
-   await fetchExecDecisionDetail(decisionId);
-   if (typeof fetchExecutiveOverviewV4 === 'function') void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
+   await fetchExecDecisionDetail(submitId);
    return;
   }
+  if (!isStillCurrent()) return;
+  execDecisionState.actionBusy = false;
   execDecisionState.feedback = { kind: 'err', text: execStr(res && res.error) || execT('처리에 실패했습니다.', 'Action failed.') };
  } catch (err) {
+  if (!isStillCurrent()) return;
   execDecisionState.actionBusy = false;
   execDecisionState.feedback = { kind: 'err', text: execStr(err && err.message) || execT('요청 처리 중 오류가 발생했습니다.', 'Request failed.') };
  }
- if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ if (isStillCurrent() && typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
 }
 
 function execDwRenderDecisionWorkspace(host) {
@@ -24214,73 +24221,120 @@ var ktmDecisionState = {
  note: '',
  pendingConfirm: null,
  busy: false,
+ inFlightDecisions: {},
  feedback: null,
  dismissedId: '',
 };
+
+function clearKtmDecisionBarDom(bar) {
+ const el = bar || $('ktmDecisionBar');
+ if (!el) return;
+ el.hidden = true;
+ if (el.dataset) {
+  delete el.dataset.ktmDecisionId;
+  delete el.dataset.ktmDecisionState;
+ }
+ el.replaceChildren();
+}
 
 async function syncKtmDecisionBarForRoom(roomId, focusDecisionId) {
  const bar = $('ktmDecisionBar');
  if (!bar) return;
  const cleanRoom = execStr(roomId).trim();
  const cleanFocus = execStr(focusDecisionId).trim();
+ // Immediately invalidate any previous room's state, pending confirm, busy lock, and DOM
+ // BEFORE awaiting any network request so old buttons from Room A can NEVER be clicked in Room B.
  const seq = ++ktmDecisionState.seq;
  ktmDecisionState.roomId = cleanRoom;
+ ktmDecisionState.decisionId = '';
+ ktmDecisionState.detail = null;
  ktmDecisionState.pendingConfirm = null;
  ktmDecisionState.feedback = null;
  ktmDecisionState.note = '';
  ktmDecisionState.selectedOption = '';
+ ktmDecisionState.busy = false;
+ ktmDecisionState.loading = false;
  if (cleanFocus) ktmDecisionState.dismissedId = '';
+ clearKtmDecisionBarDom(bar);
 
  if (!cleanRoom || cleanRoom === 'all') {
-  ktmDecisionState.decisionId = '';
-  ktmDecisionState.detail = null;
-  bar.hidden = true;
-  bar.replaceChildren();
   return;
  }
 
+ const isCurrentSync = () => ktmDecisionState.seq === seq && ktmDecisionState.roomId === cleanRoom;
+ ktmDecisionState.loading = true;
  let targetId = cleanFocus;
  try {
   if (!targetId) {
    const qs = new URLSearchParams({ room_id: cleanRoom, status: 'all', limit: '5' });
    const lst = await api('/api/executive-overview/decisions?' + qs.toString());
-   if (seq !== ktmDecisionState.seq) return;
+   if (!isCurrentSync()) return;
    const items = lst && Array.isArray(lst.items) ? lst.items : [];
    const openItem = items.find(i => i && i.is_open);
    const chosen = openItem || items[0] || null;
    targetId = chosen ? execStr(chosen.id) : '';
   }
+  if (!isCurrentSync()) return;
   if (!targetId || targetId === ktmDecisionState.dismissedId) {
+   ktmDecisionState.loading = false;
    ktmDecisionState.decisionId = '';
    ktmDecisionState.detail = null;
-   bar.hidden = true;
-   bar.replaceChildren();
+   clearKtmDecisionBarDom(bar);
    return;
   }
   ktmDecisionState.decisionId = targetId;
-  ktmDecisionState.loading = true;
-  renderKtmDecisionBar();
+  ktmDecisionState.detail = null;
+  ktmDecisionState.busy = Boolean(ktmDecisionState.inFlightDecisions[targetId]);
+  clearKtmDecisionBarDom(bar);
   const detail = await api('/api/executive-overview/decisions/' + encodeURIComponent(targetId));
-  if (seq !== ktmDecisionState.seq) return;
+  if (!isCurrentSync() || ktmDecisionState.decisionId !== targetId) return;
   ktmDecisionState.loading = false;
-  ktmDecisionState.detail = detail && detail.ok ? detail : null;
-  const opts = detail && detail.options_and_recommendation && Array.isArray(detail.options_and_recommendation.options)
-   ? detail.options_and_recommendation.options : [];
-  const rec = detail && detail.options_and_recommendation ? execStr(detail.options_and_recommendation.recommend) : '';
+  ktmDecisionState.detail = detail && detail.ok && detail.id === targetId ? detail : null;
+  ktmDecisionState.busy = Boolean(ktmDecisionState.inFlightDecisions[targetId]);
+  const opts = ktmDecisionState.detail && ktmDecisionState.detail.options_and_recommendation && Array.isArray(ktmDecisionState.detail.options_and_recommendation.options)
+   ? ktmDecisionState.detail.options_and_recommendation.options : [];
+  const rec = ktmDecisionState.detail && ktmDecisionState.detail.options_and_recommendation ? execStr(ktmDecisionState.detail.options_and_recommendation.recommend) : '';
   if (rec && opts.includes(rec)) ktmDecisionState.selectedOption = rec;
  } catch {
-  if (seq !== ktmDecisionState.seq) return;
+  if (!isCurrentSync()) return;
   ktmDecisionState.loading = false;
   ktmDecisionState.detail = null;
  }
+ if (!isCurrentSync()) return;
  renderKtmDecisionBar();
 }
 
 async function ktmDecSubmitAction(decisionId, cfg) {
- if (ktmDecisionState.busy) return;
+ const submitDecisionId = execStr(decisionId).trim();
+ if (!submitDecisionId) return;
+ if (ktmDecisionState.inFlightDecisions[submitDecisionId]) return;
+ // Capture authoritative room + decision + seq fence BEFORE awaiting POST.
+ const submitSeq = ktmDecisionState.seq;
+ const submitRoomId = ktmDecisionState.roomId;
+ const isStillCurrent = () => (
+  ktmDecisionState.seq === submitSeq &&
+  ktmDecisionState.roomId === submitRoomId &&
+  ktmDecisionState.decisionId === submitDecisionId
+ );
+ if (!isStillCurrent()) return;
+
+ ktmDecisionState.inFlightDecisions[submitDecisionId] = true;
  ktmDecisionState.busy = true;
  ktmDecisionState.feedback = null;
  renderKtmDecisionBar();
+
+ const refreshGlobals = () => {
+  if (typeof fetchExecutiveOverviewV4 === 'function' && typeof execV4State !== 'undefined') {
+   void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
+  }
+  if (typeof fetchExecDecisionList === 'function' && execDecisionState.listData) {
+   void fetchExecDecisionList();
+  }
+  if (execDecisionState.selectedId === submitDecisionId && typeof fetchExecDecisionDetail === 'function') {
+   void fetchExecDecisionDetail(submitDecisionId);
+  }
+ };
+
  try {
   let res = null;
   if (cfg.officialApprovalEndpoint) {
@@ -24289,39 +24343,45 @@ async function ktmDecSubmitAction(decisionId, cfg) {
     body: JSON.stringify(cfg.payload),
    });
   } else {
-   res = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId) + '/act', {
+   res = await api('/api/executive-overview/decisions/' + encodeURIComponent(submitDecisionId) + '/act', {
     method: 'POST',
     body: JSON.stringify(cfg.payload),
    });
   }
+  delete ktmDecisionState.inFlightDecisions[submitDecisionId];
+  const succeeded = Boolean(res && (res.ok || res.approval));
+  if (succeeded) refreshGlobals();
+
+  // If user already switched to another room/decision while POST was in flight,
+  // NEVER overwrite the active room's detail, feedback, busy state, or DOM!
+  if (!isStillCurrent()) return;
+
   ktmDecisionState.busy = false;
-  if (res && (res.ok || res.approval)) {
+  if (succeeded) {
    ktmDecisionState.feedback = {
     kind: 'ok',
     text: cfg.successText || execT('공식 결정이 반영되어 동일 안건 카드가 종료되었습니다.', 'Recorded and closed the linked decision card.'),
    };
-   const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId));
-   if (fresh && fresh.ok) ktmDecisionState.detail = fresh;
-   if (typeof fetchExecutiveOverviewV4 === 'function' && typeof execV4State !== 'undefined') {
-    void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
-   }
-   if (typeof fetchExecDecisionList === 'function' && execDecisionState.listData) {
-    void fetchExecDecisionList();
-   }
-   if (execDecisionState.selectedId === decisionId && typeof fetchExecDecisionDetail === 'function') {
-    void fetchExecDecisionDetail(decisionId);
-   }
   } else {
    ktmDecisionState.feedback = { kind: 'err', text: execStr(res && res.error) || execT('처리에 실패했습니다.', 'Action failed.') };
-   const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId)).catch(() => null);
-   if (fresh && fresh.ok) ktmDecisionState.detail = fresh;
+  }
+  const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(submitDecisionId)).catch(() => null);
+  if (!isStillCurrent()) return;
+  if (fresh && fresh.ok && fresh.id === submitDecisionId) {
+   ktmDecisionState.detail = fresh;
   }
  } catch (err) {
+  delete ktmDecisionState.inFlightDecisions[submitDecisionId];
+  if (!isStillCurrent()) return;
   ktmDecisionState.busy = false;
   ktmDecisionState.feedback = { kind: 'err', text: execStr(err && err.message) || execT('요청 처리 중 오류가 발생했습니다.', 'Request failed.') };
-  const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId)).catch(() => null);
-  if (fresh && fresh.ok) ktmDecisionState.detail = fresh;
+  const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(submitDecisionId)).catch(() => null);
+  if (!isStillCurrent()) return;
+  if (fresh && fresh.ok && fresh.id === submitDecisionId) {
+   ktmDecisionState.detail = fresh;
+  }
  }
+ if (!isStillCurrent()) return;
  renderKtmDecisionBar();
 }
 
@@ -24329,9 +24389,9 @@ function renderKtmDecisionBar() {
  const bar = $('ktmDecisionBar');
  if (!bar) return;
  const d = ktmDecisionState.detail;
- if (!d || !d.id) {
-  bar.hidden = true;
-  bar.replaceChildren();
+ // Strict identity fence: never render if loading or if detail.id != active decisionId!
+ if (ktmDecisionState.loading || !d || !d.id || d.id !== ktmDecisionState.decisionId) {
+  clearKtmDecisionBarDom(bar);
   return;
  }
  bar.hidden = false;
@@ -24538,6 +24598,7 @@ if (typeof window !== 'undefined') {
  window.execDecBuildHash = execDecBuildHash;
  window.syncKtmDecisionBarForRoom = syncKtmDecisionBarForRoom;
  window.renderKtmDecisionBar = renderKtmDecisionBar;
+ window.ktmDecSubmitAction = ktmDecSubmitAction;
 }
 // Track 3: Interactive approval forms (Mode B option chips + Mode C typed fields).
 // All DOM construction is pure createElement/textContent.

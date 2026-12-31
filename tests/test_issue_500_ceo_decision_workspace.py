@@ -1301,6 +1301,435 @@ ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
                     cproc.kill()
             shutil.rmtree(profile_dir, ignore_errors=True)
 
+    def test_05_cross_room_race_deferred_unit_harness(self) -> None:
+        """Deferred-API JS VM unit test reproducing Maradot's exact 2 cross-room races:
+        1) Room A displayed -> switch to Room B (list GET pending, then detail GET pending):
+           #ktmDecisionBar MUST hide immediately with 0 DOM/buttons and detail=null (NEVER show A in Room B).
+        2) Room B POST pending -> switch to Room C (C loads & renders) -> B POST + fresh GET resolve late:
+           Global KPI refresh fires, but Room C detail/feedback/busy/DOM MUST remain untouched (question:C).
+        """
+        js_path = REPO_ROOT / "web" / "dashboard" / "js" / "07h-exec-decision-workspace.js"
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(str(js_path))}, 'utf8');
+
+function mkDeferred() {{
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+  return {{ promise, resolve, reject }};
+}}
+function mkNode(tag) {{
+  return {{
+    tagName: String(tag || 'DIV').toUpperCase(),
+    className: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    dataset: {{}},
+    attrs: {{}},
+    children: [],
+    get childElementCount() {{ return this.children.length; }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    addEventListener() {{}},
+    append(...xs) {{ for (const x of xs) if (x && typeof x === 'object') this.children.push(x); }},
+    replaceChildren(...xs) {{ this.children = xs.filter(x => x && typeof x === 'object'); }},
+  }};
+}}
+const bar = mkNode('div');
+bar.hidden = true;
+const deferreds = {{}};
+let globalRefreshCalls = 0;
+
+function makeDetail(id, title, state = 'open') {{
+  return {{
+    ok: true,
+    id,
+    source_kind: 'person_question',
+    source_id: id,
+    what_and_why: {{ title }},
+    options_and_recommendation: {{ options: ['진행', '중단'], recommend: '진행' }},
+    re_brief_status: {{ status: 'none' }},
+    fence: {{ state, revision_token: 'rev-' + id, can_decide: state === 'open' }},
+  }};
+}}
+
+const ctx = {{
+  window: {{}},
+  URLSearchParams,
+  Math,
+  Date,
+  document: {{
+    createElement: (t) => mkNode(t),
+    createTextNode: (t) => ({{ text: String(t) }}),
+  }},
+  $: (id) => (id === 'ktmDecisionBar' ? bar : null),
+  execStr: (v) => (v == null ? '' : String(v)),
+  execNum: (v) => Number(v) || 0,
+  execT: (ko) => ko,
+  execEl: (tag, cls, txt) => {{ const n = mkNode(tag); n.className = cls || ''; if (txt != null) n.textContent = String(txt); return n; }},
+  execBtn: (cls, txt) => {{ const n = mkNode('button'); n.className = cls || ''; n.textContent = String(txt || ''); return n; }},
+  execV4State: {{ window: '7d' }},
+  fetchExecutiveOverviewV4: () => {{ globalRefreshCalls += 1; }},
+  api: (url, opts) => {{
+    if (deferreds[url]) return deferreds[url].promise;
+    if (url === '/api/executive-overview/decisions/question%3AA') return Promise.resolve(makeDetail('question:A', '안건 A'));
+    if (url === '/api/executive-overview/decisions/question%3AC') return Promise.resolve(makeDetail('question:C', '안건 C'));
+    throw new Error('Unexpected api call: ' + url);
+  }},
+}};
+ctx.window = ctx;
+vm.runInNewContext(src, ctx);
+
+(async () => {{
+  // 1. Display Room A -> question:A
+  await ctx.syncKtmDecisionBarForRoom('direct:A', 'question:A');
+  if (bar.hidden || bar.dataset.ktmDecisionId !== 'question:A' || ctx.ktmDecisionState.detail?.id !== 'question:A') {{
+    throw new Error('Room A failed to render');
+  }}
+
+  // 2. Race 1: Switch to Room B with deferred list GET & deferred detail GET
+  const bListUrl = '/api/executive-overview/decisions?room_id=direct%3AB&status=all&limit=5';
+  const bDetailUrl = '/api/executive-overview/decisions/question%3AB';
+  deferreds[bListUrl] = mkDeferred();
+  deferreds[bDetailUrl] = mkDeferred();
+
+  const bSyncP = ctx.syncKtmDecisionBarForRoom('direct:B');
+  // Immediately while B list GET is pending: bar MUST be hidden, 0 children, detail=null, dataset cleared
+  const snapListPending = {{
+    hidden: bar.hidden,
+    children: bar.childElementCount,
+    detail: ctx.ktmDecisionState.detail,
+    domId: bar.dataset.ktmDecisionId || '',
+    stateRoom: ctx.ktmDecisionState.roomId,
+  }};
+
+  // Resolve B list -> now B detail GET is pending
+  deferreds[bListUrl].resolve({{ ok: true, items: [{{ id: 'question:B', is_open: true }}] }});
+  await new Promise(r => setTimeout(r, 0));
+  const snapDetailPending = {{
+    hidden: bar.hidden,
+    children: bar.childElementCount,
+    detail: ctx.ktmDecisionState.detail,
+    domId: bar.dataset.ktmDecisionId || '',
+    selectedId: ctx.ktmDecisionState.decisionId,
+  }};
+
+  // Resolve B detail -> B renders cleanly
+  deferreds[bDetailUrl].resolve(makeDetail('question:B', '안건 B'));
+  await bSyncP;
+  const snapBReady = {{
+    hidden: bar.hidden,
+    domId: bar.dataset.ktmDecisionId || '',
+    detailId: ctx.ktmDecisionState.detail?.id || '',
+  }};
+
+  // 3. Race 2: Submit POST on B (pending) -> switch to Room C (renders C) -> resolve B POST & fresh GET late
+  const bPostUrl = '/api/executive-overview/decisions/question%3AB/act';
+  const bPostDef = mkDeferred();
+  const bFreshDef = mkDeferred();
+  deferreds[bPostUrl] = bPostDef;
+  deferreds[bDetailUrl] = bFreshDef;
+
+  const bSubmitP = ctx.ktmDecSubmitAction('question:B', {{
+    payload: {{ action: 'answer', confirm: true, selected_option: '진행', expected_state: 'open', expected_revision: 'rev-question:B' }},
+  }});
+  await Promise.resolve();
+
+  // Switch to Room C while B POST is still in-flight!
+  await ctx.syncKtmDecisionBarForRoom('direct:C', 'question:C');
+  const snapCBeforeLateB = {{
+    roomId: ctx.ktmDecisionState.roomId,
+    selectedId: ctx.ktmDecisionState.decisionId,
+    detailId: ctx.ktmDecisionState.detail?.id || '',
+    domId: bar.dataset.ktmDecisionId || '',
+    busy: ctx.ktmDecisionState.busy,
+    feedback: ctx.ktmDecisionState.feedback,
+  }};
+
+  // Now B POST & fresh GET resolve late!
+  bPostDef.resolve({{ ok: true, id: 'question:B', state: 'answered', outcome: '진행' }});
+  bFreshDef.resolve(makeDetail('question:B', '안건 B', 'answered'));
+  await bSubmitP;
+  await Promise.resolve();
+
+  const snapCAfterLateB = {{
+    roomId: ctx.ktmDecisionState.roomId,
+    selectedId: ctx.ktmDecisionState.decisionId,
+    detailId: ctx.ktmDecisionState.detail?.id || '',
+    domId: bar.dataset.ktmDecisionId || '',
+    busy: ctx.ktmDecisionState.busy,
+    feedback: ctx.ktmDecisionState.feedback,
+    globalRefreshCalls,
+  }};
+
+  console.log(JSON.stringify({{ snapListPending, snapDetailPending, snapBReady, snapCBeforeLateB, snapCAfterLateB }}));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, f"Node VM harness failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
+        out = json.loads(res.stdout.strip())
+
+        # Race 1 assertions: Room A bar immediately cleared/hidden during both B list & B detail pending
+        self.assertTrue(out["snapListPending"]["hidden"])
+        self.assertEqual(out["snapListPending"]["children"], 0)
+        self.assertIsNone(out["snapListPending"]["detail"])
+        self.assertEqual(out["snapListPending"]["domId"], "")
+
+        self.assertTrue(out["snapDetailPending"]["hidden"])
+        self.assertEqual(out["snapDetailPending"]["children"], 0)
+        self.assertIsNone(out["snapDetailPending"]["detail"])
+        self.assertEqual(out["snapDetailPending"]["domId"], "")
+        self.assertEqual(out["snapDetailPending"]["selectedId"], "question:B")
+
+        self.assertFalse(out["snapBReady"]["hidden"])
+        self.assertEqual(out["snapBReady"]["domId"], "question:B")
+        self.assertEqual(out["snapBReady"]["detailId"], "question:B")
+
+        # Race 2 assertions: late B POST + fresh GET triggers global KPI refresh, NEVER overwrites Room C!
+        self.assertEqual(out["snapCBeforeLateB"]["domId"], "question:C")
+        self.assertFalse(out["snapCBeforeLateB"]["busy"])
+        self.assertEqual(out["snapCAfterLateB"]["roomId"], "direct:C")
+        self.assertEqual(out["snapCAfterLateB"]["selectedId"], "question:C")
+        self.assertEqual(out["snapCAfterLateB"]["detailId"], "question:C")
+        self.assertEqual(out["snapCAfterLateB"]["domId"], "question:C")
+        self.assertFalse(out["snapCAfterLateB"]["busy"])
+        self.assertIsNone(out["snapCAfterLateB"]["feedback"])
+        self.assertGreaterEqual(out["snapCAfterLateB"]["globalRefreshCalls"], 1)
+
+    def test_06_real_chrome_cross_room_race_e2e(self) -> None:
+        """Real headless Chrome CDP test wrapping window.fetch with deferred promises to prove:
+        - Switching Room A -> Room B hides/clears #ktmDecisionBar immediately while B GETs are delayed.
+        - Submitting on B then switching to Room C before B POST finishes keeps Room C intact after late B response.
+        """
+        chrome = _find_chrome()
+        if not chrome:
+            self.skipTest("Chrome/Chromium not installed")
+
+        # Seed two fresh open questions specifically for live Chrome race check (Q_race_b & Q_race_c)
+        conn = sqlite3.connect(self.db_path)
+        now_iso = "2026-12-31T05:30:00.000Z"
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, source_room_id, created_at)
+               VALUES ('default', 'queue:race-b', 'queue', ?, NULL, 'open',
+                       '교차방 레이스 안건 B', 'B를 진행할까요?', '레이스 검증용 B', '원문 B',
+                       '["진행","보류"]', 'direct:race-b', ?)""",
+            (self.hunter_id, now_iso),
+        )
+        q_race_b = cur.lastrowid
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, source_room_id, created_at)
+               VALUES ('default', 'queue:race-c', 'queue', ?, NULL, 'open',
+                       '교차방 레이스 안건 C', 'C를 진행할까요?', '레이스 검증용 C', '원문 C',
+                       '["승인","보류"]', 'direct:race-c', ?)""",
+            (self.hunter_id, now_iso),
+        )
+        q_race_c = cur.lastrowid
+        conn.commit()
+        conn.close()
+
+        script = f"""
+const base = {json.dumps(self.base)};
+const token = {json.dumps(self.hub_token)};
+const qA = "question:{self.q_shared_a_id}";
+const qB = "question:{q_race_b}";
+const qC = "question:{q_race_c}";
+const out = {{}};
+
+async function waitFor(fn, timeoutMs = 8000) {{
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {{
+    const val = fn();
+    if (val) return val;
+    await new Promise(r => setTimeout(r, 40));
+  }}
+  throw new Error("timeout waiting for condition");
+}}
+
+const authRes = await fetch(base + "/api/auth/session", {{
+  method: "POST",
+  headers: {{ Authorization: "Bearer " + token, "Content-Type": "application/json" }},
+  body: "{{}}",
+  credentials: "include",
+}});
+if (!authRes.ok) throw new Error("session mint failed");
+
+// Install fetch gate so we can hold specific GET/POST responses deterministically in real Chrome
+const origFetch = window.fetch.bind(window);
+const gates = new Map();
+function holdOnce(substr) {{
+  let release;
+  const p = new Promise(r => {{ release = r; }});
+  gates.set(substr, p);
+  return () => {{ gates.delete(substr); release(); }};
+}}
+window.fetch = async (input, init) => {{
+  const u = typeof input === 'string' ? input : String(input && input.url || '');
+  for (const [k, p] of gates.entries()) {{
+    if (u.includes(k)) {{
+      await p;
+      break;
+    }}
+  }}
+  return origFetch(input, init);
+}};
+
+// 1) Render Room A -> qA
+await window.syncKtmDecisionBarForRoom('direct:A', qA);
+await waitFor(() => document.getElementById('ktmDecisionBar')?.dataset.ktmDecisionId === qA);
+out.aVisible = !document.getElementById('ktmDecisionBar').hidden;
+
+// 2) Hold Room B list GET + detail GET -> switch to Room B -> verify bar is hidden & empty immediately!
+const relBList = holdOnce('room_id=direct%3Arace-b');
+const relBDetail = holdOnce(encodeURIComponent(qB));
+const syncBP = window.syncKtmDecisionBarForRoom('direct:race-b');
+await new Promise(r => setTimeout(r, 60));
+const bar = document.getElementById('ktmDecisionBar');
+out.duringBListHidden = bar.hidden;
+out.duringBListBtns = bar.querySelectorAll('button').length;
+out.duringBListDomId = bar.dataset.ktmDecisionId || '';
+
+relBList();
+await new Promise(r => setTimeout(r, 80));
+out.duringBDetailHidden = bar.hidden;
+out.duringBDetailBtns = bar.querySelectorAll('button').length;
+out.duringBDetailDomId = bar.dataset.ktmDecisionId || '';
+
+relBDetail();
+await syncBP;
+await waitFor(() => bar.dataset.ktmDecisionId === qB && !bar.hidden);
+out.bRendered = bar.dataset.ktmDecisionId === qB;
+
+// 3) Hold B POST /act -> click submit + confirm on B -> switch to Room C while B POST is pending -> release B POST late!
+const relBPost = holdOnce(encodeURIComponent(qB) + '/act');
+bar.querySelector('[data-ktm-dec-opt="진행"]').click();
+bar.querySelector('[data-ktm-dec-submit="1"]').click();
+await waitFor(() => bar.querySelector('[data-ktm-dec-confirm="1"]'));
+bar.querySelector('[data-ktm-dec-confirm="1"]').click();
+await new Promise(r => setTimeout(r, 60));
+
+// Switch to Room C while B POST is still in-flight
+await window.syncKtmDecisionBarForRoom('direct:race-c', qC);
+await waitFor(() => bar.dataset.ktmDecisionId === qC && !bar.hidden);
+out.cRenderedWhileBPending = bar.dataset.ktmDecisionId === qC;
+
+// Now release B POST late and wait for it + its fresh GET to settle
+relBPost();
+await new Promise(r => setTimeout(r, 250));
+out.afterLateBDomId = bar.dataset.ktmDecisionId || '';
+out.afterLateBDomState = bar.dataset.ktmDecisionState || '';
+out.afterLateBTitle = bar.querySelector('.ktm-dec-title')?.textContent || '';
+out.afterLateBFeedback = window.ktmDecisionState.feedback;
+out.afterLateBBusy = window.ktmDecisionState.busy;
+return out;
+"""
+        cdp_port = _free_port()
+        profile_dir = tempfile.mkdtemp(prefix="chrome-500-race-")
+        cproc = subprocess.Popen(
+            [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--remote-debugging-port={cdp_port}",
+                f"--user-data-dir={profile_dir}",
+                "--window-size=1440,900",
+                f"{self.base}/dashboard",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ws_url = None
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json", timeout=2) as r:
+                        targets = json.loads(r.read().decode("utf-8"))
+                    page = next((t for t in targets if t.get("type") == "page" and "webSocketDebuggerUrl" in t), None)
+                    if page:
+                        ws_url = page["webSocketDebuggerUrl"]
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            self.assertIsNotNone(ws_url, "Chrome CDP target unavailable")
+
+            runner = """
+const [wsUrl, expr] = process.argv.slice(1);
+const ws = new WebSocket(wsUrl);
+let seq = 1;
+const pending = new Map();
+const send = (method, params = {}) => new Promise((resolve, reject) => {
+  const id = seq++;
+  pending.set(id, { resolve, reject });
+  ws.send(JSON.stringify({ id, method, params }));
+});
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(String(ev.data));
+  if (msg.id && pending.has(msg.id)) {
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+    else p.resolve(msg.result);
+  }
+};
+ws.onopen = async () => {
+  try {
+    await send("Runtime.enable");
+    for (let i = 0; i < 60; i++) {
+      const r = await send("Runtime.evaluate", { expression: "typeof window.syncKtmDecisionBarForRoom === 'function'", returnByValue: true });
+      if (r.result && r.result.value === true) break;
+      await new Promise(res => setTimeout(res, 100));
+    }
+    const r = await send("Runtime.evaluate", {
+      expression: "(async () => {" + expr + "})()",
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (r.exceptionDetails) {
+      console.error(JSON.stringify(r.exceptionDetails));
+      process.exit(2);
+    }
+    console.log(JSON.stringify(r.result.value));
+    ws.close();
+    process.exit(0);
+  } catch (err) {
+    console.error(String(err));
+    process.exit(3);
+  }
+};
+ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
+"""
+            res = subprocess.run(["bun", "-e", runner, ws_url, script], capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, f"Chrome CDP race test failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
+            data = json.loads(res.stdout.strip())
+            self.assertTrue(data["aVisible"])
+            self.assertTrue(data["duringBListHidden"])
+            self.assertEqual(data["duringBListBtns"], 0)
+            self.assertEqual(data["duringBListDomId"], "")
+            self.assertTrue(data["duringBDetailHidden"])
+            self.assertEqual(data["duringBDetailBtns"], 0)
+            self.assertEqual(data["duringBDetailDomId"], "")
+            self.assertTrue(data["bRendered"])
+            self.assertTrue(data["cRenderedWhileBPending"])
+            self.assertEqual(data["afterLateBDomId"], f"question:{q_race_c}")
+            self.assertEqual(data["afterLateBDomState"], "open")
+            self.assertIn("안건 C", data["afterLateBTitle"])
+            self.assertIsNone(data["afterLateBFeedback"])
+            self.assertFalse(data["afterLateBBusy"])
+        finally:
+            if cproc.poll() is None:
+                cproc.terminate()
+                try:
+                    cproc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cproc.kill()
+            shutil.rmtree(profile_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
