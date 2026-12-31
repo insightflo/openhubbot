@@ -1060,3 +1060,582 @@ async fn concurrent_bot_reports_for_same_goal_stay_on_single_job_card() {
     assert_eq!(card["id"], job_id);
     assert_eq!(card["status"], "waiting");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_step_goal_survives_transient_error_then_subsequent_process_restart() {
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&model_calls);
+    let llm = MockHttpServer::start(move |request| {
+        if request.body.contains("부탁받은 방향으로 가는지") {
+            return (200, openai_response_text("{\"off_request\": false}"));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        match call {
+            // Turn 1: completes step 1 of 5, enters waiting.
+            0 => (
+                200,
+                openai_response_tool(&[(
+                    "todo_write",
+                    json!({
+                        "goal": "역순 장애 복구 5단계",
+                        "phase": "active",
+                        "steps": [
+                            {"content": "1단계 초기화", "status": "completed", "evidence": "초기화 끝"},
+                            {"content": "2단계 일시 오류 테스트", "status": "in_progress"},
+                            {"content": "3단계 재시작 복구 테스트", "status": "pending"},
+                            {"content": "4단계 검증", "status": "pending"},
+                            {"content": "5단계 완료", "status": "pending"}
+                        ],
+                        "facts": []
+                    }),
+                )]),
+            ),
+            1 => (
+                200,
+                openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            ),
+            2 => (200, openai_response_text("1단계 완료, 2단계 대기 중입니다.")),
+            // Turn 2 (step 2): hits transient 503 (2 calls due to single internal transient retry).
+            3 | 4 => (
+                503,
+                json!({"error": {"message": "HTTP 503 Service Unavailable"}}),
+            ),
+            // Turn 3 (step 2 retry): succeeds cleanly on step 2 (revision 1 -> 2), returns to waiting.
+            5 => {
+                let (instance, _) = quoted_plan_version(&request.body);
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "역순 장애 복구 5단계",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 1,
+                            "steps": [
+                                {"content": "1단계 초기화", "status": "completed", "evidence": "초기화 끝"},
+                                {"content": "2단계 일시 오류 테스트", "status": "completed", "evidence": "재시도 성공"},
+                                {"content": "3단계 재시작 복구 테스트", "status": "in_progress"},
+                                {"content": "4단계 검증", "status": "pending"},
+                                {"content": "5단계 완료", "status": "pending"}
+                            ],
+                            "facts": []
+                        }),
+                    )]),
+                )
+            }
+            6 => (200, openai_response_text("2단계 재시도 완료, 3단계 진행 대기 중.")),
+            // Turn 4 (after process restart on step 3): completes steps 3..5 (revision 2 -> 3)!
+            7 => {
+                let (instance, _) = quoted_plan_version(&request.body);
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "역순 장애 복구 5단계",
+                            "phase": "complete",
+                            "expected_instance_id": instance,
+                            "expected_revision": 2,
+                            "steps": [
+                                {"content": "1단계 초기화", "status": "completed", "evidence": "초기화 끝"},
+                                {"content": "2단계 일시 오류 테스트", "status": "completed", "evidence": "재시도 성공"},
+                                {"content": "3단계 재시작 복구 테스트", "status": "completed", "evidence": "재시작 후 복구"},
+                                {"content": "4단계 검증", "status": "completed", "evidence": "통과"},
+                                {"content": "5단계 완료", "status": "completed", "evidence": "마감"}
+                            ],
+                            "facts": []
+                        }),
+                    )]),
+                )
+            }
+            _ => (200, openai_response_text("5단계 역순 장애 복구 완료!")),
+        }
+    })
+    .await;
+
+    let llm_url = llm.base_url.clone();
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": test_config(&broker_llm_url), "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 915}))
+        }
+    })
+    .await;
+
+    let dir = TestTempDir::new();
+    let db_path = dir.path.join("reverse_fault.db");
+    let open_engine = || {
+        let client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let mut engine = HubBotEngine::open(client, &db_path, 2)
+            .expect("open")
+            .with_direction_check_after(0);
+        engine.text_soft_detach_env = Some(100);
+        engine.record_turn_config(&test_config(&llm_url));
+        engine
+    };
+
+    // Step 1 -> waiting.
+    let engine1 = open_engine();
+    let mut request = turn_request("역순 장애 복구 5단계 진행해줘", test_config(&llm_url));
+    request.message_id = Some(6801);
+    let job_id = engine1.handle_turn(request).await.job_id.expect("detached");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine1
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("step 1 waiting");
+
+    // Step 2 -> transient 503 -> waiting with recovery_attempts == 1.
+    engine1
+        .steer_or_resume_job(job_id, "2단계 진행해줘")
+        .await
+        .expect("resume step 2");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let job = engine1.pool().get_job(job_id).unwrap().unwrap();
+            if job.status == HubBotJobStatus::Waiting && job.error.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("step 2 transient waiting");
+    assert_eq!(engine1.pool().recovery_attempts(job_id).unwrap(), 1);
+
+    // Step 2 retry -> succeeds cleanly -> waiting with recovery_attempts still 1.
+    engine1
+        .steer_or_resume_job(job_id, "2단계 다시 시도해줘")
+        .await
+        .expect("retry step 2");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine1
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine1.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 2 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("step 2 succeeded");
+    assert_eq!(engine1.pool().recovery_attempts(job_id).unwrap(), 1);
+    drop(engine1);
+
+    // Step 3 -> simulated process restart mid-run (while recovery_attempts == 1!).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute(
+            "UPDATE hubbot_jobs SET status = 'running', lease_owner = 'crashed-proc' WHERE id = ?",
+            rusqlite::params![job_id],
+        )
+        .expect("simulate step 3 mid-run crash");
+    }
+    let engine2 = open_engine();
+    assert_eq!(
+        engine2
+            .pool()
+            .resumable_jobs()
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        vec![job_id],
+        "P505-B1: earlier transient error must NOT starve a subsequent restart recovery"
+    );
+    assert_eq!(engine2.resume_recovered_jobs().expect("resume"), 1);
+
+    let finished = wait_for_terminal_job(&engine2, job_id).await;
+    assert_eq!(finished.id, job_id);
+    assert_eq!(finished.status, HubBotJobStatus::Completed);
+    assert!(finished.finished_at.is_some());
+    assert_eq!(engine2.pool().recovery_attempts(job_id).unwrap(), 2);
+    assert_eq!(engine2.pool().list_jobs(None, 20).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_expired_resumed_detached_turn_is_picked_up_by_resume_recovered_jobs_without_double_charge() {
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&model_calls);
+    let llm = MockHttpServer::start(move |request| {
+        if request.body.contains("부탁받은 방향으로 가는지") {
+            return (200, openai_response_text("{\"off_request\": false}"));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        match call {
+            0 => (
+                200,
+                openai_response_tool(&[(
+                    "todo_write",
+                    json!({
+                        "goal": "리스 만료 복구 검증",
+                        "phase": "active",
+                        "steps": [
+                            {"content": "1단계 완료", "status": "completed", "evidence": "ok"},
+                            {"content": "2단계 대기", "status": "pending"}
+                        ],
+                        "facts": []
+                    }),
+                )]),
+            ),
+            1 => (
+                200,
+                openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            ),
+            2 => (200, openai_response_text("1단계 완료, 2단계 대기 중")),
+            3 => {
+                let (instance, _) = quoted_plan_version(&request.body);
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "리스 만료 복구 검증",
+                            "phase": "complete",
+                            "expected_instance_id": instance,
+                            "expected_revision": 1,
+                            "steps": [
+                                {"content": "1단계 완료", "status": "completed", "evidence": "ok"},
+                                {"content": "2단계 대기", "status": "completed", "evidence": "리스 복구 완료"}
+                            ],
+                            "facts": []
+                        }),
+                    )]),
+                )
+            }
+            _ => (200, openai_response_text("리스 만료 후 정상 복구 완료!")),
+        }
+    })
+    .await;
+
+    let llm_url = llm.base_url.clone();
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": test_config(&broker_llm_url), "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 916}))
+        }
+    })
+    .await;
+
+    let dir = TestTempDir::new();
+    let db_path = dir.path.join("lease_recovery.db");
+    let client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let mut engine = HubBotEngine::open(client, &db_path, 2)
+        .expect("open")
+        .with_direction_check_after(0);
+    engine.text_soft_detach_env = Some(100);
+    engine.record_turn_config(&test_config(&llm_url));
+
+    let mut request = turn_request("리스 만료 복구 검증해줘", test_config(&llm_url));
+    request.message_id = Some(6901);
+    let job_id = engine.handle_turn(request).await.job_id.expect("detached");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting");
+
+    // Simulate a resumed detached_turn whose lease expired in SQLite.
+    {
+        let conn = engine.pool().lock_db();
+        conn.execute(
+            "UPDATE hubbot_jobs
+             SET status = 'running', lease_owner = 'dead-worker',
+                 lease_expires_at_ms = 1000, heartbeat_at_ms = 900,
+                 resume_flags = resume_flags | 8
+             WHERE id = ?",
+            rusqlite::params![job_id],
+        )
+        .expect("simulate expired lease");
+        let outcome = crate::jobs::recover_expired_running_jobs(
+            &conn,
+            2_000,
+            crate::jobs::DEFAULT_MAX_RECOVERY_ATTEMPTS,
+        )
+        .expect("recover expired");
+        assert_eq!(outcome.requeued_job_ids, vec![job_id]);
+    }
+
+    // P505-B2: resumable_jobs() returns the lease-recovered job AND resume_recovered_jobs() completes it with recovery_attempts == 1!
+    assert_eq!(
+        engine
+            .pool()
+            .resumable_jobs()
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>(),
+        vec![job_id]
+    );
+    assert_eq!(engine.resume_recovered_jobs().expect("resume recovered"), 1);
+
+    let finished = wait_for_terminal_job(&engine, job_id).await;
+    assert_eq!(finished.id, job_id);
+    assert_eq!(finished.status, HubBotJobStatus::Completed);
+    assert_eq!(
+        engine.pool().recovery_attempts(job_id).unwrap(),
+        1,
+        "lease recovery + dispatch must charge recovery_attempts exactly once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_and_duplicate_bot_reports_after_completion_never_resurrect_or_duplicate_card() {
+    let model = CardModel::start(
+        false,
+        |_| openai_response_text("{\"off_request\": false}"),
+        |call, body| match call {
+            0 => openai_response_tool(&[(
+                "todo_write",
+                json!({
+                    "goal": "완료 후 지연 보고 방어",
+                    "phase": "active",
+                    "steps": [
+                        {"content": "1단계 완료", "status": "completed", "evidence": "ok"},
+                        {"content": "2단계 봇 보고", "status": "in_progress", "owner_bot_id": "worker-a"}
+                    ],
+                    "facts": []
+                }),
+            )]),
+            1 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            2 => openai_response_text("worker-a 보고 대기 중"),
+            3 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    json!({
+                        "goal": "완료 후 지연 보고 방어",
+                        "phase": "active",
+                        "expected_instance_id": instance,
+                        "expected_revision": 1,
+                        "steps": [
+                            {"content": "1단계 완료", "status": "completed", "evidence": "ok"},
+                            {"content": "2단계 봇 보고", "status": "completed", "owner_bot_id": "worker-a", "evidence": "수신"}
+                        ],
+                        "facts": ["worker-a 완료"]
+                    }),
+                )])
+            }
+            _ => openai_response_text("최종 완료되었습니다."),
+        },
+    )
+    .await;
+
+    let (mut engine, _broker, _dir) = job_card_engine(&model.server.base_url).await;
+    engine.text_soft_detach_env = Some(100);
+    engine.report_coalesce_ms = 10;
+
+    let mut request = turn_request("완료 후 지연 보고 방어 테스트", test_config(&model.server.base_url));
+    request.message_id = Some(7001);
+    let job_id = engine.handle_turn(request).await.job_id.expect("detached");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting");
+
+    // Primary report completes the goal.
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "worker-a".to_owned(),
+            bot_name: "Worker A".to_owned(),
+            text: "2단계 완료했습니다.".to_owned(),
+            report_message_id: Some(9201),
+            attachments: Vec::new(),
+            room_id: Some("direct:worker-a".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            config: Some(test_config(&model.server.base_url)),
+        })
+        .await;
+    let completed = wait_for_terminal_job(&engine, job_id).await;
+    assert_eq!(completed.status, HubBotJobStatus::Completed);
+    let completed_at = completed.finished_at;
+    assert!(completed_at.is_some());
+
+    // Duplicate replay (same report_message_id) + late out-of-order report arrive AFTER completion.
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "worker-a".to_owned(),
+            bot_name: "Worker A".to_owned(),
+            text: "2단계 완료했습니다. (중복 재전송)".to_owned(),
+            report_message_id: Some(9201),
+            attachments: Vec::new(),
+            room_id: Some("direct:worker-a".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            config: Some(test_config(&model.server.base_url)),
+        })
+        .await;
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "worker-a".to_owned(),
+            bot_name: "Worker A".to_owned(),
+            text: "늦게 도착한 추가 메모입니다.".to_owned(),
+            report_message_id: Some(9202),
+            attachments: Vec::new(),
+            room_id: Some("direct:worker-a".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            config: Some(test_config(&model.server.base_url)),
+        })
+        .await;
+    sleep(Duration::from_millis(350)).await;
+
+    // Original goal job MUST remain Completed with unchanged finished_at and exactly 1 user job card!
+    let after = engine.pool().get_job(job_id).unwrap().unwrap();
+    assert_eq!(after.status, HubBotJobStatus::Completed);
+    assert_eq!(after.finished_at, completed_at);
+    let cards = engine.pool().job_cards(10).expect("cards");
+    assert_eq!(
+        cards.cards.len(),
+        1,
+        "late/duplicate reports after completion must NEVER create duplicate goal cards"
+    );
+    assert_eq!(cards.cards[0]["id"], job_id);
+    assert_eq!(cards.cards[0]["status"], "completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_flight_cancel_during_waiting_blocks_late_bot_report_resurrection() {
+    let model = CardModel::start(
+        false,
+        |_| openai_response_text("{\"off_request\": false}"),
+        |call, _| match call {
+            0 => openai_response_tool(&[(
+                "todo_write",
+                json!({
+                    "goal": "취소 후 지연 보고 방어",
+                    "phase": "active",
+                    "steps": [
+                        {"content": "1단계 완료", "status": "completed", "evidence": "ok"},
+                        {"content": "2단계 봇 보고", "status": "in_progress", "owner_bot_id": "worker-a"}
+                    ],
+                    "facts": []
+                }),
+            )]),
+            1 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            _ => openai_response_text("확인했습니다."),
+        },
+    )
+    .await;
+
+    let (mut engine, _broker, _dir) = job_card_engine(&model.server.base_url).await;
+    engine.text_soft_detach_env = Some(100);
+    engine.report_coalesce_ms = 10;
+
+    let mut request = turn_request("취소 후 지연 보고 방어 테스트", test_config(&model.server.base_url));
+    request.message_id = Some(7101);
+    let job_id = engine.handle_turn(request).await.job_id.expect("detached");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting");
+
+    // Operator cancels the waiting job mid-flight.
+    let cancelled = engine
+        .pool()
+        .cancel_job(job_id, Some("대표님 취소"))
+        .expect("cancel");
+    assert_eq!(cancelled.status, HubBotJobStatus::Cancelled);
+    assert!(cancelled.finished_at.is_some());
+    assert!(
+        engine
+            .pool()
+            .read_working_plan("direct:hubbot")
+            .unwrap()
+            .is_none(),
+        "cancelling a multi-step job must clear its live working plan so late reports cannot bind to it"
+    );
+
+    // Late bot report arrives AFTER cancel.
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "worker-a".to_owned(),
+            bot_name: "Worker A".to_owned(),
+            text: "취소된 줄 모르고 보낸 늦은 보고입니다.".to_owned(),
+            report_message_id: Some(9301),
+            attachments: Vec::new(),
+            room_id: Some("direct:worker-a".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            config: Some(test_config(&model.server.base_url)),
+        })
+        .await;
+    sleep(Duration::from_millis(350)).await;
+
+    let after = engine.pool().get_job(job_id).unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        HubBotJobStatus::Cancelled,
+        "late bot report must NEVER resurrect a cancelled job"
+    );
+    assert_eq!(after.finished_at, cancelled.finished_at);
+    let cards = engine.pool().job_cards(10).expect("cards");
+    assert_eq!(
+        cards.cards.len(),
+        1,
+        "late bot report after cancel must NEVER spawn a duplicate goal card"
+    );
+    assert_eq!(cards.cards[0]["id"], job_id);
+    assert_eq!(cards.cards[0]["status"], "cancelled");
+}

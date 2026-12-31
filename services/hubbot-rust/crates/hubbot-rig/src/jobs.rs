@@ -48,11 +48,15 @@ const RESUME_FLAG_RESUMED_FROM_WAITING: i64 = 8;
 /// consecutive transient failures per step to 1 while keeping `recovery_attempts`
 /// strictly monotonic for audit telemetry.
 const RESUME_FLAG_TRANSIENT_RETRY_PENDING: i64 = 16;
+/// Set alongside `RESUME_FLAG_PENDING` when lease-expiry recovery already
+/// incremented `recovery_attempts` on requeue so `try_pump_queue` does not
+/// double-charge the same recovery attempt on dispatch.
+const RESUME_FLAG_ATTEMPT_COUNTED: i64 = 32;
 
 /// Hard lifetime cap on total transient-error / restart recoveries for a
 /// multi-step goal so alternating partial progress and transient errors can
 /// never loop unboundedly.
-const MAX_MULTI_STEP_RECOVERY_ATTEMPTS: i64 = 3;
+pub const MAX_MULTI_STEP_RECOVERY_ATTEMPTS: i64 = 3;
 
 /// Structured failure reason for expired leases on job kinds that must never
 /// be re-queued automatically (detached turns already delivered effects).
@@ -1054,6 +1058,9 @@ struct PoolInner {
     recovered: Mutex<HashSet<i64>>,
     /// Woken when a confirmation card was staged, answered or finished.
     cards_changed: tokio::sync::Notify,
+    /// Woken whenever any job changes lifecycle status (settled, waiting,
+    /// cancelled, or closed out-of-band by plan sync) so waiters never poll.
+    job_state_changed: tokio::sync::Notify,
 }
 
 impl PoolInner {
@@ -1092,14 +1099,15 @@ impl PoolInner {
                 let marked = conn.execute(
                     "UPDATE hubbot_jobs
                      SET status = ?1, started_at = ?2,
-                         recovery_attempts = recovery_attempts + (resume_flags & ?4 != 0),
-                         resume_flags = resume_flags & ~?4
+                         recovery_attempts = recovery_attempts + ((resume_flags & ?4 != 0) AND (resume_flags & ?5 = 0)),
+                         resume_flags = resume_flags & ~(?4 | ?5)
                      WHERE id = ?3 AND status = 'queued'",
                     params![
                         HubBotJobStatus::Running.as_str(),
                         format_time(now),
                         id,
-                        RESUME_FLAG_PENDING
+                        RESUME_FLAG_PENDING,
+                        RESUME_FLAG_ATTEMPT_COUNTED,
                     ],
                 )?;
                 if marked > 0
@@ -1337,22 +1345,30 @@ impl PoolInner {
                         )
                     }
                 }
-                TerminalOutcome::Cancelled { reason } => (
-                    HubBotJobStatus::Cancelled,
-                    None,
-                    Some(reason),
-                    None,
-                    Some(format_time(now)),
-                    current_recovery_attempts,
-                    current_resume_flags,
-                    false,
-                ),
+                TerminalOutcome::Cancelled { reason } => {
+                    if let Some(plan) = linked_working_plan_for_job(&conn, &current)? {
+                        let _ = conn.execute(
+                            "DELETE FROM hubbot_working_plans
+                             WHERE scope_key = ? AND instance_id = ?",
+                            params![plan.scope_key, plan.instance_id],
+                        );
+                    }
+                    (
+                        HubBotJobStatus::Cancelled,
+                        None,
+                        Some(reason),
+                        None,
+                        Some(format_time(now)),
+                        current_recovery_attempts,
+                        current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                        false,
+                    )
+                }
             };
-            let receipt = receipt.map(normalize_usage_receipt);
-            let receipt_values = receipt_sql_values(receipt.as_ref());
-            let trace_json = trace
-                .as_ref()
-                .and_then(|trace| serde_json::to_string(trace).ok());
+            let merged_receipt = merge_usage_receipts(current.receipt.as_ref(), receipt);
+            let receipt_values = receipt_sql_values(merged_receipt.as_ref());
+            let effective_trace = trace.as_ref().or(current.trace.as_ref());
+            let trace_json = effective_trace.and_then(|trace| serde_json::to_string(trace).ok());
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, progress_detail = ?, result_summary = ?, error = ?, finished_at = ?,
@@ -1390,6 +1406,7 @@ impl PoolInner {
             }
         }
         self.lock_running().remove(&id);
+        self.job_state_changed.notify_waiters();
 
         let record = self.require_job(id)?;
         if let Some(report) = self.report_for_terminal(&record)? {
@@ -1569,10 +1586,18 @@ impl WorkSessionPool {
                 live_turns: LiveTurnRegistry::default(),
                 recovered: Mutex::new(HashSet::new()),
                 cards_changed: tokio::sync::Notify::new(),
+                job_state_changed: tokio::sync::Notify::new(),
             }),
         };
         pool.recover_interrupted_jobs()?;
         Ok(pool)
+    }
+
+    /// Wait until any job changes lifecycle status. Callers should pin and
+    /// enable the returned future BEFORE inspecting SQLite state so no
+    /// transition can be missed.
+    pub(crate) fn job_state_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.job_state_changed.notified()
     }
 
     /// Live execution telemetry registry (in memory only).
@@ -1601,15 +1626,16 @@ impl WorkSessionPool {
         let tx = conn.transaction()?;
         let rows = {
             let mut statement = tx.prepare(
-                "SELECT id, kind, recovery_attempts, resume_flags FROM hubbot_jobs
+                "SELECT id, kind, status, recovery_attempts, resume_flags FROM hubbot_jobs
                  WHERE status IN ('queued', 'running') ORDER BY id",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -1617,20 +1643,32 @@ impl WorkSessionPool {
         let finished_at = format_time(Utc::now());
         let mut changed = 0;
         let mut requeued = Vec::new();
-        for (id, kind, attempts, resume_flags) in rows {
+        for (id, kind, status, attempts, resume_flags) in rows {
             if live.contains(&id) {
                 continue;
             }
             let resumable = is_job_resumable_on_restart(&tx, id, &kind, resume_flags)?;
-            changed += if resumable && attempts < DEFAULT_MAX_RECOVERY_ATTEMPTS {
+            let already_requeued_for_dispatch = status == "queued"
+                && (resume_flags & (RESUME_FLAG_PENDING | RESUME_FLAG_ATTEMPT_COUNTED))
+                    == (RESUME_FLAG_PENDING | RESUME_FLAG_ATTEMPT_COUNTED);
+            if resumable && already_requeued_for_dispatch {
+                // Lease recovery already queued and charged this row before
+                // the restart; preserve it ready for `resumable_jobs()` without
+                // consuming another attempt or failing it prematurely.
+                requeued.push(id);
+                continue;
+            }
+            let max_attempts =
+                effective_recovery_budget(&tx, id, resume_flags, DEFAULT_MAX_RECOVERY_ATTEMPTS)?;
+            changed += if resumable && attempts < max_attempts {
                 requeued.push(id);
                 tx.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'queued', resume_flags = resume_flags | ?,
+                     SET status = 'queued', resume_flags = (resume_flags | ?) & ~?,
                          error = NULL, progress_detail = NULL,
                          lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
                      WHERE id = ?",
-                    params![RESUME_FLAG_PENDING, id],
+                    params![RESUME_FLAG_PENDING, RESUME_FLAG_ATTEMPT_COUNTED, id],
                 )?
             } else {
                 let error = if resumable {
@@ -2126,6 +2164,7 @@ impl WorkSessionPool {
                 return self.inner.require_job(id);
             }
         }
+        self.inner.job_state_changed.notify_waiters();
         self.inner.require_job(id)
     }
 
@@ -2666,6 +2705,9 @@ impl WorkSessionPool {
     /// closed out-of-band by a working-plan completion or clear so batches
     /// never get stuck waiting on a silently completed member.
     fn emit_batch_reports_for_completed_jobs(&self, completed_ids: &[i64]) {
+        if !completed_ids.is_empty() {
+            self.inner.job_state_changed.notify_waiters();
+        }
         for &job_id in completed_ids {
             let Ok(record) = self.inner.require_job(job_id) else {
                 continue;
@@ -3720,6 +3762,45 @@ fn sqlite_u32(value: Option<u32>) -> Option<i64> {
     value.map(i64::from)
 }
 
+fn merge_usage_receipts(
+    prior: Option<&UsageReceipt>,
+    latest: Option<UsageReceipt>,
+) -> Option<UsageReceipt> {
+    match (prior, latest) {
+        (None, None) => None,
+        (Some(prior), None) => Some(prior.clone()),
+        (None, Some(latest)) => Some(normalize_usage_receipt(latest)),
+        (Some(prior), Some(latest)) => {
+            let latest = normalize_usage_receipt(latest);
+            let sum_opt_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+                (Some(lhs), Some(rhs)) => Some(lhs.saturating_add(rhs)),
+                (lhs, rhs) => lhs.or(rhs),
+            };
+            let cost_usd = match (prior.cost_usd, latest.cost_usd) {
+                (Some(lhs), Some(rhs)) => Some(lhs + rhs),
+                (lhs, rhs) => lhs.or(rhs),
+            };
+            let cost_status = if latest.cost_usd.is_some() || prior.cost_usd.is_none() {
+                latest.cost_status
+            } else {
+                prior.cost_status.clone()
+            };
+            Some(normalize_usage_receipt(UsageReceipt {
+                input_tokens: sum_opt_u64(prior.input_tokens, latest.input_tokens),
+                output_tokens: sum_opt_u64(prior.output_tokens, latest.output_tokens),
+                total_tokens: sum_opt_u64(prior.total_tokens, latest.total_tokens),
+                tool_calls: prior.tool_calls.saturating_add(latest.tool_calls),
+                duration_ms: prior.duration_ms.saturating_add(latest.duration_ms),
+                provider: latest.provider.or_else(|| prior.provider.clone()),
+                model: latest.model.or_else(|| prior.model.clone()),
+                cost_usd,
+                cost_status,
+                cached_tokens: sum_opt_u64(prior.cached_tokens, latest.cached_tokens),
+            }))
+        }
+    }
+}
+
 fn receipt_sql_values(receipt: Option<&UsageReceipt>) -> ReceiptSqlValues {
     let Some(receipt) = receipt else {
         return ReceiptSqlValues::default();
@@ -3923,16 +4004,25 @@ pub fn recover_expired_running_jobs(
     let finished_at = format_time(parse_time_millis(now_ms));
     for (id, kind, attempts, resume_flags) in expired_rows {
         let resumable = is_job_resumable_on_restart(conn, id, &kind, resume_flags)?;
-        if resumable && attempts < max_recovery_attempts {
+        let effective_max =
+            effective_recovery_budget(conn, id, resume_flags, max_recovery_attempts)?;
+        if resumable && attempts < effective_max {
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = 'queued', recovery_attempts = recovery_attempts + 1,
+                     resume_flags = resume_flags | ?4 | ?5,
                      lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL,
                      error = NULL
                  WHERE id = ?1 AND status = 'running'
                    AND recovery_attempts < ?2
                    AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?3",
-                params![id, max_recovery_attempts, now_ms],
+                params![
+                    id,
+                    effective_max,
+                    now_ms,
+                    RESUME_FLAG_PENDING,
+                    RESUME_FLAG_ATTEMPT_COUNTED,
+                ],
             )?;
             if updated > 0 {
                 outcome.requeued_job_ids.push(id);
@@ -3948,11 +4038,12 @@ pub fn recover_expired_running_jobs(
                  SET status = 'failed',
                      error = ?2,
                      finished_at = ?3,
+                     recovery_alert_pending = CASE WHEN ?5 THEN 1 ELSE recovery_alert_pending END,
                      lease_owner = NULL, lease_expires_at_ms = NULL,
                      heartbeat_at_ms = NULL
                  WHERE id = ?1 AND status = 'running'
                    AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?4",
-                params![id, error, finished_at, now_ms],
+                params![id, error, finished_at, now_ms, resumable],
             )?;
             if updated > 0 {
                 outcome.failed_job_ids.push(id);
@@ -3960,6 +4051,34 @@ pub fn recover_expired_running_jobs(
         }
     }
     Ok(outcome)
+}
+
+/// Whether a job belongs to a multi-step goal (either already resumed out of
+/// `waiting` or carrying an unfinished linked working plan).
+fn is_multi_step_job(conn: &Connection, id: i64, resume_flags: i64) -> Result<bool, JobsError> {
+    if resume_flags & RESUME_FLAG_RESUMED_FROM_WAITING != 0 {
+        return Ok(true);
+    }
+    let Some(record) = query_optional_record(conn, id)? else {
+        return Ok(false);
+    };
+    Ok(linked_working_plan_for_job(conn, &record)?.is_some_and(|plan| plan.has_unfinished_steps()))
+}
+
+/// Multi-step goals get `MAX_MULTI_STEP_RECOVERY_ATTEMPTS` so an earlier
+/// transient failure on step N never starves a subsequent process restart on
+/// step N+1, while single-step background/routine jobs keep `base_limit`.
+fn effective_recovery_budget(
+    conn: &Connection,
+    id: i64,
+    resume_flags: i64,
+    base_limit: i64,
+) -> Result<i64, JobsError> {
+    if is_multi_step_job(conn, id, resume_flags)? {
+        Ok(base_limit.max(MAX_MULTI_STEP_RECOVERY_ATTEMPTS))
+    } else {
+        Ok(base_limit)
+    }
 }
 
 /// Whether an interrupted `running`/`queued` job is safe to recover across a
@@ -3977,13 +4096,7 @@ fn is_job_resumable_on_restart(
     if kind != HubBotJobKind::DetachedTurn.as_str() {
         return Ok(true);
     }
-    if resume_flags & RESUME_FLAG_RESUMED_FROM_WAITING != 0 {
-        return Ok(true);
-    }
-    let Some(record) = query_optional_record(conn, id)? else {
-        return Ok(false);
-    };
-    Ok(linked_working_plan_for_job(conn, &record)?.is_some_and(|plan| plan.has_unfinished_steps()))
+    is_multi_step_job(conn, id, resume_flags)
 }
 
 fn contains_status_code(text: &str, code: &str) -> bool {
@@ -8672,7 +8785,7 @@ mod tests {
                 Some("dead"),
                 Some(1_000),
                 Some(900),
-                DEFAULT_MAX_RECOVERY_ATTEMPTS,
+                MAX_MULTI_STEP_RECOVERY_ATTEMPTS,
             );
             conn.execute(
                 "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
@@ -8786,7 +8899,7 @@ mod tests {
             Some("dead-worker"),
             Some(1_000),
             Some(900),
-            DEFAULT_MAX_RECOVERY_ATTEMPTS,
+            MAX_MULTI_STEP_RECOVERY_ATTEMPTS,
         );
         conn.execute(
             "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
@@ -8902,5 +9015,226 @@ mod tests {
         let emitted = reports.lock().unwrap();
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].batch_id.as_deref(), Some("batch-plan-sync"));
+    }
+
+    #[tokio::test]
+    async fn recover_expired_running_jobs_is_picked_up_by_resumable_jobs_without_double_charging() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let job_id = {
+            let conn = pool.lock_db();
+            let id = insert_raw_job(
+                &conn,
+                "lease-expired resumed detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead-worker"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            conn.execute(
+                "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+                params![RESUME_FLAG_RESUMED_FROM_WAITING, id],
+            )
+            .expect("flag resumed");
+            let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+                .expect("recover expired");
+            assert_eq!(outcome.requeued_job_ids, vec![id]);
+            id
+        };
+
+        // P505-B2: lease-expired job MUST appear in `resumable_jobs()` immediately!
+        let resumable_ids: Vec<i64> = pool
+            .resumable_jobs()
+            .expect("resumable")
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(resumable_ids, vec![job_id]);
+        assert_eq!(pool.recovery_attempts(job_id).expect("attempts"), 1);
+
+        // Even if a process restart happens before dispatch, `recover_interrupted_jobs`
+        // preserves the already-charged queued row without double-charging or killing it.
+        drop(pool);
+        let (restarted, _) = pool_with_reports(&db, 1);
+        assert_eq!(
+            restarted
+                .resumable_jobs()
+                .expect("resumable after restart")
+                .into_iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+            vec![job_id]
+        );
+        assert_eq!(restarted.recovery_attempts(job_id).expect("attempts"), 1);
+
+        // Dispatching the recovered job runs it to completion without double-charging `recovery_attempts`!
+        restarted.resume_job(
+            job_id,
+            |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| async {
+                Ok("복구 후 완료".to_owned())
+            },
+        );
+        wait_until(|| {
+            restarted
+                .get_job(job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Completed)
+        })
+        .await;
+        assert_eq!(
+            restarted.recovery_attempts(job_id).expect("attempts"),
+            1,
+            "dispatching a lease-recovered job must NOT double-charge recovery_attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_step_resume_accumulates_usage_receipts_across_steps() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let pool_step1 = pool.clone();
+
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("누적 사용량", "2단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_step1.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "누적 사용량".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계".to_owned(),
+                                            status: "pending".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save");
+                        JobExecutionOutcome {
+                            result: Ok("1단계 완료".to_owned()),
+                            receipt: Some(UsageReceipt {
+                                input_tokens: Some(100),
+                                output_tokens: Some(40),
+                                total_tokens: Some(140),
+                                tool_calls: 2,
+                                duration_ms: 500,
+                                provider: Some("openai".to_owned()),
+                                model: Some("gpt-5".to_owned()),
+                                cost_usd: Some(0.01),
+                                cost_status: "known".to_owned(),
+                                cached_tokens: None,
+                            }),
+                            trace: None,
+                        }
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        let pool_step2 = pool.clone();
+        pool.resume_waiting_job(
+            job.id,
+            Some("2단계 마무리"),
+            move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                let pool = pool_step2.clone();
+                async move {
+                    let redactor = SecretRedactor::default();
+                    let scope = format!("job:{}", job.id);
+                    let current = pool.read_working_plan(&scope).expect("read").expect("plan");
+                    let steps = current
+                        .steps
+                        .into_iter()
+                        .map(|mut step| {
+                            step.status = "completed".to_owned();
+                            step
+                        })
+                        .collect();
+                    let updated = pool
+                        .write_working_plan(
+                            &scope,
+                            &WorkingPlanWrite {
+                                goal: current.goal,
+                                phase: "complete".to_owned(),
+                                steps,
+                                expected_instance_id: Some(current.instance_id),
+                                expected_revision: Some(current.revision),
+                                ..WorkingPlanWrite::default()
+                            },
+                            &redactor,
+                        )
+                        .expect("complete")
+                        .expect("plan");
+                    pool.save_job_plan(job.id, &updated).expect("save");
+                    JobExecutionOutcome {
+                        result: Ok("2단계 완료".to_owned()),
+                        receipt: Some(UsageReceipt {
+                            input_tokens: Some(250),
+                            output_tokens: Some(60),
+                            total_tokens: Some(310),
+                            tool_calls: 3,
+                            duration_ms: 800,
+                            provider: Some("openai".to_owned()),
+                            model: Some("gpt-5".to_owned()),
+                            cost_usd: Some(0.025),
+                            cost_status: "known".to_owned(),
+                            cached_tokens: None,
+                        }),
+                        trace: None,
+                    }
+                }
+            },
+        )
+        .expect("resume");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        let done = pool.get_job(job.id).expect("get").expect("row");
+        let receipt = done.receipt.expect("accumulated receipt");
+        assert_eq!(receipt.input_tokens, Some(350));
+        assert_eq!(receipt.output_tokens, Some(100));
+        assert_eq!(receipt.total_tokens, Some(450));
+        assert_eq!(receipt.tool_calls, 5);
+        assert_eq!(receipt.duration_ms, 1300);
+        assert!((receipt.cost_usd.unwrap() - 0.035).abs() < 1e-9);
     }
 }

@@ -7548,9 +7548,14 @@ impl HubBotEngine {
             }
         };
 
-        let deadline = Instant::now() + Duration::from_secs(30);
         let mut waited_for_active = false;
         loop {
+            // Register BEFORE reading SQLite so no transition out of
+            // `Queued`/`Running` can slip between the read and `.await`.
+            let notified = self.pool.job_state_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let Some(current) = self.pool.get_job(target_id)? else {
                 break;
             };
@@ -7567,11 +7572,10 @@ impl HubBotEngine {
                     ) {
                         Ok(job) => return Ok((job, true)),
                         Err(_) => {
-                            if Instant::now() >= deadline {
-                                break;
-                            }
+                            // Another concurrent caller just transitioned
+                            // `target_id` out of `Waiting`; re-check immediately.
                             waited_for_active = true;
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
                         }
                     }
                 }
@@ -7579,9 +7583,18 @@ impl HubBotEngine {
                     let active_report_bot = lock_mutex(&self.digest_origins)
                         .get(&target_id)
                         .map(|meta| meta.bot_id.clone());
-                    let can_steer_directly = active_report_bot
-                        .as_deref()
-                        .is_none_or(|active_bot| active_bot == bot_id);
+                    let has_file_reports = input
+                        .report_context
+                        .as_ref()
+                        .is_some_and(|ctx| !ctx.file_report_ids.is_empty());
+                    // Only steer directly when the active turn is already a
+                    // report turn for the SAME bot and there are no file
+                    // attachments whose `file_report_ids` metadata would be
+                    // lost by steering. Otherwise wait event-driven until the
+                    // active turn settles so we never drop metadata or spawn
+                    // a duplicate fragmented job card.
+                    let can_steer_directly =
+                        !has_file_reports && active_report_bot.as_deref() == Some(bot_id);
                     if can_steer_directly {
                         let steering_note =
                             format_bot_report_steering_note(bot_id, reports_to_digest);
@@ -7595,11 +7608,8 @@ impl HubBotEngine {
                             return Ok((current, true));
                         }
                     }
-                    if Instant::now() >= deadline {
-                        break;
-                    }
                     waited_for_active = true;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
                 }
                 HubBotJobStatus::Completed
                 | HubBotJobStatus::Failed
@@ -14499,6 +14509,13 @@ async fn run_background_job_inner(
         segment_round = segment_round.saturating_add(1);
 
         telemetry.set_round(round.saturating_add(1), BACKGROUND_JOB_MAX_TOOL_ROUNDS);
+        // The final round cannot take a follow-up steering round; close the
+        // steering channel BEFORE calling the LLM so any concurrent bot report
+        // or operator steer receives `SteeringUnavailable` and queues cleanly
+        // for the next turn instead of being dropped when the loop exits.
+        if round + 1 >= BACKGROUND_JOB_MAX_TOOL_ROUNDS {
+            telemetry.close_steering();
+        }
         if let Some(previous_meter) = runtime_meter_line.take()
             && let Some(index) = messages.iter().rposition(|message| {
                 message.role == LlmRole::User && message.content == previous_meter
