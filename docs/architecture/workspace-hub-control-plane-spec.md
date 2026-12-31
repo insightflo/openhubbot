@@ -139,7 +139,7 @@ Owns multi-tenant identity, workspace registry, entitlements, lifecycle orchestr
   - **Phase 0 (G5-Proto)**: Mock entitlement flag only (**NO real billing**).
   - **Phase 1 (Invite-Only Pilot)**: Mock entitlement or **at most one** payment provider (with transactional webhook idempotency via unique `provider_event_id`) ONLY after separate CEO approval + willingness-to-pay proof. Dual Stripe+PortOne integration is deferred to Phase 2.
 - **Workspace Registry DB (Postgres)**: `organizations`, `users`, `memberships`, `workspaces` (`ws_id`, `slug`, `status`, `plan_tier`, `node_id`, `internal_endpoint`, `wrapped_kek_blob`, `restore_epoch`, `ram_limit_mb`, `logical_quota_mb`, `physical_cap_mb`), `entitlements`, `snapshots`, `audit_logs`.
-- **KMS Envelope Model (Math-Consistent)**: Uses a shared platform KMS CMK (`~$1–$3/mo` total) to envelope-encrypt a unique random 256-bit KEK per workspace with `EncryptionContext = { ws_id }`. Dedicated per-workspace Cloud KMS CMKs (`+$1.00/ws/mo`) are optional Post-PMF enterprise add-ons itemized explicitly in COGS (see Section 4.2).
+- **KMS Envelope Model (Math-Consistent)**: Uses a shared platform KMS CMK at `~$1–$2/mo (1–2 CMKs, plan assumption)` to envelope-encrypt a unique random 256-bit KEK per workspace with `EncryptionContext = { ws_id }`. Dedicated per-workspace Cloud KMS CMKs (`+$1.00/ws/mo`) are optional Post-PMF enterprise add-ons itemized explicitly in COGS (see Section 4.2).
 
 ### 2.2 Edge Router / Gateway (`*.openhubbot.com`) & Fixed SaaS MCP OAuth Flow
 
@@ -321,7 +321,7 @@ Assumes **dedicated clean ARM64 compute nodes** (**NEVER A1**), **0 swap** for w
 | **Clean ARM64 Compute** (NEVER A1) | `$7.00 – $18.00` *(1× 8 GiB node)* | `$20.00 – $45.00` *(1× 16 GiB or 2× 8 GiB)* | `$55.00 – $115.00` *(3× 16 GiB, tier mix)* |
 | **Control Plane + Managed Postgres** | `$7.00 – $18.00` | `$20.00 – $40.00` | `$35.00 – $65.00` |
 | **R2 / S3 Snapshots & Attachments** | `$0.50 – $2.00` | `$3.00 – $8.00` | `$8.00 – $18.00` |
-| **Shared Platform KMS CMK (Envelope KEKs) + DNS/TLS/Logs** | `$2.00 – $7.00` *(1–2 CMKs: ~$1–$2)* | `$7.00 – $17.00` *(1–2 CMKs: ~$1–$2)* | `$12.00 – $22.00` *(1–2 CMKs: ~$1–$2)* |
+| **Shared Platform KMS CMK (Envelope KEKs) + DNS/TLS/Logs** | `$2.00 – $7.00` *(1–2 CMKs: ~$1–$2/mo, plan assumption)* | `$7.00 – $17.00` *(1–2 CMKs: ~$1–$2/mo, plan assumption)* | `$12.00 – $22.00` *(1–2 CMKs: ~$1–$2/mo, plan assumption)* |
 | **Total Monthly Hosting Infra (Envelope KEKs)** | **`$16.50 – $45.00`** | **`$50.00 – $110.00`** | **`$110.00 – $220.00`** |
 | **Hosting Infra / Workspace / Month (Pre-Benchmark)** | **`$3.30 – $9.00`** | **`$2.50 – $5.50`** | **`$2.20 – $4.40`** |
 | *Optional Add-On: Dedicated Cloud KMS CMK / ws (Post-PMF)* | *`+$5.00/mo` (`+$1.00/ws`)* | *`+$20.00/mo` (`+$1.00/ws`)* | *`+$50.00/mo` (`+$1.00/ws`)* |
