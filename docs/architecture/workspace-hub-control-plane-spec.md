@@ -1,10 +1,10 @@
 # Workspace-per-Hub Control Plane & Provisioning Prototype Specification (P2)
 # 워크스페이스 단위 허브 컨트롤 플레인 · 자동 프로비저닝 프로토타입 설계 명세서
 
-> **Status**: Draft Specification (Approval-Gated · Docs-Only PR)  
-> **Scope**: Architecture, lifecycle state machine, security boundaries, provisional unit economics, and phased prototype plan for monetized hosted OpenHubBot (`openhubbot.com`).  
+> **Status**: Revised Draft Specification (Approval-Gated · Docs-Only PR)  
+> **Scope**: Architecture, mandatory minimal broker SaaS-mode delta, lifecycle state machine, backup/restore contract, pre-benchmark cost envelope, and de-scoped phased prototype plan for hosted OpenHubBot (`openhubbot.com`).  
 > **Strict Guardrails**: ZERO runtime code edits in this PR, ZERO live infrastructure changes, and **ZERO modifications to the existing A1 production host**.  
-> **References**: [`tenant_context.ts`](../../tenant_context.ts), [`docs/architecture/multi-tenant-hub-core.md`](./multi-tenant-hub-core.md), [`docs/gates/architecture-gate.md`](../gates/architecture-gate.md), [`Dockerfile`](../../Dockerfile), [`scripts/docker-entrypoint.sh`](../../scripts/docker-entrypoint.sh), [`broker/mcp_oauth.ts`](../../broker/mcp_oauth.ts), [`broker/vault.ts`](../../broker/vault.ts), [`docs/security-hardening.md`](../security-hardening.md), [`docs/storage-and-backup.md`](../storage-and-backup.md).
+> **References**: [`tenant_context.ts`](../../tenant_context.ts), [`docs/architecture/multi-tenant-hub-core.md`](./multi-tenant-hub-core.md), [`docs/gates/architecture-gate.md`](../gates/architecture-gate.md), [`Dockerfile`](../../Dockerfile), [`scripts/docker-entrypoint.sh`](../../scripts/docker-entrypoint.sh), [`broker/mcp_oauth.ts`](../../broker/mcp_oauth.ts), [`broker/vault.ts`](../../broker/vault.ts), [`docs/security-hardening.md`](../security-hardening.md), [`docs/storage-and-backup.md`](../storage-and-backup.md), [`LICENSE`](../../LICENSE), [`LICENSE-COMMERCIAL.md`](../../LICENSE-COMMERCIAL.md).
 
 ---
 
@@ -13,13 +13,13 @@
 
 ### 1.1 Grounding in Current Codebase & Live A1 Measurements (현행 코드·실측 근거)
 
-1. **Current Tenant Surface (`tenant_context.ts`)**:
-   - `tenant_context.ts` is currently a 16-line additive stub exporting `DEFAULT_HUB_ID = "default"` and `resolveHubTenantContext()` returning `{ hubId: "default", ownerUserId: null, planTier: "self_host" }`.
-   - Meanwhile, the runtime core spans **30,773 lines** in `broker.remote-hub.ts` (~78,000 lines across `broker.remote-hub.ts`, `broker/*.ts`, and `hubbot_*.ts`) plus the compiled Rust `peers-hubbot` sidecar (`services/hubbot-rust/`) managing its own embedded SQLite database (`hubbot-rust.db`).
-   - Existing tables such as `mcp_oauth_clients`, `mcp_oauth_tokens`, `mcp_oauth_codes`, and `secret_vault_admin_keys` already carry additive `hub_id TEXT NOT NULL DEFAULT 'default'` columns, but full query/cache/SSE/sidecar isolation across every single query path is **not** implemented for shared-process multi-tenancy.
+1. **Current Tenant Surface (`tenant_context.ts` & Broker Reality)**:
+   - [`tenant_context.ts`](../../tenant_context.ts) is currently a 16-line additive stub exporting `DEFAULT_HUB_ID = "default"` and `resolveHubTenantContext()` returning `{ hubId: "default", ownerUserId: null, planTier: "self_host" }`.
+   - The runtime core spans **30,773 lines** in `broker.remote-hub.ts` (~78,000 lines across `broker.remote-hub.ts`, `broker/*.ts`, and `hubbot_*.ts`) plus the compiled Rust `peers-hubbot` sidecar (`services/hubbot-rust/`) managing its own embedded SQLite database (`hubbot-rust.db`).
+   - Several tables (`mcp_oauth_clients`, `mcp_oauth_tokens`, `mcp_oauth_codes`, `secret_vault_admin_keys`, `hubbot_briefing_items`) already carry additive `hub_id TEXT NOT NULL DEFAULT 'default'` columns, **but** existing modules still hardcode or default to `"default"`, Vault falls back to plaintext `.vault.key` on disk (`broker/vault.ts:1132-1175`), and Remote MCP `/oauth/authorize` (`broker/mcp_oauth.ts:945-950, 1089`) currently demands raw `HUB_TOKEN`. Therefore, **the existing container CANNOT be deployed "verbatim" for SaaS** — a small, well-bounded **Mandatory Minimal Broker SaaS-Mode Additive Delta** (Section 2.4) is required before Phase 0/1.
 
 2. **Exact A1 Live Baseline (Read-Only cgroup & Storage Audit, 2027-01-01 00:50 KST)**:
-   - **Active Workspace Scale (heavy real-world team/operator workload)**:
+   - **Active Workspace Scale (heavy single-workspace workload)**:
      - **42** peers · **20,346** messages · **291** tasks · **338** schedules · **1,876** HubBot jobs.
    - **Disk Footprint (~184 MiB total)**:
      - `peers.db`: **52.93 MiB** + WAL **5.44 MiB**
@@ -27,56 +27,64 @@
      - `attachments/`: **29.37 MiB** (102 files)
    - **Systemd cgroup Memory**:
      - `MemoryCurrent`: broker `163,057,664 B` (~**155.5 MiB**) + `peers-hubbot` `166,461,440 B` (~**158.7 MiB**) = **~314 MiB combined**.
-     - `MemoryPeak`: broker `225,300,480 B` (~**214.9 MiB**) + `peers-hubbot` `168,300,544 B` (~**160.5 MiB**) = **~375 MiB** sum of individual peaks (**Note**: this is the arithmetic sum of separate process peaks, **NOT** a measured simultaneous peak; simultaneous container peak must be measured via the Section 4.4 benchmark).
+     - `MemoryPeak`: broker `225,300,480 B` (~**214.9 MiB**) + `peers-hubbot` `168,300,544 B` (~**160.5 MiB**) = **~375 MiB** sum of individual peaks (**explicit caveat**: arithmetic sum of separate process peaks, **NOT** a measured simultaneous peak; simultaneous container peak MUST be measured via Section 4.4 benchmarks B1–B4).
    - **Hard A1 Host Constraint**:
-     - The existing A1 production host currently has **46 GiB** disk available and **4.6 GiB of swap already in use**.
-     - **Policy**: **NEVER treat the existing A1 production server as a SaaS host or benchmark target.** All hosted customer workspaces and pre-launch container benchmarks MUST run on dedicated, clean compute nodes with swap disabled for workspace containers.
+     - The existing A1 production server currently has **46 GiB** disk available and **4.6 GiB of swap already in use**.
+     - **Hard Policy**: **NEVER treat the existing A1 production server as a SaaS host or benchmark target.** All prototypes, benchmarks, and hosted workspaces MUST run on dedicated clean compute nodes with swap disabled for workspace containers.
 
-### 1.2 Architectural Comparison & Decision (비교 및 최종 결정)
+### 1.2 Architectural Comparison & Honest Trust Boundary Assessment
 
-| Dimension | Option A: Shared-DB Multi-Tenant Rewrite | Option B: User-per-Hub Container | **Option C (Selected): Organization/Workspace-per-Hub Container** |
+| Dimension | Option A: Shared-DB Multi-Tenant Rewrite | Option B: User-per-Hub Container | **Option C (Selected): Organization/Workspace-per-Hub Container + Minimal SaaS-Mode Delta** |
 | :--- | :--- | :--- | :--- |
-| **Engineering Scope** | High-risk rewrite across 30k+ lines of Bun SQLite + Rust sidecar + SSE fan-out + Vault + OAuth | Reuses existing container image, but breaks team collaboration (rooms/tasks/bots are shared) | **Reuses existing container image (`Dockerfile` + `scripts/docker-entrypoint.sh`) verbatim with additive config** |
-| **Cross-Tenant Blast Radius** | High (one missing `WHERE hub_id = ?`, shared WAL write lock, shared in-memory maps/Vault/SSE) | Zero per user, but unusable for shared team workflows | **Zero across workspaces (isolated process, cgroup, SQLite DBs, Vault KEK, OAuth tables, HubBot memory)** |
-| **Billing & Team Fit** | Complex per-tenant throttling inside one process | Poor (spawns idle containers per viewer/member) | **Natural SaaS unit**: 1 Organization/Workspace = 1 Hub container (1..N members + bots + shared schedules) |
-| **Unit Cost Efficiency** | Lowest at 1,000+ idle free users, poor ROI before PMF | Unviable for free/multi-seat viewers | **~314 MiB live baseline fits 10–24 paid workspaces per 8–16 GiB ARM64 node (~$2.2–$9/ws/mo)** |
-| **Future Evolution** | Locks in premature complexity | Dead end for teams | **Preserves additive `hub_id` columns** (`tenant_context.ts`) so future multi-hub consolidation or sharded control plane remains painless |
+| **Engineering Scope** | High-risk rewrite across 30k+ lines of Bun SQLite + Rust sidecar + SSE fan-out + Vault + OAuth | Reuses container image, but breaks shared team rooms/tasks/bots | **Builds on existing `Dockerfile` + `scripts/docker-entrypoint.sh` PLUS explicit minimal SaaS-mode additive delta (Section 2.4)** |
+| **Isolation & Residual Shared Surfaces** | Highest blast radius: one missing `WHERE hub_id = ?`, shared WAL locks, shared in-memory caches/SSE | Isolates per user, unusable for teams | **Strong process/DB/Vault/OAuth/HubBot-memory isolation per workspace**, while honestly recognizing **residual shared surfaces** below |
+| **Billing & Team Fit** | Complex per-tenant throttling inside one process | Poor (spawns idle containers per viewer) | **Natural SaaS unit**: 1 Organization/Workspace = 1 Hub container (1..N members + bots + shared schedules) |
+| **Future Evolution** | Premature complexity before PMF | Dead end for teams | **Preserves additive `hub_id` columns** (`tenant_context.ts`) so future evolution stays compatible |
 
-**Decision (결정)**: Adopt **Organization/Workspace-per-Hub (NOT per-user)** backed by a **Shared Control Plane (`openhubbot.com`)**.
-- Each paid or provisioned workspace runs the existing hardened container (`bun broker.remote-hub.ts` + `/app/bin/peers-hubbot` sidecar) attached to a dedicated `/data/workspaces/<ws_id>/` volume and its own KMS-sealed secrets.
-- `hub_id` remains additive on schema tables and `tenant_context.ts` is populated from the workspace binding (`ws_id`) so the domain contract in [`docs/architecture/multi-tenant-hub-core.md`](./multi-tenant-hub-core.md) and [`docs/gates/architecture-gate.md`](../gates/architecture-gate.md) stays intact across Web, Mobile (Flutter), CLI bridges, and future Desktop clients.
+**Honest Defense-in-Depth Boundary (NO "Zero Blast Radius" Overclaim)**:
+- **What Workspace-per-Hub isolates**: process address space, SQLite files (`peers.db`, `hubbot-rust.db`) and WAL locks, per-workspace Vault ciphertext & unwrapped KEK, OAuth client/token tables, and HubBot memory/jobs.
+- **Residual shared trust surfaces that MUST be hardened & audited (NOT zero blast radius)**:
+  1. **Shared Linux host kernel** (container escape risk → mitigated via non-root `USER bun`, `--cap-drop=ALL`, `no-new-privileges`, seccomp, read-only rootfs, pinned base images).
+  2. **Shared node CPU / disk I/O / network bandwidth** (noisy-neighbor risk → mitigated via cgroup v2 CPU/RAM/PID caps, I/O weights, filesystem project quotas, and B4 density testing).
+  3. **Shared Control Plane** (Postgres registry, OIDC/auth, KMS unwrapping, provisioner → single compromise affects routing/entitlement across workspaces; mitigated via least privilege, audit logging, and workspace-scoped encryption context).
+  4. **Shared Edge Gateway (`*.openhubbot.com`)** (TLS termination, slug routing, identity assertion signing → misrouting or header-stripping bug can cross workspace boundaries; mitigated via strict slug registry, header scrubbing, short-TTL signed assertions bound to `ws_id`, and negative cross-tenant tests).
+  5. **Long-lived SSE trust surface** (`/events` connections outlive individual HTTP requests → requires explicit mid-stream revocation/disconnect enforcement when membership is removed).
 
 ---
 
-## 2. System Architecture & Component Boundaries
-## 2. 시스템 아키텍처 및 컴포넌트 경계
+## 2. System Architecture, Component Boundaries & Mandatory Broker SaaS Delta
+## 2. 시스템 아키텍처 · 컴포넌트 경계 · 필수 브로커 SaaS 변경분
 
 ```mermaid
 flowchart TB
     subgraph clients["Clients & Outbound Bridges (No Inbound Ports)"]
         web["Web / Mobile / Desktop Clients"]
-        mcp_cli["Claude / ChatGPT Remote MCP Connectors"]
+        mcp_browser["Browser User (MCP OAuth Consent)"]
+        mcp_machine["Claude / ChatGPT MCP Client (Protocol)"]
         bot_bridge["User Bot Hosts (peers connect / CLI / OpenBot)"]
     end
 
     subgraph edge["Edge Router / Gateway (*.openhubbot.com)"]
-        tls["Wildcard TLS Termination & Slug Router"]
-        auth_mw["Session / JWT Verifier & Header Signer"]
-        mcp_pass["Canonical-Origin MCP OAuth & /mcp Router"]
+        tls["Wildcard TLS & Strict Slug Resolver"]
+        auth_mw["Control Plane SSO / Session Verifier & Header Signer"]
+        mcp_pass["Cookie-Free MCP Protocol Router"]
     end
 
     subgraph cp["Shared Control Plane (openhubbot.com)"]
-        cp_auth["OIDC / SSO Auth & Org/Workspace RBAC"]
-        cp_bill["Billing & Plan Engine (Stripe / PortOne Webhooks)"]
-        cp_prov["Provisioner / Lifecycle Worker & Backup Runner"]
-        cp_db[("Control Plane Postgres (Registry, Billing, Audit Log)")]
-        kms["Cloud KMS (Per-Workspace KEKs)"]
-        r2[("Encrypted Object Storage (S3 / R2 Backups & Media)")]
+        cp_auth["OIDC Auth & Org/Workspace RBAC (owner/admin/member)"]
+        cp_ent["Entitlement & Plan Engine (Mock in Phase 0; Single Provider Post-Approval)"]
+        cp_prov["Provisioner & Lifecycle Controller"]
+        cp_db[("Control Plane Postgres (Registry, Entitlements, Audit Log)")]
+        kms["Cloud KMS (Platform CMK + Envelope-Encrypted Workspace KEKs)"]
+        r2[("Encrypted Object Storage (S3 / R2 Snapshots & Media)")]
     end
 
-    subgraph dp["Clean ARM64 Compute Nodes (Dedicated SaaS Data Plane — NEVER A1)"]
+    subgraph dp["Dedicated Clean ARM64 Compute Node (NEVER A1)"]
+        backup_runner["Host Backup Runner (Outside Container 512 MiB Cgroup)"]
+        backup_scratch[("Host On-Disk Backup Scratch (NEVER tmpfs)")]
+
         subgraph ws1["Workspace Hub Unit A (ws_a · slug-a)"]
-            b1["Bun Broker (:7899) + Vault + MCP OAuth"]
+            b1["Bun Broker (:7899) + SaaS Auth Delta + Vault + MCP OAuth"]
             h1["Rust peers-hubbot Sidecar (loopback)"]
             v1[("/data/workspaces/ws_a (peers.db, hubbot-rust.db)")]
             b1 <--> h1
@@ -84,7 +92,7 @@ flowchart TB
             h1 --- v1
         end
         subgraph ws2["Workspace Hub Unit B (ws_b · slug-b)"]
-            b2["Bun Broker (:7899) + Vault + MCP OAuth"]
+            b2["Bun Broker (:7899) + SaaS Auth Delta + Vault + MCP OAuth"]
             h2["Rust peers-hubbot Sidecar (loopback)"]
             v2[("/data/workspaces/ws_b (peers.db, hubbot-rust.db)")]
             b2 <--> h2
@@ -94,260 +102,295 @@ flowchart TB
     end
 
     web -->|"HTTPS / SSE (slug.openhubbot.com)"| tls
-    mcp_cli -->|"HTTPS OAuth 2.1 + /mcp"| tls
+    mcp_browser -->|"GET/POST /oauth/authorize"| tls
+    mcp_machine -->|"/.well-known/*, /register, /oauth/token, /oauth/revoke, /mcp"| tls
     bot_bridge -->|"Outbound HTTPS + SSE (Per-Peer Token)"| tls
-    web -->|"Signup / Billing / Org Admin (openhubbot.com)"| cp_auth
+    web -->|"Signup / Org Admin (openhubbot.com)"| cp_auth
 
-    tls -->|"Dashboard & /api/*"| auth_mw
-    tls -->|"/.well-known/*, /oauth/*, /register, /mcp"| mcp_pass
-    tls -->|"Bot Peer-Token Traffic"| b1
+    tls -->|"Dashboard, /api/*, /events, GET/POST /oauth/authorize"| auth_mw
+    tls -->|"Cookie-Free MCP Discovery, Token & /mcp"| mcp_pass
+    tls -->|"Per-Peer Bot Token Traffic"| b1
 
-    auth_mw -->|"Verify Session & Role"| cp_auth
-    auth_mw -->|"Signed X-Workspace-Id & X-User-Role"| b1
-    auth_mw -->|"Signed X-Workspace-Id & X-User-Role"| b2
+    auth_mw -->|"Verify Session & Membership"| cp_auth
+    auth_mw -->|"Signed Assertion (ws_id, user_id, role, jti, exp)"| b1
+    auth_mw -->|"Signed Assertion (ws_id, user_id, role, jti, exp)"| b2
     mcp_pass -->|"Exact Host/Origin Routing"| b1
     mcp_pass -->|"Exact Host/Origin Routing"| b2
 
     cp_auth --- cp_db
-    cp_bill --- cp_db
+    cp_ent --- cp_db
     cp_prov --- cp_db
-    cp_prov -->|"Wrap / Unwrap / Shred KEK"| kms
-    cp_prov -->|"Launch / Health / Quota / Stop"| ws1
-    cp_prov -->|"Launch / Health / Quota / Stop"| ws2
-    cp_prov -->|"Encrypted Hourly Snapshots & Media"| r2
+    cp_prov -->|"Envelope Wrap / Unwrap KEK (ws_id context)"| kms
+    cp_prov -->|"Provision / Health / Quota / Stop / Revoke SSE"| ws1
+    cp_prov -->|"Provision / Health / Quota / Stop / Revoke SSE"| ws2
+    cp_prov -->|"Trigger Periodic Snapshot / Restore"| backup_runner
+    backup_runner -->|"Online sqlite3_backup (Both DBs)"| v1
+    backup_runner -->|"Online sqlite3_backup (Both DBs)"| v2
+    backup_runner --- backup_scratch
+    backup_runner -->|"Encrypted Snapshot Upload & Restore Fetch"| r2
 ```
 
 ### 2.1 Shared Control Plane (`openhubbot.com`)
 
-Owns **multi-tenant identity, commercial state, orchestration, and compliance** — never handles raw chat messages or HubBot tool turns directly:
+Owns multi-tenant identity, workspace registry, entitlements, lifecycle orchestration, and immutable audit records — never parses raw workspace messages or executes HubBot reasoning:
 
-| Component | Responsibility & Contract |
-| :--- | :--- |
-| **Signup / Login (OIDC / SSO)** | Email magic-link / passkey + OAuth/OIDC IdP login (Google, GitHub, enterprise OIDC). Issues short-lived signed session cookies / JWTs scoped to `openhubbot.com` (and explicit workspace delegation tokens). |
-| **Org & Workspace RBAC** | Three explicit roles per workspace: `owner` (billing, offboarding/delete, token rotation, RBAC), `admin` (bot onboarding, Vault admin, settings, schedules), `member` (dashboard, rooms, tasks, approvals within policy). |
-| **Plans & Billing** | Integrates **Stripe** (global) and **PortOne** (KR) checkout/subscriptions. Webhook ingestion enforces **strict idempotency** via a unique `(provider, provider_event_id)` ledger table inside a Postgres transaction, monotonic event timestamp/version checks (guards against out-of-order webhooks), and decoupled state transitions (`active` ↔ `past_due` → `suspended`). |
-| **Workspace Registry DB (Postgres)** | Authoritative metadata only: `organizations`, `users`, `memberships`, `workspaces` (`ws_id`, `slug`, `status`, `plan_tier`, `node_id`, `internal_endpoint`, `kms_key_id`, `ram_limit_mb`, `logical_quota_mb`, `physical_cap_mb`), `billing_subscriptions`, `billing_webhook_events`, `backups`, `audit_logs`. |
-| **Immutable Audit Log** | Append-only record of workspace creation, role grants/revocations, plan changes, backup/restore runs, secret rotations, export downloads, and cryptographic offboarding shred receipts. |
+- **Auth & RBAC**: Single OIDC IdP / invite auth in Phase 0–1 (enterprise SAML & passkeys explicitly deferred to Phase 2). Three roles per workspace: `owner`, `admin`, `member`.
+- **Entitlements & Billing (De-Scoped for MVP)**:
+  - **Phase 0 (G5-Proto)**: Mock entitlement flag only (**NO real billing**).
+  - **Phase 1 (Invite-Only Pilot)**: Mock entitlement or **at most one** payment provider (with transactional webhook idempotency via unique `provider_event_id`) ONLY after separate CEO approval + willingness-to-pay proof. Dual Stripe+PortOne integration is deferred to Phase 2.
+- **Workspace Registry DB (Postgres)**: `organizations`, `users`, `memberships`, `workspaces` (`ws_id`, `slug`, `status`, `plan_tier`, `node_id`, `internal_endpoint`, `wrapped_kek_blob`, `restore_epoch`, `ram_limit_mb`, `logical_quota_mb`, `physical_cap_mb`), `entitlements`, `snapshots`, `audit_logs`.
+- **KMS Envelope Model (Math-Consistent)**: Uses a shared platform KMS CMK (`~$1–$3/mo` total) to envelope-encrypt a unique random 256-bit KEK per workspace with `EncryptionContext = { ws_id }`. Dedicated per-workspace Cloud KMS CMKs (`+$1.00/ws/mo`) are optional Post-PMF enterprise add-ons itemized explicitly in COGS (see Section 4.2).
 
-### 2.2 Edge Router / Gateway (`*.openhubbot.com`)
+### 2.2 Edge Router / Gateway (`*.openhubbot.com`) & Fixed SaaS MCP OAuth Flow
 
-Single ingress layer (e.g., Caddy / Envoy / Cloudflare Tunnel + Edge Worker / Nginx + auth subrequest) handling wildcard TLS (`*.openhubbot.com`) and strict per-workspace isolation:
-
-1. **Slug Resolution & State Enforcement**:
-   - Extracts `<slug>` from `Host: <slug>.openhubbot.com`, resolves `(ws_id, internal_endpoint, status)` from an in-memory cached route table pushed by Control Plane.
-   - Blocks non-`active` workspaces immediately (`503` during `provisioning`/`restoring`, `402` or `403` when `suspended`, `410` after `shredded`).
-2. **Header Scrubbing & Signed Identity Assertion (Browser / Human Traffic)**:
-   - On `/dashboard`, `/board`, `/api/*`, and human `/events` SSE streams, strips any client-supplied `X-Workspace-*`, `X-User-*`, `X-Hub-Assertion-*`, and `X-Forwarded-*` headers before verification.
-   - Validates Control Plane session/JWT and active membership for `ws_id`, then attaches a short-lived (e.g., 60s) Ed25519/HMAC-signed assertion:
-     - `X-Workspace-Id: <ws_id>`
-     - `X-User-Id: <user_id>`
-     - `X-User-Role: owner|admin|member`
-     - `X-Hub-Assertion-Exp: <unix_ts>`
-     - `X-Hub-Assertion-Sig: <sig>`
-3. **Per-Peer Bot Traffic (`docs/security-hardening.md` §6)**:
-   - Outbound bot bridges (`peers connect`, Mobile, CLI) authenticate with per-peer SHA-256 hashed Bearer tokens issued inside their workspace. The Edge Router routes exclusively to the `<slug>` target without ever exposing or substituting `CLAUDE_PEERS_HUB_TOKEN`.
-4. **Public Remote MCP OAuth 2.1 & `/mcp` Routing (`broker/mcp_oauth.ts`)**:
-   - `broker/mcp_oauth.ts` defines exact public OAuth discovery and token routes:
-     - `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` (RFC 9728)
-     - `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration` (RFC 8414)
-     - `/register` (RFC 7591), `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`, and `/mcp`
-   - These paths bypass Control Plane browser-cookie redirects and pass directly to the resolved workspace Hub while preserving the exact `Host: <slug>.openhubbot.com`.
-   - Because each workspace container sets `CLAUDE_PEERS_PUBLIC_URL=https://<slug>.openhubbot.com` and `PEERS_MCP_ALLOWED_HOSTS=<slug>.openhubbot.com:443`, `resolveOrigin()` in `broker/mcp_oauth.ts` pins both OAuth `issuer` and `aud = https://<slug>.openhubbot.com/mcp` deterministically with zero cross-workspace drift or DNS-rebinding risk.
+1. **Strict Slug Routing & Header Scrubbing**:
+   - Resolves `Host: <slug>.openhubbot.com` → `(ws_id, internal_endpoint, status)` from Control Plane's signed route table.
+   - Strips ALL client-supplied `X-Workspace-*`, `X-User-*`, `X-Hub-Assertion-*`, and `X-Forwarded-*` headers unconditionally before upstream forwarding.
+2. **Interactive Browser Traffic + Remote MCP `/oauth/authorize` (Fixed — ZERO Raw `HUB_TOKEN` Exposure)**:
+   - **Root Cause Fixed**: In self-host mode, `broker/mcp_oauth.ts:945-950, 1061, 1089` renders a password input demanding raw `CLAUDE_PEERS_HUB_TOKEN` on `GET/POST /oauth/authorize`. In SaaS mode, **raw `CLAUDE_PEERS_HUB_TOKEN` MUST NEVER be exposed to customers** (it is an internal platform/break-glass secret).
+   - **SaaS Flow**:
+     - Edge Router routes **both** human dashboard/API routes (`/dashboard`, `/board`, `/api/*`, `/events`) **and** interactive `GET/POST /oauth/authorize` **THROUGH Control Plane SSO & workspace membership verification**.
+     - Unauthenticated browser hits to `https://<slug>.openhubbot.com/oauth/authorize?...` redirect to `openhubbot.com` SSO login and return with an active session.
+     - After verifying `owner`/`admin` (or policy-permitted member) membership for `ws_id`, the Edge Router attaches a short-lived signed assertion (`X-Workspace-Id`, `X-User-Id`, `X-User-Role`, `X-Hub-Assertion-Exp`, `X-Hub-Assertion-Jti`, `X-Hub-Assertion-Sig`).
+     - In SaaS mode, the broker's `/oauth/authorize` consent form displays the authenticated user + client metadata and approves via the verified signed assertion (one-time workspace approval nonce), **never asking for `HUB_TOKEN`**.
+3. **Cookie-Free Machine / Protocol Routes**:
+   - Machine OAuth & MCP endpoints (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`, `/register`, `/oauth/token`, `/oauth/revoke`, `/mcp`) remain **completely cookie-free** (no SSO redirects) and pass directly to the resolved workspace Hub with canonical `Host: <slug>.openhubbot.com`.
+   - Per-peer bot bridge traffic (`/register`, `/heartbeat`, `/send-message`, `/events` with per-peer SHA-256 hashed Bearer token per `docs/security-hardening.md` §6) also passes directly to the resolved `<slug>` workspace without browser cookies.
 
 ### 2.3 Per-Workspace Isolated Hub Unit (Data Plane)
 
-Runs the existing official container image (`Dockerfile`: `oven/bun:1-slim` + `/app/bin/peers-hubbot`, non-root `USER bun`, entrypoint `scripts/docker-entrypoint.sh`) with zero multi-tenant rewrite:
+Runs the container image built from [`Dockerfile`](../../Dockerfile) (`oven/bun:1-slim` + `/app/bin/peers-hubbot`, non-root `USER bun`, [`scripts/docker-entrypoint.sh`](../../scripts/docker-entrypoint.sh)) **with the Section 2.4 SaaS-mode additive delta compiled in**:
 
-- **Dedicated Persistent Volume**: Host bind/LVM/ZFS/XFS project-quota directory `/data/workspaces/<ws_id>/` mounted as `/data` inside the container:
-  - `/data/peers.db` (`CLAUDE_PEERS_DB`) — rooms, messages, unified tasks/schedules, peer tokens, Vault ciphertext, workspace OAuth clients/tokens.
-  - `/data/hubbot-rust.db` (`HUBBOT_DB_PATH`) — isolated HubBot memory, working plans, jobs, and dreams.
-  - `/data/attachments/` (`CLAUDE_PEERS_ATTACHMENT_DIR`) — short-term local cache/staging while durable media offloads to workspace-scoped object storage.
-- **Per-Workspace Runtime Environment Contract**:
+- **Dedicated Persistent Volume**: `/data/workspaces/<ws_id>/` mounted at `/data` (`peers.db`, `hubbot-rust.db`, `attachments/` staging).
+- **Per-Workspace Env Contract**:
+  - `CLAUDE_PEERS_HUB_ID=<ws_id>` (wired into `tenant_context.ts` and all tenant-scoped modules)
+  - `CLAUDE_PEERS_PUBLIC_URL=https://<slug>.openhubbot.com`
+  - `PEERS_MCP_ALLOWED_HOSTS=<slug>.openhubbot.com:443`
+  - `CLAUDE_PEERS_HUB_TOKEN=<unique 256-bit internal secret>` (NEVER shown to SaaS users)
+  - `CLAUDE_PEERS_VAULT_MASTER_KEY=<unique 256-bit unwrapped KEK>` (stripped from `peers-hubbot` via `env -u` in `scripts/docker-entrypoint.sh`)
+  - `CLAUDE_PEERS_VAULT_STRICT_ENV_KEY=1` (mandatory fail-closed flag — Section 2.4)
+  - `CLAUDE_PEERS_SAAS_ASSERTION_PUBKEY=<Ed25519 public key>` + `CLAUDE_PEERS_SAAS_EXPECTED_AUD=https://<slug>.openhubbot.com`
+  - `CLAUDE_PEERS_ALLOW_SELF_UPDATE=0` (hard-locked)
 
-| Env Variable | Managed SaaS Value / Source | Security Purpose |
-| :--- | :--- | :--- |
-| `CLAUDE_PEERS_HOST` / `CLAUDE_PEERS_PORT` | `0.0.0.0` / `7899` (published **only** on private overlay/bridge network, never host public interface) | Prevents direct bypass of Edge Router |
-| `CLAUDE_PEERS_PUBLIC_URL` | `https://<slug>.openhubbot.com` | Pins canonical OAuth 2.1 `issuer`, `aud`, and report links (`broker/mcp_oauth.ts`) |
-| `PEERS_MCP_ALLOWED_HOSTS` | `<slug>.openhubbot.com:443` | Blocks DNS rebinding on `/mcp` (`HTTP 403 dns_rebinding_blocked`) |
-| `CLAUDE_PEERS_HUB_TOKEN` | Unique 256-bit secret unwrapped via KMS at launch | Isolates operator auth & OAuth `token_fingerprint` HMAC per workspace |
-| `CLAUDE_PEERS_VAULT_MASTER_KEY` | Unique 256-bit secret unwrapped from workspace KMS KEK | Isolates Vault AES-256-GCM encryption; stripped from `peers-hubbot` via `env -u` in `scripts/docker-entrypoint.sh` |
-| `CLAUDE_PEERS_ALLOW_SELF_UPDATE` | `0` (hard-locked) | Disables `/api/system/update`; upgrades happen via immutable image rollout |
-| `HUB_ID` (future additive wiring) | `<ws_id>` | Binds `tenant_context.ts` & `hub_id` columns to canonical `ws_id` |
+### 2.4 Mandatory Minimal Broker SaaS-Mode Additive Delta (Required Before Phase 0 / Phase 1)
+
+> [!CAUTION]
+> The current self-hosted broker image **cannot** be run "verbatim" in hosted SaaS mode. The following additive changes are **mandatory prerequisites** before starting Phase 0 (G5-Proto) execution, while preserving 100% backward compatibility for `self_host` deployments when SaaS env vars are unset.
+
+1. **Unified Route Auth Chokepoints & Live SSE Revocation**:
+   - Audit and enforce one central auth decision layer across **every** route in `broker.remote-hub.ts` (API, attachments, dashboard, SSE `/events`, pairing/bootstrap, Vault, `/mcp`, `/oauth/*`) classifying callers strictly into:
+     - (a) Internal operator `HUB_TOKEN` (disabled for browser/customer surfaces in SaaS mode),
+     - (b) Control Plane signed workspace member assertion (`X-Workspace-Id`, `X-User-Id`, `X-User-Role`, `X-Hub-Assertion-Exp`, `X-Hub-Assertion-Jti`, `X-Hub-Assertion-Sig`),
+     - (c) Per-peer bot Bearer token (cannot decide approval cards, mint tokens, or access admin/Vault routes),
+     - (d) Remote MCP OAuth access token (`aud = https://<slug>.openhubbot.com/mcp`, honored ONLY by `/mcp`).
+   - Enforce **host/header spoofing defense** (reject mismatched `Host` vs. `CLAUDE_PEERS_PUBLIC_URL`, reject unsigned `X-Workspace-*`/`X-User-*`), **audience + workspace (`ws_id`) binding**, and **replay protection** (short assertion TTL <= 60s + bounded `jti` replay cache on state-mutating & `/oauth/authorize` approval routes).
+   - **Immediate Live SSE Disconnect on Membership Revocation**: Track active `/events` SSE connections by `user_id` and expose an internal authenticated endpoint (`POST /internal/sessions/revoke` accepting `{ user_id }` or `{ revoke_all: true }`, callable only from Control Plane on private network) that **immediately closes** all matching open SSE streams and invalidates cached member sessions when a user is removed or downgraded mid-stream (plus a fallback periodic entitlement check/max SSE lifetime).
+2. **SaaS Remote MCP `/oauth/authorize` Adapter (`broker/mcp_oauth.ts`)**:
+   - When SaaS assertion auth is enabled, `GET/POST /oauth/authorize` MUST accept the Edge-verified Control Plane `owner`/`admin` signed assertion and render a zero-token consent screen (`Approve` / `Deny`) bound to a single-use CSRF nonce + `ws_id` + `user_id`, **never requiring or exposing `CLAUDE_PEERS_HUB_TOKEN`**.
+3. **Vault Fail-Closed Key Enforcement & SaaS Admin Auth (`broker/vault.ts:1132-1175`)**:
+   - Add `CLAUDE_PEERS_VAULT_STRICT_ENV_KEY=1`: when set, `resolveMasterKey()` MUST fail closed (`HTTP 503 vault_unconfigured`) if `CLAUDE_PEERS_VAULT_MASTER_KEY` is missing or malformed — **never** reading or auto-generating plaintext `/data/.vault.key` on disk.
+   - Define **SaaS Vault Admin Auth** (replacing missing static `CLAUDE_PEERS_VAULT_ADMIN_KEY` in SaaS containers): allow verified workspace `owner`/`admin` to unlock Vault admin sessions via either (a) Control Plane step-up re-authenticated signed assertion (`amr: step_up`, 15 min TTL) or (b) owner-initialized per-workspace scrypt passphrase stored in `secret_vault_admin_keys`.
+4. **Wire `CLAUDE_PEERS_HUB_ID` Across All Tenant-Scoped Modules**:
+   - Update [`tenant_context.ts`](../../tenant_context.ts) to resolve `hubId` from `CLAUDE_PEERS_HUB_ID` (fallback `DEFAULT_HUB_ID = "default"`).
+   - Pass resolved `hubId` into `createMcpOAuthModule` (`broker.remote-hub.ts:26919`), `createVaultModule` (`broker/vault.ts`), `createPairingBootstrapModule` (`broker.remote-hub.ts:505`), and `hubbot_briefing` (`broker.remote-hub.ts:27436`, removing hardcoded `BRIEFING_DEFAULT_HUB_ID` / `"default"`).
+5. **Cross-Tenant Negative Test Suite (Blocking Release Gate)**:
+   - Automated integration tests running against 2 live containers (`ws-alpha`, `ws-beta`) asserting strict denial (`401`/`403`) on:
+     - Direct internal/external URL cross-access with foreign credentials or spoofed headers,
+     - Foreign `/attachments/*` ID guessing/download attempts,
+     - Foreign `/events` SSE subscription AND **mid-stream disconnect upon membership revocation**,
+     - Foreign `/mcp` JSON-RPC calls (token bound to alpha rejected by beta),
+     - Cross-workspace `/oauth/authorize` & `/oauth/token` callback/redirect tampering.
 
 ---
 
-## 3. Automated Provisioning & Lifecycle State Machine
-## 3. 자동 프로비저닝 및 라이프사이클 상태 머신
+## 3. Automated Provisioning, Safe Backup/Restore & Lifecycle State Machine
+## 3. 자동 프로비저닝 · 안전한 백업/복구 · 라이프사이클 상태 머신
 
 ```mermaid
 stateDiagram-v2
-    [*] --> requested: Create Workspace API / Paid Checkout
+    [*] --> requested: Create Workspace Request
     requested --> provisioning: Slug Reserved & Saga Started
-    provisioning --> provision_failed: Volume / Launch / Health Timeout
+    provisioning --> provision_failed: Volume / Launch / Readiness Check Failed
     provision_failed --> [*]: Compensating Cleanup & Audit Log
 
-    provisioning --> active: /health 200 & Edge Route Registered
+    provisioning --> active: Broker + Sidecar + Storage + Synthetic 1st Msg OK
 
-    active --> degraded: 3x Health Fail / OOM / Disk >= 95%
-    degraded --> active: Backoff Restart Healthy
-    degraded --> restoring: Operator or Auto PITR Triggered
+    active --> degraded: 3x Health Fail / OOM / Critical Disk Alert
+    degraded --> active: Bounded Backoff Restart Healthy (Auto-Recovery = Restart ONLY)
+    degraded --> restoring: Explicit Operator-Approved Restore ONLY (After Rescue Check)
 
-    active --> restoring: Point-in-Time Restore Requested
-    restoring --> active: Fresh Container Verified & Route Flipped
+    active --> restoring: Explicit Operator/Owner Restore Request
+    restoring --> active: Old Stop Verified + Fresh Container Full Readiness + Route Flip
 
-    active --> suspended: Billing Past-Due / Admin Suspend / Cancel
-    degraded --> suspended: Owner Cancel or Hard Quota Breach
-    suspended --> active: Payment Recovered / Reactivate
+    active --> past_due_grace: Billing Grace Period (Read-Only Export Preserved)
+    past_due_grace --> active: Payment Recovered
+    past_due_grace --> paused: Grace Ended (Routines Paused, Read-Only Export Preserved)
+    active --> paused: Owner Pause / Admin Hold
+    paused --> active: Reactivated
 
-    suspended --> exporting: Offboarding Requested
-    exporting --> grace_retention: User Export Bundle Ready (Signed URL)
-    grace_retention --> active: Owner Reactivates Within Grace Window
-    grace_retention --> shredded: Grace Window Expired (KMS Key Shred + Wipe)
-    shredded --> [*]: Immutable Audit Shred Receipt Recorded
+    paused --> exporting: Explicit Offboarding Requested
+    exporting --> offboard_hold: Export Bundle Downloaded / Verified
+    offboard_hold --> active: Owner Cancels Offboarding
+    offboard_hold --> deleted_shredded: Explicit Verified Offboarding Gate ONLY (Never Auto-Shred on Expiry)
+    deleted_shredded --> [*]: Immutable Deletion & KEK Erasure Receipt
 ```
 
-### 3.1 Provisioning Saga (Idempotent, Target < 30s)
+### 3.1 Provisioning Saga & True `active` Readiness Definition
 
-1. **Validate & Allocate**: Validate DNS-safe `<slug>` (`^[a-z0-9][a-z0-9-]{2,30}[a-z0-9]$`, blocking reserved prefixes `www`, `api`, `app`, `auth`, `admin`, `billing`, `docs`, `status`, `mcp`, `hub`, `openhubbot`). Insert `workspaces` row (`ws_id` = UUIDv7, `status = provisioning`) with idempotency key.
-2. **Secrets & KMS Envelope**: Create/assign a dedicated KMS key (or per-workspace KMS-wrapped KEK) for `ws_id`; generate unique 256-bit `CLAUDE_PEERS_HUB_TOKEN` and `CLAUDE_PEERS_VAULT_MASTER_KEY`; persist only KMS-wrapped blobs in Control Plane.
-3. **Isolated Storage Allocation**: Create `/data/workspaces/<ws_id>/` (`chmod 0700`, UID `bun`) with physical disk cap (e.g., `2 GiB` XFS/ZFS/LVM quota to absorb SQLite WAL + `VACUUM INTO` scratch safely while enforcing the `1 GiB` logical storage quota).
-4. **Container Launch with Hard Resource Caps**:
-   - Start pinned image digest (`ghcr.io/insightflo/openhubbot@sha256:...`) on workspace-isolated private network.
-   - Apply cgroup limits (**provisional pre-benchmark values**, see Section 4.1): `--memory=512m --memory-swap=512m` (base) or `768m–1g` (Pro tier), `--cpus=0.5`, `--pids-limit=256`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--read-only` rootfs with `/tmp` tmpfs (`64m`).
-5. **Health Gate**: Poll internal `GET /health` (`{"status":"ok","version":...,"peers":0}`) every 1s up to 30s (aligned with `Dockerfile` `HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3`). If unhealthy → execute compensating cleanup (remove container, volume, KMS key), set `provision_failed`, alert.
-6. **Atomic Route Activation**: Push `<slug>.openhubbot.com → internal_endpoint` to Edge Router, verify end-to-end TLS `/health` or `/.well-known/oauth-protected-resource` returns `200`, commit `status = active`, record audit entry.
+1. **Validate & Reserve**: Validate DNS-safe `<slug>` (`^[a-z0-9][a-z0-9-]{2,30}[a-z0-9]$`, blocking reserved names `www`, `api`, `app`, `auth`, `admin`, `billing`, `docs`, `status`, `mcp`, `hub`, `openhubbot`). Insert `workspaces` row (`ws_id` = UUIDv7, `status = provisioning`).
+2. **Envelope Secrets**: Generate unique 256-bit `CLAUDE_PEERS_HUB_TOKEN` and `CLAUDE_PEERS_VAULT_MASTER_KEY`; envelope-encrypt workspace KEK via platform KMS (`EncryptionContext = { ws_id }`); persist ciphertext only.
+3. **Storage & Container Launch**:
+   - Create `/data/workspaces/<ws_id>/` (`chmod 0700`, UID `bun`) with host filesystem project quota (physical cap separate from logical quota).
+   - Start pinned image digest with cgroup v2 limits (pre-benchmark assumptions in Section 4.1: `--memory=512m --memory-swap=512m`, `--cpus=0.5`, `--pids-limit=256`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--read-only` rootfs with tiny `/tmp` tmpfs `16m–32m` strictly for ephemeral runtime scratch — **NEVER used for backups**).
+4. **True `active` Readiness Gate (NOT Mere `GET /health == 200`)**:
+   A workspace transitions `provisioning → active` (or `restoring → active`) **ONLY** when all four checks pass:
+   1. **Broker Health**: `GET /health == 200` (`{"status":"ok",...}`).
+   2. **Rust Sidecar Readiness**: `peers-hubbot` sidecar `/health == 200` and broker→sidecar RPC probe succeeds.
+   3. **Storage & Vault Readiness**: `/data` writable, SQLite schema/WAL initialized cleanly, `CLAUDE_PEERS_VAULT_STRICT_ENV_KEY=1` active and fingerprint check passes.
+   4. **Synthetic First Message Round-Trip**: Provisioner executes a smoke-test synthetic message/check against the workspace and verifies persistence + cleanup before marking `active` and registering the Edge route.
+   - Any failure triggers compensating teardown (`provision_failed`) and audit logging.
 
-### 3.2 Health Monitoring, Quotas & Backoff
+### 3.2 Health, Quota Degradation & Prohibition of Auto-Restore
 
-- **30s Health & Telemetry Loop**: Control Plane node agent scrapes container `/health` + cgroup v2 `memory.current`, `memory.peak`, `memory.events (oom_kill)`, `cpu.stat`, logical vs. physical disk usage, and peer count.
-- **Quota Enforcement**:
-  - **Logical Storage Quota (1 GiB MVP)**: Tracks `peers.db` + `hubbot-rust.db` + workspace object-storage attachments; warns at **80%**, soft-blocks new uploads at **100%** while keeping chat/admin access open so owners can prune or upgrade.
-  - **Physical Disk & WAL Safety**: Monitors host volume separately from logical quota; alerts ops at **80%** physical usage and triggers WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`) before disk exhaustion.
-- **Auto-Restart Backoff**: On crash or 3 consecutive `/health` failures, restart with bounded exponential backoff (`5s → 15s → 45s → 120s`). After 4 failures in 15 min, transition to `degraded`, freeze restart loop, preserve logs/metrics, and page operator.
+- **Auto-Recovery = Restart ONLY**: On container crash or 3 consecutive readiness failures, node agent runs bounded exponential backoff restarts (`5s → 15s → 45s → 120s`), then halts in `degraded` and pages the operator.
+- **STRICT PROHIBITION — NO Auto-Restore on `degraded`**: Automatic restore on transient failure is **forbidden** because restoring a periodic snapshot risks **silent rollback of up to 1 hour of committed customer writes**. Restoring MUST be an explicit, operator-approved (or owner-confirmed) action taken **only after** capturing a rescue copy of the current `/data` volume to protect recent writes.
+- **Graceful Quota Policy (Never Strand Critical Messages or Routines)**:
+  - Track **logical quota** (`peers.db` + `hubbot-rust.db` + object-storage attachments) and **physical volume usage** (including WAL headroom) independently.
+  - At **80%** logical quota: warn workspace `owner`/`admin`.
+  - At **100%** logical quota: **throttle/block new attachments and large media uploads FIRST**, while **preserving critical text messages, task updates, scheduled routines, and full export access**.
+  - Physical disk emergency (>= 85%): run controlled WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`) and alert ops; never allow uncontrolled `ENOSPC` corruption.
 
-### 3.3 Online Backup & Deterministic Point-in-Time Restore
+### 3.3 Periodic Online Backup (`RPO <= 1h`) & Safe Restore Contract
 
-Per [`docs/storage-and-backup.md`](../storage-and-backup.md), raw `cp` of live WAL-mode SQLite files is **strictly forbidden**.
+> [!WARNING]
+> **Honest Terminology**: Hourly online SQLite snapshots provide **periodic point-in-time snapshots (`RPO <= 1h`)**, **NOT** continuous WAL-stream PITR.  
+> **Container `ENOSPC` / OOM-Kill Prevention**: Because `hubbot-rust.db` is already **96.24 MiB** (exceeding any small `/tmp` tmpfs) and Linux `tmpfs` pages count directly against the container's `--memory=512m` no-swap cgroup, **backups MUST NEVER write to container `/tmp` tmpfs**.
 
-1. **Hourly Online Snapshot**:
-   - Run online backup (`sqlite3.backup()` or `PRAGMA busy_timeout = 10000; VACUUM INTO '/tmp/snap-....db'`) against **both** `/data/peers.db` and `/data/hubbot-rust.db`.
-   - Run `PRAGMA integrity_check;` on every snapshot before upload; fail loudly and retry if output is not `ok`.
-   - Attachments are synced incrementally to workspace-isolated object storage (`s3://<bucket>/workspaces/<ws_id>/attachments/`), keeping container disk lean.
-2. **Per-Workspace Encrypted Object Prefix**:
-   - Encrypt snapshots with the workspace's KMS-derived DEK (AES-256-GCM / envelope encryption) and upload to `workspaces/<ws_id>/backups/<utc-stamp>/` with a signed SHA-256 manifest.
-   - Retention: hourly for 24h, daily for 14d (Starter) / 30d (Pro), plus mandatory pre-upgrade snapshot.
-3. **Deterministic Point-in-Time Restore (PITR)**:
-   - Provision a **fresh container + clean empty volume** (eliminating stale `-wal`/`-shm` hazards).
-   - Fetch target timestamp manifest from R2/S3, decrypt via workspace KMS key, verify SHA-256 + `PRAGMA integrity_check = ok`, place `peers.db` & `hubbot-rust.db` (`chmod 600`, UID `bun`).
-   - Boot container, assert `GET /health == 200` and schema/row-count sanity, then atomically switch Edge Router upstream to the restored container and retire the old one.
-4. **Restore Drill Acceptance Test (Automated)**:
-   - Weekly (and on every release candidate) automated drill selects a synthetic canary workspace backup, restores it into an ephemeral container on a clean node, verifies: (a) `/health == 200`, (b) exact message/task/schedule/job counts match manifest, (c) a seeded Vault entry decrypts cleanly with the workspace KEK, (d) MCP OAuth metadata resolves to the canonical origin, and (e) end-to-end RTO **< 3 minutes**.
+1. **Host / Dedicated Backup Runner (Outside Container Memory Cgroup)**:
+   - A dedicated host backup runner (or separate backup service outside the workspace container's 512 MiB memory cgroup) writes snapshots exclusively to an **on-disk host backup scratch directory** (e.g., `/var/lib/hub-backups/scratch/<ws_id>/` on dedicated local disk — **NEVER `tmpfs`**).
+   - Uses SQLite's online backup API (`sqlite3_backup` / `PRAGMA busy_timeout = 10000; VACUUM INTO '<host_disk_scratch>/...'`) against **both** `peers.db` and `hubbot-rust.db` (never raw `cp` per [`docs/storage-and-backup.md`](../storage-and-backup.md)).
+2. **Consistent Cross-Artifact Snapshot Generation**:
+   - Each hourly run allocates a monotonic `generation_id` and coordinates a **fenced backup window** (briefly pausing new HubBot routine/outreach dispatch while capturing `peers.db`, `hubbot-rust.db`, and the `attachments/` manifest digest under the same `generation_id`, recording row counts and high-water mark IDs for `messages`, `tasks`, `schedules`, and `jobs`).
+   - Runs `PRAGMA integrity_check;` on both snapshots in host scratch before encryption; aborts and alerts on any non-`ok` result.
+   - Encrypts the snapshot bundle with the workspace's envelope-encrypted DEK/KEK and uploads to `s3://<bucket>/workspaces/<ws_id>/snapshots/<generation_id>/` with a signed SHA-256 manifest, then cleans up host scratch.
+3. **Deterministic Safe Restore Sequence (Anti-Split-Brain & Anti-Replay)**:
+   1. **Explicit Approval & Rescue Dump**: Operator/owner confirms target `generation_id`; capture a rescue snapshot of the current volume before touching traffic.
+   2. **Freeze Ingress & Guarantee Old-Instance Stop**: Edge Router returns `503 restoring` for `<slug>.openhubbot.com`. **Stop the old workspace container completely and verify PID exit + zero open WAL/SHM file handles** before cutover (eliminates split-brain dual writers).
+   3. **Fresh Volume & Integrity Verification**: Allocate a clean volume (zero stale `-wal`/`-shm`), decrypt snapshots from R2/S3 into host disk scratch, verify SHA-256 manifest + `PRAGMA integrity_check = ok` on both DBs, and place files (`chmod 600`, UID `bun`).
+   4. **Restore Replay Prevention**: Increment `restore_epoch` in Control Plane and boot the restored container with `HUBBOT_RESTORE_SAFE_MODE=1` (or fenced `paused_after_restore` dispatch gate) so already-delivered outreach, webhooks, and past-due scheduled routines **do NOT replay duplicates** until reconciled/resumed.
+   5. **Full Readiness & Atomic Route Flip**: Verify all four `active` readiness checks + Vault key/admin checks, then atomically flip Edge Router upstream to the restored container and retire the stopped old container.
+4. **Automated Restore Drill Acceptance Tests (Mandatory Before Pilot & Weekly Thereafter)**:
+   - Restores a synthetic canary snapshot into an ephemeral container on a clean node and verifies:
+     1. Full 4-part `active` readiness (`broker + peers-hubbot + storage + synthetic message`),
+     2. Manifest row-count parity across `peers.db` and `hubbot-rust.db`,
+     3. **Cross-DB Dangling `task_id` Tolerance Test**: intentionally verifies a `hubbot-rust.db` job referencing a missing/skewed `task_id` in `peers.db` degrades cleanly with zero crash loops,
+     4. **Vault KEK & Admin Auth Verification**: confirms `CLAUDE_PEERS_VAULT_STRICT_ENV_KEY=1` decrypts a seeded Vault secret and verifies SaaS admin auth / `secret_vault_admin_keys`,
+     5. **Replay Prevention Check**: confirms past-due restored jobs/schedules do not fire duplicate outbound deliveries upon boot.
 
-### 3.4 Offboarding, Export & Cryptographic Shred
+### 3.4 Billing Grace Period & Safe Offboarding (NEVER Auto-Shred on Expiry)
 
-1. **Suspend Ingress (`suspended`)**: Edge Router immediately blocks workspace ingress; container stops (halting scheduled routines and external webhooks); active sessions and peer traffic terminate cleanly.
-2. **User-Owned Export Bundle (`exporting`)**: Produce a clean, portable archive (`peers.db`, `hubbot-rust.db`, JSON task/room summary, and attachments — stripping platform-internal tokens) delivered via time-limited signed URL (24h–72h).
-3. **Grace Retention Window (`grace_retention`)**: Hold encrypted volume/backups for 14–30 days (per plan/legal requirement) to allow accidental-cancellation recovery.
-4. **Cryptographic Shred & Audit Receipt (`shredded`)**:
-   - **Cryptographic erasure**: Schedule/execute destruction of the workspace's dedicated KMS KEK, immediately rendering all existing encrypted backups and Vault ciphertexts permanently unrecoverable.
-   - Delete container, `/data/workspaces/<ws_id>/` volume, R2/S3 workspace prefix, and Edge route entry.
-   - Write an immutable **Audit Shred Receipt** (`ws_id`, `org_id`, `kms_key_id`, `destroyed_at`, `actor`, `receipt_sha256`) to Control Plane Postgres.
+- **`past_due_grace` & `paused`**: If payment lapses (Phase 1+ when billing is enabled), workspace enters a grace period with clear owner notices. Non-essential background routines may pause gracefully after grace expiry, **while read-only dashboard access and full data export remain available** so customer data is never stranded.
+- **User-Owned Export (`exporting`)**: Produces clean SQLite snapshots (`peers.db`, `hubbot-rust.db`), JSON summary, and attachments archive (excluding platform-internal secrets) via time-limited signed download URL.
+- **Explicit Verified Offboarding Gate (NO Auto-Shred on Billing Expiry)**:
+  - **NEVER automatically delete or crypto-shred a workspace solely because a subscription expired or a timer elapsed.**
+  - Permanent deletion (`deleted_shredded`: deleting workspace wrapped KEK from Postgres + wiping volume + deleting R2 prefix + removing Edge route + writing immutable audit receipt) requires an **explicit, verified offboarding gate** (authenticated owner deletion request + export acknowledgement + Control Plane verification). Automated hard-deletion policies are deferred to Phase 2 after legal/CEO approval.
 
 ---
 
-## 4. Provisional Quotas, Unit Economics & Pre-Launch Benchmark Calibration
-## 4. 잠정 쿼터 · 초기 유료 고객 단위 경제성 · 출시 전 벤치마크 보정 계획
+## 4. Pre-Benchmark Plan Assumptions, Honest Cost Envelope & Calibration Benchmarks
+## 4. 벤치마크 전 계획 가정치 · 정직한 인프라 원가 범위 · 출시 전 보정 벤치마크
 
 > [!IMPORTANT]
-> **Pre-Benchmark Caveat (벤치마크 전 잠정치)**: All per-workspace quotas and node packing ratios below are **provisional assumptions** derived from A1's single-workspace live cgroup baseline (~314 MiB `MemoryCurrent`, ~375 MiB sum of separate peaks). Final tier limits and pricing MUST be calibrated against the Section 4.4 container benchmark before commercial launch.
+> **STRICT PRE-BENCHMARK DISCLAIMER**: Every quota, packing density, and infrastructure cost figure below is an **unverified pre-benchmark plan assumption** derived from A1's single-workspace read-only audit (~314 MiB `MemoryCurrent`, ~375 MiB sum of separate peaks). **NO OOM-free guarantee is claimed at `512 MiB`**, and **NO retail SaaS pricing or gross margin claims are finalized** until Section 4.4 benchmarks (B1–B4) and Phase 1 pilot economics are measured.
 
-### 4.1 MVP Provisional Workspace Quotas (Pre-Benchmark Assumptions)
+### 4.1 MVP Provisional Workspace Quotas (Pre-Benchmark Plan Assumptions)
 
-| Resource | Starter Tier (Provisional) | Pro / Expansion Tier (Provisional) | Accounting & Notes |
+| Resource | Base Plan Assumption (Pre-Benchmark) | Expansion Tier Assumption (Pre-Benchmark) | Accounting & Calibration Notes |
 | :--- | :--- | :--- | :--- |
-| **Container RAM** | **512 MiB** hard cap (no swap) | **768 MiB – 1 GiB** hard cap (no swap) | Explicitly sized to guarantee active SSE streams and scheduled routines without OOM |
-| **CPU** | **0.25 – 0.5 vCPU** shared + burst | **0.5 – 1.0 vCPU** shared + burst | Pre-benchmark assumption; monitor `cpu.stat` throttling under concurrent HubBot turns |
-| **Logical Storage Quota** | **1 GiB** logical | **5 GiB** logical | Attachments decoupled to object storage; DB WAL/headroom & encrypted backups accounted separately; **track both logical quota and physical volume usage** (e.g., 2 GiB physical volume cap on Starter) |
-| **Backup Retention** | Hourly (24h) + Daily (14d) | Hourly (24h) + Daily (30d) | Stored encrypted in per-workspace R2/S3 prefix |
+| **Container RAM** | **512 MiB** cap (no swap) — *provisional, NOT an OOM-free guarantee* | **768 MiB – 1 GiB** cap (no swap) | Must be calibrated by B3 simultaneous SSE + routine peak test; bump base to `768 MiB` if B3 peak > `420 MiB` |
+| **CPU** | **0.25 – 0.5 vCPU** shared + burst | **0.5 – 1.0 vCPU** shared + burst | Pre-benchmark assumption; monitor `cpu.stat` throttling under B3/B4 |
+| **Logical Storage Quota** | **1 GiB** logical | **5 GiB** logical | Attachments decoupled to object storage; DB WAL/headroom & encrypted snapshots accounted separately; **track both logical quota and physical volume usage** (e.g., `2 GiB` physical host quota on base) |
+| **Periodic Snapshots (`RPO <= 1h`)** | Hourly (24h) + Daily (14d) | Hourly (24h) + Daily (30d) | Host backup runner → host disk scratch → encrypted R2/S3 |
 
-### 4.2 Initial Paid Customer Hosting Infrastructure Unit Economics (5 / 20 / 50 Workspaces)
+### 4.2 Pre-Benchmark Hosting Infrastructure Cost Envelope (5 / 20 / 50 Workspaces)
 
-Assumes **dedicated clean ARM64 compute nodes** (e.g., Hetzner CAX / Oracle / AWS Graviton class: 8 GiB node packing ~10–12 base workspaces with ~1.5 GiB OS/agent headroom and **0 swap**; 16 GiB node packing ~20–24 workspaces with mix of Starter/Pro tiers) + managed Control Plane Postgres + Cloudflare R2/S3 encrypted backups + KMS/monitoring.
+Assumes **dedicated clean ARM64 compute nodes** (**NEVER A1**), **0 swap** for workspace containers, managed Postgres Control Plane, Cloudflare R2/S3 backups, and **shared platform KMS CMK + envelope-encrypted per-workspace KEKs** (explicitly resolving the KMS CMK cost math).
 
-| Cost Component (Monthly USD) | **5 Paid Workspaces** | **20 Paid Workspaces** | **50 Paid Workspaces** |
+| Infra Cost Component (Monthly USD, Pre-Benchmark) | **5 Workspaces** *(Pilot Scale)* | **20 Workspaces** *(Early Post-Pilot)* | **50 Workspaces** *(Scale Reference)* |
 | :--- | :---: | :---: | :---: |
-| **Clean ARM64 Compute Nodes** (NEVER A1) | `$7.00 – $18.00` *(1× 8 GiB node)* | `$20.00 – $45.00` *(2× 8 GiB or 1× 16 GiB + headroom)* | `$55.00 – $115.00` *(3× 16 GiB N+1 + tier mix)* |
+| **Clean ARM64 Compute** (NEVER A1) | `$7.00 – $18.00` *(1× 8 GiB node)* | `$20.00 – $45.00` *(1× 16 GiB or 2× 8 GiB)* | `$55.00 – $115.00` *(3× 16 GiB, tier mix)* |
 | **Control Plane + Managed Postgres** | `$7.00 – $18.00` | `$20.00 – $40.00` | `$35.00 – $65.00` |
-| **R2 / S3 Encrypted Backups & Media** | `$0.50 – $2.00` | `$3.00 – $8.00` | `$8.00 – $18.00` |
-| **KMS, DNS/TLS, Logs & Monitoring** | `$1.00 – $7.00` | `$7.00 – $17.00` | `$12.00 – $22.00` |
-| **Total Monthly Infra Cost** | **`$15.50 – $45.00`** | **`$50.00 – $110.00`** | **`$110.00 – $220.00`** |
-| **Infra Cost / Workspace / Month** | **`$3.10 – $9.00`** | **`$2.50 – $5.50`** | **`$2.20 – $4.40`** |
+| **R2 / S3 Snapshots & Attachments** | `$0.50 – $2.00` | `$3.00 – $8.00` | `$8.00 – $18.00` |
+| **Shared Platform KMS CMK (Envelope KEKs) + DNS/TLS/Logs** | `$2.00 – $7.00` *(1–2 CMKs: ~$1–$2)* | `$7.00 – $17.00` *(1–2 CMKs: ~$1–$2)* | `$12.00 – $22.00` *(1–2 CMKs: ~$1–$2)* |
+| **Total Monthly Hosting Infra (Envelope KEKs)** | **`$16.50 – $45.00`** | **`$50.00 – $110.00`** | **`$110.00 – $220.00`** |
+| **Hosting Infra / Workspace / Month (Pre-Benchmark)** | **`$3.30 – $9.00`** | **`$2.50 – $5.50`** | **`$2.20 – $4.40`** |
+| *Optional Add-On: Dedicated Cloud KMS CMK / ws (Post-PMF)* | *`+$5.00/mo` (`+$1.00/ws`)* | *`+$20.00/mo` (`+$1.00/ws`)* | *`+$50.00/mo` (`+$1.00/ws`)* |
 
-*Range low end reflects cost-efficient bare/VPS ARM64 (e.g., Hetzner CAX + Cloudflare R2 + lean Postgres); high end reflects hyperscaler ARM64 (e.g., AWS Graviton + RDS + KMS + managed observability).*
+### 4.3 Strict Separation of LLM API Cost & Pricing Calibration Prerequisites
 
-### 4.3 Strict Separation of LLM API Cost & Break-Even Pricing Floor
+- **Hosting Infra vs. LLM API Cost**:
+  - **Default MVP Model — BYOK (Bring Your Own Key)**: Customer stores their own LLM API key in their isolated workspace Vault → **$0 LLM COGS** on OpenHubBot.
+  - **Optional Future Model — Plan-Metered Included Credits**: Strictly separated from hosting infra and enforced with a **hard monthly spend cap** + graceful fallback to BYOK so runaway routines cannot create unbounded COGS.
+- **No Premature Retail Pricing or Margin Promises**:
+  - Retail plan prices and target gross margins are **intentionally omitted** until recalibrated with four real inputs:
+    1. **B1–B4 empirical container benchmark results** (actual simultaneous peak RAM and safe node packing density),
+    2. **Single billing provider fee schedule** (card/FX/dispute fees),
+    3. **Observed operator support & incident hours per workspace** from the Phase 1 invite-only pilot,
+    4. **Direct willingness-to-pay evidence** from pilot teams.
 
-**Hub Hosting Infrastructure Cost (`$2.20 – $9.00/ws/mo`) MUST be accounted completely separately from LLM API Cost:**
+### 4.4 Required Pre-Launch Container Benchmark & Calibration Plan (B1–B4)
 
-| Model | How LLM Spend Is Handled | Margin & Risk Profile |
-| :--- | :--- | :--- |
-| **Mode A: BYOK (Recommended Default for MVP)** | Customer enters their own OpenAI/Anthropic/Gemini API key into their isolated workspace Vault (`broker/vault.ts`). | **$0 LLM COGS** to OpenHubBot; predictable >75–85% hosting gross margin even under heavy routine usage. |
-| **Mode B: Plan-Metered Included Credits** | Control Plane proxies or meters workspace token spend against a **hard monthly dollar cap** (e.g., `$5` or `$10` included) + opt-in overage or automatic fallback to BYOK. | Prevents a single looping routine or heavy summarization job from creating negative gross margin. |
+Run on a **dedicated clean ARM64 test node** (or local Docker with strict cgroup v2 limits — **NEVER on A1**) before setting final quotas or commercial prices:
 
-**Break-Even Pricing Floor (Illustrative, Pending Benchmark Calibration)**:
-- At 20–50 paid workspaces, infra COGS is `$2.20 – $5.50/ws/mo` plus ~`3.5%` payment processing (Stripe/PortOne) and fixed support overhead.
-- **BYOK Starter Floor**: Break-even infra floor is ~$6–$10/mo; targeting **75–80% gross margin** puts commercial Starter pricing at **$19 – $29 / workspace / month** (and **$49+ / workspace / month** for Pro `768 MiB – 1 GiB` RAM + 5 GiB logical storage).
-- **Bundled-LLM Tier Floor**: Add `1.35×` of the hard-capped monthly LLM credit allowance on top of the BYOK base price.
-
-### 4.4 Required Pre-Launch Container Benchmark & Cost Model Calibration Plan
-
-Before finalizing workspace quotas, node density, or public plan pricing, execute this **4-scenario container benchmark** on a **dedicated clean ARM64 test node** (or local Docker with strict cgroup v2 limits — **NEVER on A1**):
-
-| Scenario | Setup & Workload | Metrics to Record | Calibration Decision Rule |
+| Scenario | Setup & Workload | Required Measurements | Calibration Gate |
 | :--- | :--- | :--- | :--- |
-| **B1. Cold Start** | Empty `/data` volume, fresh container with `512 MiB` RAM cap & `0.5 vCPU` | Time to `/health == 200`, boot `memory.current`, `memory.peak` | Must boot < 10s with peak < 250 MiB |
-| **B2. Warm Idle (A1-Scale Data)** | Seeded realistic dataset (~40 peers, 20k messages, 300 schedules, 1,800 jobs), 30 min idle | Steady-state combined cgroup `memory.current`, CPU %, WAL size | Establishes baseline idle packing floor |
-| **B3. Active SSE + Routines + Backup** | 10 concurrent SSE clients + 20 bot heartbeats + scheduled routine + HubBot multi-turn + concurrent online `VACUUM INTO` backup | **Simultaneous combined cgroup `memory.peak`** (replaces A1 sum-of-peaks estimate), `cpu.stat` `nr_throttled`, p95 API latency, peak WAL/temp disk | If simultaneous peak > **420 MiB**, raise Starter base RAM cap to **768 MiB** and recalculate Section 4.2 packing density |
-| **B4. Multi-Container Density** | 8–12 containers on a clean 8 GiB ARM64 node with staggered bursts, `--memory-swap` equal to `--memory` | OOM kill count (`0` required), host swap (`0 B` required), p99 `/health` | Sets official `max_workspaces_per_node` constant for scheduler |
+| **B1. Cold Start** | Empty `/data` volume, container capped at `512 MiB` RAM (no swap) & `0.5 vCPU` | Time to full 4-part `active` readiness, boot `memory.current` & `memory.peak` | Record empirical boot envelope; flag if boot > 10s |
+| **B2. Warm Idle (A1-Scale Data)** | Seeded dataset matching A1 scale (~42 peers, 20k messages, 338 schedules, 1,876 jobs), 30 min idle | Steady-state combined cgroup `memory.current`, CPU %, WAL size | Establishes real idle baseline inside Docker |
+| **B3. Active SSE + Routines + Host Backup** | 10 concurrent SSE clients + 20 bot heartbeats + scheduled routines + HubBot multi-turn + concurrent host-runner online backup (`peers.db` + `hubbot-rust.db` to host disk scratch) | **Simultaneous combined cgroup `memory.peak`** (replaces A1 sum-of-peaks estimate), `cpu.stat` `nr_throttled`, p95 latency, host scratch peak size, zero container `ENOSPC`/OOM | **If simultaneous peak > 420 MiB**, raise base RAM cap to **768 MiB** and re-compute node packing & Section 4.2 cost table |
+| **B4. Multi-Container Density** | 8–12 containers on a clean 8 GiB ARM64 node with staggered bursts (`--memory-swap == --memory`) | OOM kill count (**0 required**), host swap (**0 B required**), p99 readiness & disk I/O contention | Sets official `max_workspaces_per_node` constant |
 
 ---
 
-## 5. Security & Trust Boundaries + Phased Prototype Plan
-## 5. 보안 · 신뢰 경계 및 단계별 프로토타입 실행 계획 (승인 게이트)
+## 5. Security Checklist & De-Scoped Phased Rollout Plan (Approval-Gated)
+## 5. 보안 체크리스트 및 단계별 프로토타입 · 파일럿 계획 (승인 게이트)
 
-### 5.1 Threat Model & Security Controls Checklist
+### 5.1 Security & Trust Boundary Verification Checklist
 
-| Threat Vector | Concrete Mitigation Grounded in Codebase |
+| Control Area | Verification Requirement |
 | :--- | :--- |
-| **Cross-Workspace Routing / Header Spoofing** | Edge Router strictly validates `<slug>` against Postgres registry; strips all inbound `X-Workspace-*`, `X-User-*`, and `X-Hub-Assertion-*` headers; signs delegated identity with short-lived Ed25519/HMAC assertion verified inside workspace broker against its bound `ws_id`. |
-| **OAuth 2.1 Issuer / Redirect / Token Bleed (`broker/mcp_oauth.ts`)** | Dedicated SQLite DB per workspace + `CLAUDE_PEERS_PUBLIC_URL=https://<slug>.openhubbot.com` + `PEERS_MCP_ALLOWED_HOSTS=<slug>.openhubbot.com:443`. Every access token check enforces `resource === expectedResource`, `hub_id === hubId`, and per-workspace `token_fingerprint` HMAC. Exact redirect URI matching + PKCE S256 remain enforced. |
-| **Vault KEK & Secret Compromise (`broker/vault.ts`)** | Per-workspace KMS-sealed `CLAUDE_PEERS_VAULT_MASTER_KEY` (no shared master key, no plaintext `.vault.key` fallback in SaaS mode). `scripts/docker-entrypoint.sh` already strips `CLAUDE_PEERS_VAULT_ADMIN_KEY` & `CLAUDE_PEERS_VAULT_MASTER_KEY` (`env -u`) before spawning `peers-hubbot`. |
-| **Container Escape & Lateral / Metadata SSRF** | Non-root `USER bun`, `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, `--pids-limit=256`, `CLAUDE_PEERS_ALLOW_SELF_UPDATE=0`. Host egress firewall blocks cloud metadata IPs (`169.254.169.254`, `fd00:ec2::254`), host RFC1918 networks, Control Plane Postgres, and inter-workspace container-to-container traffic. |
-| **Secret Leakage in Logs / Backups / URLs** | Zero bearer tokens in argv or query strings (`docs/security-hardening.md`), `redactVaultText()` active for >=16-char secrets, per-peer SHA-256 hashed tokens, KMS-encrypted R2/S3 snapshots, and secret-scrubbed telemetry. |
-| **A1 Production Contamination** | Hard policy & CI/provisioner guardrail: A1 host is never registered in Control Plane `nodes` table; all benchmarks and prototypes run on isolated local or clean cloud nodes. |
+| **Auth Chokepoints & Spoofing** | Every route authenticated through unified chokepoint; Edge strips inbound `X-Workspace-*`/`X-User-*`/`X-Hub-Assertion-*`; broker validates Ed25519 signature, `ws_id`, `aud`, short `exp`, and `jti` replay cache. |
+| **Live SSE Revocation** | Removing/downgrading workspace membership immediately triggers `POST /internal/sessions/revoke` and disconnects open `/events` streams within seconds (verified by automated negative test). |
+| **SaaS MCP OAuth Isolation** | `GET/POST /oauth/authorize` routed through Control Plane SSO/RBAC (raw `HUB_TOKEN` NEVER exposed); machine routes cookie-free; `CLAUDE_PEERS_PUBLIC_URL` + `PEERS_MCP_ALLOWED_HOSTS` + `hub_id` prevent issuer/redirect/token bleed. |
+| **Vault Fail-Closed Hardening** | `CLAUDE_PEERS_VAULT_STRICT_ENV_KEY=1` disables plaintext `.vault.key` fallback (`broker/vault.ts:1132-1175`); `scripts/docker-entrypoint.sh` strips Vault keys from `peers-hubbot` via `env -u`; SaaS Vault admin auth uses step-up assertion or workspace scrypt key. |
+| **Container & Network Containment** | Non-root `USER bun`, `--cap-drop=ALL`, `no-new-privileges`, read-only rootfs, tiny `/tmp` tmpfs (never backups), `CLAUDE_PEERS_ALLOW_SELF_UPDATE=0`, egress firewall blocking cloud metadata (`169.254.169.254`), host LAN, Control Plane Postgres, and inter-workspace traffic. |
+| **A1 & Secret Hygiene** | A1 host strictly excluded from SaaS & benchmarks; zero tokens in argv/URLs/logs (`redactVaultText`); encrypted snapshots; per-peer SHA-256 hashed tokens. |
 
-### 5.2 Phased Prototype Plan (Approval-Gated)
+### 5.2 De-Scoped Phased Plan (Approval-Gated — No Premature Bloat)
 
-Every phase requires explicit operator approval before advancing; **no live infrastructure or runtime code changes occur until Phase 0 is approved**.
+Explicitly **de-scoped** from Phase 0 and Phase 1: simultaneous Stripe+PortOne dual-billing, enterprise SAML/passkeys, multi-node HA / live migration, and automated background crypto-shred.
 
-- **Phase 0 — Local / Clean Single-Node Provisioner Prototype (Approval Gate 0 → 1)**:
-  - **Deliverable**: Minimal Docker Compose + CLI/HTTP provisioner spinning up **2 synthetic workspaces** (`ws-alpha`, `ws-beta`) behind a local wildcard reverse proxy (`alpha.localtest.me`, `beta.localtest.me`).
-  - **Automated Verification Suite**:
-    1. End-to-end provision → `/health == 200` → distinct `/.well-known/oauth-protected-resource` canonical origins.
-    2. Cross-workspace isolation assertions (alpha peer token rejected by beta; alpha Vault KEK cannot decrypt beta Vault; spoofed headers rejected).
-    3. Automated online backup (`peers.db` + `hubbot-rust.db`) → deterministic PITR into a fresh container → integrity & row-count verification.
-    4. Automated offboarding export bundle + KMS/local-KEK shred + volume removal.
-    5. Execute **Section 4.4 Benchmark Suite (B1–B4)** on a clean ARM64 node and publish calibrated quotas & pricing floor.
-- **Phase 1 — Control Plane Auth, Billing & Wildcard TLS MVP (Approval Gate 1 → 2)**:
-  - **Deliverable**: Shared Control Plane (`openhubbot.com`) with OIDC/SSO, Org/Workspace RBAC, Postgres registry, Stripe/PortOne idempotent webhook handler, wildcard TLS (`*.openhubbot.com`), KMS envelope integration, and hourly encrypted R2 backups on 1–2 dedicated clean ARM64 nodes (target: first **5–20** paid workspaces).
-  - **Exit Criteria**: Security review pass, automated weekly restore drill green (RTO < 3 min), Architecture Gate & Living Operator Manual updated for any new env/CLI contracts.
-- **Phase 2 — Multi-Node Scheduler & Elastic Tiers (Approval Gate 2 → 3)**:
-  - **Deliverable**: Multi-node bin-packing placement scheduler, zero-data-loss workspace live migration (`drain → online backup → restore on target node → atomic route flip`), optional plan-metered LLM proxy with hard spend caps, and custom domain support (target: **50+** paid workspaces).
+- **Stage 1 — G5-Proto / Phase 0 (Isolated 2-Workspace Prototype · NO Real Billing · Approval Gate 0 → 1)**:
+  - Implement the **Mandatory Minimal Broker SaaS-Mode Additive Delta** (Section 2.4).
+  - Run **2 synthetic workspaces** (`ws-alpha`, `ws-beta`) behind a local/clean-node reverse proxy (`alpha.localtest.me`, `beta.localtest.me`) using **mock entitlement only (NO real billing)** on a local dev machine or clean disposable ARM64 VM (**NEVER A1**).
+  - **Exit Criteria (All Automated)**:
+    1. Signup → provision → full 4-part `active` readiness (broker + sidecar + storage + synthetic first message).
+    2. SaaS MCP OAuth consent via Control Plane SSO (zero raw `HUB_TOKEN` exposure) + cookie-free `/mcp` flow.
+    3. Cross-tenant negative suite passes 100% (direct URL, attachments, SSE + mid-stream revocation, MCP, OAuth callbacks).
+    4. Host-runner periodic backup (to host disk scratch, NOT `tmpfs`) + explicit restore drill passes (old container stop verified, replay prevention verified, dangling `task_id` tolerance verified, Vault KEK/admin verified).
+    5. **B1–B4 container benchmark report** completed and quotas/cost table calibrated.
+
+- **Stage 2 — Phase 1 (Invite-Only Pilot · 1–5 Workspaces · CEO & Legal Approval Gate 1 → 2)**:
+  - Deploy **1–5 invite-only pilot workspaces** on a single dedicated clean ARM64 node (**NEVER A1**) with wildcard TLS (`*.openhubbot.com`), single OIDC/invite auth, envelope-encrypted workspace KEKs, and hourly encrypted R2/S3 snapshots.
+  - Entitlements start as **mock/invite grants**; integrating **one** payment provider requires **separate CEO approval + demonstrated willingness-to-pay**.
+  - **Mandatory Pre-Commercial Legal Gate**: Formal legal review of **`AGPL-3.0` ([`LICENSE`](../../LICENSE)) / [`LICENSE-COMMERCIAL.md`](../../LICENSE-COMMERCIAL.md) + CLA** MUST complete before public commercial launch or charging outside invite-only pilot terms.
+  - Collect real support hours, B3/B4 production telemetry, and willingness-to-pay data to finalize retail pricing.
+
+- **Stage 3 — Phase 2 (Post-PMF Scale · Separate CEO Approval Gate 2 → 3)**:
+  - Multi-node placement scheduler & zero-data-loss workspace migration, custom domains, secondary payment provider & enterprise SSO (SAML/passkeys), optional dedicated Cloud KMS CMKs (`+$1/ws/mo`), optional hard-capped LLM credit proxy, and formally approved automated retention/hard-deletion policies.
 
 ### 5.3 Architecture Gate Alignment (`docs/gates/architecture-gate.md`)
 
-- **Domain SSOT preserved**: 2-level model (`Topic Room → Unified Task=Schedule`, default owner `hubbot`) remains untouched inside every workspace Hub.
-- **Client-agnostic HTTP+SSE boundary preserved**: Web, Flutter Mobile, CLI bridges, and future Desktop clients speak the exact same protocol against `https://<slug>.openhubbot.com`.
-- **Lean Hub Core**: Heavy local execution (CLI bridges, local filesystem, Playwright/private web sessions) remains strictly on user/bridge machines over outbound-only HTTPS+SSE.
-- **Attachments decoupled**: Large media offloads to workspace-scoped object storage, keeping container volumes and SQLite lean.
-- **Living Operator Manual trigger**: When Phase 1 introduces any new Go `peers` CLI flags, env discovery order, or HubBot operator tools, `services/hubbot-rust/crates/hubbot-rig/src/operator_manual.rs` MUST be updated in the same PR.
+- **2-Level Domain SSOT preserved**: `Topic Room → Unified Task=Schedule` (default owner `hubbot`) stays untouched inside each workspace Hub.
+- **Client-agnostic HTTP+SSE boundary preserved**: Web, Flutter Mobile, CLI bridges, and future Desktop clients use the identical HTTP+SSE contract against `https://<slug>.openhubbot.com`.
+- **Lean Hub Core**: Heavy local work (CLI bridges, local filesystem, Playwright/private web sessions) remains on client/bridge machines via outbound-only HTTPS+SSE.
+- **Living Operator Manual trigger**: When Phase 0/1 adds `CLAUDE_PEERS_HUB_ID`, `CLAUDE_PEERS_VAULT_STRICT_ENV_KEY`, or SaaS assertion env vars/flags, `services/hubbot-rust/crates/hubbot-rig/src/operator_manual.rs` MUST be updated in the same PR.
