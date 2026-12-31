@@ -900,7 +900,7 @@ out.hasCancelBtn = Boolean(document.querySelector('[data-dec-cancel-btn="1"]'));
 window.openExecDecisionDetail(qSharedId);
 await waitFor(() => document.querySelector('.exec-dec-ctx-item.is-anchor'));
 out.sharedCtxCount = document.querySelectorAll('.exec-dec-ctx-item').length;
-out.sharedBadge = document.querySelector('[data-dec-section="source_anchor"]').textContent.includes('공유 브리핑');
+out.sharedBadge = Boolean(document.querySelector('[data-dec-section="source_anchor"] [data-dec-shared-briefing="1"]'));
 
 // Flow A UI: open qUiCancelId -> click Cancel/Dismiss -> confirm -> verify settled with 취소
 window.openExecDecisionDetail(qUiCancelId);
@@ -1119,7 +1119,7 @@ if (repRes.status !== 201) throw new Error("bot reply failed: " + repRes.status)
 
 // Sync in-room bar so it reflects the arrived bot re-brief reply while still OPEN (re-brief != closure)
 await window.syncKtmDecisionBarForRoom(rbRoomId, qRoomId);
-await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-opt]') && document.querySelector('#ktmDecisionBar')?.textContent.includes('재브리핑 응답 확인됨'));
+await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-opt]') && document.querySelector('#ktmDecisionBar [data-ktm-dec-rebrief-status="replied"]'));
 out.roomBarStillOpenAfterRebrief = document.getElementById('ktmDecisionBar').dataset.ktmDecisionState === 'open';
 
 // Decide EXPLICITLY inside #messengerDialog #ktmDecisionBar UI!

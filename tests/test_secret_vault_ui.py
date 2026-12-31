@@ -933,6 +933,28 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                     }
                 )
                 return
+            if path == "/api/executive-overview/decisions":
+                now_iso = _utc_iso(datetime.now(timezone.utc))
+                self._json(
+                    {
+                        "ok": True,
+                        "snapshot_at_iso": now_iso,
+                        "status": (query.get("status") or ["open"])[0],
+                        "lane": (query.get("lane") or ["all"])[0],
+                        "kind": (query.get("kind") or ["all"])[0],
+                        "total": 0,
+                        "ceo_decision_total": 0,
+                        "ops_issue_total": 0,
+                        "filtered_total": 0,
+                        "counts_by_kind": {},
+                        "flags_summary": {},
+                        "limit": 25,
+                        "offset": 0,
+                        "has_more": False,
+                        "items": [],
+                    }
+                )
+                return
             if path == "/api/messages":
                 room = (query.get("room_id") or [""])[0]
                 rows = [m for m in fixture["messages"] if not room or m.get("room_id") == room]

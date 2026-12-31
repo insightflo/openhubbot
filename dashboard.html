@@ -24132,7 +24132,9 @@ function execDwRenderDecisionDetailView(host) {
   if (anchor.room_id) anchorMeta.append(execEl('span', 'exec-tag is-teal', execT('방: ', 'Room: ') + execStr(anchor.room_id)));
   if (anchor.message_id) anchorMeta.append(execEl('span', 'exec-tag is-teal', execT('메시지 #', 'Message #') + anchor.message_id));
   if (anchor.shared_briefing) {
-   anchorMeta.append(execEl('span', 'exec-tag is-amber', execT('공유 브리핑 · 질문 #', 'Shared briefing · Q#') + anchor.question_id));
+   const sbTag = execEl('span', 'exec-tag is-amber', execT('공유 브리핑 · 질문 #', 'Shared briefing · Q#') + anchor.question_id);
+   sbTag.dataset.decSharedBriefing = '1';
+   anchorMeta.append(sbTag);
   }
   sec4.append(anchorMeta);
 
@@ -24426,9 +24428,13 @@ function renderKtmDecisionBar() {
 
  const nodes = [head];
  if (rb.status === 'replied') {
-  nodes.push(execEl('div', 'ktm-dec-note', execT('최신 재브리핑 응답 확인됨 (#' + rb.reply_message_id + ') — 재브리핑은 종결이 아니므로 아래에서 직접 확정·취소하세요.', 'Re-brief reply received (#' + rb.reply_message_id + ') — decide or cancel explicitly below.')));
+  const rbNote = execEl('div', 'ktm-dec-note', execT('최신 재브리핑 응답 확인됨 (#' + rb.reply_message_id + ') — 재브리핑은 종결이 아니므로 아래에서 직접 확정·취소하세요.', 'Re-brief reply received (#' + rb.reply_message_id + ') — decide or cancel explicitly below.'));
+  rbNote.dataset.ktmDecRebriefStatus = 'replied';
+  nodes.push(rbNote);
  } else if (rb.status === 'pending_reply') {
-  nodes.push(execEl('div', 'ktm-dec-note', execT('재브리핑 요청 전달됨 (#' + rb.request_message_id + ') · 봇 응답 대기 중', 'Re-brief requested (#' + rb.request_message_id + ') · awaiting bot reply')));
+  const rbNote = execEl('div', 'ktm-dec-note', execT('재브리핑 요청 전달됨 (#' + rb.request_message_id + ') · 봇 응답 대기 중', 'Re-brief requested (#' + rb.request_message_id + ') · awaiting bot reply'));
+  rbNote.dataset.ktmDecRebriefStatus = 'pending_reply';
+  nodes.push(rbNote);
  }
 
  if (ktmDecisionState.feedback) {
