@@ -71,7 +71,7 @@ import {
   type PeerSpanState,
   type TransitionOptions,
 } from "./broker/peer_activity_spans";
-import { createMessageQueuesModule } from "./broker/message_queues";
+import { createMessageQueuesModule, isSilentRoutineCompletionPayload } from "./broker/message_queues";
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
@@ -4083,19 +4083,6 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     shared_states: compactInternalSharedStates(),
   };
   return enforceHubBotInternalContextByteBudget(payload, HUBBOT_INTERNAL_CONTEXT_TOTAL_MAX_BYTES);
-}
-
-const SILENT_ROUTINE_ACTION_GUARD_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요|업무 검토|검토 요청|장애)\]/;
-
-function isSilentRoutineCompletionPayload(rawBody: Record<string, unknown>, text: string): boolean {
-  if (rawBody.decision_needed === true || rawBody.daily_briefing === true || rawBody.notify === true) return false;
-  if (parseIncidentMarker(text) !== null || SILENT_ROUTINE_ACTION_GUARD_RE.test(text)) return false;
-  const policy = typeof rawBody.notify_policy === "string" ? rawBody.notify_policy.trim().toLowerCase() : "";
-  const routineStatus = typeof rawBody.routine_status === "string" ? rawBody.routine_status.trim().toLowerCase() : "";
-  const isNoChange = rawBody.changed === false || rawBody.no_change === true || rawBody.silent === true || routineStatus === "silent";
-  if (policy === "changes_only" && isNoChange) return true;
-  if (rawBody.silent === true) return true;
-  return false;
 }
 
 function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; message_id: number } {
@@ -22783,12 +22770,26 @@ function directRoomIdentityMeta(rawRoom: string): Record<string, unknown> {
   return { peer_registered: registered, unregistered: !registered };
 }
 
+/**
+ * Adapter read-ack contract:
+ * - Official receive/ack boundaries:
+ *   1. `POST /poll-messages` (`mark_delivered` defaults to `true`)
+ *   2. MCP `check_inbox` (`peek` defaults to `false`, delegates to `handlePollMessages`)
+ *   3. `POST /mark-message-delivered`
+ *   4. Explicit `POST /list-room-messages` with `mark_delivered: true` (opt-in only)
+ * - Generic history/preview reads (`GET /api/messages`, `GET /api/rooms/:id/messages`,
+ *   and default `POST /list-room-messages` without `mark_delivered: true`) are strictly
+ *   side-effect-free and NEVER mutate `messages.delivered`.
+ * - Hub-token, session-cookie, CF Access, and human callers are ALWAYS strictly read-only
+ *   even if `mark_delivered: true` is passed.
+ */
 function autoAckBotReadMessages(
   req: Request,
   opts: { peek?: boolean; markDelivered?: boolean },
   messages: Array<{ id: number; to_id: string; delivered: boolean }>,
 ): void {
-  if (opts.peek === true || opts.markDelivered === false || messages.length === 0) return;
+  if (req.method !== "POST") return;
+  if (opts.peek === true || opts.markDelivered !== true || messages.length === 0) return;
   let botPeerId: string | null = null;
   const caller = requestCaller(req);
   if (caller?.kind === "peer" && (caller.role ?? "").toLowerCase() !== "human") {
@@ -22848,7 +22849,9 @@ function queryRoomMessagesResponse(
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
-  autoAckBotReadMessages(req, ackOpts ?? {}, messages);
+  if (ackOpts?.markDelivered === true && ackOpts.peek !== true) {
+    autoAckBotReadMessages(req, ackOpts, messages);
+  }
   const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
   return jsonResponse(req, { messages, has_more: hasMore, next_before_id: nextBeforeId, ...directRoomIdentityMeta(rawRoom) });
 }
@@ -22858,7 +22861,6 @@ function queryRoomMessagesForwardResponse(
   rawRoom: string,
   limit: number,
   sinceId: number,
-  ackOpts?: { peek?: boolean; markDelivered?: boolean },
 ): Response {
   const filter = buildRoomMessagesFilter(rawRoom);
   const latest = db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null;
@@ -22875,7 +22877,6 @@ function queryRoomMessagesForwardResponse(
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
-  autoAckBotReadMessages(req, ackOpts ?? {}, messages);
   const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
   return jsonResponse(req, { messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
 }
@@ -28615,18 +28616,15 @@ async function route(req: Request, url: URL): Promise<Response> {
             if (!Number.isSafeInteger(parsedSince) || parsedSince < 0) throw new RequestValidationError("since_id must be a non-negative integer");
             sinceId = parsedSince;
           }
+          // Strictly read-only history/preview endpoint: HTTP GET never mutates
+          // `messages.delivered`. Official delivery receipt boundaries are
+          // `POST /poll-messages`, `POST /mark-message-delivered`, MCP `check_inbox`,
+          // and explicit `POST /list-room-messages` with `mark_delivered: true`.
           const latestMessageId = Number((db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null)?.latest_id ?? 0) || 0;
-          const rawPeek = (url.searchParams.get("peek") ?? "").trim().toLowerCase();
-          const rawMarkDel = (url.searchParams.get("mark_delivered") ?? "").trim().toLowerCase();
-          const readAckOpts = {
-            peek: rawPeek === "1" || rawPeek === "true",
-            markDelivered: !(rawMarkDel === "0" || rawMarkDel === "false"),
-          };
           const forwardPageResult = (rows: MessageRow[]) => {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
             const messages = page.map(toMessage);
-            autoAckBotReadMessages(req, readAckOpts, messages);
             const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
             return jsonResponse(req, { messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestMessageId });
           };
@@ -28634,7 +28632,6 @@ async function route(req: Request, url: URL): Promise<Response> {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
             const messages = page.map(toMessage);
-            autoAckBotReadMessages(req, readAckOpts, messages);
             const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
             return jsonResponse(req, { messages, has_more: hasMore, next_before_id: nextBeforeId });
           };
@@ -28669,8 +28666,8 @@ async function route(req: Request, url: URL): Promise<Response> {
           const rawRoom = (url.searchParams.get("room_id") ?? "").trim();
           if (rawRoom) {
             return sinceId !== null
-              ? queryRoomMessagesForwardResponse(req, rawRoom, limit, sinceId, readAckOpts)
-              : queryRoomMessagesResponse(req, rawRoom, limit, beforeId, readAckOpts);
+              ? queryRoomMessagesForwardResponse(req, rawRoom, limit, sinceId)
+              : queryRoomMessagesResponse(req, rawRoom, limit, beforeId);
           }
           if (sinceId !== null) {
             const rows = db.query(`${messageProjection} WHERE m.id > ? ORDER BY m.id ASC LIMIT ?`).all(sinceId, limit + 1) as MessageRow[];
@@ -29908,9 +29905,12 @@ async function route(req: Request, url: URL): Promise<Response> {
           const rawBefore = body.before_id;
           const parsedBefore = rawBefore !== null && rawBefore !== undefined && String(rawBefore).trim() !== "" ? Number(rawBefore) : null;
           const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
+          // Strictly read-only by default (history/preview). Only marks returned
+          // messages delivered for an authenticated non-human bot when the caller
+          // explicitly opts in with `mark_delivered: true` (and not `peek: true`).
           return queryRoomMessagesResponse(req, decodedRoom, limit, beforeId, {
             peek: body.peek === true,
-            markDelivered: body.mark_delivered !== false,
+            markDelivered: body.mark_delivered === true,
           });
         }
         case "/create-room":

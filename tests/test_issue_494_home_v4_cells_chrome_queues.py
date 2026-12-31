@@ -14,10 +14,12 @@ Covers all 4+1 requirements from CEO live review & Maradot audit:
    just bot inspector), and Legacy Orphans (20 rows paginating past 15), plus
    root-cause fixes for:
    (a) Virtual target ack (`dashboard` approval relays on decide/cancel, `hubbot` receipts)
-   (b) Online bot read-ack (`GET /api/messages` & `POST /list-room-messages` for peer token
-       without breaking admin/dashboard read-only queries)
-   (c) Silent routine logs (`notify_policy='changes_only'` no-change suppression +
-       historical silent routine separation in `GET /api/queues/human-unread`).
+   (b) Read-only history vs explicit receipt contract (`GET /api/messages` and default
+       `POST /list-room-messages` stay strictly read-only; explicit `POST /list-room-messages`
+       with `mark_delivered: true` and `POST /poll-messages` ack bot receipts without mutating
+       admin/human callers)
+   (c) Fail-closed silent routine classification & suppression (no false positives on
+       `notify_mode='off'` senders, mixed failure/incident prose, or bare `silent: true`).
 """
 
 from __future__ import annotations
@@ -108,7 +110,7 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         )
         self.assertEqual(undelivered_virtual, [], f"virtual targets leaked undelivered rows: {undelivered_virtual}")
 
-    def test_4b_online_bot_read_ack_without_breaking_admin_readonly(self) -> None:
+    def test_4b_readonly_history_vs_explicit_bot_receipt_contract(self) -> None:
         st, human = self.h.req("POST", "/api/peers", {"alias": "대표", "role": "human", "summary": "CEO"})
         self.assertEqual(st, 201, human)
         human_id = str(human["id"])
@@ -132,7 +134,7 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         self.assertEqual(st, 201, tok)
         bot_token = str(tok["token"])
 
-        # Send 2 messages to DuetMCP in direct room + 1 in a group room + 1 to OtherBot
+        # Send 2 messages to DuetMCP (direct + group) + 1 to OtherBot (group) + 1 extra direct for /poll-messages
         room_grp = "grp:duet-room"
         self.h.sql_exec(
             "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at) VALUES (?, 'Duet Room', ?, 0, 0, ?, ?)",
@@ -145,42 +147,304 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         st, m3 = self.h.req("POST", "/api/messages", {"from_id": human_id, "to_id": other_id, "text": "other grp 1", "room_id": room_grp})
         self.assertEqual(st, 201, m3)
 
-        # 1) Admin (hub token) & person cookie GET /api/messages MUST remain strictly read-only!
-        st, _ = self.h.req("GET", f"/api/messages?room_id=direct:{bot_id}")
-        self.assertEqual(st, 200)
+        # 1) Admin (hub token), person cookie, AND authenticated bot GET /api/messages MUST ALL stay 100% read-only!
+        for url_path, kw in (
+            (f"/api/messages?room_id=direct:{bot_id}", {}),
+            (f"/api/messages?room_id=direct:{bot_id}", {"token": bot_token}),
+            (f"/api/messages?room_id=direct:{bot_id}&mark_delivered=1", {"token": bot_token}),
+            (f"/api/messages?room_id={room_grp}&since_id=0&mark_delivered=true", {"token": bot_token}),
+            (f"/api/rooms/{room_grp}/messages", {"token": bot_token}),
+        ):
+            st, _ = self.h.req("GET", url_path, **kw)
+            self.assertEqual(st, 200, url_path)
         st, _ = self.h.req_as_person("GET", f"/api/messages?room_id={room_grp}")
         self.assertEqual(st, 200)
         self.assertEqual(
             self.h.sql_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (bot_id,))[0][0],
             2,
-            "Admin/dashboard GET /api/messages must NEVER mutate delivered",
+            "HTTP GET /api/messages and /api/rooms/:id/messages must NEVER mutate delivered",
         )
 
-        # 2) Bot reading with peek=1 MUST remain read-only
-        st, _ = self.h.req("GET", f"/api/messages?room_id=direct:{bot_id}&peek=1", token=bot_token)
+        # 2) Default POST /list-room-messages (without mark_delivered: true) MUST remain strictly read-only for bots too!
+        st, _ = self.h.req("POST", "/list-room-messages", {"room_id": room_grp}, token=bot_token)
+        self.assertEqual(st, 200)
+        st, _ = self.h.req("POST", "/list-room-messages", {"room_id": f"direct:{bot_id}"}, token=bot_token)
         self.assertEqual(st, 200)
         self.assertEqual(
             self.h.sql_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (bot_id,))[0][0],
             2,
+            "Default POST /list-room-messages must NEVER auto-ack without explicit mark_delivered: true",
         )
 
-        # 3) Bot reading its direct room via GET /api/messages auto-acks its own message idempotently
-        st, res_direct = self.h.req("GET", f"/api/messages?room_id=direct:{bot_id}", token=bot_token)
-        self.assertEqual(st, 200, res_direct)
-        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m1["id"],))[0][0], 1)
+        # 3) Hub-token and human peer-token callers stay strictly read-only EVEN IF mark_delivered: true is passed!
+        st, htok = self.h.req("POST", f"/api/peers/{human_id}/tokens", {"label": "human-tok"})
+        self.assertEqual(st, 201, htok)
+        human_token = str(htok["token"])
+        st, _ = self.h.req("POST", "/list-room-messages", {"room_id": room_grp, "mark_delivered": True})
+        self.assertEqual(st, 200)
+        st, _ = self.h.req("POST", "/list-room-messages", {"room_id": room_grp, "mark_delivered": True}, token=human_token)
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            self.h.sql_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (bot_id,))[0][0],
+            2,
+            "Hub-token and human callers must remain read-only even with mark_delivered: true",
+        )
+
+        # 4) Bot calling POST /list-room-messages with explicit mark_delivered: true (and peek != true)
+        #    marks ONLY its own returned messages delivered=1, leaving direct m1 and OtherBot m3 untouched!
+        st, _ = self.h.req("POST", "/list-room-messages", {"room_id": room_grp, "mark_delivered": True, "peek": True}, token=bot_token)
+        self.assertEqual(st, 200)
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m2["id"],))[0][0], 0)
 
-        # 4) Bot reading group room via POST /list-room-messages auto-acks ONLY its own message, leaving OtherBot untouched!
-        st, res_grp = self.h.req("POST", "/list-room-messages", {"room_id": room_grp}, token=bot_token)
+        st, res_grp = self.h.req("POST", "/list-room-messages", {"room_id": room_grp, "mark_delivered": True}, token=bot_token)
         self.assertEqual(st, 200, res_grp)
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m2["id"],))[0][0], 1)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m1["id"],))[0][0], 0)
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m3["id"],))[0][0], 0)
 
-        # 5) Re-reading is idempotent (HTTP 200, still delivered=1)
-        st, _ = self.h.req("GET", f"/api/messages?room_id=direct:{bot_id}", token=bot_token)
+        # 5) Official POST /poll-messages boundary continues to mark delivered=1 (while mark_delivered: false peeks)
+        st, poll_peek = self.h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": False}, token=bot_token)
+        self.assertEqual(st, 200, poll_peek)
+        self.assertEqual([m["id"] for m in poll_peek["messages"]], [m1["id"]])
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m1["id"],))[0][0], 0)
+
+        st, poll_ack = self.h.req("POST", "/poll-messages", {"id": bot_id}, token=bot_token)
+        self.assertEqual(st, 200, poll_ack)
+        self.assertEqual([m["id"] for m in poll_ack["messages"]], [m1["id"]])
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m1["id"],))[0][0], 1)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (m3["id"],))[0][0], 0)
+
+    def test_4c_silent_routine_counterexamples_and_strict_gates(self) -> None:
+        """Fail-closed regression tests for Maradot's exact Counterexamples A & B + outbound payload gates."""
+        now = datetime.now(timezone.utc)
+        st, human = self.h.req("POST", "/api/peers", {"alias": "대표", "role": "human", "summary": "CEO"})
+        self.assertEqual(st, 201, human)
+        human_id = str(human["id"])
+
+        st, bot_normal = self.h.req("POST", "/register", {
+            "pid": 61010, "cwd": "/tmp", "git_root": None, "tty": None,
+            "summary": "Ordinary Bot", "logical_name": "OrdinaryBot",
+        })
+        self.assertEqual(st, 200, bot_normal)
+        normal_id = str(bot_normal["id"])
+
+        st, bot_muted = self.h.req("POST", "/register", {
+            "pid": 61011, "cwd": "/tmp", "git_root": None, "tty": None,
+            "summary": "Muted Bot", "logical_name": "MutedBot",
+        })
+        self.assertEqual(st, 200, bot_muted)
+        muted_id = str(bot_muted["id"])
+        st, _ = self.h.req("PATCH", f"/api/peers/{muted_id}", {"notify_mode": "off"})
         self.assertEqual(st, 200)
 
-    def test_4c_silent_routine_suppression_and_queue_pagination(self) -> None:
+        # --- Outbound payload hardening: bare silent: true & missing routine context stay delivered=0 ---
+        st, bare_api = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "중요 안내입니다",
+            "silent": True,
+        })
+        self.assertEqual(st, 201, bare_api)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (bare_api["id"],))[0][0], 0)
+
+        st, bare_send = self.h.req("POST", "/send-message", {
+            "from_id": normal_id,
+            "from_pid": 61010,
+            "to_id": human_id,
+            "text": "중요 안내입니다 (send-message)",
+            "silent": True,
+        })
+        self.assertEqual(st, 200, bare_send)
+        bare_send_id = int(self.h.sql_all(
+            "SELECT MAX(id) FROM messages WHERE from_id = ? AND to_id = ? AND text = ?",
+            (normal_id, human_id, "중요 안내입니다 (send-message)"),
+        )[0][0])
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (bare_send_id,))[0][0], 0)
+
+        # Missing routine context (even with notify_policy=changes_only + changed=False) MUST stay delivered=0
+        st, no_ctx_api = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "일반 메시지입니다",
+            "notify_policy": "changes_only",
+            "changed": False,
+        })
+        self.assertEqual(st, 201, no_ctx_api)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (no_ctx_api["id"],))[0][0], 0)
+
+        # Routine context with failure text OR error routine_status MUST stay delivered=0
+        st, bad_text_routine = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "routine_id": "mem-watch",
+            "notify_policy": "changes_only",
+            "changed": False,
+            "text": "메모리 이상 없음. 하지만 백업이 실패했습니다. 복구가 필요합니다.",
+        })
+        self.assertEqual(st, 201, bad_text_routine)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (bad_text_routine["id"],))[0][0], 0)
+
+        st, bad_status_routine = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "routine_id": "mem-watch",
+            "notify_policy": "changes_only",
+            "changed": False,
+            "routine_status": "failed",
+            "text": "⏰ [루틴 완료 · 메모리 감시]\n즉시 통보 대상 없음 — Δ0",
+        })
+        self.assertEqual(st, 201, bad_status_routine)
+        # Note: bad_status_routine has genuine strict text, so clean it up before testing historical queue below
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (bad_status_routine["id"],))[0][0], 0)
+        self.h.sql_exec("UPDATE messages SET delivered = 1 WHERE id = ?", (bad_status_routine["id"],))
+
+        # Genuine structured outbound routine completion (both /api/messages and /send-message) settles immediately (delivered=1)!
+        st, ok_api = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "routine_id": "mem-watch",
+            "notify_policy": "changes_only",
+            "changed": False,
+            "text": "⏰ [루틴 완료 · 메모리 감시]\n즉시 통보 대상 없음 — Δ0",
+        })
+        self.assertEqual(st, 201, ok_api)
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ok_api["id"],))[0][0], 1)
+
+        st, ok_send = self.h.req("POST", "/send-message", {
+            "from_id": normal_id,
+            "from_pid": 61010,
+            "to_id": human_id,
+            "schedule_id": 77,
+            "notify_policy": "changes_only",
+            "no_change": True,
+            "text": "⏰ [루틴 완료 · 스케줄 감시]\n(이상 없음 · 조용히 완료)",
+        })
+        self.assertEqual(st, 200, ok_send)
+        ok_send_id = int(self.h.sql_all(
+            "SELECT MAX(id) FROM messages WHERE from_id = ? AND to_id = ? AND text = ?",
+            (normal_id, human_id, "⏰ [루틴 완료 · 스케줄 감시]\n(이상 없음 · 조용히 완료)"),
+        )[0][0])
+        self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (ok_send_id,))[0][0], 1)
+
+        # --- Historical human-unread classifier counterexamples ---
+        # Counterexample A: ordinary bot mixed failure sentence containing "이상 없음"
+        st, ce_a = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "메모리 이상 없음. 하지만 백업이 실패했습니다. 복구가 필요합니다.",
+        })
+        self.assertEqual(st, 201, ce_a)
+        ce_a_id = int(ce_a["id"])
+
+        # Counterexample B: notify_mode='off' bot reporting DB incident
+        st, ce_b = self.h.req("POST", "/api/messages", {
+            "from_id": muted_id,
+            "to_id": human_id,
+            "text": "데이터베이스 장애로 고객 문의가 누락되었어요. 복구가 필요합니다.",
+        })
+        self.assertEqual(st, 201, ce_b)
+        ce_b_id = int(ce_b["id"])
+
+        # Counterexample C: routine header with mixed failure body
+        st, ce_c = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "⏰ [루틴 완료 · 점검]\n이상 없음. 하지만 백업 실패로 복구가 필요합니다.",
+        })
+        self.assertEqual(st, 201, ce_c)
+        ce_c_id = int(ce_c["id"])
+
+        # Counterexample D: routine failure header with "즉시 통보 대상 없음"
+        st, ce_d = self.h.req("POST", "/api/messages", {
+            "from_id": normal_id,
+            "to_id": human_id,
+            "text": "⚠️ [루틴 실패 · Windows 여유 메모리 감시]\n즉시 통보 대상 없음",
+        })
+        self.assertEqual(st, 201, ce_d)
+        ce_d_id = int(ce_d["id"])
+
+        # Genuine strict historical silent routine completions (2 rows) + 1 structured DB trace row
+        con = sqlite3.connect(str(self.h.db_path))
+        try:
+            cur1 = con.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id) VALUES (?, ?, ?, ?, 0, 'OrdinaryBot', 'peer', ?)",
+                (normal_id, human_id, "⏰ [루틴 완료 · Instabox keepalive 30분 점검]\n(이상 없음 · 조용히 완료)", _iso(now - timedelta(minutes=10)), f"direct:{normal_id}"),
+            )
+            gen_silent_1 = int(cur1.lastrowid)
+            cur2 = con.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id) VALUES (?, ?, ?, ?, 0, 'MutedBot', 'peer', ?)",
+                (muted_id, human_id, "⏰ [루틴 완료 · 메모리 감시]\n즉시 통보 대상 없음 — Δ0", _iso(now - timedelta(minutes=9)), f"direct:{muted_id}"),
+            )
+            gen_silent_2 = int(cur2.lastrowid)
+            cur3 = con.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id, trace_json) VALUES (?, ?, ?, ?, 0, 'OrdinaryBot', 'peer', ?, ?)",
+                (
+                    normal_id,
+                    human_id,
+                    "정기 상태 점검 완료",
+                    _iso(now - timedelta(minutes=8)),
+                    f"direct:{normal_id}",
+                    json.dumps({"routine_id": "disk-watch", "notify_policy": "changes_only", "changed": False, "routine_status": "no_change"}),
+                ),
+            )
+            gen_silent_3 = int(cur3.lastrowid)
+            con.commit()
+        finally:
+            con.close()
+
+        expected_normal_ids = sorted([
+            int(bare_api["id"]),
+            bare_send_id,
+            int(no_ctx_api["id"]),
+            int(bad_text_routine["id"]),
+            ce_a_id,
+            ce_b_id,
+            ce_c_id,
+            ce_d_id,
+        ])
+        expected_silent_ids = sorted([gen_silent_1, gen_silent_2, gen_silent_3])
+
+        # Verify exact classification before ack
+        st, q_all = self.h.req("GET", "/api/queues/human-unread?kind=all&limit=200")
+        self.assertEqual(st, 200, q_all)
+        by_id = {int(it["message_id"]): it for it in q_all["items"]}
+        self.assertEqual(sorted(by_id.keys()), sorted(expected_normal_ids + expected_silent_ids))
+
+        for nid in expected_normal_ids:
+            self.assertNotEqual(by_id[nid]["kind"], "silent", f"Counterexample msg #{nid} misclassified as silent: {by_id[nid]}")
+            self.assertFalse(by_id[nid]["is_silent_routine"], f"Counterexample msg #{nid} had is_silent_routine=True")
+        self.assertTrue(by_id[ce_b_id]["sender_notify_off"], "Muted sender metadata should still be surfaced separately")
+
+        for sid in expected_silent_ids:
+            self.assertEqual(by_id[sid]["kind"], "silent", f"Genuine silent msg #{sid} not classified silent: {by_id[sid]}")
+            self.assertTrue(by_id[sid]["is_silent_routine"])
+
+        st, q_sil = self.h.req("GET", "/api/queues/human-unread?kind=silent&limit=200")
+        self.assertEqual(st, 200, q_sil)
+        self.assertEqual(sorted(int(it["message_id"]) for it in q_sil["items"]), expected_silent_ids)
+
+        # Execute silent_only bulk ack -> ONLY expected_silent_ids may be acked!
+        st, ack_res = self.h.req("POST", "/api/queues/human-unread/ack", {"confirm": True, "silent_only": True})
+        self.assertEqual(st, 200, ack_res)
+        self.assertEqual(ack_res["acked_count"], len(expected_silent_ids))
+        self.assertEqual(sorted(ack_res["acked_ids"]), expected_silent_ids)
+        for nid in expected_normal_ids:
+            self.assertNotIn(nid, ack_res["acked_ids"], f"Counterexample msg #{nid} was wiped by silent_only ack!")
+            self.assertEqual(
+                self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (nid,))[0][0],
+                0,
+                f"Counterexample msg #{nid} must remain delivered=0 in DB!",
+            )
+        for sid in expected_silent_ids:
+            self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (sid,))[0][0], 1)
+
+        # Verify exact remaining unread IDs after silent_only ack
+        st, q_after = self.h.req("GET", "/api/queues/human-unread?kind=all&limit=200")
+        self.assertEqual(st, 200, q_after)
+        self.assertEqual(sorted(int(it["message_id"]) for it in q_after["items"]), expected_normal_ids)
+        self.assertEqual(q_after["silent_routine_count"], 0)
+
+    def test_4d_silent_routine_suppression_and_queue_pagination(self) -> None:
         now = datetime.now(timezone.utc)
         st, human = self.h.req("POST", "/api/peers", {"alias": "대표", "role": "human", "summary": "CEO"})
         self.assertEqual(st, 201, human)
@@ -206,18 +470,19 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         st, _ = self.h.req("PATCH", f"/api/peers/{mon_id}", {"notify_mode": "off"})
         self.assertEqual(st, 200)
 
-        # 1) New changes_only + changed=False message is stored for audit AND marked delivered=1 immediately!
+        # 1) New structured routine changes_only + changed=False message is stored for audit AND marked delivered=1 immediately!
         st, silent_send = self.h.req("POST", "/api/messages", {
             "from_id": bot_a_id,
             "to_id": human_id,
-            "text": "메모리 모니터링 정상 (변동 없음)",
+            "routine_id": "mem-watch-30m",
+            "text": "⏰ [루틴 완료 · 메모리 감시]\n즉시 통보 대상 없음 — Δ0",
             "notify_policy": "changes_only",
             "changed": False,
         })
         self.assertEqual(st, 201, silent_send)
         self.assertEqual(self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (silent_send["id"],))[0][0], 1)
 
-        # 2) Seed 55 bot undelivered rows for BotAlpha across grp/peer/task/direct + 3 for BotBeta + 20 orphans + 55 human unread (incl silent)
+        # 2) Seed 55 bot undelivered rows for BotAlpha across grp/peer/task/direct + 3 for BotBeta + 20 orphans + 55 human unread (incl 20 strict silent)
         peer_room = f"peer:{min(bot_a_id, bot_b_id)}:{max(bot_a_id, bot_b_id)}"
         rooms_alpha = ["grp:ops-sync", peer_room, "task:208", f"direct:{bot_a_id}"]
         self.h.sql_exec(
@@ -248,12 +513,12 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
                     (bot_a_id, target, f"고아 메시지 #{i + 1}", _iso(now - timedelta(hours=4, minutes=20 - i)), "grp:ops-sync"),
                 )
                 orphan_ids.append(int(cur.lastrowid))
-            # 55 human unread: 5 action, 30 normal info, 20 silent routine (from muted WinMemMon / keepalive)
+            # 55 human unread: 5 action, 20 genuine strict silent routines, 30 normal info
             for i in range(55):
                 if i < 5:
                     sender, txt, rm = bot_a_id, f"[확인 필요] 중요 결정 #{i + 1}", "grp:ops-sync"
                 elif i < 25:
-                    sender, txt, rm = mon_id, f"Instabox keepalive OK #{i + 1}", f"direct:{mon_id}"
+                    sender, txt, rm = mon_id, f"⏰ [루틴 완료 · Instabox keepalive 30분 점검 #{i + 1}]\n(이상 없음 · 조용히 완료)", f"direct:{mon_id}"
                 else:
                     sender, txt, rm = bot_a_id, f"일반 진행 공유 #{i + 1}", "task:208"
                 cur = con.execute(
@@ -516,7 +781,7 @@ class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
                 if i < 4:
                     sender, txt, rm = bot_dev, f"[확인 필요] 출시 체크 #{i + 1}", room_grp
                 elif i < 24:
-                    sender, txt, rm = bot_mon, f"메모리 keepalive 정상 #{i + 1}", f"direct:{bot_mon}"
+                    sender, txt, rm = bot_mon, f"⏰ [루틴 완료 · 메모리 감시 #{i + 1}]\n(이상 없음 · 조용히 완료)", f"direct:{bot_mon}"
                 else:
                     sender, txt, rm = bot_mkt, f"업무 공유 보고 #{i + 1}", room_task
                 cur = conn.execute(

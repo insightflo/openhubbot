@@ -12,6 +12,7 @@
 // Bot delivery retry NEVER force-marks `delivered = 1` or deletes messages.
 
 import type { Database } from "bun:sqlite";
+import { parseIncidentMarker } from "./notify_policy";
 
 export interface QueuePeerRow {
   id: string;
@@ -69,15 +70,145 @@ interface RawUndeliveredRow {
   from_alias: string | null;
   from_kind: string | null;
   room_id: string | null;
+  trace_json?: string | null;
 }
 
 const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요|장애)\]/;
 const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
 const TASK_ROOM_CUE_RE = /(승인|확인|검토|결정)/;
-const SILENT_ROUTINE_TEXT_RE = /(\[(?:무음|silent|keepalive|heartbeat)\]|keepalive|변동\s*없음|변경\s*없음|이상\s*없음|정상\s*유지|\bno\s+changes?\b)/i;
+const SILENT_ROUTINE_ACTION_GUARD_RE = /\[(승인요청|승인\s*필요|결정\s*필요|확인\s*필요|업무\s*검토|검토\s*요청|장애)\]/;
+const SILENT_ROUTINE_NEGATIVE_GUARD_RE =
+  /실패|오류|에러|장애|복구|누락|경고|주의|만료|초과|중단|확인\s*필요|조치|승인|결정|긴급|문제|이상\s*발견|비정상|⚠️|⚠|❌|🚨|\b(?:error|fail(?:ed|ure)?|exception|timeout|incident|recover(?:y)?|missing|alert|critical|warning|urgent)\b/i;
+const STRICT_ROUTINE_HEADER_RE = /^⏰\s*\[루틴\s*완료\s*·\s*[^\]\r\n]{1,120}\]$/;
+const STRICT_SILENT_BODY_QUIET_RE =
+  /^(?:\(\s*(?:이상\s*없음|변화\s*없음|변동\s*없음|변경\s*없음)\s*[·•]\s*조용히\s*완료\s*\)|(?:이상\s*없음|변화\s*없음|변동\s*없음|변경\s*없음)\s*[·•]\s*조용히\s*완료)$/;
+const STRICT_SILENT_BODY_NO_NOTIFY_RE =
+  /^즉시\s*통보\s*대상\s*없음\s*(?:[—–\-·•:]\s*|\s+)[^\r\n]{1,140}$/;
+const STRICT_SILENT_BODY_NO_CHANGE_TOKEN_RE =
+  /(?:변화\s*없음|변동\s*없음|변경\s*없음|이상\s*없음|Δ\s*0(?=$|[^\d]))/;
+const STRICT_SILENT_BODY_DISQUALIFY_RE =
+  /(?:[.!?]\s+\S|[;]|하지만|그러나|다만|그런데|반면|단,|부탁|필요합니다|확인해|조치해)/;
+const ALLOWED_NON_ERROR_ROUTINE_STATUSES = new Set([
+  "no_change",
+  "silent",
+  "ok",
+  "completed",
+  "success",
+  "unchanged",
+]);
 const ACK_CHUNK_SIZE = 100;
 const MAX_ACK_IDS = 10_000;
 const RETRY_COOLDOWN_MS = 15_000;
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw);
+}
+
+function hasNonEmptyRoutineId(value: unknown): boolean {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "number") return Number.isFinite(value) && value > 0;
+  return false;
+}
+
+/**
+ * Fail-closed negative guard: any failure, incident, warning, or action cue
+ * disqualifies a message from silent-routine classification or auto-delivery.
+ */
+export function hasSilentRoutineNegativeCue(text: string): boolean {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return true;
+  if (parseIncidentMarker(raw) !== null) return true;
+  if (SILENT_ROUTINE_ACTION_GUARD_RE.test(raw)) return true;
+  if (SILENT_ROUTINE_NEGATIVE_GUARD_RE.test(raw)) return true;
+  return false;
+}
+
+/**
+ * Validates explicit, trusted structured routine metadata for a no-change
+ * `changes_only` routine execution. Bare `silent: true` is NEVER accepted.
+ */
+export function hasTrustedSilentRoutineMetadata(rawMeta: Record<string, unknown> | null | undefined): boolean {
+  if (!isPlainRecord(rawMeta)) return false;
+  const nestedRoutine = isPlainRecord(rawMeta.routine) ? rawMeta.routine : null;
+  const merged: Record<string, unknown> = nestedRoutine ? { ...nestedRoutine, ...rawMeta } : rawMeta;
+
+  for (const src of nestedRoutine ? [rawMeta, nestedRoutine] : [rawMeta]) {
+    if (src.decision_needed === true || src.daily_briefing === true || src.notify === true) return false;
+    const srcKind = typeof src.kind === "string" ? src.kind.trim().toLowerCase() : "";
+    if (srcKind === "daily_briefing" || srcKind === "decision") return false;
+    const srcRoutineKind = typeof src.routine_kind === "string" ? src.routine_kind.trim().toLowerCase() : "";
+    if (srcRoutineKind === "daily_briefing") return false;
+  }
+
+  const routineKind = typeof merged.routine_kind === "string" ? merged.routine_kind.trim().toLowerCase() : "";
+  const hasRoutineContext =
+    hasNonEmptyRoutineId(merged.routine_id)
+    || hasNonEmptyRoutineId(merged.routine_run_id)
+    || hasNonEmptyRoutineId(merged.schedule_id)
+    || (routineKind.length > 0 && routineKind !== "daily_briefing");
+  if (!hasRoutineContext) return false;
+
+  const policy = typeof merged.notify_policy === "string" ? merged.notify_policy.trim().toLowerCase() : "";
+  if (policy !== "changes_only") return false;
+
+  const routineStatus = typeof merged.routine_status === "string" ? merged.routine_status.trim().toLowerCase() : "";
+  const rawStatus = typeof merged.status === "string" ? merged.status.trim().toLowerCase() : "";
+  if (routineStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(routineStatus)) return false;
+  if (rawStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(rawStatus)) return false;
+
+  if (merged.changed === true || merged.no_change === false) return false;
+  return (
+    merged.changed === false
+    || merged.no_change === true
+    || routineStatus === "no_change"
+    || routineStatus === "silent"
+  );
+}
+
+/**
+ * Strict full-message anchored matcher for historical silent routine completion
+ * messages. Rejects loose substrings, failure headers, multi-sentence prose,
+ * and mixed status/incident content.
+ */
+export function isStrictHistoricalSilentRoutineText(text: string): boolean {
+  if (hasSilentRoutineNegativeCue(text)) return false;
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return false;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length !== 2) return false;
+  const [header, body] = lines;
+  if (!STRICT_ROUTINE_HEADER_RE.test(header)) return false;
+  if (STRICT_SILENT_BODY_DISQUALIFY_RE.test(body)) return false;
+  if (STRICT_SILENT_BODY_QUIET_RE.test(body)) return true;
+  if (STRICT_SILENT_BODY_NO_NOTIFY_RE.test(body) && STRICT_SILENT_BODY_NO_CHANGE_TOKEN_RE.test(body)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Shared outbound payload gate for auto-settling no-change `changes_only`
+ * routine completions. Requires BOTH a clean text pass against the negative
+ * guard AND explicit structured routine execution context + policy + no-change
+ * outcome. Bare `{text, silent: true}` ALWAYS returns `false`.
+ */
+export function isSilentRoutineCompletionPayload(rawBody: Record<string, unknown>, text: string): boolean {
+  if (hasSilentRoutineNegativeCue(text)) return false;
+  return hasTrustedSilentRoutineMetadata(rawBody);
+}
+
+function parseStoredTraceMeta(raw: string | null | undefined): Record<string, unknown> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 function ageSecFromIso(iso: string, nowMs: number): number {
   const parsed = Date.parse(iso);
@@ -112,6 +243,17 @@ function parseIsoParam(raw: string | null, name: string, ValidationError: new (m
 export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   const { db, RequestValidationError, PeerNotFoundError } = deps;
   const retryCooldownByBot = new Map<string, number>();
+  const hasTraceJsonColumn = (() => {
+    try {
+      const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+      return cols.some((c) => c.name === "trace_json");
+    } catch {
+      return false;
+    }
+  })();
+  const messageSelectCols = hasTraceJsonColumn
+    ? "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id, trace_json"
+    : "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id";
 
   function getHumanPeers(): Array<{ id: string; alias: string | null }> {
     return db.query(
@@ -172,7 +314,6 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   function loadActionClassifierSets(): {
     pendingApprovalMsgIds: Set<number>;
     openQuestionMsgIds: Set<number>;
-    quietedBriefingMsgIds: Set<number>;
     mutedNotifySenderIds: Set<string>;
   } {
     const pendingApprovalMsgIds = new Set<number>();
@@ -196,18 +337,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       /* person_questions table may not exist in isolated unit tests */
     }
 
-    const quietedBriefingMsgIds = new Set<number>();
-    try {
-      const briefingRows = db.query(
-        "SELECT source_message_id FROM hubbot_briefing_items WHERE source_message_id IS NOT NULL",
-      ).all() as Array<{ source_message_id: number | null }>;
-      for (const row of briefingRows) {
-        if (row.source_message_id !== null) quietedBriefingMsgIds.add(Number(row.source_message_id));
-      }
-    } catch {
-      /* hubbot_briefing_items may not exist in isolated unit tests */
-    }
-
+    // Informational metadata only: `notify_mode='off'` is a notification preference
+    // and NEVER classifies a message as `kind='silent'` or eligible for silent_only ack.
     const mutedNotifySenderIds = new Set<string>();
     try {
       const mutedPeers = db.query(
@@ -218,7 +349,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       /* notify_mode column may not exist in minimal schemas */
     }
 
-    return { pendingApprovalMsgIds, openQuestionMsgIds, quietedBriefingMsgIds, mutedNotifySenderIds };
+    return { pendingApprovalMsgIds, openQuestionMsgIds, mutedNotifySenderIds };
   }
 
   function classifyHumanUnreadAction(
@@ -226,36 +357,55 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     sets: {
       pendingApprovalMsgIds: Set<number>;
       openQuestionMsgIds: Set<number>;
-      quietedBriefingMsgIds: Set<number>;
       mutedNotifySenderIds: Set<string>;
     },
-  ): { requires_action: boolean; action_reason: string | null; is_silent_routine: boolean; silent_reason: string | null } {
+  ): {
+    requires_action: boolean;
+    action_reason: string | null;
+    is_silent_routine: boolean;
+    silent_reason: string | null;
+    sender_notify_off: boolean;
+  } {
+    const sender_notify_off = sets.mutedNotifySenderIds.has(row.from_id);
     if (sets.pendingApprovalMsgIds.has(row.id)) {
-      return { requires_action: true, action_reason: "pending_approval", is_silent_routine: false, silent_reason: null };
+      return { requires_action: true, action_reason: "pending_approval", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     if (sets.openQuestionMsgIds.has(row.id)) {
-      return { requires_action: true, action_reason: "question_open", is_silent_routine: false, silent_reason: null };
+      return { requires_action: true, action_reason: "question_open", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     const text = String(row.text ?? "");
     if (ACTION_TEXT_RE.test(text)) {
-      return { requires_action: true, action_reason: "approval_request", is_silent_routine: false, silent_reason: null };
+      return { requires_action: true, action_reason: "approval_request", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     if (
       TASK_ACTION_TEXT_RE.test(text)
       || (typeof row.room_id === "string" && row.room_id.startsWith("task:") && TASK_ROOM_CUE_RE.test(text))
     ) {
-      return { requires_action: true, action_reason: "task_mention", is_silent_routine: false, silent_reason: null };
+      return { requires_action: true, action_reason: "task_mention", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
-    if (sets.quietedBriefingMsgIds.has(row.id)) {
-      return { requires_action: false, action_reason: null, is_silent_routine: true, silent_reason: "briefing_quieted" };
+    if (hasSilentRoutineNegativeCue(text)) {
+      return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
-    if (sets.mutedNotifySenderIds.has(row.from_id)) {
-      return { requires_action: false, action_reason: null, is_silent_routine: true, silent_reason: "sender_notify_off" };
+    const storedMeta = parseStoredTraceMeta(row.trace_json);
+    if (storedMeta && hasTrustedSilentRoutineMetadata(storedMeta)) {
+      return {
+        requires_action: false,
+        action_reason: null,
+        is_silent_routine: true,
+        silent_reason: "structured_routine_no_change",
+        sender_notify_off,
+      };
     }
-    if (SILENT_ROUTINE_TEXT_RE.test(text)) {
-      return { requires_action: false, action_reason: null, is_silent_routine: true, silent_reason: "routine_no_change" };
+    if (isStrictHistoricalSilentRoutineText(text)) {
+      return {
+        requires_action: false,
+        action_reason: null,
+        is_silent_routine: true,
+        silent_reason: "routine_no_change",
+        sender_notify_off,
+      };
     }
-    return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null };
+    return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null, sender_notify_off };
   }
 
   function effectiveRoomKeyForHumanMsg(row: Pick<RawUndeliveredRow, "room_id" | "from_id">): string {
@@ -295,7 +445,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const ph = humanPeerIds.map(() => "?").join(", ");
     const allRows = db.query(
-      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+      `SELECT ${messageSelectCols}
        FROM messages
        WHERE delivered = 0 AND to_id IN (${ph})
        ORDER BY sent_at DESC, id DESC`,
@@ -374,7 +524,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       b.latest_at.localeCompare(a.latest_at) || b.count - a.count,
     );
 
-    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason, is_silent_routine, silent_reason }) => ({
+    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason, is_silent_routine, silent_reason, sender_notify_off }) => ({
       message_id: row.id,
       room_id: row.room_id,
       room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
@@ -386,10 +536,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       created_at: row.sent_at,
       sent_at: row.sent_at,
       age_sec: ageSecFromIso(row.sent_at, nowMs),
+      kind: requires_action ? "action" : (is_silent_routine ? "silent" : "info"),
       requires_action,
       action_reason,
       is_silent_routine,
       silent_reason,
+      sender_notify_off,
     }));
 
     return {
@@ -432,7 +584,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     }
     const ph = humanPeerIds.map(() => "?").join(", ");
     const rows = db.query(
-      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+      `SELECT ${messageSelectCols}
        FROM messages
        WHERE delivered = 0 AND to_id IN (${ph})`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
@@ -479,7 +631,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
     if (humanPeerIds.length === 0) {
-      return { ok: true, acked_count: 0, remaining_total: 0, human_peer_id: null };
+      return { ok: true, acked_count: 0, acked_ids: [] as number[], remaining_total: 0, human_peer_id: null };
     }
 
     let mode: "message_ids" | "room_id" | "silent_all";
@@ -508,7 +660,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       scopeArg = "silent_only";
       const humanPh0 = humanPeerIds.map(() => "?").join(", ");
       const candidates = db.query(
-        `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+        `SELECT ${messageSelectCols}
          FROM messages
          WHERE delivered = 0 AND to_id IN (${humanPh0})`,
       ).all(...humanPeerIds) as RawUndeliveredRow[];
@@ -538,7 +690,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
       const humanPh = humanPeerIds.map(() => "?").join(", ");
       const candidates = db.query(
-        `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+        `SELECT ${messageSelectCols}
          FROM messages
          WHERE delivered = 0 AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
       ).all(...humanPeerIds, ...(upToId !== null ? [upToId] : [])) as RawUndeliveredRow[];
@@ -600,7 +752,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
             acked_count: transitioned.length,
             remaining_total: remainingTotal,
             requested_count: targetIds.length,
-            scope: mode === "room_id" ? scopeArg : "explicit_ids",
+            scope: mode === "silent_all" ? "silent_only" : (mode === "room_id" ? scopeArg : "explicit_ids"),
             room_id: roomIdArg,
             sample_ids: transitioned.slice(0, 20).map((r) => r.id),
           },
@@ -618,6 +770,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     return {
       ok: true,
       acked_count: result.transitioned.length,
+      acked_ids: result.transitioned.map((r) => r.id),
       remaining_total: result.remainingTotal,
       human_peer_id: primaryHumanId,
     };
