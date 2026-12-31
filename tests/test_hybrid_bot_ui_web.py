@@ -150,7 +150,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 61, "template must wire exactly 61 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 68, "template must wire exactly 68 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -163,12 +163,21 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertLess(js_33, js_35)
 
     def test_module_wiring_34_modules(self) -> None:
+        expected_counts = {"styles": 14, "markup": 3, "js": 51}
         modules: list[Path] = []
         for subdir in MODULE_DIRS:
             directory = ROOT / "web" / "dashboard" / subdir
             self.assertTrue(directory.is_dir(), f"missing module directory: {directory}")
-            modules.extend(sorted(p for p in directory.iterdir() if p.is_file()))
-        self.assertEqual(len(modules), 61, f"expected 61 modular sources, found {len(modules)}")
+            files = sorted(p for p in directory.iterdir() if p.is_file())
+            self.assertEqual(len(files), expected_counts[subdir], f"unexpected {subdir} module count")
+            modules.extend(files)
+        self.assertEqual(len(modules), 68, f"expected 68 modular sources, found {len(modules)}")
+        template_includes = re.findall(r"<!-- @include ([^\s]+?) -->", self.template)
+        self.assertEqual(len(template_includes), 68, "template include count mismatch")
+        self.assertEqual(
+            sorted(template_includes),
+            sorted(m.relative_to(ROOT / "web" / "dashboard").as_posix() for m in modules),
+        )
         data = HYBRID_CSS_PATH.read_bytes()
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")

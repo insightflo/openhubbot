@@ -12,6 +12,49 @@
 // Bot delivery retry NEVER force-marks `delivered = 1` or deletes messages.
 
 import type { Database } from "bun:sqlite";
+import { parseIncidentMarker } from "./notify_policy";
+
+export type QueueAgeBucketKey = "lt1h" | "1_6h" | "6_24h" | "1_3d" | "gt3d";
+
+export interface QueueAgeBucketDef {
+  key: QueueAgeBucketKey;
+  label: string;
+  min_sec: number;
+  max_sec: number | null;
+}
+
+export const QUEUE_AGE_BUCKETS: readonly QueueAgeBucketDef[] = [
+  { key: "lt1h", label: "<1시간", min_sec: 0, max_sec: 3_600 },
+  { key: "1_6h", label: "1-6시간", min_sec: 3_600, max_sec: 21_600 },
+  { key: "6_24h", label: "6-24시간", min_sec: 21_600, max_sec: 86_400 },
+  { key: "1_3d", label: "1-3일", min_sec: 86_400, max_sec: 259_200 },
+  { key: "gt3d", label: "3일+", min_sec: 259_200, max_sec: null },
+] as const;
+
+const VALID_QUEUE_AGE_BUCKETS = new Set<QueueAgeBucketKey>(
+  QUEUE_AGE_BUCKETS.map((b) => b.key),
+);
+
+export function classifyQueueAgeBucket(ageSec: number): QueueAgeBucketKey {
+  const safe = Number.isFinite(ageSec) ? Math.max(0, ageSec) : 0;
+  if (safe < 3_600) return "lt1h";
+  if (safe < 21_600) return "1_6h";
+  if (safe < 86_400) return "6_24h";
+  if (safe < 259_200) return "1_3d";
+  return "gt3d";
+}
+
+function parseQueueAgeBucketParam(
+  raw: string | null,
+  ValidationError: new (m: string) => Error,
+): QueueAgeBucketKey | null {
+  if (raw === null || raw.trim() === "") return null;
+  const clean = raw.trim().toLowerCase() as QueueAgeBucketKey;
+  if (!VALID_QUEUE_AGE_BUCKETS.has(clean)) {
+    throw new ValidationError("age_bucket must be one of lt1h, 1_6h, 6_24h, 1_3d, gt3d");
+  }
+  return clean;
+}
 
 export interface QueuePeerRow {
   id: string;
@@ -69,14 +112,300 @@ interface RawUndeliveredRow {
   from_alias: string | null;
   from_kind: string | null;
   room_id: string | null;
+  trace_json?: string | null;
 }
 
-const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요)\]/;
+const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요|장애)\]/;
 const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
 const TASK_ROOM_CUE_RE = /(승인|확인|검토|결정)/;
+const SILENT_ROUTINE_ACTION_GUARD_RE = /\[(승인요청|승인\s*필요|결정\s*필요|확인\s*필요|업무\s*검토|검토\s*요청|장애)\]/;
+const SILENT_ROUTINE_NEGATIVE_GUARD_RE =
+  /실패|오류|에러|장애|복구|누락|경고|주의|만료|초과|중단|확인\s*필요|확인해\s*주|확인\s*부탁|검토해\s*주|처리해\s*주|조치|승인|결정|긴급|문제|이상\s*발견|비정상|⚠️|⚠|❌|🚨|\b(?:error|fail(?:ed|ure)?|exception|timeout|incident|recover(?:y)?|missing|alert|critical|warning|urgent)\b/i;
+const STRICT_ROUTINE_HEADER_RE = /^⏰\s*\[루틴\s*완료\s*·\s*[^\]\r\n]{1,120}\]$/;
+const STRICT_SILENT_BODY_QUIET_RE =
+  /^(?:\(\s*(?:이상\s*없음|변화\s*없음|변동\s*없음|변경\s*없음)\s*[·•]\s*조용히\s*완료\s*\)|(?:이상\s*없음|변화\s*없음|변동\s*없음|변경\s*없음)\s*[·•]\s*조용히\s*완료)$/;
+const STRICT_SILENT_BODY_NO_NOTIFY_RE =
+  /^즉시\s*통보\s*대상\s*없음\s*(?:[—–\-·•:]\s*|\s+)[^\r\n]{1,140}$/;
+const STRICT_SILENT_BODY_NO_CHANGE_TOKEN_RE =
+  /(?:변화\s*없음|변동\s*없음|변경\s*없음|이상\s*없음|Δ\s*0(?=$|[^\d]))/;
+const STRICT_SILENT_BODY_DISQUALIFY_RE =
+  /(?:[.!?]\s+\S|[;]|하지만|그러나|다만|그런데|반면|단,|부탁|필요합니다|확인해|조치해)/;
+const ALLOWED_NON_ERROR_ROUTINE_STATUSES = new Set([
+  "no_change",
+  "silent",
+  "ok",
+  "completed",
+  "success",
+  "unchanged",
+]);
+const DISALLOWED_SCHEDULE_STATUSES = new Set([
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+]);
 const ACK_CHUNK_SIZE = 100;
 const MAX_ACK_IDS = 10_000;
 const RETRY_COOLDOWN_MS = 15_000;
+
+function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw);
+}
+
+function parsePositiveIntId(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function hasRawIdField(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
+}
+
+interface SilentRoutineClaim {
+  scheduleId: number | null;
+  routineRunId: number | null;
+  routineId: number | null;
+  hasMalformedId: boolean;
+}
+
+function extractSilentRoutineClaim(rawMeta: Record<string, unknown> | null | undefined): SilentRoutineClaim | null {
+  if (!isPlainRecord(rawMeta)) return null;
+  const nestedRoutine = isPlainRecord(rawMeta.routine) ? rawMeta.routine : null;
+  const merged: Record<string, unknown> = nestedRoutine ? { ...nestedRoutine, ...rawMeta } : rawMeta;
+
+  for (const src of nestedRoutine ? [rawMeta, nestedRoutine] : [rawMeta]) {
+    if (src.decision_needed === true || src.daily_briefing === true || src.notify === true) return null;
+    const srcKind = typeof src.kind === "string" ? src.kind.trim().toLowerCase() : "";
+    if (srcKind === "daily_briefing" || srcKind === "decision") return null;
+    const srcRoutineKind = typeof src.routine_kind === "string" ? src.routine_kind.trim().toLowerCase() : "";
+    if (srcRoutineKind === "daily_briefing") return null;
+  }
+
+  const policy = typeof merged.notify_policy === "string" ? merged.notify_policy.trim().toLowerCase() : "";
+  if (policy !== "changes_only") return null;
+
+  const routineStatus = typeof merged.routine_status === "string" ? merged.routine_status.trim().toLowerCase() : "";
+  const rawStatus = typeof merged.status === "string" ? merged.status.trim().toLowerCase() : "";
+  if (routineStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(routineStatus)) return null;
+  if (rawStatus && !ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(rawStatus)) return null;
+
+  if (merged.changed === true || merged.no_change === false) return null;
+  const isNoChange =
+    merged.changed === false
+    || merged.no_change === true
+    || routineStatus === "no_change"
+    || routineStatus === "silent";
+  if (!isNoChange) return null;
+
+  const scheduleId = parsePositiveIntId(merged.schedule_id);
+  const routineRunId = parsePositiveIntId(merged.routine_run_id);
+  const routineId = parsePositiveIntId(merged.routine_id);
+  const hasMalformedId =
+    (hasRawIdField(merged.schedule_id) && scheduleId === null)
+    || (hasRawIdField(merged.routine_run_id) && routineRunId === null)
+    || (hasRawIdField(merged.routine_id) && routineId === null);
+
+  // Bare `routine_kind` strings are NEVER accepted as a trust credential.
+  if (scheduleId === null && routineRunId === null && routineId === null) return null;
+  return { scheduleId, routineRunId, routineId, hasMalformedId };
+}
+
+/**
+ * Fail-closed negative guard: any failure, incident, warning, or action cue
+ * disqualifies a message from silent-routine classification or auto-delivery.
+ */
+export function hasSilentRoutineNegativeCue(text: string): boolean {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return true;
+  if (parseIncidentMarker(raw) !== null) return true;
+  if (SILENT_ROUTINE_ACTION_GUARD_RE.test(raw)) return true;
+  if (SILENT_ROUTINE_NEGATIVE_GUARD_RE.test(raw)) return true;
+  return false;
+}
+
+export interface VerifySilentRoutineInput {
+  senderId: string;
+  isInternalHubBot: boolean;
+  rawBody: Record<string, unknown> | null | undefined;
+}
+
+/**
+ * Server-verified trust boundary for silent `changes_only` no-change routine
+ * completions. NEVER trusts bare `routine_kind` strings or unverified IDs.
+ *
+ * Returns `true` ONLY when:
+ *   - Path A (Verified Schedule Ownership): `schedule_id` matches an existing
+ *     non-failed/non-cancelled `bot_schedules` row owned by `senderId` (or any
+ *     non-failed schedule when `isInternalHubBot === true`).
+ *   - Path B (Verified Internal Routine / Run): `isInternalHubBot === true` AND
+ *     either `routine_run_id` matches a real non-failed `hubbot_routine_runs`
+ *     row (joined to a non-briefing `hubbot_routines` row, matching `routine_id`
+ *     when also given), or `routine_id` matches a real non-briefing, non-error
+ *     `hubbot_routines` row.
+ */
+export function verifyServerRoutineExecutionForSilentCompletion(
+  db: Database,
+  input: VerifySilentRoutineInput,
+): boolean {
+  const claim = extractSilentRoutineClaim(input.rawBody);
+  if (!claim || claim.hasMalformedId) return false;
+
+  const senderId = String(input.senderId ?? "").trim();
+  const hasRoutineRef = claim.routineRunId !== null || claim.routineId !== null;
+
+  if (hasRoutineRef) {
+    if (!input.isInternalHubBot) return false;
+    try {
+      if (claim.routineRunId !== null) {
+        const runRow = db.query(
+          `SELECT r.id, r.routine_id, r.status, rt.is_daily_briefing
+           FROM hubbot_routine_runs r
+           JOIN hubbot_routines rt ON rt.id = r.routine_id
+           WHERE r.id = ?`,
+        ).get(claim.routineRunId) as {
+          id: number;
+          routine_id: number;
+          status: string | null;
+          is_daily_briefing: number | null;
+        } | null;
+        if (!runRow) return false;
+        if (claim.routineId !== null && Number(runRow.routine_id) !== claim.routineId) return false;
+        if (Number(runRow.is_daily_briefing ?? 0) === 1) return false;
+        const runStatus = String(runRow.status ?? "").trim().toLowerCase();
+        if (!ALLOWED_NON_ERROR_ROUTINE_STATUSES.has(runStatus)) return false;
+        if (claim.scheduleId === null) return true;
+      } else if (claim.routineId !== null) {
+        const routineRow = db.query(
+          "SELECT id, is_daily_briefing, last_status FROM hubbot_routines WHERE id = ?",
+        ).get(claim.routineId) as {
+          id: number;
+          is_daily_briefing: number | null;
+          last_status: string | null;
+        } | null;
+        if (!routineRow) return false;
+        if (Number(routineRow.is_daily_briefing ?? 0) === 1) return false;
+        const lastStatus = String(routineRow.last_status ?? "").trim().toLowerCase();
+        if (lastStatus === "error" || lastStatus === "failed") return false;
+        if (claim.scheduleId === null) return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  if (claim.scheduleId !== null) {
+    try {
+      const schedRow = db.query(
+        "SELECT id, bot_id, status FROM bot_schedules WHERE id = ?",
+      ).get(claim.scheduleId) as {
+        id: number;
+        bot_id: string | null;
+        status: string | null;
+      } | null;
+      if (!schedRow) return false;
+      const schedStatus = String(schedRow.status ?? "").trim().toLowerCase();
+      if (DISALLOWED_SCHEDULE_STATUSES.has(schedStatus)) return false;
+      if (!input.isInternalHubBot) {
+        if (!senderId || String(schedRow.bot_id ?? "").trim() !== senderId) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Validates server-verified routine provenance stored in `messages.trace_json`:
+ *   - Trusts `silent_routine_verified === true` (which `sanitizeTracePayload`
+ *     strips from all client inputs and ONLY the broker stamps after DB verification), OR
+ *   - Verifies directly against server DB tables (`bot_schedules` / `hubbot_routine_runs`
+ *     / `hubbot_routines`).
+ */
+export function hasTrustedSilentRoutineMetadata(
+  db: Database,
+  rawMeta: Record<string, unknown> | null | undefined,
+  ctx: { senderId: string; isInternalHubBot: boolean },
+): boolean {
+  if (!isPlainRecord(rawMeta)) return false;
+  if (rawMeta.silent_routine_verified === true) return true;
+  return verifyServerRoutineExecutionForSilentCompletion(db, {
+    senderId: ctx.senderId,
+    isInternalHubBot: ctx.isInternalHubBot,
+    rawBody: rawMeta,
+  });
+}
+
+/**
+ * Strict full-message anchored matcher for historical silent routine completion
+ * messages. Rejects loose substrings, failure headers, multi-sentence prose,
+ * and mixed status/incident content.
+ */
+export function isStrictHistoricalSilentRoutineText(text: string): boolean {
+  if (hasSilentRoutineNegativeCue(text)) return false;
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return false;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length !== 2) return false;
+  const [header, body] = lines;
+  if (!STRICT_ROUTINE_HEADER_RE.test(header)) return false;
+  if (STRICT_SILENT_BODY_DISQUALIFY_RE.test(body)) return false;
+  if (STRICT_SILENT_BODY_QUIET_RE.test(body)) return true;
+  if (STRICT_SILENT_BODY_NO_NOTIFY_RE.test(body) && STRICT_SILENT_BODY_NO_CHANGE_TOKEN_RE.test(body)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Shared outbound payload gate for auto-settling no-change `changes_only`
+ * routine completions. Requires BOTH a clean text pass against the negative
+ * guard AND server-verified DB routine/schedule ownership & non-error status.
+ */
+export function isSilentRoutineCompletionPayload(
+  db: Database,
+  rawBody: Record<string, unknown>,
+  text: string,
+  ctx: { senderId: string; isInternalHubBot: boolean },
+): boolean {
+  if (hasSilentRoutineNegativeCue(text)) return false;
+  return verifyServerRoutineExecutionForSilentCompletion(db, {
+    senderId: ctx.senderId,
+    isInternalHubBot: ctx.isInternalHubBot,
+    rawBody,
+  });
+}
+
+function parseStoredTraceMeta(raw: string | null | undefined): Record<string, unknown> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function ageSecFromIso(iso: string, nowMs: number): number {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.max(0, Math.floor((nowMs - parsed) / 1000));
+}
 
 function previewText(raw: string, maxLen = 200): string {
   const flat = String(raw ?? "").replace(/\s+/g, " ").trim();
@@ -105,6 +434,17 @@ function parseIsoParam(raw: string | null, name: string, ValidationError: new (m
 export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   const { db, RequestValidationError, PeerNotFoundError } = deps;
   const retryCooldownByBot = new Map<string, number>();
+  const hasTraceJsonColumn = (() => {
+    try {
+      const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+      return cols.some((c) => c.name === "trace_json");
+    } catch {
+      return false;
+    }
+  })();
+  const messageSelectCols = hasTraceJsonColumn
+    ? "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id, trace_json"
+    : "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id";
 
   function getHumanPeers(): Array<{ id: string; alias: string | null }> {
     return db.query(
@@ -162,7 +502,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     return effectiveId;
   }
 
-  function loadActionClassifierSets(): { pendingApprovalMsgIds: Set<number>; openQuestionMsgIds: Set<number> } {
+  function loadActionClassifierSets(): {
+    pendingApprovalMsgIds: Set<number>;
+    openQuestionMsgIds: Set<number>;
+    mutedNotifySenderIds: Set<string>;
+  } {
     const pendingApprovalMsgIds = new Set<number>();
     const approvalRows = db.query(
       "SELECT source_message_id, relay_message_id FROM human_approvals WHERE status = 'pending'",
@@ -184,30 +528,81 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       /* person_questions table may not exist in isolated unit tests */
     }
 
-    return { pendingApprovalMsgIds, openQuestionMsgIds };
+    // Informational metadata only: `notify_mode='off'` is a notification preference
+    // and NEVER classifies a message as `kind='silent'` or eligible for silent_only ack.
+    const mutedNotifySenderIds = new Set<string>();
+    try {
+      const mutedPeers = db.query(
+        "SELECT id FROM peers WHERE LOWER(COALESCE(notify_mode, '')) = 'off' OR (notify_mode IS NULL AND COALESCE(notify_muted, 0) = 1)",
+      ).all() as Array<{ id: string }>;
+      for (const row of mutedPeers) mutedNotifySenderIds.add(row.id);
+    } catch {
+      /* notify_mode column may not exist in minimal schemas */
+    }
+
+    return { pendingApprovalMsgIds, openQuestionMsgIds, mutedNotifySenderIds };
   }
 
   function classifyHumanUnreadAction(
     row: RawUndeliveredRow,
-    sets: { pendingApprovalMsgIds: Set<number>; openQuestionMsgIds: Set<number> },
-  ): { requires_action: boolean; action_reason: string | null } {
+    sets: {
+      pendingApprovalMsgIds: Set<number>;
+      openQuestionMsgIds: Set<number>;
+      mutedNotifySenderIds: Set<string>;
+    },
+  ): {
+    requires_action: boolean;
+    action_reason: string | null;
+    is_silent_routine: boolean;
+    silent_reason: string | null;
+    sender_notify_off: boolean;
+  } {
+    const sender_notify_off = sets.mutedNotifySenderIds.has(row.from_id);
     if (sets.pendingApprovalMsgIds.has(row.id)) {
-      return { requires_action: true, action_reason: "pending_approval" };
+      return { requires_action: true, action_reason: "pending_approval", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     if (sets.openQuestionMsgIds.has(row.id)) {
-      return { requires_action: true, action_reason: "question_open" };
+      return { requires_action: true, action_reason: "question_open", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     const text = String(row.text ?? "");
     if (ACTION_TEXT_RE.test(text)) {
-      return { requires_action: true, action_reason: "approval_request" };
+      return { requires_action: true, action_reason: "approval_request", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
     if (
       TASK_ACTION_TEXT_RE.test(text)
       || (typeof row.room_id === "string" && row.room_id.startsWith("task:") && TASK_ROOM_CUE_RE.test(text))
     ) {
-      return { requires_action: true, action_reason: "task_mention" };
+      return { requires_action: true, action_reason: "task_mention", is_silent_routine: false, silent_reason: null, sender_notify_off };
     }
-    return { requires_action: false, action_reason: null };
+    if (hasSilentRoutineNegativeCue(text)) {
+      return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null, sender_notify_off };
+    }
+    const storedMeta = parseStoredTraceMeta(row.trace_json);
+    if (
+      storedMeta
+      && hasTrustedSilentRoutineMetadata(db, storedMeta, {
+        senderId: row.from_id,
+        isInternalHubBot: row.from_id === deps.hubBotId,
+      })
+    ) {
+      return {
+        requires_action: false,
+        action_reason: null,
+        is_silent_routine: true,
+        silent_reason: "structured_routine_no_change",
+        sender_notify_off,
+      };
+    }
+    if (isStrictHistoricalSilentRoutineText(text)) {
+      return {
+        requires_action: false,
+        action_reason: null,
+        is_silent_routine: true,
+        silent_reason: "routine_no_change",
+        sender_notify_off,
+      };
+    }
+    return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null, sender_notify_off };
   }
 
   function effectiveRoomKeyForHumanMsg(row: Pick<RawUndeliveredRow, "room_id" | "from_id">): string {
@@ -215,13 +610,23 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   }
 
   function getHumanUnread(searchParams: URLSearchParams, opts?: { humanPeerId?: string | null }) {
+    const nowMs = Date.now();
     const roomFilter = (searchParams.get("room_id") ?? "").trim() || null;
     const sinceIso = parseIsoParam(searchParams.get("since"), "since", RequestValidationError);
     const untilIso = parseIsoParam(searchParams.get("until"), "until", RequestValidationError);
+    const ageBucket = parseQueueAgeBucketParam(searchParams.get("age_bucket"), RequestValidationError);
+    const ageAsOfIso = parseIsoParam(searchParams.get("age_as_of"), "age_as_of", RequestValidationError);
+    const ageRefMs = ageAsOfIso ? Date.parse(ageAsOfIso) : nowMs;
+    const effectiveAgeAsOfIso = new Date(ageRefMs).toISOString();
     const rawKind = (searchParams.get("kind") ?? "all").trim().toLowerCase() || "all";
-    if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info") {
-      throw new RequestValidationError("kind must be one of all, action, info");
+    if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info" && rawKind !== "silent") {
+      throw new RequestValidationError("kind must be one of all, action, info, silent");
     }
+    const rawSort = (searchParams.get("sort") ?? "newest").trim().toLowerCase() || "newest";
+    if (rawSort !== "newest" && rawSort !== "oldest") {
+      throw new RequestValidationError("sort must be one of newest, oldest");
+    }
+    const searchQuery = (searchParams.get("q") ?? "").trim().toLowerCase();
     const limit = parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError);
     const offset = parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError);
 
@@ -233,6 +638,13 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         server_total: 0,
         action_count: 0,
         info_count: 0,
+        silent_routine_count: 0,
+        actionable_total: 0,
+        age_bucket: ageBucket,
+        age_as_of_iso: effectiveAgeAsOfIso,
+        limit,
+        offset,
+        has_more: false,
         human_peer_id: null,
         by_room: [],
         items: [],
@@ -241,7 +653,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const ph = humanPeerIds.map(() => "?").join(", ");
     const allRows = db.query(
-      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+      `SELECT ${messageSelectCols}
        FROM messages
        WHERE delivered = 0 AND to_id IN (${ph})
        ORDER BY sent_at DESC, id DESC`,
@@ -259,6 +671,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       }
       if (sinceIso && row.sent_at < sinceIso) return false;
       if (untilIso && row.sent_at > untilIso) return false;
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
       return true;
     });
 
@@ -269,20 +682,51 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     let actionCount = 0;
     let infoCount = 0;
+    let silentRoutineCount = 0;
     for (const entry of classified) {
       if (entry.requires_action) actionCount += 1;
       else infoCount += 1;
+      if (entry.is_silent_routine) silentRoutineCount += 1;
     }
 
-    const filtered = rawKind === "all"
+    const kindFiltered = rawKind === "all"
       ? classified
-      : classified.filter((entry) => (rawKind === "action" ? entry.requires_action : !entry.requires_action));
+      : rawKind === "action"
+        ? classified.filter((entry) => entry.requires_action)
+        : rawKind === "silent"
+          ? classified.filter((entry) => entry.is_silent_routine)
+          : classified.filter((entry) => !entry.requires_action);
+
+    const searchFiltered = searchQuery
+      ? kindFiltered.filter(({ row, action_reason, silent_reason }) => {
+        const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+        const roomName = resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels);
+        const hay = [
+          String(row.id),
+          `#${row.id}`,
+          row.from_id,
+          fromLabel,
+          row.to_id,
+          row.room_id ?? "",
+          roomName,
+          row.text,
+          action_reason ?? "",
+          silent_reason ?? "",
+        ].join(" ").toLowerCase();
+        return hay.includes(searchQuery);
+      })
+      : kindFiltered;
+
+    const filtered = rawSort === "oldest"
+      ? [...searchFiltered].sort((a, b) => a.row.sent_at.localeCompare(b.row.sent_at) || a.row.id - b.row.id)
+      : searchFiltered;
 
     const byRoomMap = new Map<string, {
       room_id: string;
       room_name: string;
       count: number;
       action_count: number;
+      silent_count: number;
       oldest_at: string;
       latest_at: string;
     }>();
@@ -296,12 +740,14 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           room_name: resolveRoomName(entry.row.room_id, entry.row.from_id, roomNames, peerLabels),
           count: 1,
           action_count: entry.requires_action ? 1 : 0,
+          silent_count: entry.is_silent_routine ? 1 : 0,
           oldest_at: entry.row.sent_at,
           latest_at: entry.row.sent_at,
         });
       } else {
         existing.count += 1;
         if (entry.requires_action) existing.action_count += 1;
+        if (entry.is_silent_routine) existing.silent_count += 1;
         if (entry.row.sent_at < existing.oldest_at) existing.oldest_at = entry.row.sent_at;
         if (entry.row.sent_at > existing.latest_at) existing.latest_at = entry.row.sent_at;
       }
@@ -311,16 +757,24 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       b.latest_at.localeCompare(a.latest_at) || b.count - a.count,
     );
 
-    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason }) => ({
+    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason, is_silent_routine, silent_reason, sender_notify_off }) => ({
       message_id: row.id,
       room_id: row.room_id,
       room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
       from_id: row.from_id,
+      from_alias: row.from_alias,
       from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
       preview: previewText(row.text),
+      body: row.text,
       created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
+      kind: requires_action ? "action" : (is_silent_routine ? "silent" : "info"),
       requires_action,
       action_reason,
+      is_silent_routine,
+      silent_reason,
+      sender_notify_off,
     }));
 
     return {
@@ -329,6 +783,13 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       server_total: serverTotal,
       action_count: actionCount,
       info_count: infoCount,
+      silent_routine_count: silentRoutineCount,
+      actionable_total: Math.max(0, scoped.length - silentRoutineCount),
+      age_bucket: ageBucket,
+      age_as_of_iso: effectiveAgeAsOfIso,
+      limit,
+      offset,
+      has_more: offset + items.length < filtered.length,
       human_peer_id: primaryHumanId,
       by_room,
       items,
@@ -339,27 +800,48 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     total: number;
     action_count: number;
     info_count: number;
+    silent_routine_count: number;
+    actionable_total: number;
+    oldest_action_at: string | null;
     human_peer_id: string | null;
   } {
     const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
     if (humanPeerIds.length === 0) {
-      return { total: 0, action_count: 0, info_count: 0, human_peer_id: null };
+      return {
+        total: 0,
+        action_count: 0,
+        info_count: 0,
+        silent_routine_count: 0,
+        actionable_total: 0,
+        oldest_action_at: null,
+        human_peer_id: null,
+      };
     }
     const ph = humanPeerIds.map(() => "?").join(", ");
     const rows = db.query(
-      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+      `SELECT ${messageSelectCols}
        FROM messages
        WHERE delivered = 0 AND to_id IN (${ph})`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
     const sets = loadActionClassifierSets();
     let actionCount = 0;
+    let silentRoutineCount = 0;
+    let oldestActionAt: string | null = null;
     for (const row of rows) {
-      if (classifyHumanUnreadAction(row, sets).requires_action) actionCount += 1;
+      const cls = classifyHumanUnreadAction(row, sets);
+      if (cls.requires_action) {
+        actionCount += 1;
+        if (!oldestActionAt || row.sent_at < oldestActionAt) oldestActionAt = row.sent_at;
+      }
+      if (cls.is_silent_routine) silentRoutineCount += 1;
     }
     return {
       total: rows.length,
       action_count: actionCount,
       info_count: rows.length - actionCount,
+      silent_routine_count: silentRoutineCount,
+      actionable_total: Math.max(0, rows.length - silentRoutineCount),
+      oldest_action_at: oldestActionAt,
       human_peer_id: primaryHumanId,
     };
   }
@@ -374,8 +856,9 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const hasMessageIds = Object.prototype.hasOwnProperty.call(body, "message_ids") && body.message_ids !== undefined;
     const hasRoomId = Object.prototype.hasOwnProperty.call(body, "room_id") && body.room_id !== undefined;
-    if (!hasMessageIds && !hasRoomId) {
-      throw new RequestValidationError("either message_ids or room_id is required");
+    const hasSilentOnly = body.silent_only === true;
+    if (!hasMessageIds && !hasRoomId && !hasSilentOnly) {
+      throw new RequestValidationError("either message_ids, room_id, or silent_only: true is required");
     }
     if (hasMessageIds && hasRoomId) {
       throw new RequestValidationError("provide either message_ids or room_id, not both");
@@ -383,13 +866,13 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
     if (humanPeerIds.length === 0) {
-      return { ok: true, acked_count: 0, remaining_total: 0, human_peer_id: null };
+      return { ok: true, acked_count: 0, acked_ids: [] as number[], remaining_total: 0, human_peer_id: null };
     }
 
-    let mode: "message_ids" | "room_id";
+    let mode: "message_ids" | "room_id" | "silent_all";
     let targetIds: number[] = [];
     let roomIdArg: string | null = null;
-    let scopeArg: "info_only" | "all" = "info_only";
+    let scopeArg: "info_only" | "silent_only" | "all" = "info_only";
 
     if (hasMessageIds) {
       mode = "message_ids";
@@ -407,6 +890,19 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         dedup.add(raw);
       }
       targetIds = [...dedup];
+    } else if (hasSilentOnly && !hasRoomId) {
+      mode = "silent_all";
+      scopeArg = "silent_only";
+      const humanPh0 = humanPeerIds.map(() => "?").join(", ");
+      const candidates = db.query(
+        `SELECT ${messageSelectCols}
+         FROM messages
+         WHERE delivered = 0 AND to_id IN (${humanPh0})`,
+      ).all(...humanPeerIds) as RawUndeliveredRow[];
+      const sets = loadActionClassifierSets();
+      targetIds = candidates
+        .filter((row) => classifyHumanUnreadAction(row, sets).is_silent_routine)
+        .map((row) => row.id);
     } else {
       mode = "room_id";
       roomIdArg = typeof body.room_id === "string" ? body.room_id.trim() : "";
@@ -414,8 +910,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const rawScope = body.scope === undefined || body.scope === null || body.scope === ""
         ? "info_only"
         : String(body.scope).trim().toLowerCase();
-      if (rawScope !== "info_only" && rawScope !== "all") {
-        throw new RequestValidationError("scope must be 'info_only' or 'all'");
+      if (rawScope !== "info_only" && rawScope !== "silent_only" && rawScope !== "all") {
+        throw new RequestValidationError("scope must be 'info_only', 'silent_only', or 'all'");
       }
       scopeArg = rawScope;
 
@@ -429,7 +925,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
       const humanPh = humanPeerIds.map(() => "?").join(", ");
       const candidates = db.query(
-        `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+        `SELECT ${messageSelectCols}
          FROM messages
          WHERE delivered = 0 AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
       ).all(...humanPeerIds, ...(upToId !== null ? [upToId] : [])) as RawUndeliveredRow[];
@@ -442,6 +938,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const sets = loadActionClassifierSets();
         targetIds = roomMatched
           .filter((row) => !classifyHumanUnreadAction(row, sets).requires_action)
+          .map((row) => row.id);
+      } else if (scopeArg === "silent_only") {
+        const sets = loadActionClassifierSets();
+        targetIds = roomMatched
+          .filter((row) => classifyHumanUnreadAction(row, sets).is_silent_routine)
           .map((row) => row.id);
       } else {
         targetIds = roomMatched.map((row) => row.id);
@@ -486,7 +987,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
             acked_count: transitioned.length,
             remaining_total: remainingTotal,
             requested_count: targetIds.length,
-            scope: mode === "room_id" ? scopeArg : "explicit_ids",
+            scope: mode === "silent_all" ? "silent_only" : (mode === "room_id" ? scopeArg : "explicit_ids"),
             room_id: roomIdArg,
             sample_ids: transitioned.slice(0, 20).map((r) => r.id),
           },
@@ -504,22 +1005,44 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     return {
       ok: true,
       acked_count: result.transitioned.length,
+      acked_ids: result.transitioned.map((r) => r.id),
       remaining_total: result.remainingTotal,
       human_peer_id: primaryHumanId,
     };
   }
 
   function getBotDelivery(searchParams?: URLSearchParams) {
+    const nowMs = Date.now();
     const botIdFilter = (searchParams?.get("bot_id") ?? "").trim() || null;
-    const rawStatus = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
+    const ageBucket = parseQueueAgeBucketParam(searchParams?.get("age_bucket") ?? null, RequestValidationError);
+    const ageAsOfIso = parseIsoParam(searchParams?.get("age_as_of") ?? null, "age_as_of", RequestValidationError);
+    const ageRefMs = ageAsOfIso ? Date.parse(ageAsOfIso) : nowMs;
+    const effectiveAgeAsOfIso = new Date(ageRefMs).toISOString();
+    const rawStatusInput = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
+    const rawStatus = rawStatusInput === "online_stuck"
+      ? "online"
+      : rawStatusInput === "offline_queued"
+        ? "offline"
+        : rawStatusInput;
     if (rawStatus !== "all" && rawStatus !== "online" && rawStatus !== "offline") {
-      throw new RequestValidationError("status must be one of all, online, offline");
+      throw new RequestValidationError("status must be one of all, online, offline, online_stuck, offline_queued");
     }
+    const rawSort = (searchParams?.get("sort") ?? "newest").trim().toLowerCase() || "newest";
+    if (rawSort !== "newest" && rawSort !== "oldest") {
+      throw new RequestValidationError("sort must be one of newest, oldest");
+    }
+    const searchQuery = (searchParams?.get("q") ?? "").trim().toLowerCase();
     const limit = searchParams
       ? parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError)
       : 50;
     const offset = searchParams
       ? parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError)
+      : 0;
+    const orphanLimit = searchParams
+      ? parseIntParam(searchParams.get("orphan_limit"), 50, 1, 200, "orphan_limit", RequestValidationError)
+      : 50;
+    const orphanOffset = searchParams
+      ? parseIntParam(searchParams.get("orphan_offset"), 0, 0, 100_000, "orphan_offset", RequestValidationError)
       : 0;
 
     const allPeers = db.query(
@@ -558,6 +1081,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     let onlineBotStuckTotal = 0;
     let offlineBotQueuedTotal = 0;
+    let oldestOnlineStuckAt: string | null = null;
 
     const byBotMap = new Map<string, {
       bot_id: string;
@@ -574,8 +1098,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     for (const { row, peer } of botRows) {
       const isOnline = peer.status === "online";
-      if (isOnline) onlineBotStuckTotal += 1;
-      else offlineBotQueuedTotal += 1;
+      if (isOnline) {
+        onlineBotStuckTotal += 1;
+        if (!oldestOnlineStuckAt || row.sent_at < oldestOnlineStuckAt) oldestOnlineStuckAt = row.sent_at;
+      } else {
+        offlineBotQueuedTotal += 1;
+      }
 
       const existing = byBotMap.get(peer.id);
       if (!existing) {
@@ -584,12 +1112,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const hasSse = deps.hasActiveSseSubscriber(peer);
         const canRetry = !muted && (isOnline || hasSse || hasWake);
         const retryPolicyNote = muted
-          ? "음소거 상태 — 재전송 보류"
+          ? "음소거 상태 - 재전송 보류"
           : isOnline
-            ? "온라인 상태 — SSE 재전송 알림 가능"
+            ? "온라인 상태 - SSE 재전송 알림 가능"
             : hasWake
-              ? "오프라인 — wake hook 깨우기 가능"
-              : "오프라인(wake hook 없음) — 재연결 시 자동 전달";
+              ? "오프라인 - wake hook 깨우기 가능"
+              : "오프라인(wake hook 없음) - 재연결 시 자동 전달";
         byBotMap.set(peer.id, {
           bot_id: peer.id,
           bot_label: (peer.alias ?? "").trim() || peer.id,
@@ -608,12 +1136,58 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       }
     }
 
-    const filteredBotRows = botRows.filter(({ peer }) => {
+    const baseFilteredBotRows = botRows.filter(({ row, peer }) => {
       if (botIdFilter && peer.id !== botIdFilter) return false;
       if (rawStatus === "online" && peer.status !== "online") return false;
       if (rawStatus === "offline" && peer.status === "online") return false;
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
+      if (searchQuery) {
+        const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+        const toLabel = (peer.alias ?? "").trim() || peer.id;
+        const roomName = row.room_id ? resolveRoomName(row.room_id, peer.id, roomNames, peerLabels) : "";
+        const hay = [
+          String(row.id),
+          `#${row.id}`,
+          row.from_id,
+          fromLabel,
+          row.to_id,
+          toLabel,
+          row.room_id ?? "",
+          roomName,
+          row.text,
+          peer.backend_error ?? "",
+          peer.status,
+        ].join(" ").toLowerCase();
+        if (!hay.includes(searchQuery)) return false;
+      }
       return true;
     });
+
+    const filteredBotRows = rawSort === "oldest"
+      ? [...baseFilteredBotRows].sort((a, b) => a.row.sent_at.localeCompare(b.row.sent_at) || a.row.id - b.row.id)
+      : baseFilteredBotRows;
+
+    const baseFilteredOrphanRows = orphanRows.filter((row) => {
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
+      if (!searchQuery) return true;
+      const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+      const roomName = row.room_id ? resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels) : "";
+      const hay = [
+        String(row.id),
+        `#${row.id}`,
+        row.from_id,
+        fromLabel,
+        row.to_id,
+        row.room_id ?? "",
+        roomName,
+        row.text,
+      ].join(" ").toLowerCase();
+      return hay.includes(searchQuery);
+    });
+
+    const filteredOrphanRows = rawSort === "oldest"
+      ? [...baseFilteredOrphanRows].sort((a, b) => a.sent_at.localeCompare(b.sent_at) || a.id - b.id)
+      : baseFilteredOrphanRows;
 
     const by_bot = [...byBotMap.values()]
       .filter((entry) => {
@@ -624,36 +1198,60 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       })
       .sort((a, b) => b.count - a.count || a.oldest_at.localeCompare(b.oldest_at));
 
-    const items = filteredBotRows.slice(offset, offset + limit).map(({ row, peer }) => ({
+    const pageRows = filteredBotRows.slice(offset, offset + limit);
+    const items = pageRows.map(({ row, peer }) => ({
       message_id: row.id,
       to_id: row.to_id,
       to_label: (peer.alias ?? "").trim() || peer.id,
       from_id: row.from_id,
+      from_alias: row.from_alias,
       from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
       room_id: row.room_id,
-      room_name: resolveRoomName(row.room_id, peer.id, roomNames, peerLabels),
+      room_name: row.room_id ? resolveRoomName(row.room_id, peer.id, roomNames, peerLabels) : null,
       preview: previewText(row.text),
+      body: row.text,
       created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
+      status: peer.status,
+      error: peer.backend_error ?? null,
     }));
 
-    const orphans = orphanRows.slice(0, 100).map((row) => ({
+    const orphanSlice = filteredOrphanRows.slice(orphanOffset, orphanOffset + orphanLimit);
+    const orphans = orphanSlice.map((row) => ({
       message_id: row.id,
       to_id: row.to_id,
       from_id: row.from_id,
+      from_alias: row.from_alias,
       from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
       room_id: row.room_id,
-      room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
+      room_name: row.room_id ? resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels) : null,
       preview: previewText(row.text),
+      body: row.text,
       created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
     }));
 
     return {
       ok: true,
       total: botRows.length,
       filtered_total: filteredBotRows.length,
+      age_bucket: ageBucket,
+      age_as_of_iso: effectiveAgeAsOfIso,
+      limit,
+      offset,
+      has_more: offset + items.length < filteredBotRows.length,
+      ids: filteredBotRows.map(({ row }) => row.id),
       online_bot_stuck_total: onlineBotStuckTotal,
       offline_bot_queued_total: offlineBotQueuedTotal,
+      oldest_online_stuck_at: oldestOnlineStuckAt,
       orphan_total: orphanRows.length,
+      orphan_filtered_total: filteredOrphanRows.length,
+      orphan_limit: orphanLimit,
+      orphan_offset: orphanOffset,
+      orphan_has_more: orphanOffset + orphans.length < filteredOrphanRows.length,
+      orphan_ids: filteredOrphanRows.map((row) => row.id),
       by_bot,
       items,
       orphans,

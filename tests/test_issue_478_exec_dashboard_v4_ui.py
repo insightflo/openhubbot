@@ -379,14 +379,14 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
 
         summary = json.loads(self.js("""JSON.stringify({
             title: document.querySelector('.exec-title')?.textContent || '',
-            kpiCount: document.querySelectorAll('#execKpiStrip .exec-kpi-tile').length,
+            row1Count: document.querySelectorAll('#execKpiStrip .v4c-row1-card').length,
             text: document.getElementById('execDashboardV4Root')?.textContent || '',
             overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             unmeasuredBars: document.querySelectorAll('#execPanelActivity .exec-stack.is-unmeasured').length,
             measuredSegs: document.querySelectorAll('#execPanelActivity .exec-stack-seg.s-work').length,
         })"""))
         self.assertEqual(summary["title"], "회사 운영 현황")
-        self.assertEqual(summary["kpiCount"], 6)
+        self.assertEqual(summary["row1Count"], 4)
         self.assertIn("미측정", summary["text"])
         self.assertIn("미연결", summary["text"])
         self.assertEqual(summary["measuredSegs"], 0)
@@ -398,23 +398,26 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.viewport(1440, 900)
         self.navigate_home("light")
 
-        # 1. Shared grid alignment: every 2 KPI tiles align horizontally with 1 main panel column
+        # 1. Shared grid alignment: unified 4-card Row 1 aligns outer edges with 3-column Row 2 & Row 3
         geom = json.loads(self.js("""JSON.stringify((() => {
-            const kpis = [...document.querySelectorAll('#execKpiStrip .exec-kpi-tile')].map(e => e.getBoundingClientRect());
+            const row1 = [...document.querySelectorAll('#execKpiStrip .v4c-row1-card')].map(e => e.getBoundingClientRect());
             const panels = ['#execPanelOrg', '#execPanelBusiness', '#execPanelOps'].map(s => document.querySelector(s).getBoundingClientRect());
             const bottom = ['#execPanelMatrix', '#ovCardDecisions', '#execPanelActivity'].map(s => document.querySelector(s).getBoundingClientRect());
             return {
-                kpis: kpis.map(r => ({l: Math.round(r.left), r: Math.round(r.right)})),
+                row1: row1.map(r => ({l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom)})),
                 panels: panels.map(r => ({l: Math.round(r.left), r: Math.round(r.right), h: Math.round(r.height)})),
                 bottom: bottom.map(r => ({l: Math.round(r.left), r: Math.round(r.right), h: Math.round(r.height)})),
                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             };
         })())"""))
         self.assertFalse(geom["overflow"])
-        self.assertEqual(len(geom["kpis"]), 6)
+        self.assertEqual(len(geom["row1"]), 4)
+        self.assertAlmostEqual(geom["row1"][0]["l"], geom["panels"][0]["l"], delta=3)
+        self.assertAlmostEqual(geom["row1"][3]["r"], geom["panels"][2]["r"], delta=3)
+        for card in geom["row1"][1:]:
+            self.assertAlmostEqual(card["t"], geom["row1"][0]["t"], delta=2)
+            self.assertAlmostEqual(card["b"], geom["row1"][0]["b"], delta=2)
         for col in range(3):
-            self.assertAlmostEqual(geom["kpis"][col * 2]["l"], geom["panels"][col]["l"], delta=3)
-            self.assertAlmostEqual(geom["kpis"][col * 2 + 1]["r"], geom["panels"][col]["r"], delta=3)
             self.assertAlmostEqual(geom["panels"][col]["l"], geom["bottom"][col]["l"], delta=3)
             self.assertAlmostEqual(geom["panels"][col]["r"], geom["bottom"][col]["r"], delta=3)
 
@@ -442,37 +445,41 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.assertIn("28일", biz_text_30d)
         self.assertIn("7일", biz_text_30d)
 
-        # 5. Drilldown & Back state preservation (Org row, Business row, Matrix cell keep 30d!)
+        # 5. Full-width Detail Workspace & Back state preservation (Org row, Business row, Matrix cell keep 30d!)
         self.js(f"document.querySelector('button[data-exec-key=\"org-row:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden")
-        self.assertIn("제품개발", self.js("document.getElementById('execDrilldownDrawer').textContent"))
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden")
+        org_width = float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width"))
+        self.assertGreaterEqual(org_width, 1440 * 0.85, f"Expected full-width #execDetailSpace, got {org_width}")
+        self.assertIsNone(self.js("document.querySelector('.exec-drawer:not([hidden])')"))
+        self.assertIn("제품개발", self.js("document.getElementById('execDetailSpace').textContent"))
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
         self.assertEqual(self.js("window.execV4State.window"), "30d")
 
         self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_dev']}:{ctx['biz_prod']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDrilldownDrawer').hidden")
-        mat_txt = self.js("document.getElementById('execDrilldownDrawer').textContent")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')")
+        mat_txt = self.js("document.getElementById('execDetailSpace').textContent")
         self.assertIn("제품개발", mat_txt)
         self.assertIn("AI 협업 제품", mat_txt)
         self.assertIn("v4 대시보드 출시 검증", mat_txt)
-        self.js("document.getElementById('execDrilldownClose').click()")
-        self._wait_js_cls("document.getElementById('execDrilldownDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
         self.assertEqual(self.js("window.execV4State.window"), "30d")
 
-        # 6. Human Unread Drawer: confirmation-gated ack does NOT mutate on 1st click, preserves bot queue & approvals
+        # 6. Human Unread Full-Width Detail: confirmation modal does NOT mutate on 1st click, preserves bot queue & approvals
         before_human = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (ctx["human_id"],))[0][0])
         before_bot = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id IN (?, ?)", (ctx["bot_dev"], ctx["bot_off"]))[0][0])
         self.assertGreaterEqual(before_human, 11)
         self.assertEqual(before_bot, 4)
 
         self.js("document.getElementById('execKpiHumanUnread').click()")
-        self._wait_js_cls("!document.getElementById('execHumanUnreadDrawer').hidden && document.getElementById('execHumanUnreadDrawer').textContent.includes('출시 공지방')")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.getElementById('execDetailSpace').textContent.includes('출시 공지방')")
+        self.assertGreaterEqual(float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width")), 1440 * 0.85)
         self.shot("v4-drilldown-human-queue-1440x900.png")
 
-        # 1st click opens confirmation panel -> ZERO DB mutation yet!
-        self.js(f"document.querySelector('#execHumanUnreadDrawer button[data-ack-room-id=\"{ctx['room_info']}\"]').click()")
-        self._wait_js_cls("!!document.getElementById('execHumanAckConfirmBox')")
+        # 1st click opens short confirmation modal -> ZERO DB mutation yet!
+        self.js(f"document.querySelector('#execDetailSpace button[data-ack-room-id=\"{ctx['room_info']}\"]').click()")
+        self._wait_js_cls("!!document.getElementById('execConfirmModal')?.open && !!document.getElementById('execHumanAckConfirmBox')")
         mid_human = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (ctx["human_id"],))[0][0])
         self.assertEqual(mid_human, before_human, "1st click must NOT mutate server state!")
 
@@ -483,22 +490,22 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         after_bot = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id IN (?, ?)", (ctx["bot_dev"], ctx["bot_off"]))[0][0])
         self.assertLess(after_human, before_human)
         self.assertEqual(after_bot, before_bot, "Human ack must NEVER touch bot delivery rows!")
-        self.js("document.getElementById('execHumanUnreadClose').click()")
-        self._wait_js_cls("document.getElementById('execHumanUnreadDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
-        # 7. Bot Delivery Drawer: strictly separated from humans & orphans, confirmation-gated retry
+        # 7. Bot Delivery Full-Width Detail: strictly separated from humans & orphans, confirmation modal retry
         self.js("document.getElementById('execOpsBotDelivery').click()")
-        self._wait_js_cls("!document.getElementById('execBotDeliveryDrawer').hidden && document.getElementById('execBotDeliveryDrawer').textContent.includes('대기봇')")
-        bot_drawer_txt = self.js("document.getElementById('execBotDeliveryDrawer').textContent")
-        self.assertIn("레거시", bot_drawer_txt)
-        self.js(f"document.querySelector('#execBotDeliveryDrawer button[data-retry-bot-id=\"{ctx['bot_off']}\"]').click()")
-        self._wait_js_cls("!!document.getElementById('execBotRetryConfirmBox')")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.getElementById('execDetailSpace').textContent.includes('대기봇')")
+        bot_detail_txt = self.js("document.getElementById('execDetailSpace').textContent")
+        self.assertIn("레거시", bot_detail_txt)
+        self.js(f"document.querySelector('#execDetailSpace button[data-retry-bot-id=\"{ctx['bot_off']}\"]').click()")
+        self._wait_js_cls("!!document.getElementById('execConfirmModal')?.open && !!document.getElementById('execBotRetryConfirmBox')")
         self.js("document.getElementById('execBotRetryConfirmSubmit').click()")
         self._wait_js_cls("!!document.getElementById('execBotQueueStatus') && document.getElementById('execBotQueueStatus').textContent.includes('오프라인 보류')")
         after_retry_bot = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND to_id = ?", (ctx["bot_off"],))[0][0])
         self.assertEqual(after_retry_bot, 2, "Bot retry must NEVER force-mark delivered=1 or delete queued messages!")
-        self.js("document.getElementById('execBotDeliveryClose').click()")
-        self._wait_js_cls("document.getElementById('execBotDeliveryDrawer').hidden")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
         # 8. Decision item click opens #reviewDecisionModal without mutating approval status
         self.js(f"document.querySelector('#ovCardDecisions button[data-ov-key=\"ap:{ctx['approval_id']}\"]').click()")

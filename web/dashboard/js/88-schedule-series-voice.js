@@ -988,6 +988,9 @@ function setScheduleMode(open, pushUrl = true) {
  scheduleOpen = next;
  cancelSchedulePointerGesture();
  if (!scheduleOpen) scheduleRenderDeferred = false;
+ if (scheduleOpen && typeof closeExecDetailWorkspace === 'function' && typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open) {
+  closeExecDetailWorkspace({ restoreHome: false, syncHistory: 'none', restoreFocus: false, skipSurfaceSync: true });
+ }
  document.body.classList.toggle('schedule-mode', scheduleOpen);
  if (typeof syncHomeSurfaceNav === 'function') syncHomeSurfaceNav();
  const space = $('scheduleSpace');

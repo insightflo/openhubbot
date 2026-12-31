@@ -897,6 +897,9 @@ function focusBoardTask(taskId, pushUrl = true) {
 }
 function setBoardMode(open, pushUrl = true) {
  boardOpen = !!open;
+ if (boardOpen && typeof closeExecDetailWorkspace === 'function' && typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open) {
+  closeExecDetailWorkspace({ restoreHome: false, syncHistory: 'none', restoreFocus: false, skipSurfaceSync: true });
+ }
  document.body.classList.toggle('board-mode', boardOpen);
  if (typeof syncHomeSurfaceNav === 'function') syncHomeSurfaceNav();
  const space = $('boardSpace'), btn = $('toggleBoard');

@@ -131,6 +131,9 @@ export interface PersonQuestionRow {
   follows: number | null;
   /** 1 once the person heard that it ended without an answer. */
   told: number;
+  /** Exact originating room/message anchor when known (additive, never guessed). */
+  source_room_id?: string;
+  source_message_id?: number | null;
 }
 
 export interface RaiseInput {
@@ -148,6 +151,8 @@ export interface RaiseInput {
   ready?: { question: string; options?: string[]; recommend?: string; reason?: string };
   card?: boolean;
   approvalId?: number | null;
+  sourceRoomId?: string | null;
+  sourceMessageId?: number | null;
 }
 
 export interface PersonQuestionDeps {
@@ -183,7 +188,7 @@ export interface PersonQuestionDeps {
 }
 
 type LedgerRow = { id: number; bot_id: string; topic_key: string; topic: string; status: string; summary: string; next_action: string; task_id: number | null; created_at: string; updated_at: string };
-type ApprovalRow = { id: number; requester_id: string; title: string; summary: string; status: string; selected_option: string | null; decision_note: string | null; created_at: string; decided_at: string | null; replaced_by?: number | null };
+type ApprovalRow = { id: number; requester_id: string; title: string; summary: string; status: string; selected_option: string | null; decision_note: string | null; created_at: string; decided_at: string | null; replaced_by?: number | null; source_room_id?: string | null; source_message_id?: number | null };
 type QueueRow = { id: number; bot_id: string | null; source_room_id: string | null; title: string; summary: string; dedup_key: string; created_at: number; expires_at: number | null };
 type Message = { id: number; text: string; sent_at: string; room_id: string | null; reply_to_id: number | null };
 /** `by`: the bot that asked, on an approval. `quoted`: a message that quotes the question itself. */
@@ -260,8 +265,19 @@ export function ensurePersonQuestionSchema(db: Database): void {
     created_at TEXT NOT NULL,
     closed_at TEXT NOT NULL DEFAULT '',
     follows INTEGER,
-    told INTEGER NOT NULL DEFAULT 0
+    told INTEGER NOT NULL DEFAULT 0,
+    source_room_id TEXT NOT NULL DEFAULT '',
+    source_message_id INTEGER
   )`);
+  const existingCols = new Set(
+    (db.query("PRAGMA table_info(person_questions)").all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  if (!existingCols.has("source_room_id")) {
+    db.run("ALTER TABLE person_questions ADD COLUMN source_room_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!existingCols.has("source_message_id")) {
+    db.run("ALTER TABLE person_questions ADD COLUMN source_message_id INTEGER");
+  }
   db.run("CREATE INDEX IF NOT EXISTS idx_person_questions_state ON person_questions(hub_id, state, key)");
   // One record can hold several decisions, and it changes: what was read is remembered by its text.
   db.run(`CREATE TABLE IF NOT EXISTS person_question_marks (
@@ -386,12 +402,16 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       // New facts are read once more. The question keeps the words that the person may have seen.
       if (known.raised !== situation) save(known.id, { raised: situation, ...(known.state === "new" ? { situation } : { read_at: "" }) });
       if (input.dueAt && input.dueAt !== known.due_at) save(known.id, { due_at: input.dueAt });
+      if (input.sourceRoomId && !known.source_room_id) save(known.id, { source_room_id: input.sourceRoomId });
+      if (input.sourceMessageId && !known.source_message_id) save(known.id, { source_message_id: input.sourceMessageId });
       return known.id;
     }
     const facts: Partial<PersonQuestionRow> = {
       bot_id: input.botId ?? "", task_id: input.taskId ?? null, title, situation, raised: situation, card: input.card === false ? 0 : 1,
       ...(input.dueAt ? { due_at: input.dueAt } : {}),
       ...(input.approvalId ? { approval_id: input.approvalId } : {}),
+      ...(input.sourceRoomId ? { source_room_id: input.sourceRoomId } : {}),
+      ...(input.sourceMessageId ? { source_message_id: input.sourceMessageId } : {}),
       ...(input.ready ? {
         state: "open" as const, question: deps.redact(clip(input.ready.question, 300)),
         options_json: JSON.stringify((input.ready.options ?? []).map((option) => deps.redact(clip(option, 60))).slice(0, 4)),
@@ -465,6 +485,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
         raise({
           key: `queue:${row.dedup_key}`, source: isReview ? "task" : "queue", botId: row.bot_id, taskId, title: row.title, summary: row.summary,
           askedAt: iso(row.created_at), dueAt: dated ? iso(row.expires_at! - extra) : null,
+          ...(row.source_room_id ? { sourceRoomId: row.source_room_id } : {}),
           // Its answer is the button on the task.
           ...(isReview ? { card: false, ready: { question: `${row.title}. ${row.summary}` } } : {}),
         }, nowMs);
@@ -501,6 +522,8 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
 
   const ofCard = (card: ApprovalRow): RaiseInput => ({
     key: `approval:${card.id}`, source: "approval", botId: card.requester_id, title: card.title, summary: card.summary, approvalId: card.id, askedAt: card.created_at,
+    ...(card.source_room_id ? { sourceRoomId: card.source_room_id } : {}),
+    ...(card.source_message_id ? { sourceMessageId: card.source_message_id } : {}),
     ready: { question: clip(card.summary, 200) || card.title },
   });
 

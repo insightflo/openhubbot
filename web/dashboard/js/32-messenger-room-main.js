@@ -70,6 +70,9 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   : 'none';
  const roomIdx = buildRoomIndex(messengerMessagePool(cfg.id));
  const raw = roomRawMessages(cfg,roomIdx);
+ if (typeof maybeRefreshKtmDecisionBarOnRoomMessages === 'function') {
+  maybeRefreshKtmDecisionBarOnRoomMessages(cfg.id, raw);
+ }
  if (directPeer && online(directPeer) && directPeer.backend_status === 'ok') {
   roomDeliveryFailState.delete(cfg.id);
  } else if (directPeer && directPeer.backend_status !== 'ok' && !roomDeliveryFailState.has(cfg.id) && Array.isArray(raw) && raw.length) {
@@ -918,6 +921,7 @@ function openMessengerRoom(roomId, opts = {}) {
  if (activeRoomId === HUBBOT_ROOM_ID) void maybeSeedHubBotWelcome();
  if (typeof syncKtmComposerMeta === 'function') syncKtmComposerMeta();
  if (typeof renderKtmGoalBar === 'function') renderKtmGoalBar(activeRoomId);
+ if (typeof syncKtmDecisionBarForRoom === 'function') void syncKtmDecisionBarForRoom(activeRoomId, opts && opts.focusDecisionId ? opts.focusDecisionId : null);
  if (typeof updateKtmNextUnreadPill === 'function') updateKtmNextUnreadPill();
  const activeItem = $('ktmRoomList') && $('ktmRoomList').querySelector('.ktm-room-item.active');
  if (activeItem && typeof activeItem.scrollIntoView === 'function') activeItem.scrollIntoView({block:'nearest',inline:'nearest'});
