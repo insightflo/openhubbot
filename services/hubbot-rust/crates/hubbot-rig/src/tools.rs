@@ -8321,7 +8321,7 @@ fn report_results_tool_def() -> LlmToolDef {
         schema_object(
             json!({
                 "title": str_schema("보고서 제목"),
-                "headline": str_schema("결론 한 문장, 90자 안. 끝낸 일이 아니라 목표에 다가갔는지와 가장 급한 것 하나. areas를 비워 부를 때는 빈 글"),
+                "headline": str_schema("결론 한 문장, 90자 안. 끝낸 일이 아니라 목표에 다가갔는지와 가장 급한 것 하나. 목표에 닿은 부서가 하나라도 있으면 '모든 부서'라고 하지 않고, 여러 지표를 한 범위로 묶지 않음. areas를 비워 부를 때는 빈 글"),
                 "period": opt_str_schema("기간"),
                 "areas": items(
                     json!({

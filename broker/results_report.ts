@@ -430,6 +430,8 @@ export function readResults(db: Database, raw: unknown, timeZone: string, depart
   const names = namesWithDigits(db);
   const headline = told(body.headline, 90, "headline", errors);
   if (!headline) errors.push("headline: 결론 한 문장이 필요합니다.");
+  // "Every area is at 0 to 36%" hides the one that has reached its target.
+  if (/\d\s*%?\s*[~∼～–-]\s*\d+(?:\.\d+)?\s*%/.test(headline)) errors.push("headline: 서로 다른 지표를 한 범위로 묶지 마세요. 목표에 닿은 곳과 멀리 있는 곳을 나눠 말합니다.");
   // A unit that only groups bots has no result of its own to report on.
   const units = departments.filter((unit) => unit.parent_id !== null && unit.status === "active" && (unit.unit_kind !== "org" || unit.measures.some((m) => m.kind === "result")));
   const sources: string[] = [];

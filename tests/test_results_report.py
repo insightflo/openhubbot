@@ -308,7 +308,7 @@ class DepartmentResultsTests(HubBotReportsBrokerBase):
         self.assertIn("(점원, 1/4)", body["report"]["body_md"])
 
     def test_a_note_is_no_sentence(self) -> None:
-        for over, told in [({"headline": "방문 정체 — 발행 관문이 급함"}, "습니다"), ({"decisions": [{"question": "광고 처리"}]}, "질문으로")]:
+        for over, told in [({"headline": "방문 정체 — 발행 관문이 급함"}, "습니다"), ({"headline": "모든 부서가 0~36%입니다."}, "한 범위로"), ({"decisions": [{"question": "광고 처리"}]}, "질문으로")]:
             status, body = self._report("단골 관리", only_some=True, **over)
             self.assertEqual(status, 400, body)
             self.assertIn(told, body["message"])
