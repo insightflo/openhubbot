@@ -944,6 +944,13 @@ function execHasExactDecisionRef(text, decisionId) {
  return new RegExp('(?:^|[^A-Za-z0-9_:])' + esc + '(?:[^A-Za-z0-9_:]|$)').test(txt);
 }
 
+function execHasExactReqMsgRef(text, reqId) {
+ const txt = execStr(text);
+ const n = Number(reqId);
+ if (!txt || !Number.isInteger(n) || n <= 0) return false;
+ return new RegExp('(?:^|[^A-Za-z0-9_])(?:#|req:)' + n + '(?:[^0-9]|$)', 'i').test(txt);
+}
+
 function maybeRefreshKtmDecisionBarOnRoomMessages(roomId, rawMessages) {
  const cleanRoom = execStr(roomId).trim();
  const d = ktmDecisionState.detail;
@@ -976,13 +983,15 @@ function maybeRefreshKtmDecisionBarOnRoomMessages(roomId, rawMessages) {
   const mid = Number(m.id) || 0;
   if (mid <= floorId) continue;
   // Require the EXACT same correlation as backend: exact room + exact target sender +
-  // (reply_to_id === reqId OR explicit whole-token structured decisionId reference).
+  // (reply_to_id === reqId OR (reply_to_id is null AND explicit decisionId AND current #reqId)).
   const msgRoom = execStr(m.room_id || cleanRoom).trim();
   if (msgRoom !== cleanRoom) continue;
   if (execStr(m.from_id).trim() !== targetBot) continue;
-  const isDirectReply = Number(m.reply_to_id) === reqId;
-  const hasExplicitRef = execHasExactDecisionRef(m.text, snapDecisionId);
-  if (isDirectReply || hasExplicitRef) {
+  const replyToNum = m.reply_to_id == null ? 0 : Number(m.reply_to_id);
+  const isDirectReply = replyToNum === reqId;
+  const hasOtherReplyTo = Number.isInteger(replyToNum) && replyToNum > 0 && replyToNum !== reqId;
+  const hasStrictStructuredRef = !hasOtherReplyTo && execHasExactDecisionRef(m.text, snapDecisionId) && execHasExactReqMsgRef(m.text, reqId);
+  if (isDirectReply || hasStrictStructuredRef) {
    if (mid > maxQualifyingId) maxQualifyingId = mid;
   }
  }

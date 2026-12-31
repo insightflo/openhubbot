@@ -1258,12 +1258,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const roomId = typeof rb.room_id === "string" ? rb.room_id : null;
     const targetBotId = typeof rb.target_bot_id === "string" ? rb.target_bot_id : null;
 
-    // Require strict correlation for re-briefing replies:
+    // Require strict correlation for the LATEST re-briefing request (reqMsgId):
     // 1) Primary: explicit reply_to_id === reqMsgId in the EXACT room_id from the EXACT target_bot_id.
-    // 2) Secondary: explicit whole-token structured reference to canonicalId (e.g. `question:12`)
-    //    in the EXACT room_id from the EXACT target_bot_id after reqMsgId.
-    // Unrelated same-room messages (reply_to_id IS NULL and no structured decision reference) MUST
-    // remain `pending_reply` and NEVER hijack the card's re_brief_status.
+    // 2) Strict fallback (ONLY when reply_to_id IS NULL): explicit whole-token reference to BOTH
+    //    canonicalId (e.g. `question:12`) AND the current request-message ID (`#<reqMsgId>` / `req:<reqMsgId>`).
+    //    NEVER match if reply_to_id points to an older/different message, and NEVER match plain canonicalId mention alone!
     let reply: MessageRow | null = null;
     if (reqMsgId && roomId && targetBotId) {
       reply = safeQueryGet<MessageRow>(
@@ -1277,13 +1276,18 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         const candidates = safeQueryAll<MessageRow>(
           `SELECT id, room_id, from_id, from_alias, text, sent_at
              FROM messages
-            WHERE room_id = ? AND id > ? AND from_id = ? AND instr(COALESCE(text, ''), ?) > 0
+            WHERE room_id = ? AND id > ? AND from_id = ? AND reply_to_id IS NULL
+              AND instr(COALESCE(text, ''), ?) > 0
             ORDER BY id DESC LIMIT 10`,
           [roomId, reqMsgId, targetBotId, canonicalId],
         );
         const escaped = canonicalId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const exactRefRe = new RegExp(`(?:^|[^A-Za-z0-9_:])${escaped}(?:[^A-Za-z0-9_:]|$)`);
-        reply = candidates.find((c) => exactRefRe.test(String(c.text || ""))) ?? null;
+        const exactReqRe = new RegExp(`(?:^|[^A-Za-z0-9_])(?:#|req:)${reqMsgId}(?:[^0-9]|$)`, "i");
+        reply = candidates.find((c) => {
+          const txt = String(c.text || "");
+          return exactRefRe.test(txt) && exactReqRe.test(txt);
+        }) ?? null;
       }
     }
     if (reply) {

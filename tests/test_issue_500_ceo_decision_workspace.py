@@ -828,7 +828,63 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertEqual(d_after_xroom["re_brief_status"]["status"], "pending_reply")
         self.assertIsNone(d_after_xroom["re_brief_status"]["reply_message_id"])
 
-        # --- Positive correlated reply: exact room + exact target_bot + exact reply_to_id ---
+        # 4) Two sequential re-brief requests (>60s apart): late reply to OLD req1 with [question:id]
+        #    and plain canonicalId mention without latest #req2 MUST NOT satisfy latest req2!
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "UPDATE ceo_decision_actions SET created_at = '2026-12-30T00:00:00.000Z' WHERE decision_id = ? AND action = 're_brief'",
+            (f"question:{self.q_rebrief_id}",),
+        )
+        conn.commit()
+        conn.close()
+        st_rb_second, rb_second = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_rebrief_id}/act",
+            {"action": "re_brief", "confirm": True, "note": "2차 최신 재브리핑 요청", "idempotency_key": "rebrief-second-req"},
+        )
+        self.assertEqual(st_rb_second, 200, rb_second)
+        self.assertFalse(rb_second["duplicate"])
+        old_req_msg_id = req_msg_id
+        req_msg_id = rb_second["request_message_id"]
+        self.assertGreater(req_msg_id, old_req_msg_id)
+
+        # Late reply to OLD req1 containing canonicalId -> MUST stay pending_reply for latest req2!
+        st_old_rep, old_rep = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.hunter_id,
+                "to_id": self.human_id,
+                "room_id": rb_room,
+                "reply_to_id": old_req_msg_id,
+                "text": f"[question:{self.q_rebrief_id}] 오래된 첫번째 요청에 대한 답변입니다.",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(st_old_rep, 201, old_rep)
+        _, d_after_old_rep = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        self.assertEqual(d_after_old_rep["re_brief_status"]["request_message_id"], req_msg_id)
+        self.assertEqual(d_after_old_rep["re_brief_status"]["status"], "pending_reply")
+        self.assertIsNone(d_after_old_rep["re_brief_status"]["reply_message_id"])
+
+        # Plain canonicalId mention without current #req2 -> MUST still stay pending_reply!
+        st_plain_ref, plain_ref = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.hunter_id,
+                "to_id": self.human_id,
+                "room_id": rb_room,
+                "text": f"[question:{self.q_rebrief_id}] 최신 요청 번호 없는 일반 언급입니다.",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(st_plain_ref, 201, plain_ref)
+        _, d_after_plain = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        self.assertEqual(d_after_plain["re_brief_status"]["status"], "pending_reply")
+        self.assertIsNone(d_after_plain["re_brief_status"]["reply_message_id"])
+
+        # --- Positive correlated reply: exact room + exact target_bot + exact LATEST reply_to_id ---
         # Simulate bot replying with updated facts (e.g., 18:00 card vs 17:00 actual external deadline, qualifications, not applied)
         st_rep, rep_msg = self.req(
             "POST",
@@ -1719,12 +1775,14 @@ vm.runInNewContext(src, ctx);
   await pInit;
   const callsAfterInit = getCalls;
 
-  // 1) Unrelated same-bot message + foreign sender reply + wrong room reply -> ZERO GETs!
+  // 1) Unrelated same-bot message + foreign sender + wrong room + late reply to OLD req #27 + plain canonicalId mention -> ZERO GETs!
   ctx.maybeRefreshKtmDecisionBarOnRoomMessages('direct:hunter', [
     {{ id: 29, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: null, text: '전혀 다른 업무 진행 상황: 서버 메모리 정상입니다.' }},
     {{ id: 30, room_id: 'direct:hunter', from_id: 'human-1', reply_to_id: 28, text: '다른 발신자 답글' }},
     {{ id: 31, room_id: 'direct:other', from_id: 'hunter', reply_to_id: 28, text: '다른 방 답글' }},
     {{ id: 32, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: null, text: 'question:120 다른 안건 번호' }},
+    {{ id: 321, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: 27, text: '[question:12] #28 오래된 첫번째 요청(#27) 답글' }},
+    {{ id: 322, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: null, text: '[question:12] 최신 요청번호 없는 임의 언급' }},
   ]);
   const callsAfterUnrelated = getCalls - callsAfterInit;
 
