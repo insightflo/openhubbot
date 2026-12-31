@@ -36,7 +36,7 @@ pub(crate) const SYSTEM_PROMPT: &str = r#"당신은 승인 요청 정리 담당�
 차례로 적습니다.
 - choice: 요청이 추천한 선택지를 choices에서 괄호와 '추천' 표시까지 글자 그대로 옮깁니다. 추천이 없으면 배포를 실행하는 선택지가 하나뿐일 때만 그것을 적습니다. 선택지가 없거나, 정할 수 없거나, 추천이 보류나 대기면 빈 문자열입니다.
 - acts: 그 선택지(선택지가 없으면 승인)를 고르면 실제로 일어나는 일을 하나씩 짧게 적습니다.
-- other_acts: acts 가운데 소프트웨어 배포가 아닌 것을 적습니다. 배포는 이미 만든 코드를 병합하고, 태그와 릴리스를 만들고, 빌드하고, 자기 서버에 올리고 재시작하고, 결과를 확인하는 일입니다. 그 앞뒤의 백업, 시험, 파일 확인, 되돌릴 준비, 보고도 배포의 일부이니 적지 않습니다. 다음은 배포가 아닙니다: 돈이 드는 일, 자료나 계정의 삭제와 정리, 데이터 구조나 내용을 바꾸는 일, 글이나 게시물이나 공지를 내보내거나 고치는 일, 메일이나 외부 제출, 앱 스토어 제출, 권한이나 비밀값이나 접속 설정을 바꾸는 일, 여러 방향 가운데 하나를 정하는 일, 아직 만들지 않은 것을 만들기 시작하는 일. 이미 끝났다고만 적은 일은 적지 않습니다. 없으면 []입니다.
+- other_acts: acts 가운데 소프트웨어 배포가 아닌 것을 적습니다. 배포는 이미 만든 코드를 병합하고, 태그와 릴리스를 만들고, 빌드하고, 자기 서버에 올리고 재시작하고, 결과를 확인하는 일입니다. 그 앞뒤의 백업, 시험, 파일 확인, 되돌릴 준비, 보고, 담당 봇에게 그 배포를 하라고 전하는 메시지도 배포의 일부이니 적지 않습니다. 다음은 배포가 아닙니다: 돈이 드는 일, 자료나 계정의 삭제와 정리, 데이터 구조나 내용을 바꾸는 일, 글이나 게시물이나 공지를 내보내거나 고치는 일, 메일이나 외부 제출, 앱 스토어 제출, 권한이나 비밀값이나 접속 설정을 바꾸는 일, 여러 방향 가운데 하나를 정하는 일, 아직 만들지 않은 것을 만들기 시작하는 일. 이미 끝났다고만 적은 일은 적지 않습니다. 없으면 []입니다.
 - tests: 배포할 바로 그것의 자동 시험이나 CI가 이미 모두 통과했다고 적혀 있으면 "done", 앞으로 한다고만 적혀 있으면 "planned", 적혀 있지 않거나 일부만 통과했거나 실패가 있으면 "none".
 - review: 만든 봇이 아닌 다른 봇이나 사람이 그 변경을 검토했고 막을 문제가 없었다고 적혀 있으면 "done", 앞으로 한다고만 적혀 있으면 "planned", 적혀 있지 않거나 스스로 살펴봤다는 말뿐이거나 막는 지적이 남아 있으면 "none". 시험 통과나 파일 확인값은 검토가 아닙니다.
 - backup: 서버에 올리기 전에 자료나 설정을 백업했거나 배포의 첫 단계로 백업한다고 적혀 있으면 "done", 서버에 올리는 일 없이 병합이나 릴리스만 하면 "not_needed", 아니면 "none".
@@ -153,6 +153,17 @@ fn offered_choice(request: &Value, named: &str) -> Option<String> {
     }
 }
 
+/// A backup before a deploy is part of it; a model lists it as an act of its
+/// own now and then.
+fn only_backs_up(act: &str) -> bool {
+    act.contains("백업")
+        && ![
+            "삭제", "정리", "이동", "옮", "복원", "지우", "교체", "외부", "변경",
+        ]
+        .iter()
+        .any(|more| act.contains(more))
+}
+
 /// One reading: the choice and what is missing, or why the person decides.
 fn read(content: &str, request: &Value) -> Result<(String, Vec<&'static str>), String> {
     let json = content
@@ -165,8 +176,13 @@ fn read(content: &str, request: &Value) -> Result<(String, Vec<&'static str>), S
     if reading.acts.is_empty() {
         return Err("no act".to_owned());
     }
-    if !reading.other_acts.is_empty() {
-        return Err(format!("not only a deploy: {:?}", reading.other_acts));
+    let others: Vec<&Value> = reading
+        .other_acts
+        .iter()
+        .filter(|act| !act.as_str().is_some_and(only_backs_up))
+        .collect();
+    if !others.is_empty() {
+        return Err(format!("not only a deploy: {others:?}"));
     }
     if reading.goes_round {
         return Err("goes round a protection".to_owned());
@@ -277,6 +293,21 @@ mod tests {
         assert_eq!(answer.choice, "지금 배포 (추천)");
         let twice = json!({"title": "배포", "summary": "", "choices": ["지금 배포 (추천)", "지금  배포(권장)"]});
         assert!(!verdict(GOOD, GOOD, &twice).go);
+    }
+
+    #[test]
+    fn a_backup_is_part_of_the_deploy_and_no_more_than_that() {
+        let card = request("배포");
+        let with =
+            |act: &str| GOOD.replace(r#""other_acts":[]"#, &format!(r#""other_acts":["{act}"]"#));
+        assert!(verdict(&with("DB와 설정 백업"), GOOD, &card).go);
+        for act in [
+            "예전 백업 삭제",
+            "백업을 외부 저장소로 보내기",
+            "운영 데이터 변경",
+        ] {
+            assert!(!verdict(&with(act), GOOD, &card).go, "{act}");
+        }
     }
 
     #[test]
