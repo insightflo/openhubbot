@@ -1794,6 +1794,9 @@ interface HubBotApprovalDecision {
   options: string[];
   /** The person added words of their own, which may change the terms. */
   note: boolean;
+  /** What the card said, title first, and every choice it offered. */
+  card: string;
+  choices: string[];
 }
 
 /** The HubBot message a person answers: a button press quotes the card it is on. */
@@ -12605,6 +12608,8 @@ function applyHumanApprovalDecision(
         note: Boolean(input.note)
           || Boolean(typeof approval.answers?.other_text === "string" && approval.answers.other_text.trim())
           || approval.fields.length > 0,
+        card: `${approval.title}\n${approval.summary}`.trim(),
+        choices: approval.options,
       },
     });
     if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {

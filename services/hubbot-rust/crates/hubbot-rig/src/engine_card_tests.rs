@@ -234,6 +234,8 @@ fn decided(option: &str, note: bool, config: HubBotConfig) -> HubBotTurnRequest 
             approved: true,
             options: vec![option.to_owned()],
             note,
+            card: "미사용 봇 정리 범위\n16일 넘게 안 쓴 봇이 5개입니다.".to_owned(),
+            choices: vec!["3개만 정리".to_owned(), "보류".to_owned()],
         }),
         ..turn_request(&format!("✅ [승인 완료 #96] 선택: {option}"), config)
     }

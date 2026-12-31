@@ -1,6 +1,7 @@
 //! Lets an act that needs no person go ahead without a card (see `autonomy`).
 
 use super::*;
+use crate::approved_work;
 use crate::ask_rules;
 use crate::autonomy::{self, Around, Way};
 
@@ -59,6 +60,7 @@ impl Clearance {
     }
 }
 
+const NEEDLESS_CARD: &str = "카드를 올리지 않았습니다. on_approve_json에 적은 일은 묻지 않고 하셔도 되는 일입니다. 카드 대신 그 도구를 지금 바로 부르고, 무엇을 했는지만 기록하세요.";
 const RULE_USED_UP: &str =
     "이 규칙으로 방금 전에 이미 했습니다. 되풀이하지 말고 결과를 기다리세요.";
 const ALREADY_SENT: &str = "이 봇에게는 방금 전에 이미 보냈습니다. 또 보내지 말고 답을 기다리세요. 답이 와야 이어지는 일이면 그 사실만 기록하고 마치세요.";
@@ -76,6 +78,8 @@ pub(super) struct Errand<'a> {
     pub(super) said: Option<&'a str>,
     /// HubBot's own line that message answers.
     pub(super) answered: Option<&'a str>,
+    /// The card of HubBot's own that the person answered to start this turn.
+    pub(super) decided: Option<&'a ApprovalDecision>,
     /// The job, for the limits of an unattended run.
     pub(super) job_id: Option<i64>,
     /// Set when a bot's report started this work; blank when nobody knows whose.
@@ -102,9 +106,88 @@ impl Errand<'_> {
             unattended: self.job_id.is_some(),
             reporter: self.reporter,
         };
+        if let cleared @ Clearance::Go { .. } = self.by_the_answer(action, &around).await {
+            return cleared;
+        }
         match self.by_the_switch(action, &around).await {
             Clearance::Person => self.by_a_rule(action, &around).await,
             cleared => cleared,
+        }
+    }
+
+    /// A card that offers no choice and only asks for work that needs no
+    /// person: HubBot does that work instead. Only where nobody spoke, since a
+    /// person may have asked to be asked.
+    pub(super) async fn needless_card(
+        &self,
+        action: &HubBotAction,
+        peers: &[PeerInfo],
+    ) -> Option<&'static str> {
+        let HubBotAction::CreateDecisionCard {
+            options,
+            on_approve,
+            ..
+        } = action
+        else {
+            return None;
+        };
+        if self.said.is_some() || !options.is_empty() || on_approve.is_empty() {
+            return None;
+        }
+        for bound in on_approve {
+            // A place taken for a message is given back: nothing goes out yet.
+            if !matches!(
+                self.clearance(&bound.action, peers).await,
+                Clearance::Go { .. }
+            ) {
+                return None;
+            }
+        }
+        Some(NEEDLESS_CARD)
+    }
+
+    /// Whether the act passes on what the person just decided on a card, and
+    /// nothing more (see `approved_work`).
+    async fn by_the_answer(&self, action: &HubBotAction, around: &Around<'_>) -> Clearance {
+        let config = &self.context.config;
+        let Some(decision) = self
+            .decided
+            .filter(|decision| config.works_alone() && approved_work::speaks_for_itself(decision))
+        else {
+            return Clearance::Person;
+        };
+        let (text, told) = match autonomy::way(action, around) {
+            Way::Told(text) => (text, true),
+            Way::Read(text) | Way::Note(text) => (text, false),
+            // What needs no reading goes by the switch, the rest is the person's.
+            Way::Go | Way::Ask => return Clearance::Person,
+        };
+        let redactor = secret_redactor_for_config(config);
+        let what =
+            action_preview_lines_with_context(action, around.peers, Some(self.context)).join("\n");
+        if [&text, &what].into_iter().any(|text| {
+            holds_a_secret_or_too_much(&redactor, text)
+                || approved_work::beyond_the_card(text, decision)
+        }) {
+            return Clearance::Person;
+        }
+        let shown = ApprovalDecision {
+            card: redactor.redact(&decision.card),
+            ..decision.clone()
+        };
+        let facts = approved_work::facts(&shown, &what, &text);
+        let read = || self.read(approved_work::APPROVED_READER_PROMPT, &facts);
+        let (first, second) = tokio::join!(read(), read());
+        if ![first, second]
+            .iter()
+            .all(|answer| answer.as_deref().is_some_and(approved_work::stays_within))
+        {
+            return Clearance::Person;
+        }
+        Clearance::Go {
+            told,
+            claim: None,
+            rule: None,
         }
     }
 
@@ -348,9 +431,11 @@ impl Errand<'_> {
 /// A secret, a text too long to read in full, or a plain order to do what is
 /// always the person's. Needs no model.
 pub(super) fn plainly_the_persons(redactor: &SecretRedactor, text: &str) -> bool {
-    redactor.redact(text) != text
-        || text.chars().count() > autonomy::MAX_READ_CHARS
-        || autonomy::guarded_order(text).is_some()
+    holds_a_secret_or_too_much(redactor, text) || autonomy::guarded_order(text).is_some()
+}
+
+fn holds_a_secret_or_too_much(redactor: &SecretRedactor, text: &str) -> bool {
+    redactor.redact(text) != text || text.chars().count() > autonomy::MAX_READ_CHARS
 }
 
 /// Whether a bot may be set to work on `text` with nobody there to ask. For

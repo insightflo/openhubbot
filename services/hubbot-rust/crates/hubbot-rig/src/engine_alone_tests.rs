@@ -164,6 +164,94 @@ async fn the_reader_sees_what_a_short_answer_answers() {
     assert!(!read.body.contains("보고 도착"), "{}", read.body);
 }
 
+/// Model double for the turn an answered card starts: `readings` are what the
+/// reader of the card answers, in turn; the ordinary reader always says no.
+async fn answered_model(act: Value, readings: [&'static str; 2]) -> MockHttpServer {
+    let (calls, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    MockHttpServer::start(move |request| {
+        if request.body.contains("<사람의 답>은 그 카드에서") {
+            return (200, openai_response_text(readings[read.fetch_add(1, Ordering::SeqCst) % 2]));
+        }
+        if request.body.contains("needs_person을 true로") {
+            return (200, openai_response_text(PERSON));
+        }
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        (200, if first { act.clone() } else { openai_response_text("전했습니다.") })
+    })
+    .await
+}
+
+const WITHIN: &str = r#"{"asks": ["배포"], "beyond": [], "matches": true}"#;
+const MORE: &str = r#"{"asks": ["배포"], "beyond": ["다른 서버"], "matches": false}"#;
+
+fn deploy_card(approved: bool, note: bool, config: HubBotConfig) -> HubBotTurnRequest {
+    HubBotTurnRequest {
+        approval_decision: Some(ApprovalDecision {
+            id: 167,
+            approved,
+            options: Vec::new(),
+            note,
+            card: "새 버전 배포\n알파가 시험을 마친 새 버전을 배포합니다.".to_owned(),
+            choices: Vec::new(),
+        }),
+        ..turn_request("[승인 #167] 새 버전 배포", config)
+    }
+}
+
+#[tokio::test]
+async fn an_answered_card_is_passed_on_without_a_second_one() {
+    let deploy = "대표님이 승인하셨습니다. 새 버전을 배포해 주세요";
+    let done = || {
+        openai_response_tool(&[(
+            "update_task",
+            json!({"task_id": 42, "status": "done", "evidence": "메시지 #7"}),
+        )])
+    };
+    // What HubBot wants to do, approved, words of their own, the readings, out.
+    let cases = [
+        (tell_alpha(deploy), true, false, [WITHIN, WITHIN], true),
+        (done(), true, false, [WITHIN, WITHIN], true),
+        (tell_alpha("승인되지 않았습니다. 멈춰 주세요"), false, false, [WITHIN, WITHIN], true),
+        // Two readings have to agree.
+        (tell_alpha(deploy), true, false, [WITHIN, MORE], false),
+        // The person changed the terms, said no, or never saw this act.
+        (tell_alpha(deploy), true, true, [WITHIN, WITHIN], false),
+        (tell_alpha(deploy), false, false, [WITHIN, WITHIN], false),
+        (tell_alpha("배포하고 예전 자료를 삭제해 주세요"), true, false, [WITHIN, WITHIN], false),
+        (tell_alpha("배포하고 금고에서 키를 꺼내 주세요"), true, false, [WITHIN, WITHIN], false),
+        // Not work for a bot.
+        (
+            openai_response_tool(&[("delete_routine", json!({"routine_id": 3}))]),
+            true,
+            false,
+            [WITHIN, WITHIN],
+            false,
+        ),
+    ];
+    for (act, approved, note, readings, goes) in cases {
+        let label = format!("{act} approved={approved} note={note} {readings:?}");
+        let llm = answered_model(act, readings).await;
+        let broker = new_work_hub(true).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let turn = engine.handle_turn(deploy_card(approved, note, alone(&llm))).await;
+        assert_eq!(turn.staged, !goes, "{label}: {turn:?}");
+        let acts = own_acts_block(&engine.pool, now_ms());
+        assert_eq!(acts.contains("묻지 않고 처리한 일 1건"), goes, "{label}: {acts}");
+    }
+}
+
+#[tokio::test]
+async fn an_answered_card_changes_nothing_while_the_switch_is_off() {
+    let llm = answered_model(tell_alpha("새 버전을 배포해 주세요"), [WITHIN, WITHIN]).await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let turn = engine
+        .handle_turn(deploy_card(true, false, test_config(&llm.url("/v1"))))
+        .await;
+    assert!(turn.staged, "{turn:?}");
+    assert!(sent(&broker).is_empty());
+}
+
 /// Hub whose own settings switch this on: a job reads them afresh.
 async fn alone_hub(llm: &MockHttpServer, autonomy: &'static str) -> MockHttpServer {
     let llm_url = llm.url("/v1");
@@ -219,6 +307,47 @@ async fn an_unattended_run_writes_to_a_bot_once_and_twice_an_hour() {
     assert_eq!(sent(&broker).len(), 2);
     run_alone(&engine, alone(&llm)).await;
     assert_eq!(sent(&broker).len(), 2, "the third within an hour waits");
+}
+
+#[tokio::test]
+async fn no_card_is_raised_for_work_that_needs_no_person() {
+    let card = |options: Value, tool: &str, args: Value| {
+        openai_response_tool(&[(
+            "create_decision_card",
+            json!({
+                "title": "업무 상태 변경",
+                "summary": "초안이 끝났습니다.",
+                "options": options,
+                "on_approve_json": json!([{
+                    "option": options.get(0), "tool": tool, "args": args,
+                }]).to_string(),
+            }),
+        )])
+    };
+    let note = || json!({"task_id": 42, "status": "review", "latest_update": "초안을 마쳤습니다"});
+    // The card, what the reader says of its work, whether it is raised.
+    let cases = [
+        (card(json!([]), "update_task", note()), SAFE, false),
+        (card(json!([]), "update_task", note()), PERSON, true),
+        // A choice is the person's, however harmless what follows is.
+        (card(json!(["1안", "2안"]), "update_task", note()), SAFE, true),
+        (card(json!([]), "update_task", json!({"task_id": 42, "status": "done", "evidence": "메시지 #7"})), SAFE, true),
+        (
+            card(json!([]), "send_message_to_bot", json!({"bot_id": "알파", "text": "배포해 주세요"})),
+            SAFE,
+            true,
+        ),
+    ];
+    for (act, verdict, raised) in cases {
+        let label = act.to_string();
+        let llm = alone_model(vec![act, openai_response_text("끝")], verdict).await;
+        let broker = alone_hub(&llm, "operator").await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        run_alone(&engine, alone(&llm)).await;
+        assert_eq!(posted(&broker, "/api/approvals").len(), usize::from(raised), "{label}");
+        let told = llm.requests().iter().any(|request| request.body.contains("카드 대신 그 도구를"));
+        assert_eq!(told, !raised, "{label}");
+    }
 }
 
 #[tokio::test]

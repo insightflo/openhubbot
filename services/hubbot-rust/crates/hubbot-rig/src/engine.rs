@@ -767,6 +767,10 @@ pub struct ApprovalDecision {
     pub options: Vec<String>,
     /// The person added words of their own, which may change the terms.
     pub note: bool,
+    /// What the card said, title first. Blank from a hub that does not tell.
+    pub card: String,
+    /// Every choice the card offered.
+    pub choices: Vec<String>,
 }
 
 /// What became of one approved card.
@@ -10743,6 +10747,11 @@ impl HubBotEngine {
                     person: &request.sender_id,
                     said: person_said(request),
                     answered: request.answered_text.as_deref(),
+                    // Work bound to the card has run by itself already.
+                    decided: request
+                        .approval_decision
+                        .as_ref()
+                        .filter(|_| request.carried_on.is_none()),
                     job_id: None,
                     reporter: None,
                 };
@@ -14520,6 +14529,7 @@ async fn run_background_job_inner(
                 person: "",
                 said: None,
                 answered: None,
+                decided: None,
                 job_id: Some(job.id),
                 // A follow-up reads what bots wrote back, from any of them.
                 reporter: match &report_context {
@@ -14545,7 +14555,10 @@ async fn run_background_job_inner(
                     )
                     .await
                 }
-                Clearance::Person => None,
+                Clearance::Person => errand
+                    .needless_card(&action, &peers)
+                    .await
+                    .map(str::to_owned),
             };
             if let Some(held) = held {
                 non_duplicate_count = non_duplicate_count.saturating_add(1);

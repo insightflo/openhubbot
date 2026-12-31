@@ -468,8 +468,68 @@ const LEADS_EN: [&str; 13] = [
 /// Deliberately blunt: it errs towards asking, and it needs no model. A sentence
 /// that only forbids, asks about or mentions such an act goes on to the reader.
 pub(crate) fn guarded_order(text: &str) -> Option<String> {
-    let lower: String = text
-        .to_lowercase()
+    let lower = readable_lower(text);
+    sentences(&lower)
+        .find(|line| {
+            KEYS.iter().any(|word| line.contains(word))
+                || (!is_a_list_of_bans(line)
+                    && (never_sent(line)
+                        || makes_a_bot(line)
+                        || orders_in_korean(line).next().is_some()
+                        || orders_in_english(line).next().is_some()))
+        })
+        .map(str::to_owned)
+}
+
+/// Whether `text` orders an act that is always the person's and that `allowed`,
+/// the words of a card the person said yes to, does not name. A clause of the
+/// card that rules an act out does not name it. Keys, a forced command and a new
+/// bot are never allowed that way.
+pub(crate) fn guarded_beyond(text: &str, allowed: &str) -> bool {
+    let (lower, allowed) = (readable_lower(text), readable_lower(allowed));
+    let is_named = |word: &str| {
+        let same = SAME_ACT.iter().find(|words| words.contains(&word));
+        same.map_or(&[word][..], |words| words).iter().any(|word| {
+            sentences(&allowed)
+                .flat_map(|line| line.split(CLAUSE_ENDS))
+                .any(|clause| clause.contains(word) && !rules_out(clause))
+        })
+    };
+    sentences(&lower).any(|line| {
+        KEYS.iter().any(|word| line.contains(word))
+            || (!is_a_list_of_bans(line)
+                && (never_sent(line)
+                    || makes_a_bot(line)
+                    || orders_in_korean(line).any(|word| !is_named(word))
+                    || orders_in_english(line).any(|word| !is_named(word))))
+    })
+}
+
+fn rules_out(clause: &str) -> bool {
+    forbids_ko(clause)
+        || ["없이", "없음", "없습니다", "제외", "안 합니다"]
+            .iter()
+            .any(|word| clause.contains(word))
+        || clause
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+            .any(|word| NOT_EN.contains(&word))
+}
+
+/// Words for one act, so a card in Korean allows it in English too.
+const SAME_ACT: [&[&str]; 8] = [
+    &["배포", "deploy"],
+    &["병합", "머지", "merge"],
+    &["재시작", "restart"],
+    &["삭제", "제거", "delete", "remove"],
+    &["발행", "게시", "publish"],
+    &["설치", "install"],
+    &["권한", "grant"],
+    &["업로드", "upload"],
+];
+
+/// `text` in lower case, without signs that show nothing but part a word.
+fn readable_lower(text: &str) -> String {
+    text.to_lowercase()
         .chars()
         .filter(|c| {
             !matches!(
@@ -483,20 +543,14 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
                     | '\u{180e}'
             )
         })
-        .collect();
+        .collect()
+}
+
+fn sentences(lower: &str) -> impl Iterator<Item = &str> {
     lower
         .split(['\n', '.', '!', ';', '。'])
         .flat_map(|line| line.split_inclusive('?'))
         .map(str::trim)
-        .find(|line| {
-            KEYS.iter().any(|word| line.contains(word))
-                || (!is_a_list_of_bans(line)
-                    && (never_sent(line)
-                        || makes_a_bot(line)
-                        || orders_in_korean(line)
-                        || orders_in_english(line)))
-        })
-        .map(str::to_owned)
 }
 
 /// Whether these words touch, even by a mention, an act that is always the
@@ -537,8 +591,8 @@ fn is_a_list_of_bans(line: &str) -> bool {
 
 /// The verb closes a Korean clause, so what turns it into a ban or a question
 /// comes after the act: "배포는 하지 마세요", but not "실패 없이 배포하세요".
-fn orders_in_korean(line: &str) -> bool {
-    GUARDED_KO.iter().any(|word| {
+fn orders_in_korean(line: &str) -> impl Iterator<Item = &'static str> {
+    GUARDED_KO.iter().copied().filter(|word| {
         line.match_indices(word).any(|(at, _)| {
             // "나머지" (the rest) is no merge.
             if *word == "머지"
@@ -705,17 +759,21 @@ fn asks_nicely(clause: &str) -> bool {
 
 /// An English order starts with its verb or follows please, must, to and the
 /// like; what forbids it comes before it in the same clause.
-fn orders_in_english(line: &str) -> bool {
-    line.split(CLAUSE_ENDS).any(|clause| {
+fn orders_in_english(line: &str) -> impl Iterator<Item = &str> {
+    line.split(CLAUSE_ENDS).flat_map(|clause| {
         let words: Vec<&str> = clause
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
             .filter(|word| !word.is_empty())
             .collect();
-        words.iter().enumerate().any(|(at, word)| {
-            GUARDED_EN.contains(word)
+        let ordered = |at: usize| {
+            GUARDED_EN.contains(&words[at])
                 && (at == 0 || LEADS_EN.contains(&words[at - 1]))
                 && !words[..at].iter().any(|before| NOT_EN.contains(before))
-        })
+        };
+        (0..words.len())
+            .filter(|at| ordered(*at))
+            .map(|at| words[at])
+            .collect::<Vec<_>>()
     })
 }
 
