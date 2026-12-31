@@ -23009,12 +23009,10 @@ function autoAckBotReadMessages(
       if (bound && (bound.role ?? "").toLowerCase() !== "human") {
         botPeerId = bound.id;
       }
-    } else if (oauth?.alias?.trim()) {
-      const resolved = resolvePeer(oauth.alias.trim());
-      if (resolved && (resolved.role ?? "").toLowerCase() !== "human") {
-        botPeerId = resolved.id;
-      }
     }
+    // Legacy peer_id-less OAuth rows never reach here: validAccessToken
+    // rejects them, and no alias fallback exists (an alias cannot prove the
+    // originally approved peer after a delete + re-create).
   }
   if (!botPeerId) return;
   const peer = getPeer(botPeerId);
@@ -26795,26 +26793,18 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
         }
         boundPeerId = bound.id;
       } else {
-        // Legacy rows (bound before the peer_id migration): resolve by alias
-        // WITHOUT ever auto-creating; a deleted peer fails closed the same way.
-        const oauthAlias = oauthAccess.alias.trim();
-        if (!oauthAlias) {
-          throw new PeerTokenIdentityError("OAuth access token is missing its bound bot alias");
-        }
-        const resolved = resolvePeer(oauthAlias);
-        const resolvedPrivileged = resolved !== null && (
-          resolved.id.trim().toLowerCase() === "hubbot" ||
-          resolved.id.trim().toLowerCase() === "dashboard" ||
-          (resolved.role ?? "").trim().toLowerCase() === "human" ||
-          resolved.kind === "openbot-host"
+        // Legacy rows (bound before the peer_id migration) carry no immutable
+        // peer binding, and an alias alone can never prove the current peer is
+        // the peer the operator originally approved: a same-alias peer created
+        // after a delete would silently inherit the old token. Fail closed —
+        // these rows are revoked by the migration, `validAccessToken` already
+        // rejects them, and this belt-and-braces guard covers any row that
+        // lost its binding after validation. A fresh OAuth approval is
+        // required; there is NO alias fallback anymore.
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: "invalid_token", message: "The OAuth token has no bound peer; re-approve the connection" },
+          { status: 401, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
         );
-        if (!resolved || resolvedPrivileged) {
-          return Response.json(
-            { jsonrpc: "2.0", id: null, error: "invalid_token", message: "The OAuth token's bound peer is no longer available" },
-            { status: 401, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
-          );
-        }
-        boundPeerId = resolved.id;
       }
       assertMcpUrlPeerClaims(url, boundPeerId, credentialLabel);
       assertHeaderPeerClaim(req, boundPeerId);

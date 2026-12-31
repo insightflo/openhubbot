@@ -998,6 +998,9 @@ const mod = createMcpOAuthModule({
   enabled: true,
   now: () => clock,
   fallbackOrigin: (_req, url) => url.origin,
+  // Tokens without an immutable peer binding fail closed now (PR #506
+  // blocker 2), so the clock test binds a deterministic peer id.
+  resolvePeerForBinding: () => "clock-peer-1",
 });
 const base = "http://127.0.0.1:43210";
 const url = (p) => new URL(base + p);

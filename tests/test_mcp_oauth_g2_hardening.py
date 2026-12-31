@@ -82,9 +82,9 @@ class McpOAuthG2HardeningTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     # --- broker helpers -----------------------------------------------------
-    def _start_broker(self, env_extra: dict[str, str] | None = None, token: str = TOKEN) -> None:
+    def _start_broker(self, env_extra: dict[str, str] | None = None, token: str = TOKEN, port: int | None = None) -> None:
         self.token = token
-        self.port = _free_port()
+        self.port = port if port is not None else _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         env = os.environ.copy()
         for key in (
@@ -478,29 +478,155 @@ class McpOAuthG2HardeningTests(unittest.TestCase):
         self.assertEqual(status, 400, err)
         self.assertEqual(err.get("error"), "invalid_grant", err)
 
-    def test_legacy_null_peer_id_resolves_without_create_and_fails_closed(self) -> None:
+    def test_legacy_null_peer_id_fails_closed_no_alias_fallback(self) -> None:
+        # PR #506 blocker 2: a pre-migration row (peer_id IS NULL, alias-only)
+        # must NEVER authenticate — not while the original alias peer is alive,
+        # and not after that peer was deleted and the same alias was
+        # re-registered by someone else. An alias string alone cannot prove the
+        # current peer is the originally approved peer, so there is no
+        # alias-based fallback anywhere: only a fresh OAuth re-approval works.
         client = self._register(client_name="LegacyClient")
         _, tokens = self._full_flow(client, "l" * 52, bot_name="LegacyBot")
         access = tokens["access_token"]
+        old_refresh = tokens["refresh_token"]
         peer_id = self._peer_id_of("legacybot")
 
-        # Simulate a pre-migration row: no peer_id, alias-only binding.
+        # Simulate the pre-migration shape: token rows with no peer binding.
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("UPDATE mcp_oauth_tokens SET peer_id = NULL WHERE alias = 'LegacyBot'")
             conn.commit()
         peers_before = self._count_peers()
-        status, _, mcp = self._mcp_call(access)
-        self.assertEqual(status, 200, mcp)
-        # Resolving by alias must NOT auto-create a peer.
-        self.assertEqual(self._count_peers(), peers_before)
 
-        # Deleted peer + legacy row: fail closed, never resurrect.
-        status, _, deleted = self._json_req("DELETE", f"/api/peers/{peer_id}?force=1", token=self.token)
-        self.assertEqual(status, 200, deleted)
+        # While the original 'LegacyBot' peer is still alive: 401, and the
+        # rejection must not auto-create (or touch) any peer.
         status, _, body = self._mcp_call(access)
         self.assertEqual(status, 401, body)
         self.assertIn(body.get("error"), ("unauthorized", "invalid_token"), body)
-        self.assertEqual(self._count_peers(), peers_before - 1)
+        self.assertEqual(self._count_peers(), peers_before)
+
+        # Refresh is rejected fail-closed (400 invalid_grant) — no re-binding.
+        status, _, err = self._token_request(client, refresh_token=old_refresh)
+        self.assertEqual(status, 400, err)
+        self.assertEqual(err.get("error"), "invalid_grant", err)
+
+        # Delete the peer, then re-approve the SAME alias: this mints a fresh
+        # family bound to a brand-new peer id.
+        status, _, deleted = self._json_req("DELETE", f"/api/peers/{peer_id}?force=1", token=self.token)
+        self.assertEqual(status, 200, deleted)
+        _, new_tokens = self._full_flow(client, "m" * 52, bot_name="LegacyBot")
+        new_peer_id = self._peer_id_of("legacybot")
+        self.assertNotEqual(new_peer_id, peer_id)
+
+        # The pre-migration token STILL cannot authenticate against — or be
+        # refreshed onto — the recreated same-alias peer.
+        status, _, body = self._mcp_call(access)
+        self.assertEqual(status, 401, body)
+        self.assertIn(body.get("error"), ("unauthorized", "invalid_token"), body)
+        status, _, err = self._token_request(client, refresh_token=old_refresh)
+        self.assertEqual(status, 400, err)
+        self.assertEqual(err.get("error"), "invalid_grant", err)
+
+        # The freshly approved token (bound to the new peer id) works normally.
+        status, _, body = self._mcp_call(new_tokens["access_token"])
+        self.assertEqual(status, 200, body)
+
+    def test_legacy_null_peer_code_exchange_rejected_fail_closed(self) -> None:
+        client = self._register(client_name="LegacyCodeClient")
+        verifier = "x" * 52
+        status, _, html = self._authorize_get(client["client_id"], verifier)
+        self.assertEqual(status, 200, html)
+        status, headers, _ = self._approve(html, bot_name="LegacyCodeBot")
+        self.assertEqual(status, 302, headers)
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(headers["location"]).query)["code"][0]
+        # Pre-migration shape: the code row lost its peer binding.
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE mcp_oauth_codes SET peer_id = NULL WHERE code_hash = ?", (code_hash,))
+            conn.commit()
+        status, _, err = self._token_request(client, code=code, verifier=verifier)
+        self.assertEqual(status, 400, err)
+        self.assertEqual(err.get("error"), "invalid_grant", err)
+        # No token rows were minted from the unbound code.
+        with sqlite3.connect(self.db_path) as conn:
+            minted = conn.execute(
+                "SELECT COUNT(*) FROM mcp_oauth_tokens WHERE alias = 'LegacyCodeBot'"
+            ).fetchone()[0]
+        self.assertEqual(minted, 0)
+
+    def test_bound_family_survives_reboot_and_revoked_100_by_delete_cascade(self) -> None:
+        # PR #506 blockers 1+2: an active post-migration family (peer_id bound)
+        # survives a reboot / idempotent re-migration cleanly, while a legacy
+        # peer_id-less row is revoked BY the migration at reboot and stays dead
+        # even after a same-alias peer exists again. deletePeerCascade then
+        # revokes the surviving family 100%.
+        client = self._register(client_name="RebootClient")
+        _, tokens = self._full_flow(client, "n" * 52, bot_name="RebootBot")
+        access = tokens["access_token"]
+        peer_id = self._peer_id_of("rebootbot")
+        status, _, mcp = self._mcp_call(access)
+        self.assertEqual(status, 200, mcp)
+
+        # A legacy pre-migration row sits alongside the bound family (simulated
+        # pre-506 upgrade data: peer_id NULL, alias-only binding).
+        with sqlite3.connect(self.db_path) as conn:
+            legacy_row = conn.execute(
+                "SELECT token_hash, kind, family_id, client_id, resource, scope, alias,"
+                " token_fingerprint, hub_id, created_at, expires_at, family_expires_at"
+                " FROM mcp_oauth_tokens WHERE alias = 'RebootBot' AND kind = 'access'"
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO mcp_oauth_tokens"
+                " (token_hash, kind, family_id, client_id, resource, scope, alias, peer_id,"
+                "  token_fingerprint, hub_id, created_at, expires_at, family_expires_at, used_at, revoked_at)"
+                " VALUES (?, 'access', 'legacy_family_reboot', ?, ?, 'mcp', 'LegacyRebootBot', NULL,"
+                "         ?, ?, ?, ?, NULL, NULL, NULL)",
+                (
+                    legacy_row[0] + "legacy",
+                    legacy_row[3],
+                    legacy_row[4],
+                    legacy_row[7],
+                    legacy_row[8],
+                    legacy_row[9],
+                    legacy_row[10],
+                ),
+            )
+            conn.commit()
+
+        # Reboot on the SAME origin so the token's resource binding stays
+        # valid: the startup migration must not throw (blocker 1), must keep
+        # the bound family fully intact, and must revoke the legacy row.
+        reboot_port = self.port
+        self._stop_broker()
+        self._start_broker(port=reboot_port)
+        status, _, mcp = self._mcp_call(access)
+        self.assertEqual(status, 200, mcp)
+        with sqlite3.connect(self.db_path) as conn:
+            bound_rows = conn.execute(
+                "SELECT peer_id, family_expires_at, revoked_at FROM mcp_oauth_tokens WHERE alias = 'RebootBot'"
+            ).fetchall()
+        self.assertGreaterEqual(len(bound_rows), 2)
+        for peer, ceiling, revoked in bound_rows:
+            self.assertEqual(peer, peer_id)
+            self.assertIsNone(revoked)
+        self.assertTrue(all(r[1] is not None for r in bound_rows))
+        legacy_revoked = self._db_row(
+            "SELECT revoked_at FROM mcp_oauth_tokens WHERE family_id = 'legacy_family_reboot'"
+        )
+        self.assertIsNotNone(legacy_revoked, "legacy peer_id-less row not revoked by reboot migration")
+
+        # deletePeerCascade revokes 100% of the surviving bound family.
+        status, _, deleted = self._json_req("DELETE", f"/api/peers/{peer_id}?force=1", token=self.token)
+        self.assertEqual(status, 200, deleted)
+        with sqlite3.connect(self.db_path) as conn:
+            unrevoked = conn.execute(
+                "SELECT COUNT(*) FROM mcp_oauth_tokens WHERE alias = 'RebootBot' AND revoked_at IS NULL"
+            ).fetchone()[0]
+        self.assertEqual(unrevoked, 0)
+        status, _, body = self._mcp_call(access)
+        self.assertEqual(status, 401, body)
+        status, _, err = self._token_request(client, refresh_token=tokens["refresh_token"])
+        self.assertEqual(status, 400, err)
+        self.assertEqual(err.get("error"), "invalid_grant", err)
 
     # --- item 3: absolute family_expires_at ceiling --------------------------
     def test_family_expires_at_hard_cap_rejects_and_revokes(self) -> None:
@@ -745,7 +871,347 @@ console.log("UNIT_OK");
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("UNIT_OK", result.stdout)
 
-    # --- item 4: operator session listing & revocation API -------------------
+    def test_exact_legacy_5b2abe67_schema_upgrade_and_double_init_idempotency(self) -> None:
+        # PR #506 blocker 1 regression: upgrading a REAL legacy `5b2abe67`
+        # SQLite database (exact schema: no `peer_id`, no `family_expires_at`)
+        # must not crash startup with `no such column: peer_id`, must fail the
+        # legacy rows closed (blocker 2), must NOT invent family ceilings for
+        # unbound rows (blocker 3), and a second init must be fully idempotent
+        # while preserving the existing client rows.
+        script = r'''
+import { Database } from "bun:sqlite";
+import { createMcpOAuthModule } from "./broker/mcp_oauth.ts";
+const dbPath = process.env.LEGACY_DB_PATH;
+if (!dbPath) throw new Error("LEGACY_DB_PATH missing");
+const T0 = 1_800_000_000_000;
+const FAMILY_TTL = 90 * 24 * 60 * 60 * 1000;
+
+// ---- the EXACT 5b2abe67 schema (no peer_id, no family_expires_at) ----
+{
+  const db = new Database(dbPath);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+      client_id TEXT PRIMARY KEY,
+      client_secret_hash TEXT,
+      client_name TEXT NOT NULL,
+      redirect_uris_json TEXT NOT NULL,
+      token_endpoint_auth_method TEXT NOT NULL,
+      hub_id TEXT NOT NULL DEFAULT 'default',
+      created_at INTEGER NOT NULL,
+      last_token_at INTEGER
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_oauth_authorize_requests (
+      nonce_hash TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      code_challenge TEXT NOT NULL,
+      code_challenge_method TEXT NOT NULL,
+      resource TEXT NOT NULL,
+      state TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      hub_id TEXT NOT NULL DEFAULT 'default',
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+      code_hash TEXT PRIMARY KEY,
+      client_id TEXT NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      code_challenge TEXT NOT NULL,
+      resource TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      alias TEXT NOT NULL DEFAULT '',
+      token_fingerprint TEXT NOT NULL,
+      hub_id TEXT NOT NULL DEFAULT 'default',
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used_at INTEGER
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+      token_hash TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      family_id TEXT NOT NULL,
+      client_id TEXT NOT NULL,
+      resource TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      alias TEXT NOT NULL DEFAULT '',
+      token_fingerprint TEXT NOT NULL,
+      hub_id TEXT NOT NULL DEFAULT 'default',
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used_at INTEGER,
+      revoked_at INTEGER
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_family ON mcp_oauth_tokens(family_id)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_expires ON mcp_oauth_tokens(expires_at)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_expires ON mcp_oauth_codes(expires_at)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_requests_expires ON mcp_oauth_authorize_requests(expires_at)");
+  // Legacy production data: one client, one unused code, two rows in one
+  // family (rotated refresh history) with DIFFERENT created_at values.
+  db.run(
+    `INSERT INTO mcp_oauth_clients VALUES ('legacy_client_1', NULL, 'LegacyClaude',
+      '["http://127.0.0.1:9999/cb"]', 'none', 'default', ?, ?)`,
+    [T0, T0],
+  );
+  db.run(
+    `INSERT INTO mcp_oauth_codes VALUES ('legacy_code_hash_1', 'legacy_client_1',
+      'http://127.0.0.1:9999/cb', 'legacy_challenge', 'http://127.0.0.1:43210/mcp', 'mcp',
+      'LegacyBot', 'legacy_fingerprint', 'default', ?, ?, NULL)`,
+    [T0, T0 + 60_000],
+  );
+  db.run(
+    `INSERT INTO mcp_oauth_tokens VALUES ('legacy_access_hash_1', 'access', 'legacy_family_1',
+      'legacy_client_1', 'http://127.0.0.1:43210/mcp', 'mcp', 'LegacyBot', 'legacy_fingerprint',
+      'default', ?, ?, NULL, NULL)`,
+    [T0, T0 + 3_600_000],
+  );
+  db.run(
+    `INSERT INTO mcp_oauth_tokens VALUES ('legacy_refresh_hash_1', 'refresh', 'legacy_family_1',
+      'legacy_client_1', 'http://127.0.0.1:43210/mcp', 'mcp', 'LegacyBot', 'legacy_fingerprint',
+      'default', ?, ?, NULL, NULL)`,
+    [T0 + 1_000, T0 + 30 * 24 * 3_600_000],
+  );
+  db.close();
+}
+
+const makeModule = (db, at) => createMcpOAuthModule({
+  db,
+  hubToken: "legacy-upgrade-token",
+  enabled: true,
+  now: () => at,
+  familyMaxTtlMs: FAMILY_TTL,
+  fallbackOrigin: (_req, url) => url.origin,
+  resolvePeerForBinding: () => "peer-upgrade-1",
+});
+
+// ---- FIRST init on the real legacy DB: must NOT throw (blocker 1) ----
+const T1 = 1_800_000_500_000;
+const db1 = new Database(dbPath);
+const mod1 = makeModule(db1, T1);
+if (!mod1.enabled) throw new Error("module not enabled");
+const tokCols = db1.query("PRAGMA table_info(mcp_oauth_tokens)").all().map((c) => c.name);
+if (!tokCols.includes("peer_id") || !tokCols.includes("family_expires_at")) {
+  throw new Error("token columns not migrated: " + JSON.stringify(tokCols));
+}
+const codeCols = db1.query("PRAGMA table_info(mcp_oauth_codes)").all().map((c) => c.name);
+if (!codeCols.includes("peer_id")) throw new Error("code peer_id not migrated");
+const idx = db1
+  .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_mcp_oauth_tokens_peer', 'idx_mcp_oauth_codes_peer')")
+  .all().map((r) => r.name);
+if (idx.length !== 2) throw new Error("peer indexes missing: " + JSON.stringify(idx));
+// Existing client rows are preserved verbatim.
+const clients1 = db1.query("SELECT client_id, client_name FROM mcp_oauth_clients").all();
+if (clients1.length !== 1 || clients1[0].client_id !== "legacy_client_1" || clients1[0].client_name !== "LegacyClaude") {
+  throw new Error("legacy clients lost: " + JSON.stringify(clients1));
+}
+// Legacy tokens fail closed: revoked, no invented family ceiling, unbound.
+const toks1 = db1.query("SELECT token_hash, peer_id, family_expires_at, revoked_at FROM mcp_oauth_tokens").all();
+if (toks1.length !== 2) throw new Error("legacy tokens lost: " + JSON.stringify(toks1));
+for (const t of toks1) {
+  if (t.peer_id !== null) throw new Error("legacy token backfilled by alias: " + JSON.stringify(t));
+  if (t.revoked_at !== T1) throw new Error("legacy token not revoked: " + JSON.stringify(t));
+  if (t.family_expires_at !== null) throw new Error("ceiling invented for unbound row: " + JSON.stringify(t));
+}
+// Legacy unused code is consumed (fail closed) so it can never be exchanged.
+const code1 = db1.query("SELECT peer_id, used_at FROM mcp_oauth_codes").get();
+if (code1.peer_id !== null || code1.used_at !== T1) throw new Error("legacy code: " + JSON.stringify(code1));
+db1.close();
+
+// ---- SECOND init: full idempotency, nothing drifts ----
+const T2 = 1_800_000_900_000;
+const db2 = new Database(dbPath);
+const mod2 = makeModule(db2, T2);
+if (!mod2.enabled) throw new Error("module not enabled on second init");
+const clients2 = db2.query("SELECT client_id FROM mcp_oauth_clients").all();
+if (clients2.length !== 1) throw new Error("clients lost on re-init: " + JSON.stringify(clients2));
+const toks2 = db2.query("SELECT peer_id, family_expires_at, revoked_at FROM mcp_oauth_tokens").all();
+for (const t of toks2) {
+  if (t.revoked_at !== T1) throw new Error("revoked_at drifted on re-init: " + JSON.stringify(t));
+  if (t.family_expires_at !== null) throw new Error("ceiling invented on re-init: " + JSON.stringify(t));
+}
+const code2 = db2.query("SELECT used_at FROM mcp_oauth_codes").get();
+if (code2.used_at !== T1) throw new Error("code used_at drifted on re-init: " + JSON.stringify(code2));
+
+// The upgraded schema still supports the full fresh OAuth flow end to end.
+const base = "http://127.0.0.1:43210";
+const url = (p) => new URL(base + p);
+const call = async (p, method, body, headers = {}) => {
+  const u = url(p);
+  const req = new Request(u, { method, body, headers });
+  const resp = await mod2.handlePublicRoute(req, u.pathname, method, u);
+  if (!resp) throw new Error("no response for " + p);
+  return resp;
+};
+const reg = await call("/register", "POST", JSON.stringify({
+  redirect_uris: ["http://127.0.0.1:9999/cb"],
+  client_name: "UpgradedClient",
+  token_endpoint_auth_method: "none",
+}), { "Content-Type": "application/json" });
+if (reg.status !== 201) throw new Error("register " + reg.status);
+const client = await reg.json();
+const crypto = await import("node:crypto");
+const verifier = "y".repeat(50);
+const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+const params = new URLSearchParams({
+  response_type: "code",
+  client_id: client.client_id,
+  redirect_uri: "http://127.0.0.1:9999/cb",
+  code_challenge: challenge,
+  code_challenge_method: "S256",
+  state: "s-up",
+  resource: base + "/mcp",
+});
+const authResp = await call("/oauth/authorize?" + params.toString(), "GET", undefined);
+if (authResp.status !== 200) throw new Error("authorize " + authResp.status);
+const html = await authResp.text();
+const nonce = /name="nonce" value="([^"]+)"/.exec(html)?.[1];
+if (!nonce) throw new Error("nonce missing");
+const postResp = await call("/oauth/authorize", "POST", new URLSearchParams({
+  nonce, hub_token: "legacy-upgrade-token", decision: "approve", bot_name: "UpgradedBot",
+}).toString(), { "Content-Type": "application/x-www-form-urlencoded" });
+if (postResp.status !== 302) throw new Error("approve " + postResp.status + " " + await postResp.text());
+const code = new URL(postResp.headers.get("Location")).searchParams.get("code");
+const tokenResp = await call("/oauth/token", "POST", new URLSearchParams({
+  grant_type: "authorization_code", code,
+  redirect_uri: "http://127.0.0.1:9999/cb", code_verifier: verifier,
+  client_id: client.client_id,
+}).toString(), { "Content-Type": "application/x-www-form-urlencoded" });
+if (tokenResp.status !== 200) throw new Error("token " + tokenResp.status + " " + await tokenResp.text());
+const tokens = await tokenResp.json();
+const info = mod2.validAccessToken(tokens.access_token, base + "/mcp");
+if (!info || info.peer_id !== "peer-upgrade-1") throw new Error("post-upgrade token: " + JSON.stringify(info));
+console.log("UPGRADE_OK");
+'''
+        module_uri = (REPO_ROOT / "broker" / "mcp_oauth.ts").resolve().as_uri()
+        script = script.replace('"./broker/mcp_oauth.ts"', json.dumps(module_uri))
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = Path(tmp) / "legacy_upgrade_check.ts"
+            script_path.write_text(script, encoding="utf-8")
+            db_file = Path(tmp) / "legacy_5b2abe67.db"
+            result = subprocess.run(
+                ["bun", str(script_path)],
+                cwd=REPO_ROOT,
+                env={**os.environ, "LEGACY_DB_PATH": str(db_file)},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("UPGRADE_OK", result.stdout)
+
+    def test_family_expires_at_migration_family_consistent_min_created_at(self) -> None:
+        # PR #506 blocker 3 regression: the family_expires_at migration must be
+        # FAMILY-consistent — every row in a (hub_id, family_id) group shares
+        # family_expires_at = MIN(created_at) + familyMaxTtlMs (never a
+        # per-row sliding value) — while legacy peer_id-less rows fail closed
+        # (revoked, no invented ceiling).
+        script = r'''
+import { Database } from "bun:sqlite";
+import { createMcpOAuthModule } from "./broker/mcp_oauth.ts";
+const dbPath = process.env.FAMILY_DB_PATH;
+if (!dbPath) throw new Error("FAMILY_DB_PATH missing");
+const FAM_TTL = 10_000;
+
+const insertRow = (db, hash, family, peerId, createdAt) => db.run(
+  `INSERT INTO mcp_oauth_tokens
+     (token_hash, kind, family_id, client_id, resource, scope, alias, peer_id,
+      token_fingerprint, hub_id, created_at, expires_at, family_expires_at, used_at, revoked_at)
+   VALUES (?, 'refresh', ?, 'family_client', 'http://127.0.0.1:43210/mcp', 'mcp', 'FamilyBot', ?,
+           'fp', 'default', ?, ?, NULL, NULL, NULL)`,
+  [hash, family, peerId, createdAt, createdAt + 30 * 24 * 3_600_000],
+);
+
+// First init creates the current schema; then rows are inserted in the
+// legacy pre-ceiling shape (family_expires_at NULL) — a rotated multi-row
+// family with mixed peer bindings.
+{
+  const db = new Database(dbPath);
+  createMcpOAuthModule({
+    db, hubToken: "family-token", enabled: true, now: () => 1,
+    familyMaxTtlMs: FAM_TTL, fallbackOrigin: (_req, url) => url.origin,
+    resolvePeerForBinding: () => "peer-family-1",
+  });
+  // famA: three rotated rows, peer_id bound, different created_at.
+  insertRow(db, "famA_row1", "famA", "peer-A", 1_000);
+  insertRow(db, "famA_row2", "famA", "peer-A", 2_000);
+  insertRow(db, "famA_row3", "famA", "peer-A", 3_000);
+  // famB: legacy rows without any peer binding — must fail closed.
+  insertRow(db, "famB_row1", "famB", null, 500);
+  insertRow(db, "famB_row2", "famB", null, 1_500);
+  // famC: mixed family — the bound row's ceiling must use the family-wide
+  // MIN(created_at), including the earlier legacy row.
+  insertRow(db, "famC_row1", "famC", "peer-C", 2_000);
+  insertRow(db, "famC_row2", "famC", null, 700);
+  db.close();
+}
+
+// Reboot: the migration runs on the pre-ceiling rows.
+const db = new Database(dbPath);
+createMcpOAuthModule({
+  db, hubToken: "family-token", enabled: true, now: () => 1_800_000_000_000,
+  familyMaxTtlMs: FAM_TTL, fallbackOrigin: (_req, url) => url.origin,
+  resolvePeerForBinding: () => "peer-family-1",
+});
+
+const famA = db.query("SELECT family_expires_at, revoked_at FROM mcp_oauth_tokens WHERE family_id = 'famA'").all();
+if (famA.length !== 3) throw new Error("famA rows: " + famA.length);
+for (const row of famA) {
+  if (row.family_expires_at !== 1_000 + FAM_TTL) {
+    throw new Error("famA ceiling not MIN(created_at)+ttl on every row: " + JSON.stringify(row));
+  }
+  if (row.revoked_at !== null) throw new Error("bound famA rows must survive: " + JSON.stringify(row));
+}
+
+const famB = db.query("SELECT family_expires_at, revoked_at FROM mcp_oauth_tokens WHERE family_id = 'famB'").all();
+if (famB.length !== 2) throw new Error("famB rows: " + famB.length);
+for (const row of famB) {
+  if (row.revoked_at === null) throw new Error("legacy famB rows must be revoked: " + JSON.stringify(row));
+  if (row.family_expires_at !== null) {
+    throw new Error("famB must fail closed without an invented ceiling: " + JSON.stringify(row));
+  }
+}
+
+const famCBound = db.query(
+  "SELECT family_expires_at, revoked_at FROM mcp_oauth_tokens WHERE family_id = 'famC' AND peer_id = 'peer-C'"
+).all();
+if (famCBound.length !== 1) throw new Error("famC bound rows: " + famCBound.length);
+// MIN(created_at) across ALL rows of the family (700), not just bound rows.
+if (famCBound[0].family_expires_at !== 700 + FAM_TTL) {
+  throw new Error("famC ceiling must anchor at the family-wide MIN: " + JSON.stringify(famCBound[0]));
+}
+if (famCBound[0].revoked_at !== null) throw new Error("famC bound row must survive: " + JSON.stringify(famCBound[0]));
+const famCLegacy = db.query(
+  "SELECT family_expires_at, revoked_at FROM mcp_oauth_tokens WHERE family_id = 'famC' AND peer_id IS NULL"
+).all();
+if (famCLegacy.length !== 1 || famCLegacy[0].revoked_at === null) {
+  throw new Error("famC legacy row must be revoked: " + JSON.stringify(famCLegacy));
+}
+console.log("FAMILY_OK");
+'''
+        module_uri = (REPO_ROOT / "broker" / "mcp_oauth.ts").resolve().as_uri()
+        script = script.replace('"./broker/mcp_oauth.ts"', json.dumps(module_uri))
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = Path(tmp) / "family_ceiling_check.ts"
+            script_path.write_text(script, encoding="utf-8")
+            db_file = Path(tmp) / "family_ceiling.db"
+            result = subprocess.run(
+                ["bun", str(script_path)],
+                cwd=REPO_ROOT,
+                env={**os.environ, "FAMILY_DB_PATH": str(db_file)},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("FAMILY_OK", result.stdout)
     def _two_families(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         client = self._register(client_name="OpsClient")
         _, tokens_a = self._full_flow(client, "f" * 52, bot_name="OpsBotA")

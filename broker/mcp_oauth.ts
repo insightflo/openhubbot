@@ -15,6 +15,9 @@
 // - The peer bound at approval is immutable: codes and tokens carry `peer_id`
 //   verbatim, `/mcp` looks it up by id only (never re-resolving, never
 //   auto-creating), and deleting the peer revokes its whole OAuth footprint.
+//   Legacy pre-`peer_id` rows fail closed everywhere (revoked by the migration,
+//   rejected by access/refresh/code validation): an alias alone can never
+//   re-prove the originally approved peer, so those connectors re-approve.
 // - Every token family has an absolute `family_expires_at` ceiling (default
 //   90d): refresh rotation preserves it and clamps both token expiries to it.
 // - Operator session listing and family/peer revocation never expose raw
@@ -110,7 +113,7 @@ export interface McpOAuthTokenRow {
 export interface McpOAuthAccessInfo {
   client_id: string;
   family_id: string;
-  /** Bound peer id, or null for legacy rows bound before the migration. */
+  /** Bound peer id. Null only for legacy rows, which every validator rejects. */
   peer_id: string | null;
   alias: string;
   resource: string;
@@ -529,15 +532,21 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
   `);
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_family ON mcp_oauth_tokens(family_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_expires ON mcp_oauth_tokens(expires_at)");
-  db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_peer ON mcp_oauth_tokens(peer_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_expires ON mcp_oauth_codes(expires_at)");
-  db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_peer ON mcp_oauth_codes(peer_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_requests_expires ON mcp_oauth_authorize_requests(expires_at)");
+  // idx_mcp_oauth_tokens_peer / idx_mcp_oauth_codes_peer are created strictly
+  // AFTER the ALTER TABLE migrations below, never here: on a real legacy
+  // (pre-peer_id) database the CREATE TABLE IF NOT EXISTS statements above are
+  // no-ops, so indexing peer_id before the column exists crashed startup with
+  // `SQLiteError: no such column: peer_id` (PR #506 blocker 1).
 
   // --- additive migrations (idempotent; existing DBs keep every row) --------
   // Immutable peer binding: `peer_id` is resolved exactly once at approval and
-  // copied to every token the code mints. Legacy rows are backfilled only when
-  // the stored alias unambiguously matches one live non-privileged peer.
+  // copied to every token the code mints. Legacy rows are NEVER backfilled by
+  // alias: an alias string alone cannot prove the current peer is the peer the
+  // operator originally approved (aliases can be deleted and re-registered by
+  // anyone), so pre-migration rows fail closed below and require a fresh OAuth
+  // approval instead of an alias guess.
   function tableColumns(table: string): Set<string> {
     const rows = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     return new Set(rows.map((r) => r.name));
@@ -547,48 +556,46 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
   const tokenColumns = tableColumns("mcp_oauth_tokens");
   if (!tokenColumns.has("peer_id")) db.run("ALTER TABLE mcp_oauth_tokens ADD COLUMN peer_id TEXT");
   if (!tokenColumns.has("family_expires_at")) db.run("ALTER TABLE mcp_oauth_tokens ADD COLUMN family_expires_at INTEGER");
-  function backfillPeerBinding(table: string): void {
-    let rows: Array<{ rid: number; alias: string }> = [];
-    try {
-      rows = db
-        .query(`SELECT rowid AS rid, alias FROM ${table} WHERE (peer_id IS NULL OR peer_id = '') AND alias != ''`)
-        .all() as Array<{ rid: number; alias: string }>;
-    } catch {
-      return;
-    }
-    for (const row of rows) {
-      const key = row.alias.trim().normalize("NFKC").toLowerCase();
-      if (!key) continue;
-      let hit: string | null = null;
-      try {
-        const candidates = db
-          .query(
-            `SELECT id, role, kind FROM peers
-             WHERE alias_key = ? OR LOWER(TRIM(COALESCE(alias, ''))) = ? OR LOWER(id) = ?`,
-          )
-          .all(key, key, key) as Array<{ id: string; role: string | null; kind: string | null }>;
-        const eligible = candidates.filter((c) => !isPrivilegedPeerRow(c));
-        const ids = new Set(eligible.map((c) => c.id));
-        if (ids.size === 1) hit = eligible[0].id;
-      } catch {
-        // No `peers` table (isolated module tests): nothing to backfill.
-        continue;
-      }
-      if (hit) {
-        try {
-          db.run(`UPDATE ${table} SET peer_id = ? WHERE rowid = ?`, [hit, row.rid]);
-        } catch {
-          /* Backfill is best-effort; missing rows simply stay legacy-null. */
-        }
-      }
-    }
+  // Peer-id indexes only once the columns are guaranteed to exist: fresh
+  // databases got them from CREATE TABLE above, legacy databases from the
+  // ALTER TABLE migrations that just ran.
+  if (tableColumns("mcp_oauth_tokens").has("peer_id")) {
+    db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_peer ON mcp_oauth_tokens(peer_id)");
   }
-  backfillPeerBinding("mcp_oauth_codes");
-  backfillPeerBinding("mcp_oauth_tokens");
-  // Absolute family ceiling for legacy rows: anchored at the family's first
-  // issue, never at the migration instant.
+  if (tableColumns("mcp_oauth_codes").has("peer_id")) {
+    db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_peer ON mcp_oauth_codes(peer_id)");
+  }
+
+  // Fail closed on legacy rows without an immutable peer binding (blocker 2):
+  // every pre-migration token is revoked and every unused pre-migration code
+  // is consumed, so a deleted + re-created same-alias peer can never inherit a
+  // pre-migration token and `revokeAllForPeer` can never miss an active token
+  // (rows without a peer binding are never active). COALESCE keeps the original
+  // revocation timestamp, so re-running the migration stays idempotent.
+  const migrationAt = now();
   db.run(
-    "UPDATE mcp_oauth_tokens SET family_expires_at = created_at + ? WHERE family_expires_at IS NULL",
+    "UPDATE mcp_oauth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE peer_id IS NULL OR peer_id = ''",
+    [migrationAt],
+  );
+  db.run(
+    "UPDATE mcp_oauth_codes SET used_at = COALESCE(used_at, ?) WHERE used_at IS NULL AND (peer_id IS NULL OR peer_id = '')",
+    [migrationAt],
+  );
+  // Family-consistent absolute ceiling for legacy rows (blocker 3): every row
+  // in a family shares family_expires_at = MIN(created_at) + familyMaxTtlMs
+  // (anchored at the family's first issue, never the migration instant, never
+  // per-row), so rotated rows cannot slide the ceiling forward. Families whose
+  // rows never got an immutable peer binding (legacy peer_id IS NULL, or a
+  // pruned root with no bound rows left) fail closed above instead of being
+  // handed a freshly invented ceiling: they stay revoked, family_expires_at
+  // stays NULL, and re-approval is required.
+  db.run(
+    `UPDATE mcp_oauth_tokens
+     SET family_expires_at = (
+       SELECT MIN(s.created_at) FROM mcp_oauth_tokens AS s
+       WHERE s.hub_id = mcp_oauth_tokens.hub_id AND s.family_id = mcp_oauth_tokens.family_id
+     ) + ?
+     WHERE family_expires_at IS NULL AND peer_id IS NOT NULL AND peer_id != ''`,
     [familyMaxTtlMs],
   );
 
@@ -732,6 +739,11 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
     if (row.kind !== "access") return null;
     if (row.revoked_at !== null) return null;
     if (row.used_at !== null) return null;
+    // Fail closed on legacy rows without an immutable peer binding (blocker
+    // 2): a token that never recorded which peer the operator approved can
+    // never prove its sender — an alias match proves nothing once the alias
+    // could have been deleted and re-registered — so it is 401 invalid_token.
+    if (row.peer_id === null || row.peer_id === undefined || String(row.peer_id).trim() === "") return null;
     if (row.expires_at <= at) return null;
     // Belt-and-braces: the absolute family ceiling always bounds access tokens
     // too, even for rows written before the clamp existed.
@@ -1595,6 +1607,13 @@ ${introHtml}
         | null;
       if (!codeRow) return jsonError("invalid_grant", "invalid authorization code", 400, undefined, true);
       if (codeRow.hub_id !== hubId) return jsonError("invalid_grant", "invalid authorization code", 400, undefined, true);
+      // Fail closed on codes without an immutable peer binding (blocker 2):
+      // legacy rows migrated in without peer_id, or a deployment without a
+      // peer-binding resolver. The exchange refuses to mint tokens that can
+      // never prove their sender; the connector must re-approve.
+      if (codeRow.peer_id === null || codeRow.peer_id === undefined || String(codeRow.peer_id).trim() === "") {
+        return jsonError("invalid_grant", "authorization code has no bound peer; re-approve the connection", 400, undefined, true);
+      }
       if (!fingerprintOk(codeRow.token_fingerprint)) {
         return jsonError("invalid_grant", "authorization code is no longer valid", 400, undefined, true);
       }
@@ -1652,6 +1671,13 @@ ${introHtml}
       if (row.kind !== "refresh" || row.hub_id !== hubId) return { ok: false, error: "invalid_grant" };
       if (!fingerprintOk(row.token_fingerprint)) return { ok: false, error: "invalid_grant" };
       if (row.client_id !== client.client_id) return { ok: false, error: "invalid_grant" };
+      // Fail closed on legacy rows without an immutable peer binding (blocker
+      // 2): refresh must never re-attach a token to whatever peer happens to
+      // own the alias today. The migration revoked these rows; even a row that
+      // lost its binding afterwards stays unusable.
+      if (row.peer_id === null || row.peer_id === undefined || String(row.peer_id).trim() === "") {
+        return { ok: false, error: "invalid_grant" };
+      }
       if (row.used_at !== null) {
         // Replay of an already-rotated refresh token: revoke the whole family.
         revokeFamily(row.family_id, atMs);
