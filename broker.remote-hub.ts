@@ -39,6 +39,7 @@ import {
   type NotifyMode,
 } from "./broker/notify_policy";
 import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
+import { createPairingBootstrapModule } from "./broker/pairing_bootstrap";
 import { createPeerResumeModule } from "./broker/peer_resume";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInferredActivity } from "./broker/inferred_activity";
@@ -476,6 +477,46 @@ const peerTokens = createPeerTokensModule({
 });
 // Resume keys (broker/peer_resume.ts): a restarted temporary bot returns as itself.
 const peerResume = createPeerResumeModule({ db, hubId: "default" });
+// Phase 0-B hardened pairing bootstrap & download-free cloud polling
+// (broker/pairing_bootstrap.ts): reuses peerTokens + core poll/send primitives.
+const pairingBootstrap = createPairingBootstrapModule({
+  db,
+  hubId: "default",
+  peerTokens,
+  hasHubToken: () => Boolean(HUB_TOKEN),
+  getPeer: (peerId) => {
+    const p = getPeer(peerId);
+    return p ? { id: p.id, alias: p.alias, status: p.status, last_seen: p.last_seen } : null;
+  },
+  isPeerRevoked: (peerId) => isRevoked(peerId),
+  pollMessages: (input) => handlePollMessages(input),
+  sendMessage: (input) => handleSendMessage(input),
+  filterOwnedUndeliveredIds: (peerId, candidateIds) => {
+    const clean = [...new Set(candidateIds)].filter((n) => Number.isInteger(n) && n > 0);
+    if (clean.length === 0) return [];
+    const peer = getPeer(peerId);
+    const targets = undeliveredTargetIdsForPeer(peer, peerId);
+    if (targets.length === 0) return [];
+    const idPh = clean.map(() => "?").join(", ");
+    const tgtPh = targets.map(() => "?").join(", ");
+    const rows = db.query(
+      `SELECT id FROM messages WHERE delivered = 0 AND id IN (${idPh}) AND to_id IN (${tgtPh})`,
+    ).all(...clean, ...targets) as { id: number }[];
+    return rows.map((r) => r.id);
+  },
+  markMessagesDelivered: (ids) => {
+    if (ids.length === 0) return;
+    noteMessagesPickedUp(markMessagesDeliveredByIds(ids));
+    for (const id of ids) advanceTasksOnMessageDelivered(id);
+    broadcastSnapshot();
+  },
+  hasMessageInRoom: (messageId, roomId) => {
+    const row = db.query("SELECT id, room_id FROM messages WHERE id = ?").get(messageId) as { id: number; room_id: string | null } | null;
+    if (!row) return false;
+    if (!roomId) return true;
+    return row.room_id === roomId || row.room_id === null;
+  },
+});
 /** Label of the token `/register` auto-issues for `issue_peer_token: true`. */
 const REGISTER_BOOTSTRAP_TOKEN_LABEL = "register-bootstrap";
 // HttpOnly dashboard session cookie (broker/sse_cookie.ts).
@@ -20596,6 +20637,7 @@ function deletePeerCascade(id: string, { forget = false } = {}) {
     deletePeer.run(id);
     for (const target of [id, ...childIds]) {
       peerTokens.revokeAllForPeer(target);
+      pairingBootstrap.revokeAllForPeer(target);
       if (forget) peerResume.forget(target);
     }
   })();
@@ -21750,10 +21792,7 @@ function handleSendMessage(
       }
     }
   }
-  if (proactive) {
-    return { ok: true, message_id: id, to_id: target.id, to_alias: target.alias, room_id: roomId };
-  }
-  return { ok: true, to_id: target.id, to_alias: target.alias };
+  return { ok: true, message_id: id, to_id: target.id, to_alias: target.alias, room_id: roomId };
 }
 
 const peerInterruptState = new Map<string, { seq: number; requested_at: string; room_id: string | null }>();
@@ -27807,6 +27846,10 @@ async function route(req: Request, url: URL): Promise<Response> {
   // Same-origin checks and no-store headers apply to the dashboard-facing API surface.
   const api = path.startsWith("/api/") || path.startsWith("/attachments");
   const bootstrapRoute = method === "GET" ? /^\/bootstrap\/([A-Za-z0-9_-]{16,80})$/.exec(path) : null;
+  const pairingPreviewRoute = (method === "GET" || method === "HEAD")
+    ? /^\/pairing\/(ohb_pair_[A-Za-z0-9_-]{32,64})$/.exec(path)
+    : null;
+  const pairingClaimRoute = method === "POST" && path === "/api/pairing/claim";
   const isGetOrHead = method === "GET" || method === "HEAD";
   const publicShell = (isGetOrHead && (
     path === "/" ||
@@ -27823,7 +27866,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     path === "/sw.js" ||
     path === "/skills/peers/SKILL.md" ||
     path.startsWith("/assets/bot-avatars/")
-  )) || (method === "GET" && !!bootstrapRoute);
+  )) || (method === "GET" && !!bootstrapRoute) || !!pairingPreviewRoute || pairingClaimRoute;
   const attachmentDownload = method === "GET" || method === "HEAD" ? /^\/attachments\/([^/]+)$/.exec(path) : null;
   const telephonyWebhookSecretBypass = method === "POST" && rawPath === "/api/webhooks/telephony" && telephony.hasValidTelephonyWebhookSecret(req);
   // Signed share links bypass the Bearer gate: a valid non-expired HMAC on
@@ -27923,6 +27966,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (peerTokens.looksLikePeerToken(bearer) && peerTokens.isRevokedToken(bearer)) {
         return Response.json({
           error: "peer_token_revoked",
+          stop_polling: true,
           message: "This peer token was revoked by the operator. Run 'peers connect --reissue-peer-token' to reconnect.",
         }, { status: 401 });
       }
@@ -28086,6 +28130,47 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (bootstrapRoute) {
       return serveCloudBootstrapScript(bootstrapRoute[1], url.searchParams.get("format") ?? "json");
+    }
+    if (pairingPreviewRoute) {
+      const previewResp = pairingBootstrap.previewPairing(pairingPreviewRoute[1]);
+      if (method === "HEAD") {
+        return new Response(null, { status: previewResp.status, headers: previewResp.headers });
+      }
+      return previewResp;
+    }
+    if (pairingClaimRoute) {
+      const claimBody = await readJsonObject(req);
+      let clientIp = "";
+      try {
+        clientIp = brokerServer?.requestIP(req)?.address ?? "";
+      } catch {
+        clientIp = "";
+      }
+      return pairingBootstrap.claimPairing(claimBody, clientIp);
+    }
+    if (method === "POST" && path === "/api/pairing/poll") {
+      const pollBody = await readJsonObject(req, { allowEmpty: true });
+      const boundPeerId = bindPeerIdentity(req, pollBody, ["peer_id", "id"]);
+      const targetPeerId = boundPeerId
+        ?? (typeof pollBody.peer_id === "string" && pollBody.peer_id.trim()
+          ? pollBody.peer_id.trim()
+          : (typeof pollBody.id === "string" ? pollBody.id.trim() : ""));
+      if (!targetPeerId) {
+        throw new RequestValidationError("peer_id is required");
+      }
+      return pairingBootstrap.handleCloudPoll(targetPeerId, pollBody);
+    }
+    if (method === "POST" && path === "/api/pairing/respond") {
+      const respBody = await readJsonObject(req);
+      const boundPeerId = bindPeerIdentity(req, respBody, ["peer_id", "from_id", "id"]);
+      const senderPeerId = boundPeerId
+        ?? (typeof respBody.peer_id === "string" && respBody.peer_id.trim()
+          ? respBody.peer_id.trim()
+          : (typeof respBody.from_id === "string" ? respBody.from_id.trim() : ""));
+      if (!senderPeerId) {
+        throw new RequestValidationError("peer_id or from_id is required");
+      }
+      return pairingBootstrap.handleCloudRespond(senderPeerId, respBody);
     }
     if (attachmentDownload) {
       return await handleDownloadAttachment(decodeURIComponent(attachmentDownload[1]), method, req, url.searchParams.get("inline") === "1");
@@ -28777,6 +28862,23 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
       const bBody = await readJsonObject(req, { allowEmpty: true });
       return createCloudBootstrap(decodeURIComponent(peerBootstrapRoute[1]), req, url, bBody);
+    }
+    const peerPairingRoute = /^\/api\/peers\/([^/]+)\/pairing(?:\/(\d+))?$/.exec(path);
+    if (peerPairingRoute) {
+      if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
+      const targetPid = decodeURIComponent(peerPairingRoute[1]);
+      const codeIdRaw = peerPairingRoute[2];
+      if (method === "POST" && !codeIdRaw) {
+        const pBody = await readJsonObject(req, { allowEmpty: true });
+        return pairingBootstrap.createPairing(targetPid, inferPublicOrigin(req, url), pBody);
+      }
+      if (method === "GET" && !codeIdRaw) {
+        return pairingBootstrap.listPairings(targetPid);
+      }
+      if (method === "DELETE" && codeIdRaw) {
+        return pairingBootstrap.revokePairing(targetPid, Number(codeIdRaw));
+      }
+      return Response.json({ error: "method_not_allowed" }, { status: 405 });
     }
     const peerHandoffRoute = /^\/api\/peers\/([^/]+)\/handoff$/.exec(path);
     if (method === "POST" && peerHandoffRoute) {
