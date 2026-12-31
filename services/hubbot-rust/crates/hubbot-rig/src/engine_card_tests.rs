@@ -502,3 +502,35 @@ async fn a_deploy_request_is_read_twice_and_some_never() {
         assert_eq!(llm.requests().len(), 2);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real model"]
+async fn probe_deploys() {
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    let broker = approval_hub().await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = Arc::new(engine);
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut running = Vec::new();
+    for case in input["cases"].as_array().unwrap().clone() {
+        let (engine, gate, config) = (engine.clone(), gate.clone(), config.clone());
+        running.push(tokio::spawn(async move {
+            let _permit = gate.acquire().await.unwrap();
+            let started = std::time::Instant::now();
+            let request = case["request"].clone();
+            let by_words = crate::verified_deploy::plainly_the_persons(&request);
+            let answer = engine
+                .check_deploy_request(VerifiedDeployRequest { request, config: Some(config) })
+                .await;
+            json!({"case": case["id"], "by_words": by_words, "ms": started.elapsed().as_millis() as u64, "answer": answer})
+        }));
+    }
+    let mut out = Vec::new();
+    for task in running {
+        out.push(task.await.unwrap());
+    }
+    std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
