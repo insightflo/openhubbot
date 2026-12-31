@@ -155,7 +155,8 @@
 5. **Hash 라우팅 `#tasks/:id` 채택**: 웹 SPA 딥링크는 `#tasks/:id`를 사용하여 기존 REST JSON API `/tasks/:id`와의 경로 충돌을 완전히 방지한다.
 6. **최소 권한 API 및 Fail-Open 계약**:
    - `GET /api/tasks/:id/workspace`는 **운영자 전용(operator-only)**으로 보호한다.
-   - `GET /api/tasks?include_execution_summary=1`은 최소 권한·배치 조인(0 N+1)을 지키며, Rust sidecar `503` 시 `0`으로 위장하지 않고 **`null` / `unmeasured`**를 반환한다. `>200` 건 목록은 반드시 페이지네이션을 강제한다.
+   - `GET /api/tasks/:id/workspace`는 연결된 작업 목록을 **절대 묵시적으로 잘라내지 않는다**: 응답 `execution`에 항상 `jobs_total` / `jobs_has_more` / `jobs_next_cursor`를 명시하고(`jobs_cursor` / `jobs_limit` 선택 쿼리 파라미터), UI는 남은 개수 + `[더 보기]` 커서 페이지네이션으로 이어 불러온다(zero silent 50-item truncation).
+   - `GET /api/tasks?include_execution_summary=1`은 최소 권한·배치 조인(0 N+1)을 지키며, Rust sidecar `503` 시 `0`으로 위장하지 않고 **`null` / `unmeasured`**를 반환한다. `>200` 건 목록은 **필수 페이지네이션** — `limit <= 200` + `after_id` 커서(`limit > 200`은 명시 거부 또는 `200` 클램프 + `has_more`/`next_cursor`)으로 강제한다(`PR #503` 1:1 정합).
 7. **명시적(Explicit) vs 추론(Derived) 조직/사업 단위 분리**: 영속 할당된 `org_unit_id`/`biz_unit_id`와 휴리스틱 추론 값을 별도 필드로 엄격 분리한다.
 8. **`jobs.rs` `CANONICAL_COLS` 마이그레이션 안전성**: `hubbot_jobs`에 `task_id`/`schedule_id` 추가 시 `CANONICAL_COLS` 및 기존 쿼리/스냅샷 호환 마이그레이션을 무중단으로 보장한다.
 
