@@ -443,7 +443,7 @@ function parseOptions(raw: string | null): string[] {
   }
 }
 
-function alike(a: string, b: string): number {
+export function alike(a: string, b: string): number {
   const pairs = (text: string) => {
     const letters = [...text.toLowerCase()].filter((ch) => /[\p{L}\p{N}]/u.test(ch));
     return new Set(letters.slice(1).map((ch, at) => letters[at] + ch));
