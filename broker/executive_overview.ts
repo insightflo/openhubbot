@@ -1,14 +1,15 @@
-// Unified Executive Company Dashboard v4 Overview SSOT (`GET /api/executive-overview`).
+// Unified Executive Company Dashboard v4 Overview SSOT (`GET /api/executive-overview`)
+// & Paginated Drilldown Tasks (`GET /api/executive-overview/tasks`).
 //
-// Aggregates strictly from authoritative server SQLite tables in batched queries
-// (zero N+1):
-//   - Top-level KPIs (orgs, businesses, tasks, ceo_decisions, bots, queues)
-//   - Org rows (`unit_kind='org'` or transparent existing units + explicit `unassigned`)
-//   - Business rows (preserving each measure's OWN native window!) + financial_summary
-//   - Operations (strictly separating live snapshot vs rolling last_24h)
-//   - Dual-link Org × Business Matrix (NEVER inferring both sides from one link!)
-//   - Prioritized CEO Decisions matching kpis.ceo_decisions
-//   - True state-transition activity time summary (`peer_activity_spans.ts`)
+// Both endpoints share a single pure classification pipeline
+// (`computeExecutiveClassification`) over batched authoritative SQLite reads
+// (zero N+1), guaranteeing 100% ID-set parity between summary counts and
+// drilldown drawers across all 5 scopes:
+//   - `org` (explicit `org_unit_id` first, else unique display-org role, window-scoped done)
+//   - `business` (explicit `business_unit_id` or `company_cycles.bets_json[].task_id`)
+//   - `matrix_cell` (strictly dual-verified active tasks)
+//   - `matrix_unlinked` (active tasks missing org, business, or both; disjoint from matrix cells)
+//   - `kpi_tasks` (exact server status, overdue, and window-scoped done classification)
 
 import type { Database } from "bun:sqlite";
 import {
@@ -23,6 +24,46 @@ import {
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const round1 = (value: number): number => Math.round(value * 10) / 10;
+
+type OrgLinkSource = "explicit" | "unique_role" | "none";
+type BusinessLinkSource = "explicit" | "cycle_bet" | "none";
+type DrilldownScope = "org" | "business" | "matrix_cell" | "matrix_unlinked" | "kpi_tasks";
+type DrilldownTaskFilter =
+  | "all"
+  | "open"
+  | "in_progress"
+  | "review"
+  | "queued"
+  | "overdue"
+  | "done_window"
+  | "done_all";
+type UnlinkedCategory = "all" | "missing_business" | "missing_org" | "missing_both";
+
+const VALID_SCOPES = new Set<DrilldownScope>([
+  "org",
+  "business",
+  "matrix_cell",
+  "matrix_unlinked",
+  "kpi_tasks",
+]);
+
+const VALID_TASK_FILTERS = new Set<DrilldownTaskFilter>([
+  "all",
+  "open",
+  "in_progress",
+  "review",
+  "queued",
+  "overdue",
+  "done_window",
+  "done_all",
+]);
+
+const VALID_UNLINKED_CATEGORIES = new Set<UnlinkedCategory>([
+  "all",
+  "missing_business",
+  "missing_org",
+  "missing_both",
+]);
 
 interface CompanyUnitView {
   id: number;
@@ -126,6 +167,42 @@ interface TaskRowLite {
   completed_at: string | null;
 }
 
+interface ClassifiedTask extends TaskRowLite {
+  assignees: string[];
+  isOverdue: boolean;
+  isDoneInWindow: boolean;
+  displayOrgId: number | null;
+  displayOrgSource: OrgLinkSource;
+  matrixOrgId: number | null;
+  matrixOrgSource: OrgLinkSource;
+  matrixBizId: number | null;
+  matrixBizSource: BusinessLinkSource;
+  resolvedBizId: number | null;
+  resolvedBizSource: BusinessLinkSource;
+}
+
+interface OrgTaskBucket {
+  windowPlanned: ClassifiedTask[];
+  open: ClassifiedTask[];
+  windowDone: ClassifiedTask[];
+  inProgress: ClassifiedTask[];
+  review: ClassifiedTask[];
+  queued: ClassifiedTask[];
+  overdue: ClassifiedTask[];
+  doneAll: ClassifiedTask[];
+}
+
+interface BusinessTaskBucket {
+  all: ClassifiedTask[];
+  open: ClassifiedTask[];
+  doneAll: ClassifiedTask[];
+  doneWindow: ClassifiedTask[];
+  inProgress: ClassifiedTask[];
+  review: ClassifiedTask[];
+  queued: ClassifiedTask[];
+  overdue: ClassifiedTask[];
+}
+
 interface DecisionItem {
   id: string;
   source_kind: "approval" | "person_question" | "org_case" | "task_review" | "business_review" | "incident" | "bot_degraded";
@@ -154,10 +231,70 @@ function parseAssignees(raw: string | null | undefined): string[] {
   }
 }
 
+function parseBoundedInt(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+  name: string,
+  ValidationError: new (message: string) => Error,
+): number {
+  if (raw === null || raw.trim() === "") return fallback;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new ValidationError(`${name} must be an integer`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new ValidationError(`${name} must be between ${min} and ${max}`);
+  }
+  return n;
+}
+
+function parsePositiveId(
+  raw: string | null,
+  name: string,
+  ValidationError: new (message: string) => Error,
+): number {
+  if (raw === null || raw.trim() === "") {
+    throw new ValidationError(`${name} is required`);
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new ValidationError(`${name} must be a positive integer`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new ValidationError(`${name} must be a positive integer`);
+  }
+  return n;
+}
+
+function filterTasksByMode(tasks: ClassifiedTask[], mode: DrilldownTaskFilter): ClassifiedTask[] {
+  switch (mode) {
+    case "all":
+      return tasks;
+    case "open":
+      return tasks.filter((t) => t.status !== "done");
+    case "in_progress":
+      return tasks.filter((t) => t.status === "in_progress");
+    case "review":
+      return tasks.filter((t) => t.status === "review");
+    case "queued":
+      return tasks.filter((t) => t.status !== "done" && t.status !== "in_progress" && t.status !== "review");
+    case "overdue":
+      return tasks.filter((t) => t.isOverdue);
+    case "done_window":
+      return tasks.filter((t) => t.isDoneInWindow);
+    case "done_all":
+      return tasks.filter((t) => t.status === "done");
+  }
+}
+
 export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
   const { db, RequestValidationError } = deps;
 
-  function buildExecutiveOverview(rawWindow: string | null | undefined, nowMs: number = Date.now()) {
+  function computeExecutiveClassification(rawWindow: string | null | undefined, nowMs: number = Date.now()) {
     let windowKey: ActivityWindowKey;
     try {
       windowKey = normalizeActivityWindow(rawWindow);
@@ -189,14 +326,341 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const allTasks = db.query(
       `SELECT id, title, status, priority, assignees_json, room_id, due_at,
               org_unit_id, business_unit_id, created_at, updated_at, completed_at
-       FROM tasks`,
+       FROM tasks
+       ORDER BY id ASC`,
     ).all() as TaskRowLite[];
 
-    const parsedTasks = allTasks.map((t) => ({
-      ...t,
-      assignees: parseAssignees(t.assignees_json),
-      isOverdue: t.status !== "done" && Boolean(t.due_at && Date.parse(t.due_at) < winEndMs),
-    }));
+    // 2. Partition company_units cleanly by unit_kind (never overwriting or guessing)
+    const explicitOrgs = allUnits.filter((u) => (u.unit_kind ?? "unit") === "org");
+    const explicitBusinesses = allUnits.filter((u) => (u.unit_kind ?? "unit") === "business");
+    const unclassifiedUnits = allUnits.filter((u) => (u.unit_kind ?? "unit") === "unit");
+
+    const explicitOrgIdSet = new Set(explicitOrgs.map((u) => u.id));
+    const explicitBizIdSet = new Set(explicitBusinesses.map((u) => u.id));
+
+    const orgUnitsToDisplay = explicitOrgs.length > 0 ? explicitOrgs : unclassifiedUnits;
+    const displayOrgIdSet = new Set(orgUnitsToDisplay.map((u) => u.id));
+
+    const bizUnitsToDisplay = [
+      ...explicitBusinesses,
+      ...unclassifiedUnits.filter((u) => (u.measures ?? []).some((m) => m.kind === "result")),
+    ];
+    const displayBizIdSet = new Set(bizUnitsToDisplay.map((u) => u.id));
+
+    // Deterministic unique org membership per bot (explicit orgs vs display orgs)
+    const botToExplicitOrgIds = new Map<string, Set<number>>();
+    for (const org of explicitOrgs) {
+      for (const role of org.roles ?? []) {
+        if (!role.bot_id || role.bot_id === deps.hubBotId) continue;
+        let set = botToExplicitOrgIds.get(role.bot_id);
+        if (!set) botToExplicitOrgIds.set(role.bot_id, set = new Set());
+        set.add(org.id);
+      }
+    }
+
+    const botToDisplayOrgIds = new Map<string, Set<number>>();
+    for (const org of orgUnitsToDisplay) {
+      for (const role of org.roles ?? []) {
+        if (!role.bot_id || role.bot_id === deps.hubBotId) continue;
+        let set = botToDisplayOrgIds.get(role.bot_id);
+        if (!set) botToDisplayOrgIds.set(role.bot_id, set = new Set());
+        set.add(org.id);
+      }
+    }
+
+    // Map cycle bets -> business unit IDs (from company_cycles)
+    const cycleBizByTaskId = new Map<number, number>();
+    const cycleDisplayBizByTaskId = new Map<number, number>();
+    const cycleTaskIdsByUnitId = new Map<number, Set<number>>();
+    for (const unit of allUnits) {
+      const taskSet = new Set<number>();
+      const cyclesToScan = [
+        ...(unit.cycle ? [unit.cycle] : []),
+        ...(unit.past ?? []),
+      ];
+      for (const cycle of cyclesToScan) {
+        for (const bet of cycle.bets ?? []) {
+          if (typeof bet.task_id === "number" && bet.task_id > 0) {
+            taskSet.add(bet.task_id);
+            if ((unit.unit_kind ?? "unit") === "business" && !cycleBizByTaskId.has(bet.task_id)) {
+              cycleBizByTaskId.set(bet.task_id, unit.id);
+            }
+            if (displayBizIdSet.has(unit.id) && !cycleDisplayBizByTaskId.has(bet.task_id)) {
+              cycleDisplayBizByTaskId.set(bet.task_id, unit.id);
+            }
+          }
+        }
+      }
+      cycleTaskIdsByUnitId.set(unit.id, taskSet);
+    }
+
+    // 3. Single-pass deterministic classification of every task
+    const resolveOrgLink = (
+      orgUnitId: number | null,
+      assignees: string[],
+      validOrgIds: Set<number>,
+      botOrgMap: Map<string, Set<number>>,
+    ): { id: number | null; source: OrgLinkSource } => {
+      if (orgUnitId !== null && validOrgIds.has(orgUnitId)) {
+        return { id: orgUnitId, source: "explicit" };
+      }
+      const matched = new Set<number>();
+      for (const assignee of assignees) {
+        if (assignee === deps.hubBotId) continue;
+        const orgIds = botOrgMap.get(assignee);
+        if (orgIds) {
+          for (const oid of orgIds) matched.add(oid);
+        }
+      }
+      if (matched.size === 1) {
+        return { id: [...matched][0]!, source: "unique_role" };
+      }
+      return { id: null, source: "none" };
+    };
+
+    const parsedTasks: ClassifiedTask[] = allTasks.map((t) => {
+      const assignees = parseAssignees(t.assignees_json);
+      const isOverdue = t.status !== "done" && Boolean(t.due_at && Date.parse(t.due_at) < winEndMs);
+      const isDoneInWindow =
+        t.status === "done" &&
+        Boolean(t.completed_at && t.completed_at >= rangeStartIso && t.completed_at <= rangeEndIso);
+
+      const displayOrg = resolveOrgLink(t.org_unit_id, assignees, displayOrgIdSet, botToDisplayOrgIds);
+      const matrixOrg = resolveOrgLink(t.org_unit_id, assignees, explicitOrgIdSet, botToExplicitOrgIds);
+
+      let matrixBizId: number | null = null;
+      let matrixBizSource: BusinessLinkSource = "none";
+      if (t.business_unit_id !== null && explicitBizIdSet.has(t.business_unit_id)) {
+        matrixBizId = t.business_unit_id;
+        matrixBizSource = "explicit";
+      } else {
+        const fromCycle = cycleBizByTaskId.get(t.id);
+        if (fromCycle !== undefined && explicitBizIdSet.has(fromCycle)) {
+          matrixBizId = fromCycle;
+          matrixBizSource = "cycle_bet";
+        }
+      }
+
+      let resolvedBizId: number | null = null;
+      let resolvedBizSource: BusinessLinkSource = "none";
+      if (t.business_unit_id !== null && displayBizIdSet.has(t.business_unit_id)) {
+        resolvedBizId = t.business_unit_id;
+        resolvedBizSource = "explicit";
+      } else {
+        const fromDisplayCycle = cycleDisplayBizByTaskId.get(t.id);
+        if (fromDisplayCycle !== undefined && displayBizIdSet.has(fromDisplayCycle)) {
+          resolvedBizId = fromDisplayCycle;
+          resolvedBizSource = "cycle_bet";
+        }
+      }
+
+      return {
+        ...t,
+        assignees,
+        isOverdue,
+        isDoneInWindow,
+        displayOrgId: displayOrg.id,
+        displayOrgSource: displayOrg.source,
+        matrixOrgId: matrixOrg.id,
+        matrixOrgSource: matrixOrg.source,
+        matrixBizId,
+        matrixBizSource,
+        resolvedBizId,
+        resolvedBizSource,
+      };
+    });
+
+    // 4. Org buckets (SSOT for orgs[] AND scope=org)
+    const emptyOrgBucket = (): OrgTaskBucket => ({
+      windowPlanned: [],
+      open: [],
+      windowDone: [],
+      inProgress: [],
+      review: [],
+      queued: [],
+      overdue: [],
+      doneAll: [],
+    });
+
+    const orgBuckets = new Map<number | null, OrgTaskBucket>();
+    for (const unit of orgUnitsToDisplay) {
+      orgBuckets.set(unit.id, emptyOrgBucket());
+    }
+    orgBuckets.set(null, emptyOrgBucket());
+
+    for (const task of parsedTasks) {
+      let bucket = orgBuckets.get(task.displayOrgId);
+      if (!bucket) {
+        bucket = emptyOrgBucket();
+        orgBuckets.set(task.displayOrgId, bucket);
+      }
+      if (task.status === "done") {
+        bucket.doneAll.push(task);
+        if (task.isDoneInWindow) {
+          bucket.windowDone.push(task);
+          bucket.windowPlanned.push(task);
+        }
+      } else {
+        bucket.open.push(task);
+        bucket.windowPlanned.push(task);
+        if (task.status === "in_progress") bucket.inProgress.push(task);
+        else if (task.status === "review") bucket.review.push(task);
+        else bucket.queued.push(task);
+        if (task.isOverdue) bucket.overdue.push(task);
+      }
+    }
+
+    // 5. Business buckets (SSOT for businesses[] AND scope=business)
+    const businessBuckets = new Map<number, BusinessTaskBucket>();
+    for (const unit of bizUnitsToDisplay) {
+      const cycleIds = cycleTaskIdsByUnitId.get(unit.id);
+      const bucket: BusinessTaskBucket = {
+        all: [],
+        open: [],
+        doneAll: [],
+        doneWindow: [],
+        inProgress: [],
+        review: [],
+        queued: [],
+        overdue: [],
+      };
+      for (const task of parsedTasks) {
+        const linked =
+          task.business_unit_id === unit.id ||
+          Boolean(cycleIds && cycleIds.has(task.id));
+        if (!linked) continue;
+        bucket.all.push(task);
+        if (task.status === "done") {
+          bucket.doneAll.push(task);
+          if (task.isDoneInWindow) bucket.doneWindow.push(task);
+        } else {
+          bucket.open.push(task);
+          if (task.status === "in_progress") bucket.inProgress.push(task);
+          else if (task.status === "review") bucket.review.push(task);
+          else bucket.queued.push(task);
+          if (task.isOverdue) bucket.overdue.push(task);
+        }
+      }
+      businessBuckets.set(unit.id, bucket);
+    }
+
+    // 6. Dual-link Org × Business Matrix & Unlinked buckets (strictly disjoint partition of open tasks!)
+    const matrixCellTasks = new Map<string, ClassifiedTask[]>();
+    for (const org of explicitOrgs) {
+      for (const biz of explicitBusinesses) {
+        matrixCellTasks.set(`${org.id}:${biz.id}`, []);
+      }
+    }
+
+    const unlinkedTasks: Record<UnlinkedCategory, ClassifiedTask[]> = {
+      all: [],
+      missing_business: [],
+      missing_org: [],
+      missing_both: [],
+    };
+
+    for (const task of parsedTasks) {
+      if (task.status === "done") continue;
+      if (task.matrixOrgId !== null && task.matrixBizId !== null) {
+        const cellList = matrixCellTasks.get(`${task.matrixOrgId}:${task.matrixBizId}`);
+        if (cellList) {
+          cellList.push(task);
+          continue;
+        }
+      }
+      unlinkedTasks.all.push(task);
+      if (task.matrixBizId === null && task.matrixOrgId === null) {
+        unlinkedTasks.missing_both.push(task);
+      } else if (task.matrixBizId === null) {
+        unlinkedTasks.missing_business.push(task);
+      } else {
+        unlinkedTasks.missing_org.push(task);
+      }
+    }
+
+    // 7. Global KPI task buckets (SSOT for kpis.tasks AND scope=kpi_tasks)
+    const kpiTaskBuckets: Record<DrilldownTaskFilter, ClassifiedTask[]> = {
+      all: [],
+      open: [],
+      in_progress: [],
+      review: [],
+      queued: [],
+      overdue: [],
+      done_window: [],
+      done_all: [],
+    };
+    for (const task of parsedTasks) {
+      if (task.status === "done") {
+        kpiTaskBuckets.done_all.push(task);
+        if (task.isDoneInWindow) {
+          kpiTaskBuckets.done_window.push(task);
+          kpiTaskBuckets.all.push(task);
+        }
+      } else {
+        kpiTaskBuckets.open.push(task);
+        kpiTaskBuckets.all.push(task);
+        if (task.status === "in_progress") kpiTaskBuckets.in_progress.push(task);
+        else if (task.status === "review") kpiTaskBuckets.review.push(task);
+        else kpiTaskBuckets.queued.push(task);
+        if (task.isOverdue) kpiTaskBuckets.overdue.push(task);
+      }
+    }
+
+    return {
+      windowKey,
+      winStartMs,
+      winEndMs,
+      rangeStartIso,
+      rangeEndIso,
+      snapshotAtIso,
+      timeZone,
+      rangeLabelKst,
+      compView,
+      allUnits,
+      allPeers,
+      workerPeers,
+      peerLabelMap,
+      parsedTasks,
+      explicitOrgs,
+      explicitBusinesses,
+      unclassifiedUnits,
+      orgUnitsToDisplay,
+      bizUnitsToDisplay,
+      botToDisplayOrgIds,
+      orgBuckets,
+      businessBuckets,
+      matrixCellTasks,
+      unlinkedTasks,
+      kpiTaskBuckets,
+    };
+  }
+
+  function buildExecutiveOverview(rawWindow: string | null | undefined, nowMs: number = Date.now()) {
+    const cls = computeExecutiveClassification(rawWindow, nowMs);
+    const {
+      windowKey,
+      winEndMs,
+      rangeStartIso,
+      rangeEndIso,
+      snapshotAtIso,
+      timeZone,
+      rangeLabelKst,
+      compView,
+      workerPeers,
+      peerLabelMap,
+      parsedTasks,
+      explicitOrgs,
+      explicitBusinesses,
+      unclassifiedUnits,
+      orgUnitsToDisplay,
+      bizUnitsToDisplay,
+      botToDisplayOrgIds,
+      orgBuckets,
+      businessBuckets,
+      matrixCellTasks,
+      unlinkedTasks,
+      kpiTaskBuckets,
+    } = cls;
 
     const humanQueue = deps.getHumanUnreadSummary();
     const botQueue = deps.getBotDeliverySummary();
@@ -273,62 +737,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       openIncidents = [];
     }
 
-    // 2. Partition company_units cleanly by unit_kind (never overwriting or guessing)
-    const explicitOrgs = allUnits.filter((u) => (u.unit_kind ?? "unit") === "org");
-    const explicitBusinesses = allUnits.filter((u) => (u.unit_kind ?? "unit") === "business");
-    const unclassifiedUnits = allUnits.filter((u) => (u.unit_kind ?? "unit") === "unit");
-
-    const explicitOrgIdSet = new Set(explicitOrgs.map((u) => u.id));
-    const explicitBizIdSet = new Set(explicitBusinesses.map((u) => u.id));
-
-    // Deterministic unique org membership per bot (ONLY from explicit unit_kind='org' units!)
-    const botToExplicitOrgIds = new Map<string, Set<number>>();
-    for (const org of explicitOrgs) {
-      for (const role of org.roles ?? []) {
-        if (!role.bot_id || role.bot_id === deps.hubBotId) continue;
-        let set = botToExplicitOrgIds.get(role.bot_id);
-        if (!set) botToExplicitOrgIds.set(role.bot_id, set = new Set());
-        set.add(org.id);
-      }
-    }
-
-    // Map cycle bets -> business unit IDs (from company_cycles for business units)
-    const cycleBizByTaskId = new Map<number, number>();
-    const cycleTaskIdsByUnitId = new Map<number, Set<number>>();
-    for (const unit of allUnits) {
-      const taskSet = new Set<number>();
-      const cyclesToScan = [
-        ...(unit.cycle ? [unit.cycle] : []),
-        ...(unit.past ?? []),
-      ];
-      for (const cycle of cyclesToScan) {
-        for (const bet of cycle.bets ?? []) {
-          if (typeof bet.task_id === "number" && bet.task_id > 0) {
-            taskSet.add(bet.task_id);
-            if ((unit.unit_kind ?? "unit") === "business" && !cycleBizByTaskId.has(bet.task_id)) {
-              cycleBizByTaskId.set(bet.task_id, unit.id);
-            }
-          }
-        }
-      }
-      cycleTaskIdsByUnitId.set(unit.id, taskSet);
-    }
-
-    // 3. Build Orgs list (explicit orgs, or fallback to unclassified units transparently + unassigned row)
-    const orgUnitsToDisplay = explicitOrgs.length > 0 ? explicitOrgs : unclassifiedUnits;
-    const displayOrgIdSet = new Set(orgUnitsToDisplay.map((u) => u.id));
-
-    // Bot -> display org mapping for org table & activity_time (unique membership only)
-    const botToDisplayOrgIds = new Map<string, Set<number>>();
-    for (const org of orgUnitsToDisplay) {
-      for (const role of org.roles ?? []) {
-        if (!role.bot_id || role.bot_id === deps.hubBotId) continue;
-        let set = botToDisplayOrgIds.get(role.bot_id);
-        if (!set) botToDisplayOrgIds.set(role.bot_id, set = new Set());
-        set.add(org.id);
-      }
-    }
-
+    // Bot -> display org mapping for activity_time (unique membership only)
     const assignedBotIds = new Set<string>();
     const orgByPeerForActivity = new Map<string, PeerActivityOrgRef>();
     for (const bot of workerPeers) {
@@ -351,27 +760,6 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       workerPeers.filter((p) => p.backend_status === "degraded").map((p) => p.id),
     );
 
-    const resolveTaskDisplayOrgId = (task: (typeof parsedTasks)[number]): number | null => {
-      if (task.org_unit_id !== null && displayOrgIdSet.has(task.org_unit_id)) {
-        return task.org_unit_id;
-      }
-      const matched = new Set<number>();
-      for (const assignee of task.assignees) {
-        if (assignee === deps.hubBotId) continue;
-        const orgIds = botToDisplayOrgIds.get(assignee);
-        if (orgIds) for (const oid of orgIds) matched.add(oid);
-      }
-      return matched.size === 1 ? [...matched][0]! : null;
-    };
-
-    const tasksByDisplayOrg = new Map<number | null, typeof parsedTasks>();
-    for (const task of parsedTasks) {
-      const oid = resolveTaskDisplayOrgId(task);
-      let arr = tasksByDisplayOrg.get(oid);
-      if (!arr) tasksByDisplayOrg.set(oid, arr = []);
-      arr.push(task);
-    }
-
     const buildOrgRow = (
       id: number | null,
       name: string,
@@ -380,34 +768,23 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       botIds: string[],
       roomId: string | null,
       reviewDays: number | null,
-      orgTasks: typeof parsedTasks,
+      bucket: OrgTaskBucket,
     ) => {
-      let windowDone = 0;
-      let windowPlanned = 0;
-      let inProgress = 0;
-      let review = 0;
-      let overdue = 0;
-      for (const t of orgTasks) {
-        if (t.status === "done") {
-          if (t.completed_at && t.completed_at >= rangeStartIso && t.completed_at <= rangeEndIso) {
-            windowDone += 1;
-            windowPlanned += 1;
-          }
-        } else {
-          windowPlanned += 1;
-          if (t.status === "in_progress") inProgress += 1;
-          if (t.status === "review") review += 1;
-          if (t.isOverdue) overdue += 1;
-        }
-      }
+      const taskIds = bucket.windowPlanned.map((t) => t.id);
+      const openTaskIds = bucket.open.map((t) => t.id);
+      const windowDoneTaskIds = bucket.windowDone.map((t) => t.id);
+      const inProgressTaskIds = bucket.inProgress.map((t) => t.id);
+      const reviewTaskIds = bucket.review.map((t) => t.id);
+      const overdueTaskIds = bucket.overdue.map((t) => t.id);
+
       const blocked = botIds.filter((bid) => blockedCaseBots.has(bid) || degradedBotIds.has(bid)).length;
       const statusBadge = id === null
         ? "unassigned"
         : blocked > 0
           ? "blocked"
-          : overdue > 0
+          : overdueTaskIds.length > 0
             ? "delayed"
-            : review > 0
+            : reviewTaskIds.length > 0
               ? "waiting"
               : "normal";
 
@@ -418,15 +795,21 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         lead_summary: leadSummary,
         bot_ids: botIds,
         bot_count: botIds.length,
-        window_done: windowDone,
-        window_planned: windowPlanned,
-        in_progress: inProgress,
-        review,
-        overdue,
+        window_done: windowDoneTaskIds.length,
+        window_planned: taskIds.length,
+        in_progress: inProgressTaskIds.length,
+        review: reviewTaskIds.length,
+        overdue: overdueTaskIds.length,
         blocked,
         status_badge: statusBadge,
         room_id: roomId,
         review_days: reviewDays,
+        task_ids: taskIds,
+        open_task_ids: openTaskIds,
+        window_done_task_ids: windowDoneTaskIds,
+        in_progress_task_ids: inProgressTaskIds,
+        review_task_ids: reviewTaskIds,
+        overdue_task_ids: overdueTaskIds,
       };
     };
 
@@ -442,13 +825,13 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         botIds,
         unit.room_id,
         unit.review_days,
-        tasksByDisplayOrg.get(unit.id) ?? [],
+        orgBuckets.get(unit.id)!,
       );
     });
 
     const unassignedBots = workerPeers.filter((b) => !assignedBotIds.has(b.id)).map((b) => b.id);
-    const unassignedTasks = tasksByDisplayOrg.get(null) ?? [];
-    if (unassignedBots.length > 0 || unassignedTasks.some((t) => t.status !== "done")) {
+    const unassignedBucket = orgBuckets.get(null)!;
+    if (unassignedBots.length > 0 || unassignedBucket.open.length > 0) {
       orgRows.push(
         buildOrgRow(
           null,
@@ -458,27 +841,12 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
           unassignedBots,
           null,
           null,
-          unassignedTasks,
+          unassignedBucket,
         ),
       );
     }
 
     // 4. Build Businesses list (preserving each measure's OWN native window!)
-    const bizUnitsToDisplay = [
-      ...explicitBusinesses,
-      ...unclassifiedUnits.filter((u) => (u.measures ?? []).some((m) => m.kind === "result")),
-    ];
-
-    const tasksByBizUnit = new Map<number, typeof parsedTasks>();
-    for (const task of parsedTasks) {
-      const bizId = task.business_unit_id ?? cycleBizByTaskId.get(task.id) ?? null;
-      if (bizId !== null) {
-        let arr = tasksByBizUnit.get(bizId);
-        if (!arr) tasksByBizUnit.set(bizId, arr = []);
-        arr.push(task);
-      }
-    }
-
     let missingReviewsCount = 0;
     let missingMeasuresCount = 0;
     let bizOnTrack = 0;
@@ -497,24 +865,26 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
           ? (latestReading?.note || "아직 측정 기록이 없습니다")
           : null;
 
-      // Linked tasks: ONLY explicit tasks.business_unit_id OR explicit company_cycles.bets_json[].task_id
-      const linkedSet = new Set<number>();
-      for (const t of tasksByBizUnit.get(unit.id) ?? []) linkedSet.add(t.id);
-      for (const tid of cycleTaskIdsByUnitId.get(unit.id) ?? []) linkedSet.add(tid);
-      const linkedTaskIds = [...linkedSet].sort((a, b) => a - b);
-      const linkedTasks = parsedTasks.filter((t) => linkedSet.has(t.id));
+      const bucket = businessBuckets.get(unit.id)!;
+      const linkedTaskIds = bucket.all.map((t) => t.id);
+      const doneTaskIds = bucket.doneAll.map((t) => t.id);
+      const openTaskIds = bucket.open.map((t) => t.id);
       const taskSteps = linkedTaskIds.length > 0
         ? {
             linked: true,
-            done: linkedTasks.filter((t) => t.status === "done").length,
-            total: linkedTasks.length,
+            done: doneTaskIds.length,
+            total: linkedTaskIds.length,
             linked_task_ids: linkedTaskIds,
+            done_task_ids: doneTaskIds,
+            open_task_ids: openTaskIds,
           }
         : {
             linked: false,
             done: null,
             total: null,
-            linked_task_ids: [],
+            linked_task_ids: [] as number[],
+            done_task_ids: [] as number[],
+            open_task_ids: [] as number[],
           };
 
       const cycleState = unit.cycle
@@ -590,89 +960,40 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
 
     // 5. Dual-link Org × Business Matrix (STRICT: both sides independently verified!)
     const matrixBusinesses = explicitBusinesses.map((b) => ({ id: b.id, name: b.name }));
-    const matrixCellMap = new Map<string, { active_tasks: number; has_blocked: boolean; task_ids: number[] }>();
-    for (const org of explicitOrgs) {
-      for (const biz of explicitBusinesses) {
-        matrixCellMap.set(`${org.id}:${biz.id}`, { active_tasks: 0, has_blocked: false, task_ids: [] });
-      }
-    }
+    const missingBusinessTaskIds = unlinkedTasks.missing_business.map((t) => t.id);
+    const missingOrgTaskIds = unlinkedTasks.missing_org.map((t) => t.id);
+    const missingBothTaskIds = unlinkedTasks.missing_both.map((t) => t.id);
+    const totalUnlinkedTaskIds = unlinkedTasks.all.map((t) => t.id);
 
-    let missingBusinessCount = 0;
-    let missingOrgCount = 0;
-    let missingBothCount = 0;
-
-    for (const task of parsedTasks) {
-      if (task.status === "done") continue;
-
-      // Verified business link: explicit tasks.business_unit_id OR explicit company_cycles.bets_json[].task_id on a unit_kind='business' unit
-      let verifiedBizId: number | null = null;
-      if (task.business_unit_id !== null && explicitBizIdSet.has(task.business_unit_id)) {
-        verifiedBizId = task.business_unit_id;
-      } else {
-        const fromCycle = cycleBizByTaskId.get(task.id);
-        if (fromCycle !== undefined && explicitBizIdSet.has(fromCycle)) {
-          verifiedBizId = fromCycle;
-        }
-      }
-
-      // Verified org link: explicit tasks.org_unit_id OR deterministic UNIQUE roles_json membership in exactly ONE unit_kind='org' unit
-      let verifiedOrgId: number | null = null;
-      if (task.org_unit_id !== null && explicitOrgIdSet.has(task.org_unit_id)) {
-        verifiedOrgId = task.org_unit_id;
-      } else {
-        const matchedOrgs = new Set<number>();
-        for (const assignee of task.assignees) {
-          if (assignee === deps.hubBotId) continue;
-          const orgIds = botToExplicitOrgIds.get(assignee);
-          if (orgIds) {
-            for (const oid of orgIds) matchedOrgs.add(oid);
-          }
-        }
-        if (matchedOrgs.size === 1) {
-          verifiedOrgId = [...matchedOrgs][0]!;
-        }
-      }
-
-      if (verifiedOrgId !== null && verifiedBizId !== null) {
-        const cell = matrixCellMap.get(`${verifiedOrgId}:${verifiedBizId}`);
-        if (cell) {
-          cell.active_tasks += 1;
-          cell.task_ids.push(task.id);
-          const taskHasBlockedBot = task.assignees.some((a) => blockedCaseBots.has(a) || degradedBotIds.has(a));
-          if (task.isOverdue || taskHasBlockedBot) cell.has_blocked = true;
-        }
-      } else if (verifiedBizId === null && verifiedOrgId === null) {
-        missingBothCount += 1;
-      } else if (verifiedBizId === null) {
-        missingBusinessCount += 1;
-      } else {
-        missingOrgCount += 1;
-      }
-    }
-
-    const totalUnlinkedActive = missingBusinessCount + missingOrgCount + missingBothCount;
     const matrix = {
       businesses: matrixBusinesses,
       rows: explicitOrgs.map((org) => ({
         org_id: org.id,
         org_name: org.name,
         cells: explicitBusinesses.map((biz) => {
-          const cell = matrixCellMap.get(`${org.id}:${biz.id}`)!;
+          const cellTasks = matrixCellTasks.get(`${org.id}:${biz.id}`) ?? [];
+          const hasBlocked = cellTasks.some(
+            (task) => task.isOverdue || task.assignees.some((a) => blockedCaseBots.has(a) || degradedBotIds.has(a)),
+          );
           return {
             business_id: biz.id,
-            active_tasks: cell.active_tasks,
-            has_blocked: cell.has_blocked,
-            task_ids: cell.task_ids,
+            active_tasks: cellTasks.length,
+            has_blocked: hasBlocked,
+            task_ids: cellTasks.map((t) => t.id),
           };
         }),
       })),
       unlinked_summary: {
-        missing_business_count: missingBusinessCount,
-        missing_org_count: missingOrgCount,
-        missing_both_count: missingBothCount,
-        total_unlinked_active: totalUnlinkedActive,
+        missing_business_count: missingBusinessTaskIds.length,
+        missing_org_count: missingOrgTaskIds.length,
+        missing_both_count: missingBothTaskIds.length,
+        total_unlinked_active: totalUnlinkedTaskIds.length,
+        missing_business_task_ids: missingBusinessTaskIds,
+        missing_org_task_ids: missingOrgTaskIds,
+        missing_both_task_ids: missingBothTaskIds,
+        total_unlinked_task_ids: totalUnlinkedTaskIds,
       },
-      unlinked_tasks_count: totalUnlinkedActive,
+      unlinked_tasks_count: totalUnlinkedTaskIds.length,
     };
 
     // 6. Operations: strictly separate live snapshot vs rolling 24h
@@ -945,32 +1266,17 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       hubId: "default",
     });
 
-    // 9. Top-level KPIs (SSOT)
-    let openTasks = 0;
-    let inProgressTasks = 0;
-    let reviewTasks = 0;
-    let queuedTasks = 0;
-    let overdueTasks = 0;
-    let doneTotal = 0;
-    let doneInWindow = 0;
+    // 9. Top-level KPIs (SSOT directly from kpiTaskBuckets)
+    const openTaskIds = kpiTaskBuckets.open.map((t) => t.id);
+    const inProgressTaskIds = kpiTaskBuckets.in_progress.map((t) => t.id);
+    const reviewTaskIds = kpiTaskBuckets.review.map((t) => t.id);
+    const queuedTaskIds = kpiTaskBuckets.queued.map((t) => t.id);
+    const overdueTaskIds = kpiTaskBuckets.overdue.map((t) => t.id);
+    const doneInWindowTaskIds = kpiTaskBuckets.done_window.map((t) => t.id);
+    const doneTotal = kpiTaskBuckets.done_all.length;
 
-    for (const t of parsedTasks) {
-      if (t.status === "done") {
-        doneTotal += 1;
-        if (t.completed_at && t.completed_at >= rangeStartIso && t.completed_at <= rangeEndIso) {
-          doneInWindow += 1;
-        }
-      } else {
-        openTasks += 1;
-        if (t.status === "in_progress") inProgressTasks += 1;
-        else if (t.status === "review") reviewTasks += 1;
-        else queuedTasks += 1;
-        if (t.isOverdue) overdueTasks += 1;
-      }
-    }
-
-    const completionDenom = doneInWindow + openTasks;
-    const completionRatePct = completionDenom > 0 ? round1((doneInWindow / completionDenom) * 100) : null;
+    const completionDenom = doneInWindowTaskIds.length + openTaskIds.length;
+    const completionRatePct = completionDenom > 0 ? round1((doneInWindowTaskIds.length / completionDenom) * 100) : null;
 
     const kpis = {
       orgs: {
@@ -987,14 +1293,20 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         unclassified_count: unclassifiedUnits.length,
       },
       tasks: {
-        open: openTasks,
-        in_progress: inProgressTasks,
-        review: reviewTasks,
-        queued: queuedTasks,
-        overdue: overdueTasks,
+        open: openTaskIds.length,
+        in_progress: inProgressTaskIds.length,
+        review: reviewTaskIds.length,
+        queued: queuedTaskIds.length,
+        overdue: overdueTaskIds.length,
         done_total: doneTotal,
-        done_in_window: doneInWindow,
+        done_in_window: doneInWindowTaskIds.length,
         completion_rate_pct: completionRatePct,
+        open_task_ids: openTaskIds,
+        in_progress_task_ids: inProgressTaskIds,
+        review_task_ids: reviewTaskIds,
+        queued_task_ids: queuedTaskIds,
+        overdue_task_ids: overdueTaskIds,
+        done_in_window_task_ids: doneInWindowTaskIds,
       },
       ceo_decisions: {
         total: decisions.length,
@@ -1043,5 +1355,177 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     };
   }
 
-  return { buildExecutiveOverview };
+  function listExecutiveDrilldownTasks(searchParams: URLSearchParams, nowMs: number = Date.now()) {
+    const rawScope = (searchParams.get("scope") ?? "").trim().toLowerCase() as DrilldownScope;
+    if (!VALID_SCOPES.has(rawScope)) {
+      throw new RequestValidationError(
+        "scope must be one of org, business, matrix_cell, matrix_unlinked, kpi_tasks",
+      );
+    }
+
+    const defaultFilter: DrilldownTaskFilter = rawScope === "kpi_tasks" ? "open" : "all";
+    const rawFilter = (searchParams.get("task_filter") ?? "").trim().toLowerCase();
+    const taskFilter = (rawFilter || defaultFilter) as DrilldownTaskFilter;
+    if (!VALID_TASK_FILTERS.has(taskFilter)) {
+      throw new RequestValidationError(
+        "task_filter must be one of all, open, in_progress, review, queued, overdue, done_window, done_all",
+      );
+    }
+
+    const limit = parseBoundedInt(searchParams.get("limit"), 100, 1, 500, "limit", RequestValidationError);
+    const offset = parseBoundedInt(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError);
+
+    let targetOrgKey: number | null = null;
+    let targetBizId: number | null = null;
+    let unlinkedCategory: UnlinkedCategory = "all";
+
+    if (rawScope === "org") {
+      const rawOrg = (searchParams.get("org_id") ?? "").trim().toLowerCase();
+      if (!rawOrg) {
+        throw new RequestValidationError("org_id is required for scope=org");
+      }
+      targetOrgKey = rawOrg === "unassigned"
+        ? null
+        : parsePositiveId(rawOrg, "org_id", RequestValidationError);
+    } else if (rawScope === "business") {
+      targetBizId = parsePositiveId(searchParams.get("business_id"), "business_id", RequestValidationError);
+    } else if (rawScope === "matrix_cell") {
+      targetOrgKey = parsePositiveId(searchParams.get("org_id"), "org_id", RequestValidationError);
+      targetBizId = parsePositiveId(searchParams.get("business_id"), "business_id", RequestValidationError);
+    } else if (rawScope === "matrix_unlinked") {
+      const rawCat = (searchParams.get("unlinked_category") ?? "").trim().toLowerCase();
+      unlinkedCategory = (rawCat || "all") as UnlinkedCategory;
+      if (!VALID_UNLINKED_CATEGORIES.has(unlinkedCategory)) {
+        throw new RequestValidationError(
+          "unlinked_category must be one of all, missing_business, missing_org, missing_both",
+        );
+      }
+    }
+
+    const cls = computeExecutiveClassification(searchParams.get("window"), nowMs);
+
+    let matchedTasks: ClassifiedTask[] = [];
+    if (rawScope === "org") {
+      const bucket = cls.orgBuckets.get(targetOrgKey);
+      if (bucket) {
+        switch (taskFilter) {
+          case "all":
+            matchedTasks = bucket.windowPlanned;
+            break;
+          case "open":
+            matchedTasks = bucket.open;
+            break;
+          case "in_progress":
+            matchedTasks = bucket.inProgress;
+            break;
+          case "review":
+            matchedTasks = bucket.review;
+            break;
+          case "queued":
+            matchedTasks = bucket.queued;
+            break;
+          case "overdue":
+            matchedTasks = bucket.overdue;
+            break;
+          case "done_window":
+            matchedTasks = bucket.windowDone;
+            break;
+          case "done_all":
+            matchedTasks = bucket.doneAll;
+            break;
+        }
+      }
+    } else if (rawScope === "business") {
+      const bucket = targetBizId !== null ? cls.businessBuckets.get(targetBizId) : undefined;
+      if (bucket) {
+        switch (taskFilter) {
+          case "all":
+            matchedTasks = bucket.all;
+            break;
+          case "open":
+            matchedTasks = bucket.open;
+            break;
+          case "in_progress":
+            matchedTasks = bucket.inProgress;
+            break;
+          case "review":
+            matchedTasks = bucket.review;
+            break;
+          case "queued":
+            matchedTasks = bucket.queued;
+            break;
+          case "overdue":
+            matchedTasks = bucket.overdue;
+            break;
+          case "done_window":
+            matchedTasks = bucket.doneWindow;
+            break;
+          case "done_all":
+            matchedTasks = bucket.doneAll;
+            break;
+        }
+      }
+    } else if (rawScope === "matrix_cell") {
+      const cellList = cls.matrixCellTasks.get(`${targetOrgKey}:${targetBizId}`) ?? [];
+      matchedTasks = taskFilter === "all" || taskFilter === "open"
+        ? cellList
+        : filterTasksByMode(cellList, taskFilter);
+    } else if (rawScope === "matrix_unlinked") {
+      const unlinkedList = cls.unlinkedTasks[unlinkedCategory] ?? [];
+      matchedTasks = taskFilter === "all" || taskFilter === "open"
+        ? unlinkedList
+        : filterTasksByMode(unlinkedList, taskFilter);
+    } else {
+      matchedTasks = cls.kpiTaskBuckets[taskFilter] ?? [];
+    }
+
+    const useMatrixResolution = rawScope === "matrix_cell" || rawScope === "matrix_unlinked";
+    const taskIds = matchedTasks.map((t) => t.id);
+    const pageSlice = matchedTasks.slice(offset, offset + limit);
+    const items = pageSlice.map((t) => {
+      const resolvedOrgId = useMatrixResolution ? t.matrixOrgId : t.displayOrgId;
+      const orgLinkSource: OrgLinkSource = useMatrixResolution ? t.matrixOrgSource : t.displayOrgSource;
+      let resolvedBizId = useMatrixResolution ? t.matrixBizId : t.resolvedBizId;
+      let bizLinkSource: BusinessLinkSource = useMatrixResolution ? t.matrixBizSource : t.resolvedBizSource;
+      if (rawScope === "business" && targetBizId !== null) {
+        resolvedBizId = targetBizId;
+        bizLinkSource = t.business_unit_id === targetBizId ? "explicit" : "cycle_bet";
+      }
+      return {
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        priority: t.priority,
+        assignees: t.assignees,
+        assignee_labels: t.assignees.map((a) => cls.peerLabelMap.get(a) ?? a),
+        room_id: t.room_id,
+        due_at: t.due_at,
+        completed_at: t.completed_at,
+        is_overdue: t.isOverdue,
+        org_unit_id: t.org_unit_id,
+        business_unit_id: t.business_unit_id,
+        resolved_org_id: resolvedOrgId,
+        resolved_business_id: resolvedBizId,
+        org_link_source: orgLinkSource,
+        business_link_source: bizLinkSource,
+      };
+    });
+
+    return {
+      ok: true,
+      window: cls.windowKey,
+      range_start_iso: cls.rangeStartIso,
+      range_end_iso: cls.rangeEndIso,
+      range_label_kst: cls.rangeLabelKst,
+      scope: rawScope,
+      total: matchedTasks.length,
+      offset,
+      limit,
+      has_more: offset + items.length < matchedTasks.length,
+      task_ids: taskIds,
+      items,
+    };
+  }
+
+  return { buildExecutiveOverview, listExecutiveDrilldownTasks };
 }

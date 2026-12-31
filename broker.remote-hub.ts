@@ -28490,6 +28490,14 @@ async function route(req: Request, url: URL): Promise<Response> {
             { headers: { "Cache-Control": "no-store" } },
           );
         }
+        case "/api/executive-overview/tasks": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          cleanStalePeersIfDue();
+          return Response.json(
+            executiveOverview.listExecutiveDrilldownTasks(url.searchParams),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
         case "/api/queues/human-unread": {
           if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
           const caller = requestCaller(req);
