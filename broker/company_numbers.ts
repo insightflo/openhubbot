@@ -9,6 +9,8 @@ const UNREAD = /못\s?(?:읽|잼|재|쟀|봄|봤)|확인\s?불가|측정\s?불�
 /** The number behind these words is not the one that was read. */
 const OPEN_ENDED = /^\s*(?:이상|이하|미만|초과|넘|남짓|정도|쯤|내외|가량|or more|or less|plus)/iu;
 const NOT_READ = /목표|계획|예상|예정|추정|짐작|어림|대략|(?:^|\s)약\s?\d|지난번|이전\s?값|target|goal|expected|about|approx/iu;
+/** Over how long something was counted: "최근 7일 노출수 226" gives one number, not two. */
+const PERIOD = /(?:최근|지난)\s*\d+\s*(?:일|주|개월|달)(?:\s*(?:간|동안))?(?![가-힣])|\b(?:last|past)\s+\d+\s+(?:days?|weeks?|months?)\b/giu;
 
 export interface Reading { value: number | null; note: string }
 
@@ -17,7 +19,7 @@ const bare = (text: string): string => text.replace(/\s+/g, "").toLowerCase();
 
 /** The one plain number in these words, when every other sign agrees that it is one. Null otherwise. */
 export function plainNumber(words: string, unit = ""): number | null {
-  const text = plainText(words);
+  const text = plainText(words).replace(PERIOD, " ");
   if (NOT_READ.test(text)) return null;
   const found = [...text.matchAll(/\d(?:[\d,.:/~-]*\d)?/g)];
   if (found.length !== 1) return null;

@@ -553,11 +553,15 @@ class ReadingWordsTests(unittest.TestCase):
         if bun is None:
             self.skipTest("bun is required")
         said = {("지표 12 = 1,052회 (오늘)", "회"): 1052, ("**지표 12** = 3.5%", "%"): 3.5, ("지표 12 (구독) = 30명", "명"): 30, ("지표 12 = 0", "명"): 0, ("지표 12 = -3", "명"): -3, ("지표 12 = \u22123", "명"): -3,
-                ("지표 12 = 1,824 (12-30 07:57, 스튜디오)", "회"): 1824, ("지표 12 = 못 읽음 (로그인 2번 실패)", "명"): "gap", ("지표 12 = 5일", "일"): 5, ("지표 12 = 30 views", ""): 30,
+                ("지표 12 = 1,824 (12-30 07:57, 스튜디오)", "회"): 1824, ("지표 12 = 못 읽음 (로그인 2번 실패)", "명"): "gap", ("지표 12 = 5일", "일"): 5, ("지표 12 = 30 views", ""): 30, ("지표 12 = 최근 7일 노출수 226", "회"): 226, ("지표 12 = 최근 28일간 1,824회", "회"): 1824,
                 **{(f"지표 12 = {words}", unit): None for words, unit in (("1.2만", "명"), ("1.2조", ""), ("1.5B", ""), ("3백명", "명"), ("1.2e3", ""), ("5k", ""), ("30~40", ""), ("30\uff5e40명", "명"), ("2026-12-30 30명", "명"), ("2026년 12월 5명", "명"),
-                    ("10:20 기준 5명", "명"), ("10/20", ""), ("1,2345", ""), ("$5", ""), ("30회", "명"), ("5일", ""), ("30명, 실제 10명", "명"), ("30명 (목표)", "명"), ("30명 (대략)", "명"), ("30명 (실제 10)", "명"), ("30명 (못 읽음)", "명"), ("30명 이상", "명"), ("30 이하", ""), ("30명쯤", "명"), ("약 30명", "명"), ("숫자 (잰 시각, 본 곳)", "명"))},
+                    ("10:20 기준 5명", "명"), ("10/20", ""), ("1,2345", ""), ("$5", ""), ("30회", "명"), ("5일", ""), ("30명, 실제 10명", "명"), ("30명 (목표)", "명"), ("30명 (대략)", "명"), ("30명 (실제 10)", "명"), ("30명 (못 읽음)", "명"), ("30명 이상", "명"), ("30 이하", ""), ("30명쯤", "명"), ("최근 7일", "일"), ("이전 7일 226", "회"), ("최근 7일 226, 258", "회"), ("약 30명", "명"), ("숫자 (잰 시각, 본 곳)", "명"))},
                 ("지표 12: 목표=30명, 실제=10명", "명"): None, ("지표 12 목표 = 30명", "명"): None, ("지표 123 = 5", ""): None, ("지표 12 = 5\n지표 12 = 6", ""): None}
         script = f"import {{ readingIn }} from {json.dumps(str(Path(__file__).resolve().parents[1] / 'broker/company_numbers'))};" \
                  f"console.log(JSON.stringify({json.dumps(list(said))}.map(([words, unit]) => {{ const got = readingIn(words, {{ id: 12, unit }}); return got && (got.value ?? 'gap'); }})));"
         done = subprocess.run([bun, "-e", script], capture_output=True, text=True, timeout=30, check=True)
         self.assertEqual(dict(zip(said, json.loads(done.stdout))), said)
+        # The words of a real correction, quoted by HubBot.
+        quoted = "console.log(JSON.stringify([226, 7, 29].map((value) => standsIn('링크드인 최근 7일 노출수 226', value, '회'))));"
+        done = subprocess.run([bun, "-e", script.split(";")[0].replace("readingIn", "standsIn") + ";" + quoted], capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual(json.loads(done.stdout), [True, False, False])
