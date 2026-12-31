@@ -479,6 +479,28 @@ const peerTokens = createPeerTokensModule({
 const peerResume = createPeerResumeModule({ db, hubId: "default" });
 // Phase 0-B hardened pairing bootstrap & download-free cloud polling
 // (broker/pairing_bootstrap.ts): reuses peerTokens + core poll/send primitives.
+let deferredPostCommitEffects: Array<() => void> | null = null;
+function runWithDeferredSideEffects<T>(fn: () => T): T {
+  const prev = deferredPostCommitEffects;
+  const queue: Array<() => void> = [];
+  deferredPostCommitEffects = queue;
+  let committed = false;
+  try {
+    const result = fn();
+    committed = true;
+    return result;
+  } finally {
+    deferredPostCommitEffects = prev;
+    if (committed) {
+      if (prev) {
+        prev.push(...queue);
+      } else {
+        for (const effect of queue) effect();
+      }
+    }
+  }
+}
+
 const pairingBootstrap = createPairingBootstrapModule({
   db,
   hubId: "default",
@@ -486,9 +508,17 @@ const pairingBootstrap = createPairingBootstrapModule({
   hasHubToken: () => Boolean(HUB_TOKEN),
   getPeer: (peerId) => {
     const p = getPeer(peerId);
-    return p ? { id: p.id, alias: p.alias, status: p.status, last_seen: p.last_seen } : null;
+    return p ? { id: p.id, alias: p.alias, role: p.role, status: p.status, last_seen: p.last_seen } : null;
   },
   isPeerRevoked: (peerId) => isRevoked(peerId),
+  resolveChallengeSenderId: (preferredFromId) => {
+    if (preferredFromId) {
+      if (preferredFromId === "dashboard") return "dashboard";
+      const resolved = resolvePeer(preferredFromId);
+      return resolved ? resolved.id : null;
+    }
+    return resolvePrimaryHumanRecipient().id;
+  },
   pollMessages: (input) => handlePollMessages(input),
   sendMessage: (input) => handleSendMessage(input),
   filterOwnedUndeliveredIds: (peerId, candidateIds) => {
@@ -510,12 +540,34 @@ const pairingBootstrap = createPairingBootstrapModule({
     for (const id of ids) advanceTasksOnMessageDelivered(id);
     broadcastSnapshot();
   },
-  hasMessageInRoom: (messageId, roomId) => {
-    const row = db.query("SELECT id, room_id FROM messages WHERE id = ?").get(messageId) as { id: number; room_id: string | null } | null;
-    if (!row) return false;
-    if (!roomId) return true;
-    return row.room_id === roomId || row.room_id === null;
+  getMessageById: (messageId) => {
+    const row = db.query(
+      "SELECT id, from_id, to_id, room_id FROM messages WHERE id = ?",
+    ).get(messageId) as { id: number; from_id: string; to_id: string; room_id: string | null } | null;
+    return row;
   },
+  isPeerMemberOfRoom: (peerId, roomId) => {
+    if (roomId.startsWith("peer:")) {
+      const parts = roomId.slice("peer:".length).split(":").map((s) => s.trim()).filter(Boolean);
+      return parts.length === 2 && parts.includes(peerId);
+    }
+    if (roomId.startsWith("grp:")) {
+      const roomRow = db.query("SELECT members_json FROM chat_rooms WHERE id = ? AND deleted = 0").get(roomId) as { members_json: string } | null;
+      return roomRow ? parseRoomMembersJson(roomRow.members_json).includes(peerId) : false;
+    }
+    const taskId = parseTaskRoomId(roomId);
+    if (taskId !== null) {
+      const taskRow = db.query("SELECT assignees_json, created_by FROM tasks WHERE id = ?").get(taskId) as { assignees_json: string | null; created_by: string | null } | null;
+      if (taskRow) {
+        if (taskRow.created_by === peerId) return true;
+        if (taskRow.assignees_json && parseRoomMembersJson(taskRow.assignees_json).includes(peerId)) return true;
+      }
+      const roomRow = db.query("SELECT members_json FROM chat_rooms WHERE id = ? AND deleted = 0").get(roomId) as { members_json: string } | null;
+      return roomRow ? parseRoomMembersJson(roomRow.members_json).includes(peerId) : false;
+    }
+    return false;
+  },
+  runWithDeferredSideEffects,
 });
 /** Label of the token `/register` auto-issues for `issue_peer_token: true`. */
 const REGISTER_BOOTSTRAP_TOKEN_LABEL = "register-bootstrap";
@@ -2528,6 +2580,10 @@ async function probeHubBotRuntime(): Promise<void> {
  * outreach dedup window for that bot target. Short timeout; never blocks send.
  */
 function notifyRustOutreachCleared(targetPeerId: string): void {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => notifyRustOutreachCleared(targetPeerId));
+    return;
+  }
   if (hubBotRuntime() !== "rust") return;
   const targetId = (targetPeerId ?? "").trim();
   if (!targetId) return;
@@ -9540,6 +9596,13 @@ async function dispatchPushToAll(
   web_push: { sent: number; failed: number; pruned: number };
   fcm: { enabled: boolean; sent: number; failed: number; revoked: number };
 }> {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => { void dispatchPushToAll(payload, opts); });
+    return {
+      web_push: { sent: 0, failed: 0, pruned: 0 },
+      fcm: { enabled: false, sent: 0, failed: 0, revoked: 0 },
+    };
+  }
   const runWeb = opts?.webPush !== false;
   const runFcm = opts?.fcm !== false;
   const [web_push, fcm] = await Promise.all([
@@ -11573,6 +11636,10 @@ function dispatchApprovalEscalationPush(
   url: string,
   frontedByHubBot = false,
 ): boolean {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => { dispatchApprovalEscalationPush(approval, body, url, frontedByHubBot); });
+    return false;
+  }
   if (!hasAnyPushTarget()) return false;
   if (!canDispatchNotify(getDecisionAlertMode(approval.requester_id), "approval")) return false;
   const revision = Number.isInteger(Number(approval.revision)) && Number(approval.revision) >= 1 ? Number(approval.revision) : 1;
@@ -22655,6 +22722,10 @@ function recentAlertMessageIds(nowMs = Date.now()): number[] {
 }
 
 function emitForegroundAlertEvent(messageId: number, roomId: string | null): void {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => emitForegroundAlertEvent(messageId, roomId));
+    return;
+  }
   if (!legacyDashboardSubscribers.size && !deltaDashboardSubscribers.size) return;
   const frame = event("alert", {
     message_id: messageId,
@@ -23211,6 +23282,10 @@ function flushSnapshotBroadcast(): void {
 }
 
 function broadcastSnapshot() {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => broadcastSnapshot());
+    return;
+  }
   pendingDeltaResetBarrier = true;
   const now = Date.now();
   // Coalesce bursts (70+ call sites mutate in one request) into one trailing
@@ -24067,6 +24142,10 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
 }
 
 function notifyMessage(peerId: string, messageId: number) {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => notifyMessage(peerId, messageId));
+    return;
+  }
   const muted = isPeerMuted(peerId);
   const target = getPeer(peerId);
   if (!muted) {
@@ -24167,6 +24246,11 @@ function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
 
 function broadcastDashboardMessagesDelivered(rows: DeliveredTransitionRow[]): void {
   if (rows.length === 0) return;
+  if (deferredPostCommitEffects) {
+    const snapshot = [...rows];
+    deferredPostCommitEffects.push(() => broadcastDashboardMessagesDelivered(snapshot));
+    return;
+  }
   const payload = { ids: rows.map((row) => row.id), items: rows };
   emitDelta("message_delivered", payload);
   if (!dashboardSubscribers.size) return;
@@ -28139,6 +28223,23 @@ async function route(req: Request, url: URL): Promise<Response> {
       return previewResp;
     }
     if (pairingClaimRoute) {
+      if (url.searchParams.has("code") || url.searchParams.has("pairing_code")) {
+        return Response.json(
+          {
+            ok: false,
+            error: "code_must_be_in_body",
+            message: "Pairing code must be sent in the JSON request body, never in URL query parameters.",
+          },
+          {
+            status: 400,
+            headers: {
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+              "X-Robots-Tag": "noindex, nofollow",
+            },
+          },
+        );
+      }
       const claimBody = await readJsonObject(req);
       let clientIp = "";
       try {
@@ -28147,6 +28248,11 @@ async function route(req: Request, url: URL): Promise<Response> {
         clientIp = "";
       }
       return pairingBootstrap.claimPairing(claimBody, clientIp);
+    }
+    if (method === "POST" && path === "/api/pairing/challenge") {
+      if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
+      const chBody = await readJsonObject(req);
+      return pairingBootstrap.createChallenge(chBody);
     }
     if (method === "POST" && path === "/api/pairing/poll") {
       const pollBody = await readJsonObject(req, { allowEmpty: true });
@@ -30066,7 +30172,10 @@ async function route(req: Request, url: URL): Promise<Response> {
     const errName = e instanceof Error ? e.name : "UnknownError";
     const rawCode = (e as { code?: unknown } | null | undefined)?.code;
     const errCode = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : "";
-    console.error(`[broker] internal_error ${method} ${path} ${errName}${errCode ? ` (${errCode})` : ""}`);
+    const safeLogPath = path
+      .replace(/^(\/pairing\/)ohb_pair_[^/]+/, "$1[redacted]")
+      .replace(/^(\/bootstrap\/)[^/]+/, "$1[redacted]");
+    console.error(`[broker] internal_error ${method} ${safeLogPath} ${errName}${errCode ? ` (${errCode})` : ""}`);
     return Response.json({ error: "internal_error" }, { status: 500 });
   }
 }

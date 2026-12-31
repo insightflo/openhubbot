@@ -35,6 +35,9 @@ export const PAIRING_TOKEN_LABEL = "pairing-bootstrap";
 export const PAIRING_DEFAULT_TTL_MS = 30 * 60_000;
 const PAIRING_MIN_TTL_MS = 60_000;
 const PAIRING_MAX_TTL_MS = 60 * 60_000;
+export const CHALLENGE_DEFAULT_TTL_MS = 5 * 60_000;
+const CHALLENGE_MIN_TTL_MS = 1_000;
+const CHALLENGE_MAX_TTL_MS = 30 * 60_000;
 export const ACTIVE_PEER_RECLAIM_GUARD_MS = 15 * 60_000;
 const CLAIM_RATE_WINDOW_MS = 60_000;
 const CLAIM_RATE_MAX_PER_IP = 30;
@@ -115,8 +118,16 @@ interface IdempotencyRow {
 export interface PairingPeerSummary {
   id: string;
   alias: string | null;
+  role: string | null;
   status: string;
   last_seen: string | null;
+}
+
+export interface PairingMessageOwnershipRow {
+  id: number;
+  from_id: string;
+  to_id: string;
+  room_id: string | null;
 }
 
 export interface PairingBootstrapDeps {
@@ -126,6 +137,7 @@ export interface PairingBootstrapDeps {
   hasHubToken: () => boolean;
   getPeer: (peerId: string) => PairingPeerSummary | null;
   isPeerRevoked: (peerId: string) => boolean;
+  resolveChallengeSenderId: (preferredFromId?: string) => string | null;
   pollMessages: (input: {
     id: string;
     after_id?: number;
@@ -154,8 +166,20 @@ export interface PairingBootstrapDeps {
   };
   filterOwnedUndeliveredIds: (peerId: string, candidateIds: number[]) => number[];
   markMessagesDelivered: (ids: number[]) => void;
-  hasMessageInRoom: (messageId: number, roomId: string | null) => boolean;
+  getMessageById: (messageId: number) => PairingMessageOwnershipRow | null;
+  isPeerMemberOfRoom: (peerId: string, roomId: string) => boolean;
+  runWithDeferredSideEffects: <T>(fn: () => T) => T;
   now?: () => Date;
+}
+
+class TxAbortError extends Error {
+  status: number;
+  errorCode: string;
+  constructor(status: number, errorCode: string) {
+    super(errorCode);
+    this.status = status;
+    this.errorCode = errorCode;
+  }
 }
 
 const NO_STORE_HEADERS = {
@@ -173,6 +197,27 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "hex");
   const bufB = Buffer.from(b, "hex");
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function textContainsExactToken(text: string, token: string): boolean {
+  if (!token) return false;
+  let idx = text.indexOf(token);
+  while (idx !== -1) {
+    const before = idx > 0 ? text[idx - 1]! : "";
+    const after = idx + token.length < text.length ? text[idx + token.length]! : "";
+    const beforeOk = !before || !/[A-Za-z0-9_-]/.test(before);
+    const afterOk = !after || !/[A-Za-z0-9_-]/.test(after);
+    if (beforeOk && afterOk) return true;
+    idx = text.indexOf(token, idx + 1);
+  }
+  return false;
 }
 
 function normalizeAdapterKind(raw: unknown, fallback: AdapterKind = "http_poll"): AdapterKind {
@@ -243,7 +288,7 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
   `);
 
   db.run(`
-    CREATE TABLE IF NOT EXISTS peer_reply_idempotency (
+    CREATE TABLE IF NOT EXISTS pairing_respond_idempotency (
       hub_id TEXT NOT NULL DEFAULT 'default',
       peer_id TEXT NOT NULL,
       idempotency_key TEXT NOT NULL,
@@ -254,6 +299,28 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
       PRIMARY KEY (hub_id, peer_id, idempotency_key)
     )
   `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS pairing_verification_challenges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      hub_id TEXT NOT NULL DEFAULT 'default',
+      peer_id TEXT NOT NULL,
+      challenge_id TEXT NOT NULL UNIQUE,
+      nonce TEXT NOT NULL,
+      room_id TEXT NOT NULL,
+      message_id INTEGER NOT NULL,
+      issued_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      polled_at TEXT,
+      verified_at TEXT
+    )
+  `);
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_pairing_challenges_peer_msg ON pairing_verification_challenges(hub_id, peer_id, message_id)",
+  );
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_pairing_challenges_lookup ON pairing_verification_challenges(hub_id, peer_id, room_id, message_id)",
+  );
 
   function checkClaimRateLimit(ip: string): boolean {
     const key = ip || "unknown";
@@ -695,12 +762,25 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
     });
 
     const nowIso = now().toISOString();
-    const state = upsertAdapterState(peer.id, {
-      adapter_kind: "http_poll",
-      ...(checkin !== null ? { checkin_every_minutes: checkin } : {}),
-      last_poll_at: nowIso,
-      ...(polled.messages.length > 0 ? { last_delivery_at: nowIso } : {}),
-    });
+    const returnedIds = polled.messages
+      .map((m) => Number(m.id))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const state = db.transaction(() => {
+      if (returnedIds.length > 0) {
+        const ph = returnedIds.map(() => "?").join(", ");
+        db.query(
+          `UPDATE pairing_verification_challenges
+              SET polled_at = ?
+            WHERE hub_id = ? AND peer_id = ? AND message_id IN (${ph}) AND polled_at IS NULL`,
+        ).run(nowIso, hubId, peer.id, ...returnedIds);
+      }
+      return upsertAdapterState(peer.id, {
+        adapter_kind: "http_poll",
+        ...(checkin !== null ? { checkin_every_minutes: checkin } : {}),
+        last_poll_at: nowIso,
+        ...(polled.messages.length > 0 ? { last_delivery_at: nowIso } : {}),
+      });
+    }).immediate();
 
     if (polled.messages.length === 0) {
       return Response.json(
@@ -744,6 +824,94 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
     );
   }
 
+  function createChallenge(body: Record<string, unknown>): Response {
+    const rawPeerId = typeof body.peer_id === "string" ? body.peer_id.trim() : "";
+    if (!rawPeerId) {
+      return Response.json(
+        { ok: false, error: "peer_id_required" },
+        { status: 400, headers: NO_STORE_HEADERS },
+      );
+    }
+    const peer = deps.getPeer(rawPeerId);
+    if (!peer || deps.isPeerRevoked(rawPeerId)) {
+      return Response.json(
+        { ok: false, error: "peer_not_found" },
+        { status: 404, headers: NO_STORE_HEADERS },
+      );
+    }
+    const preferredFromId = typeof body.from_id === "string" && body.from_id.trim()
+      ? body.from_id.trim()
+      : undefined;
+    const fromId = deps.resolveChallengeSenderId(preferredFromId);
+    if (!fromId || fromId === peer.id) {
+      return Response.json(
+        { ok: false, error: "invalid_challenge_sender" },
+        { status: 400, headers: NO_STORE_HEADERS },
+      );
+    }
+    const rawTtlSec = typeof body.ttl_sec === "number" && Number.isFinite(body.ttl_sec)
+      ? body.ttl_sec
+      : Math.round(CHALLENGE_DEFAULT_TTL_MS / 1000);
+    const ttlMs = Math.min(
+      CHALLENGE_MAX_TTL_MS,
+      Math.max(CHALLENGE_MIN_TTL_MS, Math.round(rawTtlSec) * 1000),
+    );
+    const challengeId = `chg_${randomBytes(12).toString("hex")}`;
+    const nonce = randomBytes(16).toString("hex");
+    const roomId = `direct:${peer.id}`;
+    const customText = typeof body.text === "string" && body.text.trim() ? body.text.trim() : "";
+    const text = customText || `Pairing verification challenge [${challengeId}] nonce=${nonce}`;
+    const nowDate = now();
+    const issuedAt = nowDate.toISOString();
+    const expiresAt = new Date(nowDate.getTime() + ttlMs).toISOString();
+
+    let messageId: number;
+    try {
+      messageId = deps.runWithDeferredSideEffects(() =>
+        db.transaction(() => {
+          const sent = deps.sendMessage({
+            from_id: fromId,
+            to_id: peer.id,
+            room_id: roomId,
+            text,
+            bridge_mode: "cloud",
+          });
+          if (!sent.ok || !sent.message_id) {
+            throw new TxAbortError(400, sent.error ?? "send_failed");
+          }
+          db.query(
+            `INSERT INTO pairing_verification_challenges
+               (hub_id, peer_id, challenge_id, nonce, room_id, message_id, issued_at, expires_at, polled_at, verified_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          ).run(hubId, peer.id, challengeId, nonce, roomId, sent.message_id, issuedAt, expiresAt);
+          return sent.message_id;
+        }).immediate(),
+      );
+    } catch (err) {
+      if (err instanceof TxAbortError) {
+        return Response.json(
+          { ok: false, error: err.errorCode },
+          { status: err.status, headers: NO_STORE_HEADERS },
+        );
+      }
+      throw err;
+    }
+
+    return Response.json(
+      {
+        ok: true,
+        challenge_id: challengeId,
+        nonce,
+        peer_id: peer.id,
+        room_id: roomId,
+        message_id: messageId,
+        issued_at: issuedAt,
+        expires_at: expiresAt,
+      },
+      { status: 201, headers: NO_STORE_HEADERS },
+    );
+  }
+
   function handleCloudRespond(peerId: string, body: Record<string, unknown>): Response {
     const peer = deps.getPeer(peerId);
     if (!peer || deps.isPeerRevoked(peerId)) {
@@ -761,30 +929,28 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
       );
     }
 
-    if (rawKey) {
-      const existing = db.query(
-        `SELECT message_id, room_id, reply_to_id
-           FROM peer_reply_idempotency
-          WHERE hub_id = ? AND peer_id = ? AND idempotency_key = ?`,
-      ).get(hubId, peer.id, rawKey) as IdempotencyRow | null;
-      if (existing) {
-        return Response.json(
-          {
-            ok: true,
-            duplicate: true,
-            message_id: existing.message_id,
-            room_id: existing.room_id,
-            reply_to_id: existing.reply_to_id,
-          },
-          { status: 200, headers: NO_STORE_HEADERS },
-        );
-      }
-    }
-
     const rawTo = typeof body.to_id === "string" ? body.to_id.trim() : "";
     const roomId = typeof body.room_id === "string" && body.room_id.trim() ? body.room_id.trim() : undefined;
-    const rawReply = body.reply_to_id !== undefined && body.reply_to_id !== null ? Number(body.reply_to_id) : undefined;
-    const replyToId = rawReply !== undefined && Number.isInteger(rawReply) && rawReply > 0 ? rawReply : undefined;
+    let replyToId: number | undefined;
+    if (body.reply_to_id !== undefined && body.reply_to_id !== null && body.reply_to_id !== "") {
+      const n = Number(body.reply_to_id);
+      if (!Number.isInteger(n) || n <= 0) {
+        return Response.json(
+          { ok: false, error: "invalid_reply_to_id" },
+          { status: 400, headers: NO_STORE_HEADERS },
+        );
+      }
+      replyToId = n;
+    }
+
+    const hasExplicitChallengeId = body.challenge_id !== undefined && body.challenge_id !== null;
+    const reqChallengeId = typeof body.challenge_id === "string" && body.challenge_id.trim()
+      ? body.challenge_id.trim()
+      : null;
+    const hasExplicitNonce = body.nonce !== undefined && body.nonce !== null;
+    const reqNonce = typeof body.nonce === "string" && body.nonce.trim()
+      ? body.nonce.trim()
+      : null;
 
     const ackCandidates: number[] = [];
     if (Array.isArray(body.ack_message_ids)) {
@@ -796,62 +962,234 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
     if (replyToId !== undefined && body.ack_reply_target !== false) {
       ackCandidates.push(replyToId);
     }
-    // Snapshot owned undelivered IDs BEFORE sendMessage (which may auto-settle
-    // reply_to_id), then mark any remaining owned IDs delivered only on success.
-    const ownedAckIds = ackCandidates.length > 0
-      ? deps.filterOwnedUndeliveredIds(peer.id, ackCandidates)
-      : [];
 
-    const sent = deps.sendMessage({
-      from_id: peer.id,
-      to_id: rawTo,
-      ...(roomId ? { room_id: roomId } : {}),
-      ...(replyToId !== undefined ? { reply_to_id: replyToId } : {}),
-      text,
-      bridge_mode: "cloud",
-    });
-    if (!sent.ok || !sent.message_id) {
+    const isHumanCaller = (peer.role ?? "").toLowerCase() === "human";
+
+    if (roomId) {
+      if (roomId.startsWith("direct:")) {
+        const directOwner = roomId.slice("direct:".length).trim();
+        if (!directOwner || (!isHumanCaller && directOwner !== peer.id && directOwner !== "hubbot")) {
+          return Response.json(
+            { ok: false, error: "foreign_room_or_message_forbidden" },
+            { status: 403, headers: NO_STORE_HEADERS },
+          );
+        }
+      } else if (roomId.startsWith("peer:")) {
+        if (!isHumanCaller && !deps.isPeerMemberOfRoom(peer.id, roomId)) {
+          return Response.json(
+            { ok: false, error: "foreign_room_or_message_forbidden" },
+            { status: 403, headers: NO_STORE_HEADERS },
+          );
+        }
+      }
+    }
+
+    type TxOutcome =
+      | { duplicate: true; existing: IdempotencyRow }
+      | {
+          duplicate: false;
+          messageId: number;
+          toId: string | null;
+          roomId: string | null;
+          ackedIds: number[];
+          verifiedCorrelation: boolean;
+          state: PeerAdapterStatePublic;
+        };
+
+    let outcome: TxOutcome;
+    try {
+      outcome = deps.runWithDeferredSideEffects(() =>
+        db.transaction((): TxOutcome => {
+          // 1. Strict reply ownership & exact non-null room check.
+          let replyParent: PairingMessageOwnershipRow | null = null;
+          if (replyToId !== undefined) {
+            replyParent = deps.getMessageById(replyToId);
+            if (!replyParent) {
+              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+            }
+            const parentRoom = typeof replyParent.room_id === "string" && replyParent.room_id.trim()
+              ? replyParent.room_id.trim()
+              : null;
+            if (!parentRoom) {
+              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+            }
+            if (roomId && parentRoom !== roomId) {
+              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+            }
+            if (parentRoom.startsWith("direct:")) {
+              const directOwner = parentRoom.slice("direct:".length).trim();
+              if (!isHumanCaller && directOwner !== peer.id && directOwner !== "hubbot") {
+                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+              }
+            }
+            const isDirectParticipant = replyParent.to_id === peer.id || replyParent.from_id === peer.id;
+            const isGroupParticipant = !isDirectParticipant
+              && (parentRoom.startsWith("grp:") || parentRoom.startsWith("task:"))
+              && deps.isPeerMemberOfRoom(peer.id, parentRoom);
+            if (!isDirectParticipant && !isGroupParticipant) {
+              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+            }
+          }
+
+          // 2. Atomic idempotency check inside the SAME immediate transaction.
+          if (rawKey) {
+            const existing = db.query(
+              `SELECT message_id, room_id, reply_to_id
+                 FROM pairing_respond_idempotency
+                WHERE hub_id = ? AND peer_id = ? AND idempotency_key = ?`,
+            ).get(hubId, peer.id, rawKey) as IdempotencyRow | null;
+            if (existing) {
+              return { duplicate: true, existing };
+            }
+          }
+
+          // Snapshot owned undelivered IDs BEFORE sendMessage (which may auto-settle
+          // reply_to_id), then mark any remaining owned IDs delivered inside this tx.
+          const ownedAckIds = ackCandidates.length > 0
+            ? deps.filterOwnedUndeliveredIds(peer.id, ackCandidates)
+            : [];
+
+          // 3. Insert message row (external notify/broadcast deferred until commit).
+          const sent = deps.sendMessage({
+            from_id: peer.id,
+            to_id: rawTo,
+            ...(roomId ? { room_id: roomId } : {}),
+            ...(replyToId !== undefined ? { reply_to_id: replyToId } : {}),
+            text,
+            bridge_mode: "cloud",
+          });
+          if (!sent.ok || !sent.message_id) {
+            throw new TxAbortError(400, sent.error ?? "send_failed");
+          }
+
+          const nowDate = now();
+          const nowIso = nowDate.toISOString();
+          const nowMs = nowDate.getTime();
+
+          // 4. Mark remaining owned undelivered IDs delivered inside the same tx.
+          if (ownedAckIds.length > 0) {
+            deps.markMessagesDelivered(ownedAckIds);
+          }
+
+          // 5. Strict challenge-backed verified_correlation proof.
+          let matchedChallengeRowId: number | null = null;
+          const sentRoomId = typeof sent.room_id === "string" && sent.room_id.trim()
+            ? sent.room_id.trim()
+            : null;
+          if (
+            replyToId !== undefined
+            && replyParent !== null
+            && replyParent.to_id === peer.id
+            && replyParent.room_id !== null
+            && sentRoomId !== null
+            && sentRoomId === replyParent.room_id.trim()
+            && (!hasExplicitChallengeId || reqChallengeId !== null)
+            && (!hasExplicitNonce || reqNonce !== null)
+          ) {
+            const candidates = db.query(
+              `SELECT id, challenge_id, nonce, expires_at
+                 FROM pairing_verification_challenges
+                WHERE hub_id = ?
+                  AND peer_id = ?
+                  AND room_id = ?
+                  AND message_id = ?
+                  AND polled_at IS NOT NULL
+                  AND verified_at IS NULL
+                ORDER BY id DESC`,
+            ).all(hubId, peer.id, sentRoomId, replyToId) as Array<{
+              id: number;
+              challenge_id: string;
+              nonce: string;
+              expires_at: string;
+            }>;
+
+            for (const ch of candidates) {
+              const expMs = Date.parse(ch.expires_at);
+              if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+              if (hasExplicitChallengeId && (!reqChallengeId || !timingSafeStringEqual(reqChallengeId, ch.challenge_id))) {
+                continue;
+              }
+              const nonceMatched = hasExplicitNonce
+                ? (reqNonce !== null && timingSafeStringEqual(reqNonce, ch.nonce))
+                : textContainsExactToken(text, ch.nonce);
+              if (!nonceMatched) continue;
+
+              const consume = db.query(
+                `UPDATE pairing_verification_challenges
+                    SET verified_at = ?
+                  WHERE id = ? AND verified_at IS NULL`,
+              ).run(nowIso, ch.id);
+              if (consume.changes === 1) {
+                matchedChallengeRowId = ch.id;
+                break;
+              }
+            }
+          }
+
+          const verifiedCorrelation = matchedChallengeRowId !== null;
+
+          // 6. Persist idempotency reservation inside the SAME transaction (zero crash window).
+          if (rawKey) {
+            db.query(
+              `INSERT INTO pairing_respond_idempotency
+                 (hub_id, peer_id, idempotency_key, message_id, room_id, reply_to_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ).run(hubId, peer.id, rawKey, sent.message_id, sent.room_id ?? null, replyToId ?? null, nowIso);
+          }
+
+          // 7. Update adapter state inside the SAME transaction.
+          const state = upsertAdapterState(peer.id, {
+            adapter_kind: "http_poll",
+            last_response_at: nowIso,
+            ...(verifiedCorrelation ? { last_verified_at: nowIso } : {}),
+          });
+
+          return {
+            duplicate: false,
+            messageId: sent.message_id,
+            toId: sent.to_id ?? null,
+            roomId: sent.room_id ?? null,
+            ackedIds: ownedAckIds,
+            verifiedCorrelation,
+            state,
+          };
+        }).immediate(),
+      );
+    } catch (err) {
+      if (err instanceof TxAbortError) {
+        return Response.json(
+          { ok: false, error: err.errorCode },
+          { status: err.status, headers: NO_STORE_HEADERS },
+        );
+      }
+      throw err;
+    }
+
+    if (outcome.duplicate) {
       return Response.json(
-        { ok: false, error: sent.error ?? "send_failed" },
-        { status: 400, headers: NO_STORE_HEADERS },
+        {
+          ok: true,
+          duplicate: true,
+          message_id: outcome.existing.message_id,
+          room_id: outcome.existing.room_id,
+          reply_to_id: outcome.existing.reply_to_id,
+        },
+        { status: 200, headers: NO_STORE_HEADERS },
       );
     }
-
-    const nowIso = now().toISOString();
-    if (ownedAckIds.length > 0) {
-      deps.markMessagesDelivered(ownedAckIds);
-    }
-    const ackedIds = ownedAckIds;
-
-    const verifiedCorrelation = replyToId !== undefined
-      && deps.hasMessageInRoom(replyToId, sent.room_id ?? roomId ?? null);
-
-    if (rawKey) {
-      db.query(
-        `INSERT OR IGNORE INTO peer_reply_idempotency
-           (hub_id, peer_id, idempotency_key, message_id, room_id, reply_to_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(hubId, peer.id, rawKey, sent.message_id, sent.room_id ?? null, replyToId ?? null, nowIso);
-    }
-
-    const state = upsertAdapterState(peer.id, {
-      adapter_kind: "http_poll",
-      last_response_at: nowIso,
-      ...(verifiedCorrelation ? { last_verified_at: nowIso } : {}),
-    });
 
     return Response.json(
       {
         ok: true,
         duplicate: false,
-        message_id: sent.message_id,
-        to_id: sent.to_id ?? null,
-        room_id: sent.room_id ?? null,
+        message_id: outcome.messageId,
+        to_id: outcome.toId,
+        room_id: outcome.roomId,
         reply_to_id: replyToId ?? null,
-        acked_ids: ackedIds,
-        verified_correlation: verifiedCorrelation,
-        last_response_at: state.last_response_at,
-        last_verified_at: state.last_verified_at,
+        acked_ids: outcome.ackedIds,
+        verified_correlation: outcome.verifiedCorrelation,
+        last_response_at: outcome.state.last_response_at,
+        last_verified_at: outcome.state.last_verified_at,
       },
       { status: 201, headers: NO_STORE_HEADERS },
     );
@@ -864,6 +1202,7 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
     revokeAllForPeer,
     previewPairing,
     claimPairing,
+    createChallenge,
     handleCloudPoll,
     handleCloudRespond,
     getAdapterState,

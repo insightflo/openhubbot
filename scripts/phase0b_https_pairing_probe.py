@@ -146,6 +146,10 @@ def run_probe() -> dict:
                 preview_statuses.append((st_g, body_g.get("status"), "broker_auth" in body_g))
             assert all(x == (200, "ready", False) for x in preview_statuses)
 
+            # Query-string code exposure guard (400 code_must_be_in_body).
+            st_qs, qs_body, _, _ = _http(base, "POST", f"/api/pairing/claim?code={p1['code']}", {"code": p1["code"]})
+            assert st_qs == 400 and qs_body.get("error") == "code_must_be_in_body"
+
             st_drop, drop_claim, _, _ = _http(base, "POST", "/api/pairing/claim", {"code": p1["code"]})
             assert st_drop == 200
             dropped_tok = drop_claim["broker_auth"]
@@ -199,36 +203,130 @@ def run_probe() -> dict:
             st_hijack, hijack_body, _, _ = _http(base, "POST", f"/api/peers/{dot_id}/pairing", {"adapter_kind": "http_poll"}, hub_token)
             assert st_hijack == 409 and hijack_body.get("error") == "peer_active_reconnect_required"
 
-            # 4) Synthetic ping -> poll -> correlated reply -> idempotency retry -> quiet poll.
+            # 4) Operator challenge -> counterexamples fail closed -> poll -> verified respond -> idempotency retry -> quiet poll.
             room_id = f"direct:{dot_id}"
-            st_ping, ping, _, _ = _http(
+            # Peer token cannot mint a verification challenge (403).
+            st_ch_forbid, _, _, _ = _http(base, "POST", "/api/pairing/challenge", {"peer_id": dot_id}, dot_tok)
+            assert st_ch_forbid == 403
+
+            st_ch, ch, _, _ = _http(
                 base,
                 "POST",
-                "/api/messages",
-                {"from_id": human_id, "to_id": dot_id, "room_id": room_id, "text": "Phase 0-B synthetic ping", "auto_task": False},
+                "/api/pairing/challenge",
+                {"peer_id": dot_id, "from_id": human_id, "ttl_sec": 300},
                 hub_token,
             )
-            assert st_ping == 201
-            ping_id = ping["id"]
+            assert st_ch == 201 and ch.get("ok") is True and ch["room_id"] == room_id
+            ping_id = ch["message_id"]
+            challenge_id = ch["challenge_id"]
+            challenge_nonce = ch["nonce"]
+            secrets_to_scrub.append(challenge_nonce)
 
+            # Counterexample 1: Unpolled foreign peer B tries to reply in direct:<dot_id> to dot's message -> 403!
+            st_foreign, foreign_body, _, _ = _http(
+                base,
+                "POST",
+                "/api/pairing/respond",
+                {"room_id": room_id, "reply_to_id": ping_id, "text": "synthetic foreign response"},
+                peer_b_tok,
+            )
+            assert st_foreign == 403 and foreign_body.get("error") == "foreign_room_or_message_forbidden"
+            _, peer_b_meta, _, _ = _http(base, "GET", f"/api/peers/{peer_b_id}/pairing", None, hub_token)
+            assert peer_b_meta["adapter_state"]["last_poll_at"] is None
+            assert peer_b_meta["adapter_state"]["last_delivery_at"] is None
+            assert peer_b_meta["adapter_state"]["last_verified_at"] is None
+
+            # Counterexample 2: Own challenge BEFORE poll never verifies (even with valid nonce).
+            st_ch_pre, ch_pre, _, _ = _http(
+                base,
+                "POST",
+                "/api/pairing/challenge",
+                {"peer_id": dot_id, "from_id": human_id, "ttl_sec": 300},
+                hub_token,
+            )
+            assert st_ch_pre == 201
+            secrets_to_scrub.append(ch_pre["nonce"])
+            st_pre, pre_body, _, _ = _http(
+                base,
+                "POST",
+                "/api/pairing/respond",
+                {
+                    "room_id": room_id,
+                    "reply_to_id": ch_pre["message_id"],
+                    "challenge_id": ch_pre["challenge_id"],
+                    "nonce": ch_pre["nonce"],
+                    "text": "premature unpolled pong",
+                },
+                dot_tok,
+            )
+            assert st_pre == 201 and pre_body["verified_correlation"] is False and pre_body["last_verified_at"] is None
+
+            # Legitimate poll delivers the fresh challenge message and stamps polled_at.
             st_poll, poll_data, poll_bytes, poll_ms = _http(base, "POST", "/api/pairing/poll", {"checkin_every_minutes": 5}, dot_tok)
-            assert st_poll == 200 and poll_data["idle"] is False and poll_data["messages"][0]["id"] == ping_id
+            assert st_poll == 200 and poll_data["idle"] is False and ping_id in [m["id"] for m in poll_data["messages"]]
+
+            # Counterexample 3: Wrong nonce after poll never verifies.
+            st_bad_nonce, bad_nonce_body, _, _ = _http(
+                base,
+                "POST",
+                "/api/pairing/respond",
+                {
+                    "room_id": room_id,
+                    "reply_to_id": ping_id,
+                    "challenge_id": challenge_id,
+                    "nonce": "wrong-nonce-value",
+                    "text": "wrong nonce pong",
+                    "ack_reply_target": False,
+                },
+                dot_tok,
+            )
+            assert st_bad_nonce == 201 and bad_nonce_body["verified_correlation"] is False and bad_nonce_body["last_verified_at"] is None
 
             idem_key = f"p0b-ping-{ping_id}"
             st_rep, rep, _, rep_ms = _http(
                 base,
                 "POST",
                 "/api/pairing/respond",
-                {"room_id": room_id, "reply_to_id": ping_id, "text": "Phase 0-B synthetic pong", "idempotency_key": idem_key},
+                {
+                    "room_id": room_id,
+                    "reply_to_id": ping_id,
+                    "challenge_id": challenge_id,
+                    "nonce": challenge_nonce,
+                    "text": "Phase 0-B synthetic pong",
+                    "idempotency_key": idem_key,
+                },
                 dot_tok,
             )
-            assert st_rep == 201 and rep["duplicate"] is False and rep["verified_correlation"] is True
+            assert st_rep == 201 and rep["duplicate"] is False and rep["verified_correlation"] is True and rep["last_verified_at"] is not None
+
+            # Replaying the same challenge with a fresh request does NOT re-verify.
+            st_replay, replay_body, _, _ = _http(
+                base,
+                "POST",
+                "/api/pairing/respond",
+                {
+                    "room_id": room_id,
+                    "reply_to_id": ping_id,
+                    "challenge_id": challenge_id,
+                    "nonce": challenge_nonce,
+                    "text": "Phase 0-B challenge replay",
+                },
+                dot_tok,
+            )
+            assert st_replay == 201 and replay_body["verified_correlation"] is False
 
             st_rep_dup, rep_dup, _, _ = _http(
                 base,
                 "POST",
                 "/api/pairing/respond",
-                {"room_id": room_id, "reply_to_id": ping_id, "text": "Phase 0-B synthetic pong", "idempotency_key": idem_key},
+                {
+                    "room_id": room_id,
+                    "reply_to_id": ping_id,
+                    "challenge_id": challenge_id,
+                    "nonce": challenge_nonce,
+                    "text": "Phase 0-B synthetic pong",
+                    "idempotency_key": idem_key,
+                },
                 dot_tok,
             )
             assert st_rep_dup == 200 and rep_dup["duplicate"] is True and rep_dup["message_id"] == rep["message_id"]
@@ -259,13 +357,20 @@ def run_probe() -> dict:
                 "production_touched": False,
                 "checks": {
                     "preview_get_non_consuming_3x": True,
+                    "claim_query_string_code_rejected_400": True,
                     "post_body_claim_single_use": True,
                     "network_drop_safe_reissue_revoked_unused_tokens": p2["revoked_unused_tokens"],
                     "revoked_token_401_stop_polling": True,
                     "active_peer_hijack_blocked_409": True,
                     "cred_storage_modes": {"dir": oct(dir_mode), "file_a": oct(file_mode_a), "file_b": oct(file_mode_b), "multi_peer_isolated": multi_peer_isolated},
                     "quiet_on_empty_zero_db_noise": True,
+                    "challenge_operator_only_403_for_peer": True,
+                    "counterexample_foreign_room_blocked_403": True,
+                    "counterexample_unpolled_never_verifies": True,
+                    "counterexample_wrong_nonce_never_verifies": True,
+                    "challenge_single_use_replay_never_reverifies": True,
                     "correlated_room_and_reply_to_id": rep["room_id"] == room_id and rep["reply_to_id"] == ping_id,
+                    "challenge_verified_correlation": rep["verified_correlation"] is True,
                     "idempotency_key_duplicate_blocked": True,
                     "truthful_adapter_state": state_meta["adapter_state"],
                 },

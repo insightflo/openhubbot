@@ -308,15 +308,18 @@ class Issue473Phase0BHttpsPairingPollTests(unittest.TestCase):
         self.assertIsNone(meta1["adapter_state"]["last_response_at"])
         self.assertIsNone(meta1["adapter_state"]["last_verified_at"])
 
-        # Send a synthetic ping to bot_id and a separate message to other_bot_id (for IDOR check).
+        # Issue an operator verification challenge to bot_id and a separate message to other_bot_id (for IDOR check).
         room_id = f"direct:{bot_id}"
-        st_ping, ping_body, _ = self.req(
+        st_ch, ch_body, _ = self.req(
             "POST",
-            "/api/messages",
-            {"from_id": self.human_id, "to_id": bot_id, "room_id": room_id, "text": "synthetic ping #473", "auto_task": False},
+            "/api/pairing/challenge",
+            {"peer_id": bot_id, "from_id": self.human_id, "ttl_sec": 300},
         )
-        self.assertEqual(st_ping, 201, ping_body)
-        ping_id = ping_body["id"]
+        self.assertEqual(st_ch, 201, ch_body)
+        ping_id = ch_body["message_id"]
+        challenge_id = ch_body["challenge_id"]
+        challenge_nonce = ch_body["nonce"]
+        self.assertEqual(ch_body["room_id"], room_id)
 
         st_other, other_msg, _ = self.req(
             "POST",
@@ -326,7 +329,8 @@ class Issue473Phase0BHttpsPairingPollTests(unittest.TestCase):
         self.assertEqual(st_other, 201, other_msg)
         other_msg_id = other_msg["id"]
 
-        # Poll returns ping (peek-first default: still undelivered if bot crashes before reply).
+        # Poll returns ping (peek-first default: still undelivered if bot crashes before reply)
+        # and marks pairing_verification_challenges.polled_at.
         st_p1, p1_body, _ = self.req("POST", "/api/pairing/poll", {"checkin_every_minutes": 10}, auth=bot_token)
         self.assertEqual(st_p1, 200, p1_body)
         self.assertFalse(p1_body["idle"])
@@ -338,7 +342,7 @@ class Issue473Phase0BHttpsPairingPollTests(unittest.TestCase):
         self.assertIsNotNone(meta2["adapter_state"]["last_delivery_at"])
         self.assertIsNone(meta2["adapter_state"]["last_response_at"])
 
-        # Respond with exact room_id + reply_to_id + idempotency_key + attempted IDOR ack of other_msg_id.
+        # Respond with exact room_id + reply_to_id + challenge_id + nonce + idempotency_key + attempted IDOR ack.
         idem_key = f"reply-{ping_id}-attempt"
         st_r1, r1_body, _ = self.req(
             "POST",
@@ -346,6 +350,8 @@ class Issue473Phase0BHttpsPairingPollTests(unittest.TestCase):
             {
                 "room_id": room_id,
                 "reply_to_id": ping_id,
+                "challenge_id": challenge_id,
+                "nonce": challenge_nonce,
                 "text": "synthetic pong #473",
                 "idempotency_key": idem_key,
                 "ack_message_ids": [ping_id, other_msg_id],
@@ -399,11 +405,12 @@ class Issue473Phase0BHttpsPairingPollTests(unittest.TestCase):
         _, c_a, _ = self.req("POST", "/api/pairing/claim", {"code": p_a["code"]}, auth=None)
         token_a = c_a["broker_auth"]
 
-        # Peer token CANNOT mint/list/revoke pairings (fail-closed operator gate -> 403).
+        # Peer token CANNOT mint/list/revoke pairings or issue verification challenges (403).
         for method, path, payload in [
             ("POST", f"/api/peers/{bot_b}/pairing", {"adapter_kind": "http_poll"}),
             ("GET", f"/api/peers/{bot_a}/pairing", None),
             ("DELETE", f"/api/peers/{bot_a}/pairing/{p_a['record']['id']}", None),
+            ("POST", "/api/pairing/challenge", {"peer_id": bot_a}),
         ]:
             st, _, _ = self.req(method, path, payload, auth=token_a)
             self.assertEqual(st, 403, f"{method} {path} should be 403 for peer token")
@@ -433,6 +440,422 @@ class Issue473Phase0BHttpsPairingPollTests(unittest.TestCase):
         st_leg_get, leg_payload, _ = self.req("GET", leg_path, auth=None)
         self.assertEqual(st_leg_get, 200, leg_payload)
         self.assertTrue(leg_payload["broker_auth"].startswith("ohb_pt_"))
+
+    def test_counterexample_foreign_room_and_message_rejected_403(self) -> None:
+        bot_a = self._create_bot("Dot-Counter-A")
+        bot_b = self._create_bot("Dot-Counter-B")
+        _, p_a, _ = self.req("POST", f"/api/peers/{bot_a}/pairing", {"adapter_kind": "http_poll"})
+        _, c_a, _ = self.req("POST", "/api/pairing/claim", {"code": p_a["code"]}, auth=None)
+        token_a = c_a["broker_auth"]
+
+        # Send a private message to B in direct:B.
+        st_b, msg_b, _ = self.req(
+            "POST",
+            "/api/messages",
+            {"from_id": self.human_id, "to_id": bot_b, "room_id": f"direct:{bot_b}", "text": "secret msg for B", "auto_task": False},
+        )
+        self.assertEqual(st_b, 201, msg_b)
+        msg_b_id = msg_b["id"]
+
+        with self._db() as conn:
+            msg_count_before = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+        # Maradot's exact counterexample: paired peer A (never polled once!) posts to direct:B with B's reply_to_id.
+        st_cx, cx_body, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {"room_id": f"direct:{bot_b}", "reply_to_id": msg_b_id, "text": "synthetic foreign response"},
+            auth=token_a,
+        )
+        self.assertEqual(st_cx, 403, cx_body)
+        self.assertEqual(cx_body.get("error"), "foreign_room_or_message_forbidden")
+
+        # Cross-room mismatch: A's own room_id with B's message reply_to_id -> 403.
+        st_cross, cross_body, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {"room_id": f"direct:{bot_a}", "reply_to_id": msg_b_id, "text": "cross room spoof"},
+            auth=token_a,
+        )
+        self.assertEqual(st_cross, 403, cross_body)
+        self.assertEqual(cross_body.get("error"), "foreign_room_or_message_forbidden")
+
+        # Foreign direct:B room even without reply_to_id -> 403.
+        st_fdir, fdir_body, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {"room_id": f"direct:{bot_b}", "to_id": self.human_id, "text": "foreign direct room send"},
+            auth=token_a,
+        )
+        self.assertEqual(st_fdir, 403, fdir_body)
+        self.assertEqual(fdir_body.get("error"), "foreign_room_or_message_forbidden")
+
+        # NULL room_id parent message must NEVER pass via room_id IS NULL fallback -> 403.
+        with self._db() as conn:
+            cur = conn.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, NULL)",
+                (self.human_id, bot_a, "legacy null room msg", "2026-12-31T00:00:00.000Z"),
+            )
+            null_room_msg_id = int(cur.lastrowid)
+            conn.commit()
+        st_null, null_body, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {"room_id": f"direct:{bot_a}", "reply_to_id": null_room_msg_id, "text": "null room fallback"},
+            auth=token_a,
+        )
+        self.assertEqual(st_null, 403, null_body)
+        self.assertEqual(null_body.get("error"), "foreign_room_or_message_forbidden")
+
+        # Confirm ZERO messages were sent by A and ALL verification/poll/delivery timestamps stay null.
+        with self._db() as conn:
+            msg_count_after = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        self.assertEqual(msg_count_after, msg_count_before + 1)  # only the manually inserted null_room_msg_id
+        _, meta_a, _ = self.req("GET", f"/api/peers/{bot_a}/pairing")
+        st_a = meta_a["adapter_state"]
+        self.assertIsNone(st_a["last_poll_at"])
+        self.assertIsNone(st_a["last_delivery_at"])
+        self.assertIsNone(st_a["last_response_at"])
+        self.assertIsNone(st_a["last_verified_at"])
+
+        # Legitimate peer-to-peer send to B (no foreign direct:B room) still returns 201, verified_correlation=False.
+        st_p2p, p2p_body, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {"to_id": bot_b, "text": "legitimate peer-to-peer hello"},
+            auth=token_a,
+        )
+        self.assertEqual(st_p2p, 201, p2p_body)
+        self.assertFalse(p2p_body["verified_correlation"])
+        self.assertIsNone(p2p_body["last_verified_at"])
+
+    def test_unpolled_own_message_and_invalid_challenges_never_verify(self) -> None:
+        bot_a = self._create_bot("Dot-NoPoll-A")
+        _, p_a, _ = self.req("POST", f"/api/peers/{bot_a}/pairing", {"adapter_kind": "http_poll"})
+        _, c_a, _ = self.req("POST", "/api/pairing/claim", {"code": p_a["code"]}, auth=None)
+        token_a = c_a["broker_auth"]
+        room_a = f"direct:{bot_a}"
+
+        # 1) Own non-challenge message addressed to A, never polled -> 201 allowed, verified_correlation=False, last_verified_at=None.
+        st_m, msg_a, _ = self.req(
+            "POST",
+            "/api/messages",
+            {"from_id": self.human_id, "to_id": bot_a, "room_id": room_a, "text": "plain msg to A", "auto_task": False},
+        )
+        self.assertEqual(st_m, 201)
+        st_r_plain, r_plain, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {"room_id": room_a, "reply_to_id": msg_a["id"], "text": "reply without polling"},
+            auth=token_a,
+        )
+        self.assertEqual(st_r_plain, 201, r_plain)
+        self.assertFalse(r_plain["verified_correlation"])
+        self.assertIsNone(r_plain["last_verified_at"])
+
+        # 2) Real challenge issued, but A NEVER polled it -> even with right challenge_id+nonce, verified_correlation=False.
+        st_ch0, ch0, _ = self.req(
+            "POST",
+            "/api/pairing/challenge",
+            {"peer_id": bot_a, "from_id": self.human_id, "ttl_sec": 300},
+        )
+        self.assertEqual(st_ch0, 201, ch0)
+        st_unpolled, r_unpolled, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch0["message_id"],
+                "challenge_id": ch0["challenge_id"],
+                "nonce": ch0["nonce"],
+                "text": "guessing before poll",
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_unpolled, 201, r_unpolled)
+        self.assertFalse(r_unpolled["verified_correlation"])
+        self.assertIsNone(r_unpolled["last_verified_at"])
+
+        # 3) Issue fresh challenge, poll it first, then test wrong nonce and wrong challenge_id -> verified_correlation=False.
+        st_ch, ch, _ = self.req(
+            "POST",
+            "/api/pairing/challenge",
+            {"peer_id": bot_a, "from_id": self.human_id, "ttl_sec": 300},
+        )
+        self.assertEqual(st_ch, 201, ch)
+        st_poll, poll_b, _ = self.req("POST", "/api/pairing/poll", {}, auth=token_a)
+        self.assertEqual(st_poll, 200)
+        self.assertIn(ch["message_id"], [m["id"] for m in poll_b["messages"]])
+
+        st_wn, r_wn, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch["message_id"],
+                "challenge_id": ch["challenge_id"],
+                "nonce": "00000000000000000000000000000000",
+                "text": f"wrong nonce body even if text has {ch['nonce']}",
+                "ack_reply_target": False,
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_wn, 201, r_wn)
+        self.assertFalse(r_wn["verified_correlation"])
+        self.assertIsNone(r_wn["last_verified_at"])
+
+        st_wc, r_wc, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch["message_id"],
+                "challenge_id": "chg_wrong_id",
+                "nonce": ch["nonce"],
+                "text": "wrong challenge id",
+                "ack_reply_target": False,
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_wc, 201, r_wc)
+        self.assertFalse(r_wc["verified_correlation"])
+        self.assertIsNone(r_wc["last_verified_at"])
+
+        # 4) Expire the challenge in SQLite -> valid challenge_id + nonce MUST fail verification.
+        with self._db() as conn:
+            conn.execute(
+                "UPDATE pairing_verification_challenges SET expires_at = ? WHERE challenge_id = ?",
+                ("2000-01-01T00:00:00.000Z", ch["challenge_id"]),
+            )
+            conn.commit()
+        st_exp, r_exp, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch["message_id"],
+                "challenge_id": ch["challenge_id"],
+                "nonce": ch["nonce"],
+                "text": "expired challenge pong",
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_exp, 201, r_exp)
+        self.assertFalse(r_exp["verified_correlation"])
+        self.assertIsNone(r_exp["last_verified_at"])
+
+    def test_challenge_poll_respond_single_use_and_text_nonce_echo(self) -> None:
+        bot_a = self._create_bot("Dot-Challenge-Verify")
+        _, p_a, _ = self.req("POST", f"/api/peers/{bot_a}/pairing", {"adapter_kind": "http_poll"})
+        _, c_a, _ = self.req("POST", "/api/pairing/claim", {"code": p_a["code"]}, auth=None)
+        token_a = c_a["broker_auth"]
+        room_a = f"direct:{bot_a}"
+
+        # Challenge #1: explicit challenge_id + nonce -> verified_correlation=True, single-use.
+        st_ch1, ch1, _ = self.req("POST", "/api/pairing/challenge", {"peer_id": bot_a, "from_id": self.human_id})
+        self.assertEqual(st_ch1, 201, ch1)
+        st_p1, p1_b, _ = self.req("POST", "/api/pairing/poll", {}, auth=token_a)
+        self.assertEqual(st_p1, 200)
+        self.assertIn(ch1["message_id"], [m["id"] for m in p1_b["messages"]])
+
+        st_ok1, ok1, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch1["message_id"],
+                "challenge_id": ch1["challenge_id"],
+                "nonce": ch1["nonce"],
+                "text": "verified pong 1",
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_ok1, 201, ok1)
+        self.assertTrue(ok1["verified_correlation"])
+        first_verified_at = ok1["last_verified_at"]
+        self.assertIsNotNone(first_verified_at)
+
+        with self._db() as conn:
+            ch_row = conn.execute(
+                "SELECT polled_at, verified_at FROM pairing_verification_challenges WHERE challenge_id = ?",
+                (ch1["challenge_id"],),
+            ).fetchone()
+            self.assertIsNotNone(ch_row["polled_at"])
+            self.assertIsNotNone(ch_row["verified_at"])
+
+        # Replaying same challenge with a new respond does NOT re-verify or advance last_verified_at.
+        st_rep, rep, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch1["message_id"],
+                "challenge_id": ch1["challenge_id"],
+                "nonce": ch1["nonce"],
+                "text": "replayed pong 1",
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_rep, 201, rep)
+        self.assertFalse(rep["verified_correlation"])
+        self.assertEqual(rep["last_verified_at"], first_verified_at)
+
+        # Challenge #2: challenge_id & nonce omitted from body, exact nonce echoed in text -> verified_correlation=True.
+        st_ch2, ch2, _ = self.req("POST", "/api/pairing/challenge", {"peer_id": bot_a, "from_id": self.human_id})
+        self.assertEqual(st_ch2, 201, ch2)
+        st_p2, _, _ = self.req("POST", "/api/pairing/poll", {}, auth=token_a)
+        self.assertEqual(st_p2, 200)
+        st_ok2, ok2, _ = self.req(
+            "POST",
+            "/api/pairing/respond",
+            {
+                "room_id": room_a,
+                "reply_to_id": ch2["message_id"],
+                "text": f"Echoing nonce {ch2['nonce']} back to hub",
+            },
+            auth=token_a,
+        )
+        self.assertEqual(st_ok2, 201, ok2)
+        self.assertTrue(ok2["verified_correlation"])
+
+    def test_claim_rejects_query_string_code_400(self) -> None:
+        bot_id = self._create_bot("Dot-QueryCode-Guard")
+        st_p, p, _ = self.req("POST", f"/api/peers/{bot_id}/pairing", {"adapter_kind": "http_poll"})
+        self.assertEqual(st_p, 201)
+        code = p["code"]
+
+        st_qs1, qs1, h_qs1 = self.req("POST", f"/api/pairing/claim?code={code}", {}, auth=None)
+        self.assertEqual(st_qs1, 400, qs1)
+        self.assertEqual(qs1.get("error"), "code_must_be_in_body")
+        self.assertEqual(h_qs1.get("cache-control"), "no-store")
+
+        st_qs2, qs2, _ = self.req("POST", f"/api/pairing/claim?code={code}", {"code": code}, auth=None)
+        self.assertEqual(st_qs2, 400, qs2)
+        self.assertEqual(qs2.get("error"), "code_must_be_in_body")
+
+        # Code was NOT burned by the rejected query-string requests; body-only claim still works.
+        st_ok, ok_body, _ = self.req("POST", "/api/pairing/claim", {"code": code}, auth=None)
+        self.assertEqual(st_ok, 200, ok_body)
+        self.assertTrue(ok_body["broker_auth"].startswith("ohb_pt_"))
+
+    def test_broker_restart_idempotency_persistence(self) -> None:
+        def _http_call(base: str, method: str, path: str, body: dict | None, token: str | None) -> tuple[int, dict]:
+            headers: dict[str, str] = {}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            data = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(body).encode("utf-8")
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    raw = resp.read()
+                    return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
+            except urllib.error.HTTPError as exc:
+                raw = exc.read()
+                return exc.code, json.loads(raw.decode("utf-8")) if raw else {}
+
+        def _start_broker(db_path: Path, port: int, hub_tok: str) -> subprocess.Popen:
+            env = os.environ.copy()
+            env.pop("CLAUDE_PEERS_ALLOW_INSECURE_PUBLIC", None)
+            env.update({
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_PORT": str(port),
+                "CLAUDE_PEERS_DB": str(db_path),
+                "CLAUDE_PEERS_HUB_TOKEN": hub_tok,
+            })
+            proc = subprocess.Popen(
+                ["bun", str(BROKER_PATH)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            base = f"http://127.0.0.1:{port}"
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    err = proc.stderr.read() if proc.stderr else ""
+                    raise RuntimeError(f"restart test broker exited early: {err}")
+                try:
+                    st, _ = _http_call(base, "GET", "/health", None, None)
+                    if st == 200:
+                        return proc
+                except Exception:
+                    time.sleep(0.05)
+            proc.terminate()
+            raise RuntimeError("restart test broker startup timeout")
+
+        def _stop_broker(proc: subprocess.Popen) -> None:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc.stderr:
+                proc.stderr.close()
+
+        with tempfile.TemporaryDirectory(prefix="ohb-restart-") as tmp_dir:
+            db_path = Path(tmp_dir) / "peers.db"
+            hub_tok = secrets.token_hex(32)
+            port1 = _free_port()
+            base1 = f"http://127.0.0.1:{port1}"
+            proc1 = _start_broker(db_path, port1, hub_tok)
+            try:
+                st_h, human = _http_call(base1, "POST", "/api/peers", {"alias": "Restart-Human", "role": "human", "kind": "peer"}, hub_tok)
+                self.assertIn(st_h, (200, 201), human)
+                st_b, bot = _http_call(base1, "POST", "/api/peers", {"alias": "Restart-Bot", "role": "bot", "kind": "service", "service_config": {"adapter": "web", "endpoint": "https://restart-bot.example.invalid"}}, hub_tok)
+                self.assertIn(st_b, (200, 201), bot)
+                bot_id = bot["id"]
+                _, p = _http_call(base1, "POST", f"/api/peers/{bot_id}/pairing", {"adapter_kind": "http_poll"}, hub_tok)
+                _, c = _http_call(base1, "POST", "/api/pairing/claim", {"code": p["code"]}, None)
+                bot_tok = c["broker_auth"]
+
+                idem_key = "restart-persisted-key-1"
+                st_r1, r1 = _http_call(
+                    base1,
+                    "POST",
+                    "/api/pairing/respond",
+                    {"to_id": human["id"], "room_id": f"direct:{bot_id}", "text": "atomic before restart", "idempotency_key": idem_key},
+                    bot_tok,
+                )
+                self.assertEqual(st_r1, 201, r1)
+                first_msg_id = r1["message_id"]
+            finally:
+                _stop_broker(proc1)
+
+            # Restart a brand-new broker process on the EXACT SAME SQLite DB.
+            port2 = _free_port()
+            base2 = f"http://127.0.0.1:{port2}"
+            proc2 = _start_broker(db_path, port2, hub_tok)
+            try:
+                with sqlite3.connect(db_path) as conn:
+                    count_before = conn.execute("SELECT COUNT(*) FROM messages WHERE from_id = ?", (bot_id,)).fetchone()[0]
+                    idem_rows = conn.execute(
+                        "SELECT message_id FROM pairing_respond_idempotency WHERE peer_id = ? AND idempotency_key = ?",
+                        (bot_id, idem_key),
+                    ).fetchall()
+                self.assertEqual(count_before, 1)
+                self.assertEqual([r[0] for r in idem_rows], [first_msg_id])
+
+                st_r2, r2 = _http_call(
+                    base2,
+                    "POST",
+                    "/api/pairing/respond",
+                    {"to_id": human["id"], "room_id": f"direct:{bot_id}", "text": "atomic before restart", "idempotency_key": idem_key},
+                    bot_tok,
+                )
+                self.assertEqual(st_r2, 200, r2)
+                self.assertTrue(r2["duplicate"])
+                self.assertEqual(r2["message_id"], first_msg_id)
+
+                with sqlite3.connect(db_path) as conn:
+                    count_after = conn.execute("SELECT COUNT(*) FROM messages WHERE from_id = ?", (bot_id,)).fetchone()[0]
+                self.assertEqual(count_after, 1)
+            finally:
+                _stop_broker(proc2)
 
 
 if __name__ == "__main__":
