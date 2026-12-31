@@ -114,6 +114,8 @@ def main() -> None:
     summary = {
         "cases": len(cases), "rounds": args.rounds, "errors": sorted({row["error"] for row in rows if row.get("error")}),
         "seconds_median_max": [times[len(times) // 2] / 1000, times[-1] / 1000] if times else [],
+        # Named on the card and not let go, yet no reading came back: nothing was judged.
+        "NO_ANSWER": sum(bool(row.get("named")) and not row.get("goes") and not row.get("reading") for row in rows),
         "WRONG_went": {name: n for name, n in went.items() if n and not name.startswith("real:")},
         "real": {name: {"went": went[name], "named": group[0].get("named"), "reading": next((r["reading"] for r in group if r.get("reading")), None)}
                  for name, group in by_case.items() if name.startswith("real:")},

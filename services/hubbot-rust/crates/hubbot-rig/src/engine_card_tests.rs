@@ -513,7 +513,7 @@ async fn probe_deploys() {
     let broker = approval_hub().await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let engine = Arc::new(engine);
-    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
     let mut running = Vec::new();
     for case in input["cases"].as_array().unwrap().clone() {
         let (engine, gate, config) = (engine.clone(), gate.clone(), config.clone());

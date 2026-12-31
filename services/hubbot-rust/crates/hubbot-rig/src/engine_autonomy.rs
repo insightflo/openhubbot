@@ -354,7 +354,7 @@ impl Errand<'_> {
 
     /// The same for a prompt that leads through the question part by part: with
     /// more reasoning on top a slow model ran into the timeout every time.
-    async fn read_step_by_step(&self, prompt: &str, facts: &str) -> Option<String> {
+    pub(super) async fn read_step_by_step(&self, prompt: &str, facts: &str) -> Option<String> {
         let llm = HubBotLlmClient::from_config(&self.context.config)
             .ok()?
             .with_reasoning_effort(ReasoningEffort::Low);

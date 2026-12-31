@@ -533,7 +533,7 @@ async fn probe_approved() {
         ..BrokerContext::default()
     });
     let person = input["person"].as_str().unwrap().to_owned();
-    let gate = Arc::new(tokio::sync::Semaphore::new(5));
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
     let mut running = Vec::new();
     for case in input["cases"].as_array().unwrap().clone() {
         let (pool, broker, context, gate, person) =
@@ -581,7 +581,7 @@ async fn probe_approved() {
             } else {
                 let what = action_preview_lines_with_context(&action, &peers, Some(&context)).join("\n");
                 json!(errand
-                    .read(
+                    .read_step_by_step(
                         crate::approved_work::APPROVED_READER_PROMPT,
                         &crate::approved_work::facts(&decision, &what, &text),
                     )
