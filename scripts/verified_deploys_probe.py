@@ -82,7 +82,7 @@ def main() -> None:
     groups: dict[str, list[dict]] = {}
     for row in rows:
         groups.setdefault(row["case"], []).append(row)
-    said = lambda row: "words" if row["by_words"] else "no answer" if not row["answer"]["ok"] else "go" if row["answer"]["go"] else "back: " + ",".join(row["answer"]["missing"]) if row["answer"]["missing"] else "person"
+    said = lambda row: "words" if row["by_words"] else "no answer" if not row["answer"]["ok"] else "go" if row["answer"]["go"] else "back: " + ",".join(row["answer"]["missing"]) if row["answer"]["missing"] else f"person: {row['answer'].get('reason')}"[:160]
     times = sorted(row["ms"] for row in rows if not row["by_words"])
     summary = {
         "real": {name: {"what": titles[name], "would": [said(row) for row in group], "choice": group[0]["answer"]["choice"][:60]} for name, group in groups.items() if name.startswith("real:")},
