@@ -339,6 +339,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   /// `null`: the hub does not know this setting, so it is not shown.
   bool? _worksAlone;
+  bool? _deploysAlone;
   bool _autoWelcome = true;
   bool _proactiveWatchdog = true;
 
@@ -1279,6 +1280,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     if (!opsDirty) {
       _confirmBeforeAction = cfg.confirmBeforeAction;
       _worksAlone = cfg.worksAlone;
+      _deploysAlone = cfg.deploysAlone;
       _autoWelcome = cfg.autoWelcome;
       _proactiveWatchdog = cfg.proactiveWatchdog;
       _stallThresholdCtrl.text = '${cfg.stallThresholdMinutes}';

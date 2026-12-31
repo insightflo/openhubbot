@@ -324,6 +324,7 @@ out.saveKey = buildHubBotConfigPayload({ provider: 'openai', baseUrl: 'https://a
 out.keepKey = buildHubBotConfigPayload({ provider: 'anthropic', baseUrl: '', model: '', apiKey: '', confirmBeforeAction: true, autoWelcome: true }, { auth_type: 'api_key' });
 out.clearKey = buildHubBotConfigPayload({ provider: 'openai', clearApiKey: true }, { auth_type: 'api_key' });
 out.alone = [true, false].map((worksAlone) => buildHubBotConfigPayload({ worksAlone, saveIntent: 'preserve' }, {}));
+out.deploys = [true, false].map((deploysAlone) => buildHubBotConfigPayload({ deploysAlone, saveIntent: 'preserve' }, {}));
 out.oauth = buildHubBotConfigPayload({ provider: 'openai', oauthBaseUrl: 'https://x/v1', oauthModel: 'm', oauthToken: 'tok' }, {});
 console.log(JSON.stringify(out));
 """
@@ -332,6 +333,8 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["saveKey"]["api_key"], "sk-test")
         self.assertNotIn("action_autonomy", result["saveKey"])
         self.assertEqual([p["action_autonomy"] for p in result["alone"]], ["operator", "ask_each"])
+        self.assertNotIn("deploy_autonomy", result["saveKey"])
+        self.assertEqual([p["deploy_autonomy"] for p in result["deploys"]], ["verified", "ask"])
         self.assertFalse(result["saveKey"]["confirm_before_action"])
         self.assertFalse(result["saveKey"]["auto_welcome"])
         self.assertEqual(result["saveKey"]["system_prompt_extra"], "팀 규칙")

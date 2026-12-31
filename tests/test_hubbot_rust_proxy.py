@@ -102,6 +102,8 @@ INTERNAL_CONTEXT_KEYS = {
     "custom_skills",
     # What the owner took the confirmation card off (broker/ask_rules.ts).
     "ask_rules",
+    # Deploys that went under the owner's setting (broker/verified_deploys.ts).
+    "verified_deploys",
     "company",
 }
 

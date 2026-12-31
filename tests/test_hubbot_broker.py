@@ -576,29 +576,34 @@ class SnapshotAndWelcomeTests(HubBotBrokerTestCase):
         self.assertEqual(set(hubbot.keys()), set(expected.keys()))
 
     def test_only_a_person_lets_hubbot_work_without_asking(self) -> None:
-        def autonomy() -> str:
+        for setting, off, on in (("action_autonomy", "ask_each", "operator"), ("deploy_autonomy", "ask", "verified")):
+            with self.subTest(setting):
+                self.only_a_person_turns_on(setting, off, on)
+
+    def only_a_person_turns_on(self, setting: str, off: str, on: str) -> None:
+        def current() -> str:
             status, payload = self.request("GET", "/api/hubbot/config")
             self.assertEqual(status, 200, payload)
-            return payload["config"]["action_autonomy"]
+            return payload["config"][setting]
 
         # Off until someone turns it on, and off for anything but the exact word.
-        self.assertEqual(autonomy(), "ask_each")
-        for value in ("Operator", "yes", ""):
-            self.put_config({"action_autonomy": value})
-            self.assertEqual(autonomy(), "ask_each", value)
-        bot = self.create_peer("Worker", "bot")
+        self.assertEqual(current(), off)
+        for value in (on.capitalize(), "yes", ""):
+            self.put_config({setting: value})
+            self.assertEqual(current(), off, value)
+        bot = self.create_peer(f"Worker {setting}", "bot")
         for claim in ({"actor": bot}, {"by": "hubbot"}, {"actor_role": "bot"}):
-            status, payload = self.put_config({"action_autonomy": "operator", **claim})
+            status, payload = self.put_config({setting: on, **claim})
             self.assertEqual(status, 403, payload)
-        self.assertEqual(autonomy(), "ask_each")
-        status, payload = self.put_config({"action_autonomy": "operator"})
+        self.assertEqual(current(), off)
+        status, payload = self.put_config({setting: on})
         self.assertEqual(status, 200, payload)
-        self.assertEqual(autonomy(), "operator")
+        self.assertEqual(current(), on)
         # Another setting leaves it, and anyone may turn it off again.
         self.put_config({"auto_welcome": False})
-        self.assertEqual(autonomy(), "operator")
-        self.put_config({"action_autonomy": "ask_each", "actor": bot})
-        self.assertEqual(autonomy(), "ask_each")
+        self.assertEqual(current(), on)
+        self.put_config({setting: off, "actor": bot})
+        self.assertEqual(current(), off)
 
     def test_welcome_is_idempotent(self) -> None:
         human_id = self.create_peer("Owner", "human")

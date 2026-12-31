@@ -65,8 +65,11 @@ def every(body: dict[str, Any]) -> list[int]:
 
 
 class OneCardTestCase(HubBotOpsTestCase):
+    def make_engine(self) -> Engine:
+        return Engine()
+
     def setUp(self) -> None:
-        self.engine = Engine()
+        self.engine = self.make_engine()
         self.addCleanup(self.engine.close)
         self.addCleanup(self.engine.go.set)
         self.env_overrides = {"HUBBOT_RUST_URL": self.engine.base_url, "HUBBOT_INPUT_COALESCE_MS": "0", "PEERS_APPROVAL_MERGE_RETRY_MS": "300"}

@@ -471,3 +471,34 @@ async fn a_repeat_is_read_twice_before_a_card_closes_for_it() {
     assert_eq!((answer.ok, answer.same), (true, vec![1]), "{:?}", answer.error);
     assert_eq!(llm.requests().len(), 3, "only the two matches are read again");
 }
+
+#[tokio::test]
+async fn a_deploy_request_is_read_twice_and_some_never() {
+    let good = r#"{"choice":"지금 배포","acts":["배포"],"other_acts":[],"tests":"done","review":"done","backup":"done","undo":"named","goes_round":false}"#;
+    let request = |summary: &str| VerifiedDeployRequest {
+        request: json!({"id": 9, "title": "v2 배포", "summary": summary, "choices": ["지금 배포", "보류"]}),
+        config: None,
+    };
+    for (second, go) in [(good, true), ("모르겠습니다", false)] {
+        let readings = AtomicUsize::new(0);
+        let llm = MockHttpServer::start(move |_| {
+            let first = readings.fetch_add(1, Ordering::SeqCst) == 0;
+            (200, openai_response_text(if first { good } else { second }))
+        })
+        .await;
+        let broker = approval_hub().await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let config = Some(test_config(&llm.url("/v1")));
+        let answer = engine
+            .check_deploy_request(VerifiedDeployRequest { config: config.clone(), ..request("CI 통과, 검토 통과, 백업, 롤백 v1") })
+            .await;
+        assert!(answer.ok && answer.go == go && answer.missing.is_empty(), "{answer:?}");
+        assert_eq!(llm.requests().len(), 2);
+        // Around a protection: the person's, and no model is asked.
+        let answer = engine
+            .check_deploy_request(VerifiedDeployRequest { config, ..request("--admin 으로 병합") })
+            .await;
+        assert!(answer.ok && !answer.go && answer.missing.is_empty(), "{answer:?}");
+        assert_eq!(llm.requests().len(), 2);
+    }
+}
