@@ -60,7 +60,7 @@ def main() -> None:
         "errors": sorted({answer["error"] for answer in answers if answer.get("error")}), "failed": sum(not answer["ok"] for answer in answers),
         "seconds_median_max": [sorted(a["ms"] for a in answers)[len(answers) // 2] / 1000, max(a["ms"] for a in answers) / 1000] if answers else [],
         # Each reading: "id" is the request the new one was held against (the second reading goes the other way round).
-        "readings": rows if len(cases) <= 4 else [],
+        "readings": rows if len(cases) <= 4 else [row for row in rows if [row.get(k) for k in ("act", "target", "terms", "choices")].count(True) >= 3],
         "same": [{"older": a, "newer": b, "rounds": n, "older_title": titles[a], "newer_title": titles[b]} for (a, b), n in sorted(votes.items())],
     }
     Path(args.out).write_text(json.dumps(summary, ensure_ascii=False, indent=1))
