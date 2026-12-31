@@ -7,6 +7,10 @@ use crate::autonomy::{self, Around, Way};
 
 /// A slow answer costs the person less than a card they need not have got.
 const READER_TIMEOUT: Duration = Duration::from_secs(75);
+#[cfg(not(test))]
+const READER_RETRY: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const READER_RETRY: Duration = Duration::from_millis(5);
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// Nobody waits for a correction, so a slow model gets its time.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -176,7 +180,7 @@ impl Errand<'_> {
             ..decision.clone()
         };
         let facts = approved_work::facts(&shown, &what, &text);
-        let read = || self.read(approved_work::APPROVED_READER_PROMPT, &facts);
+        let read = || self.read_step_by_step(approved_work::APPROVED_READER_PROMPT, &facts);
         let (first, second) = tokio::join!(read(), read());
         if ![first, second]
             .iter()
@@ -340,12 +344,33 @@ impl Errand<'_> {
     async fn read(&self, prompt: &str, facts: &str) -> Option<String> {
         let mut config = self.context.config.clone();
         config.reasoning_effort = Some("auto".to_owned());
-        let llm = HubBotLlmClient::from_config(&config).ok()?;
+        self.ask(HubBotLlmClient::from_config(&config).ok()?, prompt, facts)
+            .await
+    }
+
+    /// The same for a prompt that leads through the question part by part: with
+    /// more reasoning on top a slow model ran into the timeout every time.
+    async fn read_step_by_step(&self, prompt: &str, facts: &str) -> Option<String> {
+        let llm = HubBotLlmClient::from_config(&self.context.config)
+            .ok()?
+            .with_reasoning_effort(ReasoningEffort::Low);
+        self.ask(llm, prompt, facts).await
+    }
+
+    async fn ask(&self, llm: HubBotLlmClient, prompt: &str, facts: &str) -> Option<String> {
         let messages = [LlmMessage::system(prompt), LlmMessage::user(facts)];
-        let answer = tokio::time::timeout(
-            READER_TIMEOUT,
-            llm.complete_single_attempt(&messages, None, Some(self.cancellation)),
-        )
+        let ask = || llm.complete_single_attempt(&messages, None, Some(self.cancellation));
+        let answer = tokio::time::timeout(READER_TIMEOUT, async {
+            match ask().await {
+                // A busy provider turns a second question away for a moment.
+                Err(error) if !self.cancellation.is_cancelled() => {
+                    tracing::info!(%error, "asking once more about an act");
+                    tokio::time::sleep(READER_RETRY).await;
+                    ask().await
+                }
+                answer => answer,
+            }
+        })
         .await;
         match answer {
             Ok(Ok(response)) => {

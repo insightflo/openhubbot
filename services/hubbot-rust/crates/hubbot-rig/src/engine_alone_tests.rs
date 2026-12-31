@@ -55,6 +55,31 @@ async fn reversible_work_is_done_without_a_card_only_when_switched_on() {
 }
 
 #[tokio::test]
+async fn a_busy_reader_is_asked_once_more() {
+    for (failures, goes) in [(1, true), (2, false)] {
+        let (calls, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let llm = MockHttpServer::start(move |request| {
+            if request.body.contains("needs_person을 true로") {
+                return if read.fetch_add(1, Ordering::SeqCst) < failures {
+                    (429, json!({"error": {"message": "too many requests"}}))
+                } else {
+                    (200, openai_response_text(SAFE))
+                };
+            }
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let act = tell_alpha("디스크 여유를 확인해 주세요");
+            (200, if first { act } else { openai_response_text("물었습니다.") })
+        })
+        .await;
+        let broker = new_work_hub(true).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let turn = engine.handle_turn(turn_request("디스크 좀 봐 달라고 해", alone(&llm))).await;
+        assert_eq!(turn.staged, !goes, "{turn:?}");
+        assert_eq!(read_by_the_reader(&llm), failures.min(1) + 1);
+    }
+}
+
+#[tokio::test]
 async fn whatever_is_the_persons_still_gets_a_card() {
     // What the model wants to do, what the reader says, whether it is read.
     let cases = [
