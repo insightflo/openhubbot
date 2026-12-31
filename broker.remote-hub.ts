@@ -39,7 +39,7 @@ import {
   type NotifyMode,
 } from "./broker/notify_policy";
 import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
-import { createPairingBootstrapModule } from "./broker/pairing_bootstrap";
+import { createPairingBootstrapModule, type IdempotentSendOrReplyResult } from "./broker/pairing_bootstrap";
 import { createPeerResumeModule } from "./broker/peer_resume";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInferredActivity } from "./broker/inferred_activity";
@@ -523,6 +523,18 @@ const pairingBootstrap = createPairingBootstrapModule({
   },
   pollMessages: (input) => handlePollMessages(input),
   sendMessage: (input) => handleSendMessage(input, { includeMessageMeta: true }),
+  // Canonical peer-id resolution for the shared request fingerprint: the
+  // exact resolvers handleSendMessage itself uses (id, alias, display_name,
+  // 'human', hosts), so a fingerprint is stable across adapters.
+  resolvePeerId: (raw) => {
+    const key = raw.trim();
+    if (!key) return null;
+    try {
+      return resolveRecipient(key)?.id ?? resolvePeer(key)?.id ?? null;
+    } catch {
+      return resolvePeer(key)?.id ?? null;
+    }
+  },
   filterOwnedUndeliveredIds: (peerId, candidateIds) => {
     const clean = [...new Set(candidateIds)].filter((n) => Number.isInteger(n) && n > 0);
     if (clean.length === 0) return [];
@@ -536,6 +548,23 @@ const pairingBootstrap = createPairingBootstrapModule({
     ).all(...clean, ...targets) as { id: number }[];
     return rows.map((r) => r.id);
   },
+  // Owned-id filter WITHOUT the delivered-state predicate: the request
+  // fingerprint's ack normalization must be time-invariant (a retry after the
+  // target was already delivered still has to fingerprint identically), so
+  // only ownership scoping applies here.
+  filterOwnedIds: (peerId, candidateIds) => {
+    const clean = [...new Set(candidateIds)].filter((n) => Number.isInteger(n) && n > 0);
+    if (clean.length === 0) return [];
+    const peer = getPeer(peerId);
+    const targets = undeliveredTargetIdsForPeer(peer, peerId);
+    if (targets.length === 0) return [];
+    const idPh = clean.map(() => "?").join(", ");
+    const tgtPh = targets.map(() => "?").join(", ");
+    const rows = db.query(
+      `SELECT id FROM messages WHERE id IN (${idPh}) AND to_id IN (${tgtPh})`,
+    ).all(...clean, ...targets) as { id: number }[];
+    return rows.map((r) => r.id);
+  },
   markMessagesDelivered: (ids) => {
     if (ids.length === 0) return;
     noteMessagesPickedUp(markMessagesDeliveredByIds(ids));
@@ -544,8 +573,8 @@ const pairingBootstrap = createPairingBootstrapModule({
   },
   getMessageById: (messageId) => {
     const row = db.query(
-      "SELECT id, from_id, to_id, room_id FROM messages WHERE id = ?",
-    ).get(messageId) as { id: number; from_id: string; to_id: string; room_id: string | null } | null;
+      "SELECT id, from_id, to_id, room_id, text FROM messages WHERE id = ?",
+    ).get(messageId) as { id: number; from_id: string; to_id: string; room_id: string | null; text: string | null } | null;
     return row;
   },
   isPeerMemberOfRoom: (peerId, roomId) => {
@@ -569,6 +598,9 @@ const pairingBootstrap = createPairingBootstrapModule({
     }
     return false;
   },
+  // G2 PR-B: the shared idempotent send/reply contract reuses the exact same
+  // reply-correlation validator as the strict MCP `reply_message` path.
+  canPeerReplyToMessage: (orig, peerId) => canPeerReplyToMessage(orig, peerId),
   runWithDeferredSideEffects,
 });
 /** Label of the token `/register` auto-issues for `issue_peer_token: true`. */
@@ -4554,11 +4586,22 @@ function handleHubBotRoomMessageSearchRoute(url: URL): Response {
  * concise, fact-preserving CEO update in `direct:hubbot` (which also becomes
  * conversation history HubBot immediately sees on the next human turn).
  *
- * Rust digestion: the report is forwarded to
- * the Rust sidecar's `POST /internal/bot-report`. ONLY when the sidecar answers
- * 2xx with `digested === true` does HubBot skip the raw `📩 보고 도착` relay —
- * an unreachable sidecar or `digested !== true` falls back to the
- * exact legacy relay so no bot report is ever lost.
+ * Rust digestion (G1-B "Maradot 04:16" separated contract): the report is
+ * forwarded to the Rust sidecar's `POST /internal/bot-report`. The raw
+ * `📩 보고 도착` relay is suppressed ONLY when the sidecar durably received the
+ * report, i.e. it answered ok + 2xx AND either
+ *   - `digested === true` (fully digested; also the ONLY signal older
+ *     sidecars ever send — 100% backward compatibility), or
+ *   - `accepted === true && staged === true && status ∈ {pending, queued,
+ *     applied}` (new sidecar: durably staged in `hubbot_pending_report_inbox`
+ *     or already applied — `pending`/`queued` will digest via the live drain,
+ *     `applied` already did).
+ * A 503 backpressure, timeout / network error (including timeout-after-commit
+ * where the sidecar staged the report but the response was lost),
+ * `status === "unapplied"`, or `accepted === false` falls back to the exact
+ * legacy raw relay — guarded by the durable once-only
+ * `hubbot_bot_report_raw_relays` row so any retry of the SAME report message
+ * never emits a duplicate fallback relay.
  */
 async function processHubBotBotReport(input: {
   botId: string;
@@ -4579,7 +4622,12 @@ async function processHubBotBotReport(input: {
     const originRoomId = validateHubBotOriginRoomId(input.originRoomId);
     if (hubBotRuntime() === "rust") {
       const config = loadHubBotConfig(hubBotSettingStore);
-      const rustResult = await callRustHubBot<{ digested?: unknown }>("POST", "/internal/bot-report", {
+      const rustResult = await callRustHubBot<{
+        digested?: unknown;
+        accepted?: unknown;
+        staged?: unknown;
+        status?: unknown;
+      }>("POST", "/internal/bot-report", {
         bot_id: input.botId,
         bot_name: input.botName,
         text: report,
@@ -4591,19 +4639,40 @@ async function processHubBotBotReport(input: {
         origin_outreach_id: originRoomId ? input.originOutreachId ?? null : null,
         config,
       }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
-      if (
-        rustResult.ok
+      // Durable-receipt decision (see the contract above). Older sidecars that
+      // omit `staged`/`status` keep working: `digested === true` suppresses the
+      // raw relay exactly as before, anything else still falls back.
+      const ackStatus = typeof rustResult.data?.status === "string"
+        ? rustResult.data.status.trim().toLowerCase()
+        : "";
+      const durablyReceived = rustResult.ok
         && rustResult.status >= 200
         && rustResult.status < 300
-        && rustResult.data?.digested === true
-      ) {
-        return; // Rust fully digested the report; no raw relay needed.
-      }
+        && (
+          rustResult.data?.digested === true
+          || (
+            rustResult.data?.accepted === true
+            && rustResult.data?.staged === true
+            && (ackStatus === "pending" || ackStatus === "queued" || ackStatus === "applied")
+          )
+        );
+      if (durablyReceived) return;
     }
     // `owedAnswers` passes this answer on, in the bot's own words if need be. Files go out here.
     if (originRoomId && !input.attachments.length && owedAnswers.tellsAnswerOf(input.originOutreachId ?? 0)) return;
     const recipient = resolvePrimaryHumanRecipient();
     if (recipient.id === input.botId) return;
+    // Durable once-only guard: a fallback relay for this report message may
+    // already have been emitted (timeout-after-commit, 503, unapplied, or a
+    // retry re-processing the same report_message_id). INSERT-or-ignore wins
+    // the race atomically — the loser silently skips so the human NEVER sees
+    // a duplicate raw fallback relay, across broker restarts too.
+    const guard = db.query(
+      `INSERT INTO hubbot_bot_report_raw_relays (hub_id, report_message_id, relayed_at)
+         VALUES ('default', ?, ?)
+         ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
+    ).run(input.reportMessageId, new Date().toISOString());
+    if (Number(guard.changes ?? 0) === 0) return;
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
@@ -6869,6 +6938,20 @@ if (!hasColumn("hubbot_reports", "body_html")) {
 if (!hasColumn("hubbot_reports", "format")) {
   db.run("ALTER TABLE hubbot_reports ADD COLUMN format TEXT NOT NULL DEFAULT 'markdown'");
 }
+
+// G2 PR-B durable once-only raw-relay guard for HubBot bot reports: when the
+// Rust sidecar cannot confirm durable receipt (timeout-after-commit, 503
+// backpressure, `unapplied`, legacy sidecar), the broker falls back to the raw
+// `📩 보고 도착` relay — at most ONCE per report message, ever, durably across
+// restarts, so retries never spam the human with duplicate fallback relays.
+db.run(`
+  CREATE TABLE IF NOT EXISTS hubbot_bot_report_raw_relays (
+    hub_id TEXT NOT NULL DEFAULT 'default',
+    report_message_id INTEGER NOT NULL,
+    relayed_at TEXT NOT NULL,
+    PRIMARY KEY (hub_id, report_message_id)
+  )
+`);
 
 db.run(`
   CREATE TABLE IF NOT EXISTS messages (
@@ -25995,7 +26078,7 @@ const MCP_TOOLS = [
   },
   {
     name: "send_message",
-    description: "Send a message to another bot or human on the peers-bridge hub. Accepts peer ID, alias, display_name, or 'human' (resolves to the hub's primary human operator) in `to`.",
+    description: "Send a message to another bot or human on the peers-bridge hub. Accepts peer ID, alias, display_name, or 'human' (resolves to the hub's primary human operator) in `to`. Pass `idempotency_key` to make network-safe retries return the original message (duplicate=true) with zero new rows.",
     inputSchema: {
       type: "object",
       properties: {
@@ -26005,6 +26088,7 @@ const MCP_TOOLS = [
         reply_to_id: { type: "integer", description: "Optional message ID being replied to." },
         proactive: { type: "boolean", description: "Set true when initiating an unprompted update/routine report to a human so it always lands in this bot's 1:1 room." },
         from_id: { type: "string", description: "Optional sender peer ID (defaults to the peer bound to this MCP URL)." },
+        idempotency_key: { type: "string", description: "Optional per-sender idempotency key (1..128 chars). Retrying the exact same send with the same key returns the original message_id with duplicate=true and zero duplicate rows or notifications." },
       },
       required: ["to", "text"],
       additionalProperties: false,
@@ -26143,7 +26227,7 @@ const MCP_TOOLS = [
   },
   {
     name: "check_inbox",
-    description: "Fetch undelivered messages addressed to this bot on the peers-bridge hub. Returns up to `limit` messages (default 20, max 100); only returned messages are marked delivered when `peek` is false.",
+    description: "Fetch undelivered messages addressed to this bot on the peers-bridge hub. Returns up to `limit` messages (default 20, max 100); only returned messages are marked delivered when `peek` is false. Use `peek: true` to inspect first, then `ack_inbox` to acknowledge after processing.",
     inputSchema: {
       type: "object",
       properties: {
@@ -26156,14 +26240,40 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "ack_inbox",
+    description: "Acknowledge (mark delivered) messages you already read via `check_inbox` with `peek: true`. Strictly scoped to messages addressed to this bot: foreign, unknown, or already-delivered IDs are reported in `skipped_ids` and never acked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_ids: {
+          type: "array",
+          items: { type: "integer", minimum: 1 },
+          minItems: 1,
+          maxItems: 100,
+          description: "Message IDs to acknowledge (1..100 positive integers).",
+        },
+        peer_id: { type: "string", description: "Optional peer ID (defaults to the peer bound to this MCP URL)." },
+      },
+      required: ["message_ids"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "reply_message",
-    description: "Reply to a specific hub message ID while automatically preserving its original sender, chat room (room_id), and quoted thread (reply_to_id).",
+    description: "Reply to a specific hub message ID while automatically preserving its original sender, chat room (room_id), and quoted thread (reply_to_id). Pass `idempotency_key` for network-safe retries (duplicate=true, zero new rows) and `ack_ids` to atomically acknowledge the messages you are done with in the same transaction.",
     inputSchema: {
       type: "object",
       properties: {
         message_id: { type: "integer", description: "Original message ID to reply to." },
         text: { type: "string", description: "Reply text." },
         from_id: { type: "string", description: "Optional sender peer ID (defaults to the peer bound to this MCP URL)." },
+        idempotency_key: { type: "string", description: "Optional per-sender idempotency key (1..128 chars). Retrying the exact same reply with the same key returns the original message_id with duplicate=true and zero duplicate rows or notifications." },
+        ack_ids: {
+          type: "array",
+          items: { type: "integer", minimum: 1 },
+          maxItems: 100,
+          description: "Optional message IDs (1..100) to atomically mark delivered in the same transaction as the reply; only messages addressed to this bot are acked (foreign IDs are skipped).",
+        },
       },
       required: ["message_id", "text"],
       additionalProperties: false,
@@ -26294,6 +26404,55 @@ function canPeerReplyToMessage(
   return false;
 }
 
+/**
+ * Render the shared idempotent send/reply outcome for MCP callers. Replays
+ * return `{ ok, duplicate, idempotent_replay, message_id, room_id, reply_to_id }`;
+ * first sends return the legacy send fields plus the idempotency/ack extras;
+ * validation failures throw the same error classes as the legacy paths.
+ */
+function renderMcpIdempotentOutcome(outcome: IdempotentSendOrReplyResult): Record<string, unknown> {
+  if (!outcome.ok) {
+    if (outcome.error === "invalid_idempotency_key") {
+      throw new RequestValidationError(outcome.message ?? "idempotency_key must be 1..128 chars");
+    }
+    if (outcome.error === "foreign_room_or_message_forbidden") {
+      throw new PeerTokenIdentityError("foreign_room_or_message_forbidden: cannot reply to a message you do not belong to");
+    }
+    if (outcome.error === "idempotency_key_conflict" || outcome.error === "idempotency_key_fingerprint_unknown") {
+      // 409 conflict contract (G2 PR-B): same (peer, key) with a DIFFERENT
+      // canonical payload — or an unverifiable legacy NULL-fingerprint row —
+      // rejects with the shared `idempotency_key_conflict` family, zero
+      // message rows, zero acks, zero side-effects. #499 renders the same
+      // code as HTTP 409; MCP surfaces it as the tool error code.
+      throw new RequestValidationError(
+        `${outcome.error}: this idempotency_key was already used with a different request payload`,
+      );
+    }
+    throw new RequestValidationError(outcome.message ?? outcome.error);
+  }
+  if (outcome.duplicate) {
+    return {
+      ok: true,
+      duplicate: true,
+      idempotent_replay: true,
+      message_id: outcome.message_id,
+      room_id: outcome.room_id,
+      reply_to_id: outcome.reply_to_id,
+    };
+  }
+  return {
+    ok: true,
+    duplicate: false,
+    message_id: outcome.message_id,
+    to_id: outcome.to_id,
+    to_alias: outcome.to_alias,
+    room_id: outcome.room_id,
+    reply_to_id: outcome.reply_to_id,
+    acked_ids: outcome.acked_ids,
+    last_response_at: outcome.last_response_at,
+  };
+}
+
 function resolveOrCreateMcpAliasPeer(rawAliasInput: string, opts?: { forOAuth?: boolean }): string {
   const rawAlias = rawAliasInput.trim();
   if (!rawAlias) {
@@ -26345,7 +26504,15 @@ function resolveOrCreateMcpAliasPeer(rawAliasInput: string, opts?: { forOAuth?: 
   return id;
 }
 
-function resolveMcpBoundPeerId(req: Request, url: URL, oauthAlias = ""): string {
+/**
+ * Resolve the MCP session peer for UN-authenticated (static HUB_TOKEN) calls
+ * only: `?peer=` / `?alias=` / `?name=` or the `X-Peers-Id` / `X-Peer-Id`
+ * headers. Peer-token and OAuth sessions never reach this function — the
+ * OAuth path binds an immutable `peer_id` at approval time (see
+ * handleMcpRequest) and resolves ONLY by that stored id, so there is no
+ * alias-based resolution or auto-creation for OAuth sessions here.
+ */
+function resolveMcpBoundPeerId(req: Request, url: URL): string {
   const peerParam = (url.searchParams.get("peer") ?? "").trim();
   if (peerParam) {
     const resolved = resolveRecipient(peerParam) ?? resolvePeer(peerParam);
@@ -26355,12 +26522,6 @@ function resolveMcpBoundPeerId(req: Request, url: URL, oauthAlias = ""): string 
   const hasAliasParam = url.searchParams.has("alias") || url.searchParams.has("name");
   if (hasAliasParam) {
     return resolveOrCreateMcpAliasPeer(url.searchParams.get("alias") ?? url.searchParams.get("name") ?? "");
-  }
-  // OAuth-connected MCP sessions bind the peer alias chosen on the approval
-  // page (defaulting to the registered client_name), the same way `?alias=`
-  // binds static-token sessions. An explicit `?alias=` / `?peer=` still wins.
-  if (oauthAlias.trim()) {
-    return resolveOrCreateMcpAliasPeer(oauthAlias);
   }
 
   const headerPeer = (req.headers.get("X-Peers-Id") ?? req.headers.get("X-Peer-Id") ?? "").trim();
@@ -26447,6 +26608,27 @@ async function executeMcpTool(
       const to = typeof args.to === "string" ? args.to.trim() : "";
       const text = typeof args.text === "string" ? args.text : "";
       if (!to || !text.trim()) throw new RequestValidationError("Both `to` and `text` are required.");
+      // G2 PR-B: opt-in idempotent sends route through the SAME shared
+      // single-transaction contract as `/api/pairing/respond` (#499).
+      // Omitting the key keeps the exact legacy behavior and response shape.
+      // `proactive` re-homes the message into the bot's 1:1 room, which is a
+      // separate legacy surface — combining it with idempotency_key would
+      // fingerprint a different room than it delivers to, so it fails closed
+      // with a clean 400 instead of silently diverging.
+      if (typeof args.idempotency_key === "string") {
+        if (args.proactive === true) {
+          throw new RequestValidationError("idempotency_key cannot be combined with proactive: use notify_human or omit proactive");
+        }
+        return renderMcpIdempotentOutcome(pairingBootstrap.executeIdempotentSendOrReply({
+          peerId: fromId,
+          adapterType: "mcp_oauth",
+          text,
+          toId: to,
+          roomId: typeof args.room_id === "string" ? args.room_id : undefined,
+          replyToId: Number.isInteger(args.reply_to_id) ? Number(args.reply_to_id) : undefined,
+          idempotencyKey: args.idempotency_key,
+        }));
+      }
       const res = handleSendMessage({
         from_id: fromId,
         from_pid: process.pid,
@@ -26456,6 +26638,13 @@ async function executeMcpTool(
         reply_to_id: Number.isInteger(args.reply_to_id) ? Number(args.reply_to_id) : undefined,
         proactive: args.proactive === true,
       });
+      // Legacy path still records a truthful last_response_at for the bound
+      // sender (response shape unchanged; unknown senders are skipped).
+      if (res.ok) {
+        try {
+          pairingBootstrap.recordAdapterResponse(fromId, "mcp_oauth");
+        } catch { /* bookkeeping must never break the legacy send */ }
+      }
       return res;
     }
     case "notify_human": {
@@ -26547,7 +26736,38 @@ async function executeMcpTool(
         }
         afterId = args.after_id;
       }
-      return handlePollMessages({ id: pid, mark_delivered: !peek, limit, after_id: afterId });
+      const polled = handlePollMessages({ id: pid, mark_delivered: !peek, limit, after_id: afterId });
+      // G2 PR-B: record the shared poll/delivery timestamps on the SAME
+      // peer_adapter_state row the #499 HTTP surface uses (peek leaves
+      // delivered=0, so last_delivery_at only advances on real delivery).
+      // Bookkeeping must never change the legacy response shape.
+      try {
+        pairingBootstrap.recordAdapterPoll(pid, "mcp_oauth", peek ? 0 : polled.messages.length);
+      } catch { /* bookkeeping must never break inbox delivery */ }
+      return polled;
+    }
+    case "ack_inbox": {
+      const pid = resolveSender(args.peer_id);
+      if (!pid) {
+        throw new RequestValidationError("Peer ID not bound. Pass `peer_id` or connect with `/mcp?peer=<your-peer-id>`.");
+      }
+      if (!Array.isArray(args.message_ids)) {
+        throw new RequestValidationError("`message_ids` must be an array of message IDs.");
+      }
+      if (args.message_ids.length < 1 || args.message_ids.length > 100) {
+        throw new RequestValidationError("`message_ids` must contain between 1 and 100 message IDs.");
+      }
+      const ids: number[] = [];
+      for (const rawId of args.message_ids) {
+        const n = Number(rawId);
+        if (!Number.isInteger(n) || n <= 0) {
+          throw new RequestValidationError("each message id must be a positive integer");
+        }
+        ids.push(n);
+      }
+      // IDOR-proof shared ack: foreign / unknown / already-delivered IDs are
+      // skipped, never acked (same filter as #499 ack_message_ids).
+      return pairingBootstrap.ackOwnedMessages(pid, ids, "mcp_oauth");
     }
     case "reply_message": {
       const msgId = Number(args.message_id);
@@ -26563,7 +26783,39 @@ async function executeMcpTool(
         throw new PeerTokenIdentityError("Cannot reply to a message you do not belong to");
       }
       const fromId = resolveSender(args.from_id) || orig.to_id;
-      return handleSendMessage({
+      // G2 PR-B: opt-in idempotent replies (and/or atomic ack_ids) route
+      // through the SAME shared single-transaction contract as
+      // `/api/pairing/respond` (#499): exact room/reply validation, owned-only
+      // acks, zero duplicate rows or notifications on replay. Omitting both
+      // keeps the exact legacy behavior and response shape.
+      const hasIdempotencyKey = typeof args.idempotency_key === "string";
+      const hasAckIds = Array.isArray(args.ack_ids);
+      if (hasIdempotencyKey || hasAckIds) {
+        const ackIds: number[] = [];
+        if (hasAckIds) {
+          if (args.ack_ids.length > 100) {
+            throw new RequestValidationError("`ack_ids` must contain at most 100 message IDs.");
+          }
+          for (const rawId of args.ack_ids) {
+            const n = Number(rawId);
+            if (!Number.isInteger(n) || n <= 0) {
+              throw new RequestValidationError("each ack id must be a positive integer");
+            }
+            ackIds.push(n);
+          }
+        }
+        return renderMcpIdempotentOutcome(pairingBootstrap.executeIdempotentSendOrReply({
+          peerId: fromId,
+          adapterType: "mcp_oauth",
+          text,
+          toId: orig.from_id,
+          roomId: orig.room_id ?? undefined,
+          replyToId: msgId,
+          ...(hasIdempotencyKey ? { idempotencyKey: args.idempotency_key as string } : {}),
+          ...(hasAckIds ? { ackIds } : {}),
+        }));
+      }
+      const res = handleSendMessage({
         from_id: fromId,
         from_pid: process.pid,
         to_id: orig.from_id,
@@ -26571,6 +26823,14 @@ async function executeMcpTool(
         room_id: orig.room_id ?? undefined,
         reply_to_id: msgId,
       });
+      // Legacy path still records a truthful last_response_at for the bound
+      // sender (response shape unchanged; unknown senders are skipped).
+      if (res.ok) {
+        try {
+          pairingBootstrap.recordAdapterResponse(fromId, "mcp_oauth");
+        } catch { /* bookkeeping must never break the legacy reply */ }
+      }
+      return res;
     }
     case "list_tasks": {
       const status = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";

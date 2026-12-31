@@ -1888,9 +1888,19 @@ ${introHtml}
   }
 
   /**
-   * Revoke every active token AND unused auth code bound to a peer. Called
-   * from `deletePeerCascade` so deleting an OAuth bot kills its whole OAuth
-   * footprint at once: `401` on the next `/mcp` call, `invalid_grant` on
+   * Peer-scoped fail-closed revocation: revokes EVERY active token across ALL
+   * OAuth families bound to `peer_id` (`mcp_oauth_tokens.revoked_at`), AND
+   * marks every unused (`used_at IS NULL`) authorization code bound to the
+   * peer as used so it can never be exchanged later. Already-exchanged codes
+   * need no touch here: single-use `used_at` plus TTL enforcement on
+   * `/oauth/token` keep them dead, and every token they minted is revoked by
+   * the first UPDATE. Scope vs. the other revocation paths: this is the whole
+   * footprint of ONE peer (deletePeerCascade, operator
+   * `POST /api/mcp/oauth/peers/:id/revoke`); `revokeFamilyForOperator` kills
+   * one family regardless of peer; RFC 7009 `POST /oauth/revoke` kills the
+   * presented token (and its family when it is a refresh token).
+   * Called from `deletePeerCascade` so deleting an OAuth bot kills its whole
+   * OAuth footprint at once: `401` on the next `/mcp` call, `invalid_grant` on
    * refresh and on any not-yet-exchanged code.
    */
   function revokeAllForPeer(peerId: string, atMs?: number): number {
