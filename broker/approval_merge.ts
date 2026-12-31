@@ -11,6 +11,11 @@
  *     Only a full match closes one. Any doubt, a different amount, a failure or
  *     no answer keeps every card.
  *
+ * A request that asks again what the person answered within a day closes the
+ * same way, and its bot hears that answer. Nothing runs from it. When things
+ * have changed, the bot says so on a line "다시 여쭙는 까닭: …" (`repeat_reason`)
+ * and the person is asked.
+ *
  * A closed card is `cancelled` with `replaced_by`, so it is neither approved
  * nor declined, and the bot that raised it hears the answer the other one got.
  *
@@ -23,9 +28,11 @@ import type { Database } from "bun:sqlite";
 const DAY_MS = 24 * 60 * 60_000;
 /** Older open requests are not what a new one repeats. */
 const OPEN_LOOKBACK_MS = 14 * DAY_MS;
-/** For this long HubBot is told that the person settled the matter already. */
+/** For this long a question the person answered is not asked again. */
 const ANSWERED_LOOKBACK_MS = DAY_MS;
 const MAX_OTHERS = 8;
+/** Of what was answered already, only the likeliest: every one more makes the comparison slower. */
+const MAX_ANSWERED = 3;
 /** So many open requests are looked through for those worth comparing. */
 const MAX_OPEN = 100;
 const TITLE_MAX = 300;
@@ -58,6 +65,7 @@ export interface MergedCard {
   id: number;
   requesterId: string;
   title: string;
+  askedAt: string;
 }
 
 export interface AnsweredRequest {
@@ -71,8 +79,10 @@ export interface ApprovalMergeDeps {
   db: Database;
   /** True only while HubBot has a usable LLM. */
   isReady: () => boolean;
-  /** Ids of `others` that ask exactly what `asked` asks, or null when no answer came. */
-  askHubBot: (asked: Record<string, unknown>, others: Array<Record<string, unknown>>) => Promise<number[] | null>;
+  /** False: only open cards are compared, and an answered question may come up again. */
+  keepsAnswers?: () => boolean;
+  /** Ids of `others` that ask exactly what `asked` asks, or null when no answer came. `waiting`: a bot waits for it. */
+  askHubBot: (asked: Record<string, unknown>, others: Array<Record<string, unknown>>, waiting: boolean) => Promise<number[] | null>;
   /** Close a pending card in favour of another. False when it was answered, or the other one was closed, meanwhile. */
   close: (id: number, keptId: number) => boolean;
   /** What a closed card says changed: the one that stayed was answered or replaced. */
@@ -82,6 +92,8 @@ export interface ApprovalMergeDeps {
   redact: (text: string) => string;
   localTime: (iso: string) => string;
   now?: () => number;
+  /** How long to wait before a comparison that got no answer is tried once more. */
+  retryMs?: number;
 }
 
 export function ensureApprovalMergeSchema(db: Database): void {
@@ -96,6 +108,7 @@ export type ApprovalMerge = ReturnType<typeof createApprovalMerge>;
 export function createApprovalMerge(deps: ApprovalMergeDeps) {
   const { db } = deps;
   const now = deps.now ?? Date.now;
+  const retryMs = deps.retryMs ?? 60_000;
   /** Looks under way, by the card they are about. */
   const looks = new Map<number, Promise<void>>();
   /** Cards the person has pressed while a look was under way, with the presses that wait: these stay. */
@@ -111,34 +124,55 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
     ).all(card.id, new Date(now() - OPEN_LOOKBACK_MS).toISOString(), card.target_human_id, MAX_OPEN) as Row[];
   }
 
+  /** What the person answered lately and `card` may ask again, the likeliest first. */
+  function answeredLike(card: Row): Row[] {
+    const words = `${card.title} ${card.summary}`;
+    return (db.query(
+      `SELECT * FROM human_approvals WHERE status IN ('approved', 'rejected') AND decided_at > ? AND target_human_id = ? AND id <> ?
+        ORDER BY id DESC LIMIT 60`,
+    ).all(new Date(now() - ANSWERED_LOOKBACK_MS).toISOString(), card.target_human_id, card.id) as Row[])
+      .filter((other) => comparable(card, other))
+      .map((other) => ({ other, score: alike(words, `${other.title} ${other.summary}`) }))
+      .filter(({ score }) => score >= ALIKE)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_ANSWERED)
+      .map(({ other }) => other);
+  }
+
+  /** The same, unless its bot says why it asks again or the setting is off. */
+  const mayBeAnswered = (card: Row) => (deps.keepsAnswers?.() ?? true) && !saysWhyAgain(card.summary) ? answeredLike(card) : [];
+
   const closedFor = (id: number) => db.query("SELECT * FROM human_approvals WHERE replaced_by = ? ORDER BY id").all(id) as Row[];
 
-  /** Close `id` in favour of `keptId`; what `id` had taken over goes along. */
-  function merge(id: number, keptId: number): boolean {
+  /** Close `id` in favour of `keptId`; what `id` had taken over goes along. `again`: `keptId` had its answer before `id` came. */
+  function merge(id: number, keptId: number, again = false): boolean {
     const card = read(id);
     if (!card || id === keptId || !deps.close(id, keptId)) return false;
     const before = closedFor(id);
     db.run("UPDATE human_approvals SET replaced_by = ? WHERE replaced_by = ?", [keptId, id]);
     for (const row of before) deps.redraw(row.id);
-    if (read(keptId)?.status !== "pending") for (const row of [card, ...before]) tell(row, keptId);
+    if (read(keptId)?.status !== "pending") for (const row of [card, ...before]) tell(row, keptId, again);
     return true;
   }
 
-  function tell(row: Row, keptId: number): void {
-    // The bot of the card that stayed hears the answer anyway.
-    if (read(keptId)?.requester_id === row.requester_id) return;
+  function tell(row: Row, keptId: number, again = false): void {
+    // The bot of the card that stayed hears its answer anyway, but only once.
+    if (!again && read(keptId)?.requester_id === row.requester_id) return;
     try {
-      deps.tellAsker({ id: row.id, requesterId: row.requester_id, title: row.title }, keptId);
+      deps.tellAsker({ id: row.id, requesterId: row.requester_id, title: row.title, askedAt: row.created_at }, keptId);
     } catch (error) {
       console.warn(`[approval-merge] #${row.id}: the asker was not told:`, error);
     }
   }
 
-  async function look(card: Row): Promise<void> {
+  /** False when no answer came. */
+  async function look(card: Row): Promise<boolean> {
     const others = openBefore(card).filter((other) => comparable(card, other)).slice(0, MAX_OTHERS);
-    if (others.length && !deps.isReady()) return;
-    const same = others.length ? await deps.askHubBot(facts(card), others.map(facts)) : [];
-    if (same === null) return;
+    const answered = mayBeAnswered(card);
+    const asked = [...others, ...answered];
+    if (asked.length && !deps.isReady()) return true;
+    const same = asked.length ? await deps.askHubBot(facts(card), asked.map(facts), false) : [];
+    if (same === null) return false;
     db.run("UPDATE human_approvals SET merge_checked = 1 WHERE id = ?", [card.id]);
     for (const other of others) {
       if (!same.includes(other.id)) continue;
@@ -156,13 +190,28 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
       }
       if (read(card.id)?.status !== "pending") break;
     }
+    // A card the person is pressing right now gets that answer.
+    const before = answered.filter((other) => same.includes(other.id)).sort(byLatestAnswer)[0];
+    if (before && !pressed.has(card.id) && read(card.id)?.status === "pending") merge(card.id, before.id, true);
+    return true;
   }
 
-  function startLook(card: Row): void {
+  function startLook(card: Row, tries = 2): void {
     if (looks.has(card.id)) return;
     const running = look(card)
-      .catch((error) => console.warn(`[approval-merge] #${card.id}: ${error instanceof Error ? error.message : String(error)}`))
-      .finally(() => looks.delete(card.id));
+      .catch((error) => {
+        console.warn(`[approval-merge] #${card.id}: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
+      })
+      .then((done) => {
+        looks.delete(card.id);
+        if (done || tries <= 1) return;
+        const timer = setTimeout(() => {
+          const fresh = read(card.id);
+          if (fresh?.status === "pending") startLook(fresh, tries - 1);
+        }, retryMs);
+        timer.unref?.();
+      });
     looks.set(card.id, running);
   }
 
@@ -173,6 +222,17 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
       if (!card || card.status !== "pending") return;
       for (const other of openBefore(card)) if (identical(card, other)) merge(other.id, id);
       startLook(card);
+    },
+
+    /**
+     * The look that may show that this card was answered before, or null when
+     * nothing answered comes near it. The person is not alerted meanwhile.
+     */
+    answering(id: number, maxMs = 90_000): Promise<void> | null {
+      const [card, running] = [read(id), looks.get(id)];
+      if (!card || !running || !deps.isReady() || !mayBeAnswered(card).length) return null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([running, new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); })]).finally(() => clearTimeout(timer));
     },
 
     /**
@@ -227,19 +287,10 @@ export function createApprovalMerge(deps: ApprovalMergeDeps) {
         multi_select: asked.multiSelect ? 1 : 0, allow_other: 0, vault_lease_meta_json: null, status: "pending",
         decision_note: null, selected_option: null, created_at: new Date(now()).toISOString(), decided_at: null, replaced_by: null,
       };
-      const others = (db.query(
-        `SELECT * FROM human_approvals WHERE status IN ('approved', 'rejected') AND decided_at > ? AND target_human_id = ?
-          ORDER BY id DESC LIMIT 60`,
-      ).all(new Date(now() - ANSWERED_LOOKBACK_MS).toISOString(), asked.targetHumanId) as Row[])
-        .filter((other) => comparable(card, other))
-        .map((other) => ({ other, score: alike(`${asked.title} ${asked.summary}`, `${other.title} ${other.summary}`) }))
-        .filter(({ score }) => score >= ALIKE)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, MAX_OTHERS)
-        .map(({ other }) => other);
+      const others = mayBeAnswered(card);
       if (!others.length) return null;
-      const same = await deps.askHubBot(facts(card), others.map(facts)).catch(() => null);
-      const found = others.filter((other) => same?.includes(other.id)).sort((a, b) => b.id - a.id)[0];
+      const same = await deps.askHubBot(facts(card), others.map(facts), true).catch(() => null);
+      const found = others.filter((other) => same?.includes(other.id)).sort(byLatestAnswer)[0];
       if (!found) return null;
       return {
         id: found.id, title: deps.redact(found.title), answer: deps.redact(answerOf(found)),
@@ -277,7 +328,28 @@ export function factsOf(row: Row, redact: (text: string) => string): Record<stri
     choices: parseOptions(row.options_json),
     ...(row.source_room_id?.startsWith("task:") ? { task: row.source_room_id.slice("task:".length) } : {}),
     asked_at: row.created_at,
+    ...(row.decided_at ? { answered_at: row.decided_at, answer: redact(answerOf(row)).slice(0, TITLE_MAX) } : {}),
   };
+}
+
+const AGAIN = "다시 여쭙는 까닭";
+const AGAIN_LINE = new RegExp(`^\\s*${AGAIN}\\s*[:：]\\s*\\S`, "m");
+
+/** The bot tells the person why it asks what was answered already. */
+export function saysWhyAgain(summary: string): boolean {
+  return AGAIN_LINE.test(summary);
+}
+
+/** The summary with the reason on a line of its own, for the person to read. */
+export function withReason(summary: string, reason: unknown, max: number): string {
+  const why = typeof reason === "string" ? reason.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+  if (!why || saysWhyAgain(summary)) return summary;
+  const line = `${AGAIN}: ${why}`;
+  return [summary.slice(0, max - line.length - 2).trimEnd(), line].filter(Boolean).join("\n\n");
+}
+
+function byLatestAnswer(a: Row, b: Row): number {
+  return (b.decided_at ?? "").localeCompare(a.decided_at ?? "") || b.id - a.id;
 }
 
 /** The answer in the person's own choice and words. */
