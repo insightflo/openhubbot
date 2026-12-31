@@ -52,6 +52,15 @@ export interface PeerTokensModule {
    */
   revokeByLabel(peerId: string, label: string): number;
   /**
+   * Revoke active tokens for `peerId` + `label` that were never used
+   * (`last_used_at IS NULL`). Used during safe pairing reissue so an orphaned
+   * token from a mid-flight network drop is cleaned up without disrupting a
+   * live in-use token.
+   */
+  revokeUnusedByLabel(peerId: string, label: string): number;
+  /** Most recent `last_used_at` among active tokens for `peerId`, or null. */
+  latestUsedAt(peerId: string): string | null;
+  /**
    * True only when `candidate` is a well-formed peer token whose row on this
    * hub exists and was revoked. Unknown or random tokens return false, so the
    * gate can tell a revoked bot to stop without becoming an oracle for
@@ -145,6 +154,20 @@ export function createPeerTokensModule(deps: {
     return result.changes;
   }
 
+  function revokeUnusedByLabel(peerId: string, label: string): number {
+    const result = db.query(
+      "UPDATE peer_api_tokens SET revoked_at = ? WHERE hub_id = ? AND peer_id = ? AND label = ? AND last_used_at IS NULL AND revoked_at IS NULL",
+    ).run(now().toISOString(), hubId, peerId, label);
+    return result.changes;
+  }
+
+  function latestUsedAt(peerId: string): string | null {
+    const row = db.query(
+      "SELECT MAX(last_used_at) AS latest FROM peer_api_tokens WHERE hub_id = ? AND peer_id = ? AND revoked_at IS NULL AND last_used_at IS NOT NULL",
+    ).get(hubId, peerId) as { latest: string | null } | null;
+    return row?.latest ?? null;
+  }
+
   function isRevokedToken(candidate: string): boolean {
     const token = String(candidate ?? "").trim();
     if (!looksLikePeerToken(token)) return false;
@@ -182,7 +205,7 @@ export function createPeerTokensModule(deps: {
     return { kind: "peer" as const, peerId: row.peer_id, tokenId: row.id, role: role.toLowerCase() };
   }
 
-  return { issue, list, revoke, revokeAllForPeer, revokeByLabel, isRevokedToken, authenticate, looksLikePeerToken };
+  return { issue, list, revoke, revokeAllForPeer, revokeByLabel, revokeUnusedByLabel, latestUsedAt, isRevokedToken, authenticate, looksLikePeerToken };
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +297,9 @@ const PEER_TOKEN_ALLOWED_ROUTES: readonly RouteRule[] = [
   ["POST", exact("/api/messages/read")],
   ["POST", exact("/api/ack-messages")],
   ["POST", exact("/api/proactive")],
+  // Phase 0-B download-free cloud polling & idempotent reply (peer-bound)
+  ["POST", exact("/api/pairing/poll")],
+  ["POST", exact("/api/pairing/respond")],
   // Attachments (router path is `/attachments` after the `/api` prefix is stripped)
   ["POST", exact("/attachments")],
   ["GET", pattern("/attachments/:id")],
