@@ -379,6 +379,32 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         )
         cls.q_ui_cancel_id = cur.lastrowid
 
+        # Q12: Non-application general topic for generalized re-brief + Room-UI -> Home convergence E2E
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, recommend, reason, created_at)
+               VALUES ('default', 'queue:room-conv-1', 'queue', ?, NULL, 'open',
+                       '서버 백업 주기 변경 여부', '야간 백업을 매일에서 6시간 단위로 늘릴까요?',
+                       '디스크 사용량과 복구 목표 시간(RPO) 조정이 필요한 일반 운영 안건입니다.', '원문 백업',
+                       '["6시간 단위 적용","현행 유지"]', '6시간 단위 적용', '장애 복구 시점 단축', ?)""",
+            (cls.hunter_id, now_iso),
+        )
+        cls.q_room_conv_id = cur.lastrowid
+
+        # Q13: Linked-room question for Home-Workspace -> Close -> Open-Room read-only convergence E2E
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, source_room_id, created_at)
+               VALUES ('default', 'queue:home-to-room-1', 'queue', ?, NULL, 'open',
+                       '모니터링 알림 임계치 조정', 'CPU 경보 기준을 85%로 조정할까요?',
+                       '홈에서 닫은 뒤 대화방 진입 시 종료(읽기 전용) 표시 검증용 안건입니다.', '원문 임계치',
+                       '["85% 적용","유지"]', 'direct:hubbot', ?)""",
+            (cls.hunter_id, now_iso),
+        )
+        cls.q_home_to_room_id = cur.lastrowid
+
         conn.commit()
         conn.close()
 
@@ -392,21 +418,21 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         st, lst = self.req("GET", "/api/executive-overview/decisions?status=open&limit=50")
         self.assertEqual(st, 200, lst)
         self.assertEqual(lst["counts_by_kind"]["approval"], 2)
-        self.assertEqual(lst["counts_by_kind"]["person_question"], 10)
+        self.assertEqual(lst["counts_by_kind"]["person_question"], 12)
         self.assertEqual(lst["counts_by_kind"]["org_case"], 2)
         self.assertEqual(lst["counts_by_kind"]["incident"], 1)
-        self.assertEqual(lst["total"], 15)
+        self.assertEqual(lst["total"], 17)
         self.assertTrue(lst.get("snapshot_at_iso"))
         # Exact CEO vs Ops lane split at identical snapshot timestamp:
-        # CEO lane = 2 approvals + 10 person_questions + 1 org_case(decision=1) = 13
+        # CEO lane = 2 approvals + 12 person_questions + 1 org_case(decision=1) = 15
         # Ops lane = 1 org_case(decision=0) + 1 incident = 2
-        self.assertEqual(lst["ceo_decision_total"], 13)
+        self.assertEqual(lst["ceo_decision_total"], 15)
         self.assertEqual(lst["ops_issue_total"], 2)
         self.assertEqual(lst["ceo_decision_total"] + lst["ops_issue_total"], lst["total"])
 
         st_ceo, lst_ceo = self.req("GET", "/api/executive-overview/decisions?status=open&lane=ceo&limit=50")
         self.assertEqual(st_ceo, 200)
-        self.assertEqual(lst_ceo["filtered_total"], 13)
+        self.assertEqual(lst_ceo["filtered_total"], 15)
         self.assertTrue(all(x["owner_lane"] == "ceo_decision" for x in lst_ceo["items"]))
 
         st_ops, lst_ops = self.req("GET", "/api/executive-overview/decisions?status=open&lane=ops&limit=50")
@@ -421,8 +447,16 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         # Collapsing duplicates reduces filtered_total cleanly without mutating raw total
         st_d, lst_d = self.req("GET", "/api/executive-overview/decisions?status=open&dedup=1&limit=50")
         self.assertEqual(st_d, 200)
-        self.assertEqual(lst_d["total"], 15)
-        self.assertEqual(lst_d["filtered_total"], 14)
+        self.assertEqual(lst_d["total"], 17)
+        self.assertEqual(lst_d["filtered_total"], 16)
+
+        # Verify generalized vs external-application deadline separation:
+        # Q1 (4YFN IR 신청) -> external_deadline_applicable=True; Q12 (서버 백업 주기) -> False!
+        _, d_app = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_4yfn_id}")
+        self.assertTrue(d_app["facts_and_impact"]["deadlines"]["external_deadline_applicable"])
+        _, d_gen = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_room_conv_id}")
+        self.assertFalse(d_gen["facts_and_impact"]["deadlines"]["external_deadline_applicable"])
+        self.assertFalse(any("외부 공고" in f["label"] for f in d_gen["facts_and_impact"]["facts"]))
 
         # Forward-looking source_room_id + source_message_id anchor resolves exact_message
         st_sa, d_sa = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_source_anchor_id}")
@@ -795,6 +829,16 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertEqual(st_close_retry, 200, close_retry)
         self.assertTrue(close_retry["duplicate"])
 
+        # Verify re-brief prompt for non-application topic (Q10 has no external application keywords) is generalized!
+        conn = sqlite3.connect(self.db_path)
+        rb_msg_text = conn.execute("SELECT text FROM messages WHERE id = ?", (req_msg_id,)).fetchone()[0]
+        conn.close()
+        self.assertIn("최신 맥락", rb_msg_text)
+        self.assertIn("변경점", rb_msg_text)
+        self.assertNotIn("외부 공고", rb_msg_text)
+        self.assertNotIn("자격 요건", rb_msg_text)
+        self.assertNotIn("신청 상태", rb_msg_text)
+
     def test_03_real_chrome_full_width_decision_workspace_e2e(self) -> None:
         chrome = _find_chrome()
         if not chrome:
@@ -988,6 +1032,266 @@ ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
             self.assertEqual(data["finalState"], "answered")
             self.assertIn("신청", data["finalOutcome"])
             self.assertLessEqual(data["overflowX"], 0)
+        finally:
+            if cproc.poll() is None:
+                cproc.terminate()
+                try:
+                    cproc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cproc.kill()
+            shutil.rmtree(profile_dir, ignore_errors=True)
+
+    def test_04_real_chrome_bidirectional_room_home_convergence_e2e(self) -> None:
+        """Real Chrome E2E proving bidirectional convergence across Room UI <-> Home/Decisions:
+        1) Workspace Flow B re_brief -> jump into #messengerDialog -> bot replies ->
+           user explicitly decides INSIDE #ktmDecisionBar UI (CAS + idempotency, ZERO direct /act bypass) ->
+           in-room bar becomes read-only -> reload Home/Decisions confirms exact -1 KPI decrement + stale CAS 409.
+        2) Home/Decisions explicit cancel -> open linked room in #messengerDialog ->
+           #ktmDecisionBar shows read-only resolved state with 0 action buttons (no duplicate/stale closure).
+        3) Approval card in #ktmDecisionBar delegates to official /api/approvals/:id/decide and closes cleanly.
+        """
+        chrome = _find_chrome()
+        if not chrome:
+            self.skipTest("Chrome/Chromium not installed")
+
+        _, before_lst = self.req("GET", "/api/executive-overview/decisions?status=open&limit=50")
+        before_open_total = before_lst["total"]
+        _, pre_room_detail = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_room_conv_id}")
+        stale_rev_before = pre_room_detail["fence"]["revision_token"]
+
+        script = f"""
+const base = {json.dumps(self.base)};
+const token = {json.dumps(self.hub_token)};
+const hunterId = {json.dumps(self.hunter_id)};
+const humanId = {json.dumps(self.human_id)};
+const qRoomId = "question:{self.q_room_conv_id}";
+const qHomeToRoomId = "question:{self.q_home_to_room_id}";
+const apId = "approval:{self.approval_id}";
+const out = {{}};
+
+async function waitFor(fn, timeoutMs = 9000) {{
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {{
+    const val = fn();
+    if (val) return val;
+    await new Promise(r => setTimeout(r, 50));
+  }}
+  throw new Error("timeout waiting for condition");
+}}
+
+const authRes = await fetch(base + "/api/auth/session", {{
+  method: "POST",
+  headers: {{ Authorization: "Bearer " + token, "Content-Type": "application/json" }},
+  body: "{{}}",
+  credentials: "include",
+}});
+if (!authRes.ok) throw new Error("session mint failed: " + authRes.status);
+
+// --- Direction 1: Workspace -> Flow B re_brief -> Room UI explicit decision -> Home reload ---
+window.openExecDecisionDetail(qRoomId);
+await waitFor(() => document.querySelector('[data-dec-rebrief-btn="1"]'));
+document.querySelector('[data-dec-rebrief-btn="1"]').click();
+await waitFor(() => document.querySelector('[data-dec-confirm-submit="1"]'));
+document.querySelector('[data-dec-confirm-submit="1"]').click();
+
+// Wait for #messengerDialog & #ktmDecisionBar to open for qRoomId
+await waitFor(() => document.getElementById('messengerDialog')?.open && document.querySelector('#ktmDecisionBar[data-ktm-decision-id="' + qRoomId + '"]'));
+const reqMsgId = window.execDecisionState.detailData?.re_brief_status?.request_message_id;
+const rbRoomId = window.execDecisionState.detailData?.re_brief_status?.room_id;
+out.rebriefOpenedDialog = Boolean(document.getElementById('messengerDialog')?.open);
+out.rebriefRoomId = rbRoomId;
+out.rebriefReqMsgId = reqMsgId;
+
+// Simulate bot replying to the re-brief request in that exact room
+const repRes = await fetch(base + "/api/messages", {{
+  method: "POST",
+  headers: {{ Authorization: "Bearer " + token, "Content-Type": "application/json" }},
+  body: JSON.stringify({{
+    from_id: hunterId,
+    to_id: humanId,
+    room_id: rbRoomId,
+    reply_to_id: reqMsgId,
+    text: "최신 맥락: 백업 스토리지 여유 62%, 6시간 주기 적용 시 RPO 4배 개선. 추천: 6시간 단위 적용.",
+    auto_task: false,
+  }}),
+}});
+if (repRes.status !== 201) throw new Error("bot reply failed: " + repRes.status);
+
+// Sync in-room bar so it reflects the arrived bot re-brief reply while still OPEN (re-brief != closure)
+await window.syncKtmDecisionBarForRoom(rbRoomId, qRoomId);
+await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-opt]') && document.querySelector('#ktmDecisionBar')?.textContent.includes('재브리핑 응답 확인됨'));
+out.roomBarStillOpenAfterRebrief = document.getElementById('ktmDecisionBar').dataset.ktmDecisionState === 'open';
+
+// Decide EXPLICITLY inside #messengerDialog #ktmDecisionBar UI!
+document.querySelector('#ktmDecisionBar [data-ktm-dec-opt="6시간 단위 적용"]').click();
+document.querySelector('#ktmDecisionBar [data-ktm-dec-submit="1"]').click();
+await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-confirm="1"]'));
+document.querySelector('#ktmDecisionBar [data-ktm-dec-confirm="1"]').click();
+
+await waitFor(() => document.getElementById('ktmDecisionBar')?.dataset.ktmDecisionState === 'answered');
+out.roomBarAfterSubmitState = document.getElementById('ktmDecisionBar').dataset.ktmDecisionState;
+out.roomBarReadonlyAfterSubmit = Boolean(document.querySelector('#ktmDecisionBar [data-ktm-dec-readonly="1"]'));
+out.roomBarActionBtnsAfterSubmit = document.querySelectorAll('#ktmDecisionBar [data-ktm-dec-submit], #ktmDecisionBar [data-ktm-dec-cancel]').length;
+
+// Close chat & reload decisions list -> verify exact -1 decrement!
+document.getElementById('messengerDialog').close();
+const afterDir1Res = await fetch(base + "/api/executive-overview/decisions?status=open&limit=50", {{ credentials: "include" }});
+const afterDir1 = await afterDir1Res.json();
+out.afterDir1OpenTotal = afterDir1.total;
+
+// --- Direction 2: Home/Workspace explicit cancel -> Open Room -> Resolved Read-Only (0 action btns) ---
+window.openExecDecisionDetail(qHomeToRoomId);
+await waitFor(() => document.querySelector('[data-dec-cancel-btn="1"]'));
+document.querySelector('[data-dec-cancel-btn="1"]').click();
+await waitFor(() => document.querySelector('[data-dec-confirm-submit="1"]'));
+document.querySelector('[data-dec-confirm-submit="1"]').click();
+await waitFor(() => window.execDecisionState.detailData?.fence?.state === 'settled');
+
+// Open linked room via real UI '연결 대화방 열기' button -> #ktmDecisionBar MUST display settled/read-only with 0 action buttons
+const openRoomBtn = document.querySelector('[data-dec-section="source_anchor"] button');
+if (!openRoomBtn) throw new Error("missing source_anchor open room button");
+openRoomBtn.click();
+await waitFor(() => document.getElementById('messengerDialog')?.open && document.getElementById('ktmDecisionBar')?.dataset.ktmDecisionId === qHomeToRoomId && document.getElementById('ktmDecisionBar')?.dataset.ktmDecisionState === 'settled');
+out.homeToRoomState = document.getElementById('ktmDecisionBar').dataset.ktmDecisionState;
+out.homeToRoomReadonly = Boolean(document.querySelector('#ktmDecisionBar [data-ktm-dec-readonly="1"]'));
+out.homeToRoomActionBtns = document.querySelectorAll('#ktmDecisionBar [data-ktm-dec-submit], #ktmDecisionBar [data-ktm-dec-cancel]').length;
+
+// --- Direction 3: Official approval card decided inside #ktmDecisionBar via /api/approvals/:id/decide ---
+await window.syncKtmDecisionBarForRoom('direct:hubbot', apId);
+await waitFor(() => document.getElementById('ktmDecisionBar')?.dataset.ktmDecisionId === apId && document.querySelector('#ktmDecisionBar [data-ktm-dec-submit="1"]'));
+document.querySelector('#ktmDecisionBar [data-ktm-dec-opt="승인"]').click();
+document.querySelector('#ktmDecisionBar [data-ktm-dec-submit="1"]').click();
+await waitFor(() => document.querySelector('#ktmDecisionBar [data-ktm-dec-confirm="1"]'));
+document.querySelector('#ktmDecisionBar [data-ktm-dec-confirm="1"]').click();
+await waitFor(() => document.getElementById('ktmDecisionBar')?.dataset.ktmDecisionState === 'approved');
+out.roomApprovalFinalState = document.getElementById('ktmDecisionBar').dataset.ktmDecisionState;
+out.roomApprovalReadonly = Boolean(document.querySelector('#ktmDecisionBar [data-ktm-dec-readonly="1"]'));
+out.overflowX = document.documentElement.scrollWidth - window.innerWidth;
+return out;
+"""
+        cdp_port = _free_port()
+        profile_dir = tempfile.mkdtemp(prefix="chrome-500-conv-")
+        cproc = subprocess.Popen(
+            [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--remote-debugging-port={cdp_port}",
+                f"--user-data-dir={profile_dir}",
+                "--window-size=1440,900",
+                f"{self.base}/dashboard",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ws_url = None
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json", timeout=2) as r:
+                        targets = json.loads(r.read().decode("utf-8"))
+                    page = next((t for t in targets if t.get("type") == "page" and "webSocketDebuggerUrl" in t), None)
+                    if page:
+                        ws_url = page["webSocketDebuggerUrl"]
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            self.assertIsNotNone(ws_url, "Chrome CDP target unavailable")
+
+            runner = """
+const [wsUrl, expr] = process.argv.slice(1);
+const ws = new WebSocket(wsUrl);
+let seq = 1;
+const pending = new Map();
+const send = (method, params = {}) => new Promise((resolve, reject) => {
+  const id = seq++;
+  pending.set(id, { resolve, reject });
+  ws.send(JSON.stringify({ id, method, params }));
+});
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(String(ev.data));
+  if (msg.id && pending.has(msg.id)) {
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+    else p.resolve(msg.result);
+  }
+};
+ws.onopen = async () => {
+  try {
+    await send("Runtime.enable");
+    for (let i = 0; i < 60; i++) {
+      const r = await send("Runtime.evaluate", { expression: "typeof window.syncKtmDecisionBarForRoom === 'function'", returnByValue: true });
+      if (r.result && r.result.value === true) break;
+      await new Promise(res => setTimeout(res, 100));
+    }
+    const r = await send("Runtime.evaluate", {
+      expression: "(async () => {" + expr + "})()",
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (r.exceptionDetails) {
+      console.error(JSON.stringify(r.exceptionDetails));
+      process.exit(2);
+    }
+    console.log(JSON.stringify(r.result.value));
+    ws.close();
+    process.exit(0);
+  } catch (err) {
+    console.error(String(err));
+    process.exit(3);
+  }
+};
+ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
+"""
+            res = subprocess.run(
+                ["bun", "-e", runner, ws_url, script],
+                capture_output=True,
+                text=True,
+                timeout=35,
+            )
+            self.assertEqual(res.returncode, 0, f"Chrome CDP failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
+            data = json.loads(res.stdout.strip())
+            self.assertTrue(data["rebriefOpenedDialog"])
+            self.assertTrue(data["roomBarStillOpenAfterRebrief"])
+            self.assertEqual(data["roomBarAfterSubmitState"], "answered")
+            self.assertTrue(data["roomBarReadonlyAfterSubmit"])
+            self.assertEqual(data["roomBarActionBtnsAfterSubmit"], 0)
+            self.assertEqual(data["afterDir1OpenTotal"], before_open_total - 1)
+            self.assertEqual(data["homeToRoomState"], "settled")
+            self.assertTrue(data["homeToRoomReadonly"])
+            self.assertEqual(data["homeToRoomActionBtns"], 0)
+            self.assertEqual(data["roomApprovalFinalState"], "approved")
+            self.assertTrue(data["roomApprovalReadonly"])
+            self.assertLessEqual(data["overflowX"], 0)
+
+            # Verify generalized re-brief prompt sent for Q12 (non-application server backup topic)
+            conn = sqlite3.connect(self.db_path)
+            rb_prompt = conn.execute("SELECT text FROM messages WHERE id = ?", (data["rebriefReqMsgId"],)).fetchone()[0]
+            q12_state = conn.execute("SELECT state, outcome FROM person_questions WHERE id = ?", (self.q_room_conv_id,)).fetchone()
+            ap_status = conn.execute("SELECT status FROM human_approvals WHERE id = ?", (self.approval_id,)).fetchone()[0]
+            conn.close()
+            self.assertNotIn("외부 공고", rb_prompt)
+            self.assertNotIn("자격 요건", rb_prompt)
+            self.assertEqual(q12_state[0], "answered")
+            self.assertIn("6시간 단위 적용", q12_state[1])
+            self.assertEqual(ap_status, "approved")
+
+            # Verify stale CAS attempt against already-room-closed Q12 returns 409!
+            st_stale, stale_res = self.req(
+                "POST",
+                f"/api/executive-overview/decisions/question:{self.q_room_conv_id}/act",
+                {
+                    "action": "cancel",
+                    "confirm": True,
+                    "expected_state": "open",
+                    "expected_revision": stale_rev_before,
+                    "idempotency_key": "stale-after-room-close",
+                },
+            )
+            self.assertEqual(st_stale, 409, stale_res)
         finally:
             if cproc.poll() is None:
                 cproc.terminate()

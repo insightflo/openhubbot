@@ -172,7 +172,7 @@ async function execDecSubmitAction(decisionId, payload) {
     execDecisionState.feedback = { kind: 'ok', text: rbMsg };
     await fetchExecDecisionDetail(decisionId);
     if (res.room_id && typeof execOpenRoomAtMessageSafe === 'function') {
-     execOpenRoomAtMessageSafe(res.room_id, res.request_message_id || null, null);
+     execOpenRoomAtMessageSafe(res.room_id, res.request_message_id || null, null, decisionId);
     }
     return;
    }
@@ -771,7 +771,7 @@ function execDwRenderDecisionDetailView(host) {
 
   const openAnchorBtn = execBtn('exec-mini-btn', anchor.message_id ? execT('해당 메시지로 이동', 'Jump to Exact Message') : execT('연결 대화방 열기', 'Open Linked Room'), () => {
    if (typeof execOpenRoomAtMessageSafe === 'function') {
-    execOpenRoomAtMessageSafe(anchor.room_id, anchor.message_id, anchor.question_id);
+    execOpenRoomAtMessageSafe(anchor.room_id, anchor.message_id, anchor.question_id, d.id);
    } else if (typeof execOpenRoomSafe === 'function' && anchor.room_id) {
     execOpenRoomSafe(anchor.room_id);
    }
@@ -788,7 +788,7 @@ function execDwRenderDecisionDetailView(host) {
   rbBox.dataset.decRebriefStatus = 'pending_reply';
   rbBox.append(execEl('span', '', execT('재브리핑 요청 전달됨 · 봇 응답 대기 중 (메시지 #' + rb.request_message_id + ')', 'Re-brief requested · awaiting bot reply (Message #' + rb.request_message_id + ')')));
   if (rb.room_id && rb.request_message_id) {
-   rbBox.append(document.createTextNode(' '), execBtn('exec-mini-btn', execT('요청 스레드 열기', 'Open Thread'), () => execOpenRoomAtMessageSafe(rb.room_id, rb.request_message_id, d.source_id)));
+   rbBox.append(document.createTextNode(' '), execBtn('exec-mini-btn', execT('요청 스레드 열기', 'Open Thread'), () => execOpenRoomAtMessageSafe(rb.room_id, rb.request_message_id, d.source_id, d.id)));
   }
   sec4.append(rbBox);
  } else if (rb.status === 'replied') {
@@ -800,7 +800,7 @@ function execDwRenderDecisionDetailView(host) {
    execEl('p', '', execStr(rb.reply_preview || '')),
   );
   if (rb.room_id && rb.reply_message_id) {
-   rbBox.append(execBtn('exec-mini-btn', execT('재브리핑 메시지로 이동', 'Jump to Re-brief'), () => execOpenRoomAtMessageSafe(rb.room_id, rb.reply_message_id, d.source_id)));
+   rbBox.append(execBtn('exec-mini-btn', execT('재브리핑 메시지로 이동', 'Jump to Re-brief'), () => execOpenRoomAtMessageSafe(rb.room_id, rb.reply_message_id, d.source_id, d.id)));
   }
   sec4.append(rbBox);
  }
@@ -823,10 +823,343 @@ function execDwRenderDecisionDetailView(host) {
  host.replaceChildren(topBar, shell);
 }
 
+// --- In-Room Decision Convergence Bar (#ktmDecisionBar inside #messengerDialog) ---
+// Ensures that deciding/cancelling/approving inside a chat room closes the EXACT same
+// authoritative SSOT decision card (CAS + idempotency + official approval flow), and
+// conversely opening a room after closing from Home/Workspace shows truthful read-only state.
+
+var ktmDecisionState = {
+ roomId: '',
+ decisionId: '',
+ seq: 0,
+ loading: false,
+ detail: null,
+ selectedOption: '',
+ note: '',
+ pendingConfirm: null,
+ busy: false,
+ feedback: null,
+ dismissedId: '',
+};
+
+async function syncKtmDecisionBarForRoom(roomId, focusDecisionId) {
+ const bar = $('ktmDecisionBar');
+ if (!bar) return;
+ const cleanRoom = execStr(roomId).trim();
+ const cleanFocus = execStr(focusDecisionId).trim();
+ const seq = ++ktmDecisionState.seq;
+ ktmDecisionState.roomId = cleanRoom;
+ ktmDecisionState.pendingConfirm = null;
+ ktmDecisionState.feedback = null;
+ ktmDecisionState.note = '';
+ ktmDecisionState.selectedOption = '';
+ if (cleanFocus) ktmDecisionState.dismissedId = '';
+
+ if (!cleanRoom || cleanRoom === 'all') {
+  ktmDecisionState.decisionId = '';
+  ktmDecisionState.detail = null;
+  bar.hidden = true;
+  bar.replaceChildren();
+  return;
+ }
+
+ let targetId = cleanFocus;
+ try {
+  if (!targetId) {
+   const qs = new URLSearchParams({ room_id: cleanRoom, status: 'all', limit: '5' });
+   const lst = await api('/api/executive-overview/decisions?' + qs.toString());
+   if (seq !== ktmDecisionState.seq) return;
+   const items = lst && Array.isArray(lst.items) ? lst.items : [];
+   const openItem = items.find(i => i && i.is_open);
+   const chosen = openItem || items[0] || null;
+   targetId = chosen ? execStr(chosen.id) : '';
+  }
+  if (!targetId || targetId === ktmDecisionState.dismissedId) {
+   ktmDecisionState.decisionId = '';
+   ktmDecisionState.detail = null;
+   bar.hidden = true;
+   bar.replaceChildren();
+   return;
+  }
+  ktmDecisionState.decisionId = targetId;
+  ktmDecisionState.loading = true;
+  renderKtmDecisionBar();
+  const detail = await api('/api/executive-overview/decisions/' + encodeURIComponent(targetId));
+  if (seq !== ktmDecisionState.seq) return;
+  ktmDecisionState.loading = false;
+  ktmDecisionState.detail = detail && detail.ok ? detail : null;
+  const opts = detail && detail.options_and_recommendation && Array.isArray(detail.options_and_recommendation.options)
+   ? detail.options_and_recommendation.options : [];
+  const rec = detail && detail.options_and_recommendation ? execStr(detail.options_and_recommendation.recommend) : '';
+  if (rec && opts.includes(rec)) ktmDecisionState.selectedOption = rec;
+ } catch {
+  if (seq !== ktmDecisionState.seq) return;
+  ktmDecisionState.loading = false;
+  ktmDecisionState.detail = null;
+ }
+ renderKtmDecisionBar();
+}
+
+async function ktmDecSubmitAction(decisionId, cfg) {
+ if (ktmDecisionState.busy) return;
+ ktmDecisionState.busy = true;
+ ktmDecisionState.feedback = null;
+ renderKtmDecisionBar();
+ try {
+  let res = null;
+  if (cfg.officialApprovalEndpoint) {
+   res = await api(cfg.officialApprovalEndpoint, {
+    method: 'POST',
+    body: JSON.stringify(cfg.payload),
+   });
+  } else {
+   res = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId) + '/act', {
+    method: 'POST',
+    body: JSON.stringify(cfg.payload),
+   });
+  }
+  ktmDecisionState.busy = false;
+  if (res && (res.ok || res.approval)) {
+   ktmDecisionState.feedback = {
+    kind: 'ok',
+    text: cfg.successText || execT('공식 결정이 반영되어 동일 안건 카드가 종료되었습니다.', 'Recorded and closed the linked decision card.'),
+   };
+   const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId));
+   if (fresh && fresh.ok) ktmDecisionState.detail = fresh;
+   if (typeof fetchExecutiveOverviewV4 === 'function' && typeof execV4State !== 'undefined') {
+    void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
+   }
+   if (typeof fetchExecDecisionList === 'function' && execDecisionState.listData) {
+    void fetchExecDecisionList();
+   }
+   if (execDecisionState.selectedId === decisionId && typeof fetchExecDecisionDetail === 'function') {
+    void fetchExecDecisionDetail(decisionId);
+   }
+  } else {
+   ktmDecisionState.feedback = { kind: 'err', text: execStr(res && res.error) || execT('처리에 실패했습니다.', 'Action failed.') };
+   const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId)).catch(() => null);
+   if (fresh && fresh.ok) ktmDecisionState.detail = fresh;
+  }
+ } catch (err) {
+  ktmDecisionState.busy = false;
+  ktmDecisionState.feedback = { kind: 'err', text: execStr(err && err.message) || execT('요청 처리 중 오류가 발생했습니다.', 'Request failed.') };
+  const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId)).catch(() => null);
+  if (fresh && fresh.ok) ktmDecisionState.detail = fresh;
+ }
+ renderKtmDecisionBar();
+}
+
+function renderKtmDecisionBar() {
+ const bar = $('ktmDecisionBar');
+ if (!bar) return;
+ const d = ktmDecisionState.detail;
+ if (!d || !d.id) {
+  bar.hidden = true;
+  bar.replaceChildren();
+  return;
+ }
+ bar.hidden = false;
+ bar.dataset.ktmDecisionId = execStr(d.id);
+ const fence = d.fence || {};
+ const what = d.what_and_why || {};
+ const optRec = d.options_and_recommendation || {};
+ const rb = d.re_brief_status || {};
+ const opts = Array.isArray(optRec.options) ? optRec.options : [];
+ bar.dataset.ktmDecisionState = execStr(fence.state || '');
+
+ const head = execEl('div', 'ktm-dec-head');
+ const titleWrap = execEl('div', 'ktm-dec-title-wrap');
+ titleWrap.append(
+  execEl('span', 'exec-tag ' + (fence.can_decide ? 'is-teal' : 'is-muted'), fence.can_decide ? execT('연결 안건 · 결정 대기', 'Linked Decision · Open') : execT('처리 완료 · ' + execStr(fence.state), 'Closed · ' + execStr(fence.state))),
+  execEl('strong', 'ktm-dec-title', execStr(what.title || d.id)),
+ );
+ const headActs = execEl('div', 'ktm-dec-head-acts');
+ const openDetailBtn = execBtn('exec-mini-btn', execT('전체 상세', 'Workspace'), () => {
+  const dlg = $('messengerDialog');
+  if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close();
+  openExecDecisionDetail(d.id);
+ });
+ const hideBtn = execBtn('exec-mini-btn', '×', () => {
+  ktmDecisionState.dismissedId = d.id;
+  bar.hidden = true;
+  bar.replaceChildren();
+ });
+ hideBtn.setAttribute('aria-label', execT('안건 바 닫기', 'Dismiss decision bar'));
+ headActs.append(openDetailBtn, hideBtn);
+ head.append(titleWrap, headActs);
+
+ const nodes = [head];
+ if (rb.status === 'replied') {
+  nodes.push(execEl('div', 'ktm-dec-note', execT('최신 재브리핑 응답 확인됨 (#' + rb.reply_message_id + ') — 재브리핑은 종결이 아니므로 아래에서 직접 확정·취소하세요.', 'Re-brief reply received (#' + rb.reply_message_id + ') — decide or cancel explicitly below.')));
+ } else if (rb.status === 'pending_reply') {
+  nodes.push(execEl('div', 'ktm-dec-note', execT('재브리핑 요청 전달됨 (#' + rb.request_message_id + ') · 봇 응답 대기 중', 'Re-brief requested (#' + rb.request_message_id + ') · awaiting bot reply')));
+ }
+
+ if (ktmDecisionState.feedback) {
+  nodes.push(execEl('div', 'exec-dec-banner ' + (ktmDecisionState.feedback.kind === 'ok' ? 'is-ok' : 'is-err'), execStr(ktmDecisionState.feedback.text)));
+ }
+
+ if (!fence.can_decide) {
+  const roMsg = fence.read_only_reason || (fence.outcome ? execT('이미 처리된 안건입니다. 결과: ' + fence.outcome, 'Already resolved: ' + fence.outcome) : execT('이미 종료된 안건입니다.', 'Decision already closed.'));
+  const roBanner = execEl('div', 'exec-dec-banner is-muted', execStr(roMsg));
+  roBanner.dataset.ktmDecReadonly = '1';
+  nodes.push(roBanner);
+  bar.replaceChildren(...nodes);
+  return;
+ }
+
+ const body = execEl('div', 'ktm-dec-body');
+ if (opts.length) {
+  const optRow = execEl('div', 'ktm-dec-opts');
+  for (const opt of opts) {
+   const isSel = ktmDecisionState.selectedOption === opt;
+   const b = execBtn('ktm-dec-opt' + (isSel ? ' is-selected' : ''), opt, () => {
+    ktmDecisionState.selectedOption = opt;
+    renderKtmDecisionBar();
+   });
+   b.dataset.ktmDecOpt = opt;
+   b.setAttribute('aria-pressed', String(isSel));
+   b.disabled = ktmDecisionState.busy;
+   optRow.append(b);
+  }
+  body.append(optRow);
+ }
+
+ const ctrlRow = execEl('div', 'ktm-dec-ctrls');
+ if (d.source_kind === 'approval' && fence.official_approval_endpoint) {
+  const apSubmit = execBtn('exec-cta-btn', execT('선택 승인 결정 확정', 'Confirm Official Approval'), () => {
+   const sel = execStr(ktmDecisionState.selectedOption || opts[0] || '').trim();
+   if (!sel) return;
+   const isReject = /거절|반려|취소|중단|reject|deny/i.test(sel);
+   ktmDecisionState.pendingConfirm = {
+    label: execT('공식 승인 확정', 'Confirm'),
+    text: execT('공식 승인 카드 "' + what.title + '"에 "' + sel + '" 결정을 반영할까요?', 'Record "' + sel + '" on official approval "' + what.title + '"?'),
+    cfg: {
+     officialApprovalEndpoint: fence.official_approval_endpoint,
+     payload: {
+      decision: isReject ? 'rejected' : 'approved',
+      selected_option: sel,
+      note: ktmDecisionState.note,
+      decided_by: 'dashboard',
+      expected_revision: fence.approval_revision !== undefined ? fence.approval_revision : undefined,
+     },
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  apSubmit.dataset.ktmDecSubmit = '1';
+  apSubmit.disabled = ktmDecisionState.busy;
+  ctrlRow.append(apSubmit);
+ } else if (d.source_kind === 'person_question') {
+  const noteInput = document.createElement('input');
+  noteInput.type = 'text';
+  noteInput.className = 'ktm-dec-input';
+  noteInput.placeholder = execT('결정 메모 또는 직접 답변 입력…', 'Optional note or direct answer…');
+  noteInput.value = ktmDecisionState.note;
+  noteInput.addEventListener('input', () => { ktmDecisionState.note = noteInput.value; });
+  const submitBtn = execBtn('exec-cta-btn', execT('이 대화방에서 결정 확정', 'Confirm Decision Here'), () => {
+   const sel = execStr(ktmDecisionState.selectedOption).trim();
+   const txt = execStr(ktmDecisionState.note).trim();
+   if (!sel && !txt) {
+    ktmDecisionState.feedback = { kind: 'err', text: execT('선택지를 고르거나 답변을 입력해 주세요.', 'Select an option or enter an answer.') };
+    renderKtmDecisionBar();
+    return;
+   }
+   ktmDecisionState.pendingConfirm = {
+    label: execT('확정 반영', 'Confirm'),
+    text: execT('동일 안건(' + d.id + ')에 "' + [sel, txt].filter(Boolean).join(' — ') + '" 결정을 공식 반영하고 카드를 닫을까요?', 'Record decision and close ' + d.id + '?'),
+    cfg: {
+     payload: {
+      action: 'answer',
+      confirm: true,
+      selected_option: sel,
+      answer_text: txt,
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-answer', d.id),
+     },
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  submitBtn.dataset.ktmDecSubmit = '1';
+  submitBtn.disabled = ktmDecisionState.busy;
+
+  const cancelBtn = execBtn('exec-mini-btn is-danger-outline', execT('취소 · 불필요(닫기)', 'Cancel / Dismiss'), () => {
+   ktmDecisionState.pendingConfirm = {
+    label: execT('취소로 닫기', 'Confirm Cancel'),
+    text: execT('동일 안건(' + d.id + ')을 승인이 아닌 취소(불필요·철회)로 공식 닫고 봇에 중단 통지할까요?', 'Cancel and close ' + d.id + ' (NOT approved)?'),
+    cfg: {
+     payload: {
+      action: 'cancel',
+      confirm: true,
+      reason: execStr(ktmDecisionState.note).trim(),
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-cancel', d.id),
+     },
+     successText: execT('동일 안건 카드가 취소(불필요·철회) 상태로 공식 종료되었습니다.', 'Decision card cancelled and closed.'),
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  cancelBtn.dataset.ktmDecCancel = '1';
+  cancelBtn.disabled = ktmDecisionState.busy;
+  ctrlRow.append(noteInput, submitBtn, cancelBtn);
+ } else if (d.source_kind === 'org_case' || d.source_kind === 'incident') {
+  const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
+  const resBtn = execBtn('exec-cta-btn', execT('해소 완료(닫기)', 'Resolve'), () => {
+   ktmDecisionState.pendingConfirm = {
+    label: execT('해소 확인', 'Confirm'),
+    text: execT('동일 안건(' + d.id + ')을 해소 완료로 닫을까요?', 'Resolve ' + d.id + '?'),
+    cfg: {
+     payload: {
+      action: actName,
+      confirm: true,
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-resolve', d.id),
+     },
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  resBtn.dataset.ktmDecSubmit = '1';
+  ctrlRow.append(resBtn);
+ }
+ body.append(ctrlRow);
+
+ if (ktmDecisionState.pendingConfirm) {
+  const pc = ktmDecisionState.pendingConfirm;
+  const cBox = execEl('div', 'exec-dec-confirm-box ktm-dec-confirm');
+  cBox.append(execEl('p', '', execStr(pc.text)));
+  const cActs = execEl('div', 'exec-dw-row-acts');
+  const yes = execBtn('exec-cta-btn', execStr(pc.label), () => {
+   const cfg = pc.cfg;
+   ktmDecisionState.pendingConfirm = null;
+   void ktmDecSubmitAction(d.id, cfg);
+  });
+  yes.dataset.ktmDecConfirm = '1';
+  const no = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => {
+   ktmDecisionState.pendingConfirm = null;
+   renderKtmDecisionBar();
+  });
+  cActs.append(yes, no);
+  cBox.append(cActs);
+  body.append(cBox);
+ }
+
+ nodes.push(body);
+ bar.replaceChildren(...nodes);
+}
+
 if (typeof window !== 'undefined') {
  window.execDecisionState = execDecisionState;
+ window.ktmDecisionState = ktmDecisionState;
  window.openExecDecisionList = openExecDecisionList;
  window.openExecDecisionDetail = openExecDecisionDetail;
  window.execDwRenderDecisionWorkspace = execDwRenderDecisionWorkspace;
  window.execDecBuildHash = execDecBuildHash;
+ window.syncKtmDecisionBarForRoom = syncKtmDecisionBarForRoom;
+ window.renderKtmDecisionBar = renderKtmDecisionBar;
 }

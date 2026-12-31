@@ -121,12 +121,17 @@ function execOpenRoomSafe(roomId) {
  if (typeof openMessengerRoom === 'function') openMessengerRoom(clean);
 }
 
-function execOpenRoomAtMessageSafe(roomId, messageId, questionId) {
+function execOpenRoomAtMessageSafe(roomId, messageId, questionId, decisionId) {
  const clean = execStr(roomId).trim();
  if (!clean) return;
  closeAllExecDrawers(false);
  if (typeof openMessengerRoom === 'function') {
-  openMessengerRoom(clean, { explicitJump: true, focusMessageId: messageId || null, focusQuestionId: questionId || null });
+  openMessengerRoom(clean, {
+   explicitJump: true,
+   focusMessageId: messageId || null,
+   focusQuestionId: questionId || null,
+   focusDecisionId: decisionId || (questionId ? ('question:' + questionId) : null),
+  });
  }
  const mid = Number(messageId);
  if (Number.isInteger(mid) && mid > 0 && typeof jumpToMessageBubble === 'function') {

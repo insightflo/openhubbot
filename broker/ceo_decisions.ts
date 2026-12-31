@@ -205,6 +205,12 @@ function normalizeTitleKey(raw: string): string {
   return String(raw || "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+function isExternalApplicationContext(parts: Array<string | null | undefined>): boolean {
+  const joined = parts.filter(Boolean).join(" ");
+  if (!joined.trim()) return false;
+  return /(신청|공고|지원사업|접수|공모|참여기업|해커톤|입찰|출원|선정|모집|\bIR\b|https?:\/\/)/i.test(joined);
+}
+
 function hashRevision(parts: ReadonlyArray<string | number | null | undefined>): string {
   return createHash("sha256")
     .update(parts.map((p) => (p === null || p === undefined ? "" : String(p))).join("\u001f"), "utf8")
@@ -1057,6 +1063,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const kindFilter = (searchParams.get("kind") ?? "all").trim().toLowerCase();
     const laneFilter = (searchParams.get("lane") ?? "all").trim().toLowerCase();
     const q = (searchParams.get("q") ?? "").trim().toLowerCase();
+    const roomIdFilter = (searchParams.get("room_id") ?? "").trim();
     const sortKey = (searchParams.get("sort") ?? "priority").trim().toLowerCase();
     const dedup = searchParams.get("dedup") === "1";
     const rawLimit = Number(searchParams.get("limit") ?? "25");
@@ -1113,6 +1120,52 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     if (dedup) {
       // Hide secondary cross-duplicate org_case/incident rows when their primary person_question/org_case is present.
       filtered = filtered.filter((item) => !(item.source_kind !== "person_question" && item.duplicate_of_id));
+    }
+    if (roomIdFilter) {
+      // Strictly match verified room links only (re_brief room_id, source_room_id, linked_task room_id, shown_message_id room_id).
+      // NEVER use blind direct:<bot> fallback for anchorless legacy rows!
+      const verifiedRoomIds = new Set<string>();
+      const rebriefRows = safeQueryAll<{ decision_id: string; outcome_json: string }>(
+        "SELECT decision_id, outcome_json FROM ceo_decision_actions WHERE hub_id = ? AND action IN ('re_brief', 'request_clarification')",
+        [hubId],
+      );
+      for (const r of rebriefRows) {
+        try {
+          const parsed = JSON.parse(r.outcome_json) as { room_id?: unknown };
+          if (typeof parsed.room_id === "string" && parsed.room_id.trim() === roomIdFilter) {
+            verifiedRoomIds.add(r.decision_id);
+          }
+        } catch { /* ignore */ }
+      }
+      const pqRoomRows = safeQueryAll<{ id: number }>(
+        `SELECT pq.id
+           FROM person_questions pq
+           LEFT JOIN tasks t ON t.id = pq.task_id
+           LEFT JOIN messages sm ON sm.id = pq.shown_message_id
+           LEFT JOIN messages srcm ON srcm.id = pq.source_message_id
+           LEFT JOIN human_approvals ap ON ap.id = pq.approval_id
+          WHERE pq.hub_id = ?
+            AND (pq.source_room_id = ? OR t.room_id = ? OR sm.room_id = ? OR srcm.room_id = ? OR ap.source_room_id = ?)`,
+        [hubId, roomIdFilter, roomIdFilter, roomIdFilter, roomIdFilter, roomIdFilter],
+      );
+      for (const r of pqRoomRows) verifiedRoomIds.add(`question:${r.id}`);
+      const apRoomRows = safeQueryAll<{ id: number }>(
+        `SELECT ap.id
+           FROM human_approvals ap
+           LEFT JOIN messages sm ON sm.id = COALESCE(ap.source_message_id, ap.relay_message_id)
+          WHERE ap.source_room_id = ? OR sm.room_id = ?`,
+        [roomIdFilter, roomIdFilter],
+      );
+      for (const r of apRoomRows) verifiedRoomIds.add(`approval:${r.id}`);
+      const ocRoomRows = safeQueryAll<{ key: string }>(
+        `SELECT oc.key
+           FROM org_review_cases oc
+           LEFT JOIN messages m ON m.id = oc.message_id
+          WHERE oc.key = ? OR m.room_id = ?`,
+        [`room:${roomIdFilter}`, roomIdFilter],
+      );
+      for (const r of ocRoomRows) verifiedRoomIds.add(`org_case:${r.key}`);
+      filtered = filtered.filter((item) => verifiedRoomIds.has(item.id));
     }
     if (q) {
       filtered = filtered.filter((item) => {
@@ -1308,14 +1361,15 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         alreadyResolvedHint = `연결 승인 #${linkedApproval.id}이(가) 이미 '${linkedApproval.status}' 처리되었습니다.`;
       }
 
+      const externalApp = isExternalApplicationContext([q.title, q.question, q.situation, q.raised, linkedTask?.title, linkedTask?.description]);
       const verifiedFacts: Array<{ label: string; value: string; confirmed: boolean }> = [
         { label: "출처", value: `${q.source} (${q.key})`, confirmed: true },
         { label: "요청 봇", value: q.bot_id ? `${deps.peerLabel(q.bot_id)} (${q.bot_id})` : "미확인 (요청 봇 미지정)", confirmed: Boolean(q.bot_id) },
         { label: "카드 생성 시각", value: q.created_at || "미확인", confirmed: Boolean(q.created_at) },
-        { label: "내부 결정 기한 (카드 기록)", value: q.due_at ? (isExpired ? `${q.due_at} (기한 만료)` : q.due_at) : "미확인 (기한 미지정)", confirmed: Boolean(q.due_at) },
-        { label: "외부 공고 공식 마감", value: "미확인 (원본 공고·최신 재브리핑 대조 필요 — 카드 기록과 다를 수 있음)", confirmed: false },
+        { label: externalApp ? "내부 결정 기한 (카드 기록)" : "결정 기한 (카드 기록)", value: q.due_at ? (isExpired ? `${q.due_at} (기한 만료)` : q.due_at) : "미확인 (기한 미지정)", confirmed: Boolean(q.due_at) },
+        ...(externalApp ? [{ label: "외부 공고 공식 마감", value: "미확인 (원본 공고·최신 재브리핑 대조 필요 — 카드 기록과 다를 수 있음)", confirmed: false }] : []),
         { label: "브리핑 노출 횟수", value: `${q.shown_count}회${q.last_shown_at ? ` (최근 ${q.last_shown_at})` : ""}`, confirmed: true },
-        { label: "비용 · 자격 · 조건 · 영향", value: "미확인 (원본 기록에 구조화된 자격·비용·조건 정보 없음)", confirmed: false },
+        { label: externalApp ? "비용 · 자격 · 조건 · 영향" : "비용 · 조건 · 영향", value: "미확인 (원본 기록에 구조화된 조건·영향 정보 없음)", confirmed: false },
       ];
       if (linkedTask) {
         verifiedFacts.push({
@@ -1400,6 +1454,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
             card_snapshot_at: q.created_at || null,
             deadlines: {
               internal_decision_due_at: q.due_at || null,
+              external_deadline_applicable: externalApp,
               external_notice_deadline_at: null,
               external_deadline_verified: false,
             },
@@ -1773,6 +1828,12 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       const optsText = (optRec.options && optRec.options.length > 0)
         ? optRec.options.map((o, i) => `${i + 1}) ${o}`).join(" / ")
         : "미정리(선택지 2~3개 제안 필요)";
+      const externalApp = isExternalApplicationContext([
+        String(what.title || ""),
+        String(what.question || ""),
+        String(what.situation || ""),
+        String(what.raised || ""),
+      ]);
       const prompt = [
         `[재브리핑 요청 · ${canonicalId}]`,
         `안건: ${String(what.title || canonicalId)}`,
@@ -1780,9 +1841,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         ...(what.situation ? [`현재 카드 기록 배경: ${String(what.situation).slice(0, 300)}`] : []),
         `선택지: ${optsText}`,
         ...(optRec.recommend ? [`기존 추천: ${optRec.recommend}${optRec.reason ? ` (${optRec.reason})` : ""}`] : []),
-        ...(what.due_at ? [`카드 내부 기한: ${String(what.due_at)}`] : []),
+        ...(what.due_at ? [`카드 기록 기한: ${String(what.due_at)}`] : []),
         ...(note ? [`대표님 메모: ${note}`] : []),
-        "이 메시지에 바로 답장으로 (1) 최신 상태·배경 및 기존 카드 기록과 달라진 점(stale 항목) (2) 외부 공고 공식 마감과 내부 결정 기한 분리·자격 요건·현재 신청 상태 (3) 명확한 선택지·추천을 재브리핑해 주세요. (재브리핑은 결정·종결이 아니며, 새 승인/질문 카드를 중복 생성하지 말고 동일 안건 ID로 이어가세요.)",
+        externalApp
+          ? "이 메시지에 바로 답장으로 (1) 최신 맥락 및 기존 카드 기록 대비 변경점(stale 항목) (2) 외부 공고 공식 마감과 내부 결정 기한 분리·자격 요건·현재 신청 상태 (3) 선택지·영향·추천과 근거를 재브리핑해 주세요. (재브리핑은 결정·종결이 아니며, 새 승인/질문 카드를 중복 생성하지 말고 동일 안건 ID로 이어가세요.)"
+          : "이 메시지에 바로 답장으로 (1) 최신 맥락 및 기존 카드 기록 대비 변경점(stale 항목) (2) 확인된 핵심 사실·영향·제약(기한 포함) (3) 명확한 선택지·추천과 근거를 재브리핑해 주세요. (재브리핑은 결정·종결이 아니며, 새 승인/질문 카드를 중복 생성하지 말고 동일 안건 ID로 이어가세요.)",
       ].join("\n");
       const sent = deps.sendClarificationMessage({
         targetBotId,

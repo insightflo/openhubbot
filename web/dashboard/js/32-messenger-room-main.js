@@ -918,6 +918,7 @@ function openMessengerRoom(roomId, opts = {}) {
  if (activeRoomId === HUBBOT_ROOM_ID) void maybeSeedHubBotWelcome();
  if (typeof syncKtmComposerMeta === 'function') syncKtmComposerMeta();
  if (typeof renderKtmGoalBar === 'function') renderKtmGoalBar(activeRoomId);
+ if (typeof syncKtmDecisionBarForRoom === 'function') void syncKtmDecisionBarForRoom(activeRoomId, opts && opts.focusDecisionId ? opts.focusDecisionId : null);
  if (typeof updateKtmNextUnreadPill === 'function') updateKtmNextUnreadPill();
  const activeItem = $('ktmRoomList') && $('ktmRoomList').querySelector('.ktm-room-item.active');
  if (activeItem && typeof activeItem.scrollIntoView === 'function') activeItem.scrollIntoView({block:'nearest',inline:'nearest'});
