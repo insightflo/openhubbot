@@ -1558,21 +1558,37 @@ const authRes = await fetch(base + "/api/auth/session", {{
 }});
 if (!authRes.ok) throw new Error("session mint failed");
 
-// Install fetch gate so we can hold specific GET/POST responses deterministically in real Chrome
+// Install deterministic fetch gate (entered / release / done promises — ZERO fixed sleeps!)
 const origFetch = window.fetch.bind(window);
 const gates = new Map();
 function holdOnce(substr) {{
-  let release;
-  const p = new Promise(r => {{ release = r; }});
-  gates.set(substr, p);
-  return () => {{ gates.delete(substr); release(); }};
+  let release, markEntered, markDone;
+  const gate = new Promise(r => {{ release = r; }});
+  const entered = new Promise(r => {{ markEntered = r; }});
+  const done = new Promise(r => {{ markDone = r; }});
+  gates.set(substr, {{ gate, markEntered, markDone }});
+  return {{
+    entered,
+    done,
+    release: () => {{ gates.delete(substr); release(); }},
+  }};
 }}
 window.fetch = async (input, init) => {{
   const u = typeof input === 'string' ? input : String(input && input.url || '');
-  for (const [k, p] of gates.entries()) {{
+  let matched = null;
+  for (const [k, entry] of gates.entries()) {{
     if (u.includes(k)) {{
-      await p;
+      matched = entry;
       break;
+    }}
+  }}
+  if (matched) {{
+    matched.markEntered();
+    await matched.gate;
+    try {{
+      return await origFetch(input, init);
+    }} finally {{
+      matched.markDone();
     }}
   }}
   return origFetch(input, init);
@@ -1584,42 +1600,43 @@ await waitFor(() => document.getElementById('ktmDecisionBar')?.dataset.ktmDecisi
 out.aVisible = !document.getElementById('ktmDecisionBar').hidden;
 
 // 2) Hold Room B list GET + detail GET -> switch to Room B -> verify bar is hidden & empty immediately!
-const relBList = holdOnce('room_id=direct%3Arace-b');
-const relBDetail = holdOnce(encodeURIComponent(qB));
+const bListGate = holdOnce('room_id=direct%3Arace-b');
+const bDetailGate = holdOnce(encodeURIComponent(qB));
 const syncBP = window.syncKtmDecisionBarForRoom('direct:race-b');
-await new Promise(r => setTimeout(r, 60));
+await bListGate.entered;
 const bar = document.getElementById('ktmDecisionBar');
 out.duringBListHidden = bar.hidden;
 out.duringBListBtns = bar.querySelectorAll('button').length;
 out.duringBListDomId = bar.dataset.ktmDecisionId || '';
 
-relBList();
-await new Promise(r => setTimeout(r, 80));
+bListGate.release();
+await bDetailGate.entered;
 out.duringBDetailHidden = bar.hidden;
 out.duringBDetailBtns = bar.querySelectorAll('button').length;
 out.duringBDetailDomId = bar.dataset.ktmDecisionId || '';
 
-relBDetail();
+bDetailGate.release();
 await syncBP;
 await waitFor(() => bar.dataset.ktmDecisionId === qB && !bar.hidden);
 out.bRendered = bar.dataset.ktmDecisionId === qB;
 
 // 3) Hold B POST /act -> click submit + confirm on B -> switch to Room C while B POST is pending -> release B POST late!
-const relBPost = holdOnce(encodeURIComponent(qB) + '/act');
+const bPostGate = holdOnce(encodeURIComponent(qB) + '/act');
 bar.querySelector('[data-ktm-dec-opt="진행"]').click();
 bar.querySelector('[data-ktm-dec-submit="1"]').click();
 await waitFor(() => bar.querySelector('[data-ktm-dec-confirm="1"]'));
 bar.querySelector('[data-ktm-dec-confirm="1"]').click();
-await new Promise(r => setTimeout(r, 60));
+await bPostGate.entered;
 
 // Switch to Room C while B POST is still in-flight
 await window.syncKtmDecisionBarForRoom('direct:race-c', qC);
 await waitFor(() => bar.dataset.ktmDecisionId === qC && !bar.hidden);
 out.cRenderedWhileBPending = bar.dataset.ktmDecisionId === qC;
 
-// Now release B POST late and wait for it + its fresh GET to settle
-relBPost();
-await new Promise(r => setTimeout(r, 250));
+// Now release B POST late and wait deterministically for POST + client inFlight cleanup to settle
+bPostGate.release();
+await bPostGate.done;
+await waitFor(() => !window.ktmDecisionState.inFlightDecisions[qB]);
 out.afterLateBDomId = bar.dataset.ktmDecisionId || '';
 out.afterLateBDomState = bar.dataset.ktmDecisionState || '';
 out.afterLateBTitle = bar.querySelector('.ktm-dec-title')?.textContent || '';
