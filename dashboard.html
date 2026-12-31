@@ -24225,6 +24225,7 @@ var ktmDecisionState = {
  busy: false,
  inFlightDecisions: {},
  lastRefreshMsgId: 0,
+ refreshSeq: 0,
  refreshInFlightKey: '',
  feedback: null,
  dismissedId: '',
@@ -24259,6 +24260,7 @@ async function syncKtmDecisionBarForRoom(roomId, focusDecisionId) {
  ktmDecisionState.busy = false;
  ktmDecisionState.loading = false;
  ktmDecisionState.lastRefreshMsgId = 0;
+ ktmDecisionState.refreshSeq = 0;
  ktmDecisionState.refreshInFlightKey = '';
  if (cleanFocus) ktmDecisionState.dismissedId = '';
  clearKtmDecisionBarDom(bar);
@@ -24310,6 +24312,14 @@ async function syncKtmDecisionBarForRoom(roomId, focusDecisionId) {
  renderKtmDecisionBar();
 }
 
+function execHasExactDecisionRef(text, decisionId) {
+ const txt = execStr(text);
+ const id = execStr(decisionId).trim();
+ if (!txt || !id || !txt.includes(id)) return false;
+ const esc = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+ return new RegExp('(?:^|[^A-Za-z0-9_:])' + esc + '(?:[^A-Za-z0-9_:]|$)').test(txt);
+}
+
 function maybeRefreshKtmDecisionBarOnRoomMessages(roomId, rawMessages) {
  const cleanRoom = execStr(roomId).trim();
  const d = ktmDecisionState.detail;
@@ -24326,10 +24336,14 @@ function maybeRefreshKtmDecisionBarOnRoomMessages(roomId, rawMessages) {
  ) {
   return;
  }
+ const snapDecisionId = ktmDecisionState.decisionId;
  const rb = d.re_brief_status || {};
  const reqId = Number(rb.request_message_id) || 0;
  const knownReplyId = Number(rb.reply_message_id) || 0;
  const targetBot = execStr(rb.target_bot_id).trim();
+ const rbRoom = execStr(rb.room_id || cleanRoom).trim();
+ if (reqId <= 0 || !targetBot || rbRoom !== cleanRoom) return;
+
  const floorId = Math.max(reqId, knownReplyId, Number(ktmDecisionState.lastRefreshMsgId) || 0);
  let maxQualifyingId = 0;
  for (let i = 0; i < rawMessages.length; i++) {
@@ -24337,33 +24351,41 @@ function maybeRefreshKtmDecisionBarOnRoomMessages(roomId, rawMessages) {
   if (!m) continue;
   const mid = Number(m.id) || 0;
   if (mid <= floorId) continue;
-  const isDirectReply = reqId > 0 && Number(m.reply_to_id) === reqId;
-  const isBotFollowup = reqId > 0 && (!targetBot || execStr(m.from_id) === targetBot);
-  if (isDirectReply || isBotFollowup) {
+  // Require the EXACT same correlation as backend: exact room + exact target sender +
+  // (reply_to_id === reqId OR explicit whole-token structured decisionId reference).
+  const msgRoom = execStr(m.room_id || cleanRoom).trim();
+  if (msgRoom !== cleanRoom) continue;
+  if (execStr(m.from_id).trim() !== targetBot) continue;
+  const isDirectReply = Number(m.reply_to_id) === reqId;
+  const hasExplicitRef = execHasExactDecisionRef(m.text, snapDecisionId);
+  if (isDirectReply || hasExplicitRef) {
    if (mid > maxQualifyingId) maxQualifyingId = mid;
   }
  }
  if (maxQualifyingId <= 0) return;
 
  const snapSeq = ktmDecisionState.seq;
- const snapDecisionId = ktmDecisionState.decisionId;
  const dedupKey = snapSeq + ':' + snapDecisionId + ':' + maxQualifyingId;
  if (ktmDecisionState.refreshInFlightKey === dedupKey) return;
- ktmDecisionState.lastRefreshMsgId = maxQualifyingId;
+ // Do NOT advance lastRefreshMsgId before GET succeeds (failed GET must stay retryable!).
+ const myRefreshSeq = ++ktmDecisionState.refreshSeq;
  ktmDecisionState.refreshInFlightKey = dedupKey;
 
  void (async () => {
   try {
    const fresh = await api('/api/executive-overview/decisions/' + encodeURIComponent(snapDecisionId));
    if (ktmDecisionState.refreshInFlightKey === dedupKey) ktmDecisionState.refreshInFlightKey = '';
+   // Strict room + decision + latest same-room refreshSeq fence prevents late GET overwrites.
    if (
     ktmDecisionState.seq !== snapSeq ||
     ktmDecisionState.roomId !== cleanRoom ||
-    ktmDecisionState.decisionId !== snapDecisionId
+    ktmDecisionState.decisionId !== snapDecisionId ||
+    ktmDecisionState.refreshSeq !== myRefreshSeq
    ) {
     return;
    }
    if (!fresh || !fresh.ok || fresh.id !== snapDecisionId) return;
+   ktmDecisionState.lastRefreshMsgId = Math.max(Number(ktmDecisionState.lastRefreshMsgId) || 0, maxQualifyingId);
    const prev = ktmDecisionState.detail || {};
    const prevRb = prev.re_brief_status || {};
    const nextRb = fresh.re_brief_status || {};

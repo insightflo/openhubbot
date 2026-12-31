@@ -774,6 +774,61 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertEqual(d_rb_pending["re_brief_status"]["status"], "pending_reply")
         self.assertEqual(d_rb_pending["re_brief_status"]["request_message_id"], req_msg_id)
 
+        # --- Negative correlation tests (Maradot counterexample) ---
+        # 1) Unrelated same-bot message in SAME room (reply_to_id=None) MUST remain pending_reply!
+        st_unrel, unrel_msg = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.hunter_id,
+                "to_id": self.human_id,
+                "room_id": rb_room,
+                "text": "전혀 다른 업무 진행 상황: 서버 메모리 정상입니다.",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(st_unrel, 201, unrel_msg)
+        _, d_after_unrel = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        self.assertEqual(d_after_unrel["re_brief_status"]["status"], "pending_reply")
+        self.assertIsNone(d_after_unrel["re_brief_status"]["reply_message_id"])
+
+        # 2) Foreign sender (human or other peer) replying to req_msg_id MUST remain pending_reply!
+        st_for, for_msg = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.human_id,
+                "to_id": self.hunter_id,
+                "room_id": rb_room,
+                "reply_to_id": req_msg_id,
+                "text": "외부/타 발신자 참고 메모입니다.",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(st_for, 201, for_msg)
+        _, d_after_for = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        self.assertEqual(d_after_for["re_brief_status"]["status"], "pending_reply")
+        self.assertIsNone(d_after_for["re_brief_status"]["reply_message_id"])
+
+        # 3) Target bot posting with reply_to_id=req_msg_id in a DIFFERENT room MUST remain pending_reply!
+        st_xroom, xroom_msg = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.hunter_id,
+                "to_id": self.human_id,
+                "room_id": "direct:hubbot",
+                "reply_to_id": req_msg_id,
+                "text": "다른 방에서 보낸 메시지입니다.",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(st_xroom, 201, xroom_msg)
+        _, d_after_xroom = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        self.assertEqual(d_after_xroom["re_brief_status"]["status"], "pending_reply")
+        self.assertIsNone(d_after_xroom["re_brief_status"]["reply_message_id"])
+
+        # --- Positive correlated reply: exact room + exact target_bot + exact reply_to_id ---
         # Simulate bot replying with updated facts (e.g., 18:00 card vs 17:00 actual external deadline, qualifications, not applied)
         st_rep, rep_msg = self.req(
             "POST",
@@ -1568,6 +1623,168 @@ vm.runInNewContext(src, ctx);
         self.assertFalse(out["snapCAfterLateB"]["busy"])
         self.assertIsNone(out["snapCAfterLateB"]["feedback"])
         self.assertGreaterEqual(out["snapCAfterLateB"]["globalRefreshCalls"], 1)
+
+    def test_05b_rebrief_refresh_correlation_retry_watermark_and_same_room_seq_guard(self) -> None:
+        """Deferred-API JS VM regression tests for Maradot's live refresh invariants:
+        1) Unrelated same-bot message in same room (reply_to_id=null, no decision ref) fires 0 GETs.
+        2) Failed GET on correlated reply does NOT advance lastRefreshMsgId, so retry succeeds cleanly.
+        3) Same-room newer correlated event (GET #2) finishing before older event (GET #1) is NOT overwritten by late GET #1.
+        """
+        js_path = REPO_ROOT / "web" / "dashboard" / "js" / "07h-exec-decision-workspace.js"
+        harness = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({json.dumps(str(js_path))}, 'utf8');
+
+function mkDeferred() {{
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+  return {{ promise, resolve, reject }};
+}}
+function mkNode(tag) {{
+  return {{
+    tagName: String(tag || 'DIV').toUpperCase(),
+    className: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    dataset: {{}},
+    attrs: {{}},
+    children: [],
+    contains() {{ return false; }},
+    get childElementCount() {{ return this.children.length; }},
+    setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+    addEventListener() {{}},
+    append(...xs) {{ for (const x of xs) if (x && typeof x === 'object') this.children.push(x); }},
+    replaceChildren(...xs) {{ this.children = xs.filter(x => x && typeof x === 'object'); }},
+  }};
+}}
+const bar = mkNode('div');
+bar.hidden = true;
+const queue = [];
+let getCalls = 0;
+
+function makeDetail(rbStatus, replyId, preview) {{
+  return {{
+    ok: true,
+    id: 'question:12',
+    source_kind: 'person_question',
+    source_id: 12,
+    what_and_why: {{ title: '안건 12' }},
+    options_and_recommendation: {{ options: ['진행', '중단'], recommend: '진행' }},
+    re_brief_status: {{
+      status: rbStatus,
+      request_message_id: 28,
+      room_id: 'direct:hunter',
+      target_bot_id: 'hunter',
+      reply_message_id: replyId,
+      reply_preview: preview || '',
+    }},
+    fence: {{ state: 'open', revision_token: 'rev-' + (replyId || 0), can_decide: true }},
+  }};
+}}
+
+const ctx = {{
+  window: {{}},
+  URLSearchParams,
+  Math,
+  Date,
+  document: {{
+    activeElement: null,
+    createElement: (t) => mkNode(t),
+    createTextNode: (t) => ({{ text: String(t) }}),
+  }},
+  $: (id) => (id === 'ktmDecisionBar' ? bar : null),
+  execStr: (v) => (v == null ? '' : String(v)),
+  execNum: (v) => Number(v) || 0,
+  execT: (ko) => ko,
+  execEl: (tag, cls, txt) => {{ const n = mkNode(tag); n.className = cls || ''; if (txt != null) n.textContent = String(txt); return n; }},
+  execBtn: (cls, txt) => {{ const n = mkNode('button'); n.className = cls || ''; n.textContent = String(txt || ''); return n; }},
+  api: () => {{
+    getCalls += 1;
+    const d = queue.shift();
+    if (!d) throw new Error('unexpected api call #' + getCalls);
+    return d.promise;
+  }},
+}};
+ctx.window = ctx;
+vm.runInNewContext(src, ctx);
+
+(async () => {{
+  // Initial load: pending_reply (req=28, target=hunter, room=direct:hunter)
+  const dInit = mkDeferred();
+  queue.push(dInit);
+  const pInit = ctx.syncKtmDecisionBarForRoom('direct:hunter', 'question:12');
+  dInit.resolve(makeDetail('pending_reply', null, ''));
+  await pInit;
+  const callsAfterInit = getCalls;
+
+  // 1) Unrelated same-bot message + foreign sender reply + wrong room reply -> ZERO GETs!
+  ctx.maybeRefreshKtmDecisionBarOnRoomMessages('direct:hunter', [
+    {{ id: 29, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: null, text: '전혀 다른 업무 진행 상황: 서버 메모리 정상입니다.' }},
+    {{ id: 30, room_id: 'direct:hunter', from_id: 'human-1', reply_to_id: 28, text: '다른 발신자 답글' }},
+    {{ id: 31, room_id: 'direct:other', from_id: 'hunter', reply_to_id: 28, text: '다른 방 답글' }},
+    {{ id: 32, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: null, text: 'question:120 다른 안건 번호' }},
+  ]);
+  const callsAfterUnrelated = getCalls - callsAfterInit;
+
+  // 2) Correlated reply #33 arrives -> GET #1 fails (network error) -> watermark MUST NOT advance -> retry succeeds!
+  const dFail = mkDeferred();
+  queue.push(dFail);
+  ctx.maybeRefreshKtmDecisionBarOnRoomMessages('direct:hunter', [
+    {{ id: 33, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: 28, text: '재브리핑 1차 답장' }},
+  ]);
+  dFail.reject(new Error('network_blip'));
+  await new Promise(r => setTimeout(r, 0));
+  const watermarkAfterFail = ctx.ktmDecisionState.lastRefreshMsgId;
+
+  const dRetryOk = mkDeferred();
+  queue.push(dRetryOk);
+  ctx.maybeRefreshKtmDecisionBarOnRoomMessages('direct:hunter', [
+    {{ id: 33, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: 28, text: '재브리핑 1차 답장' }},
+  ]);
+  dRetryOk.resolve(makeDetail('replied', 33, '재브리핑 1차 답장'));
+  await new Promise(r => setTimeout(r, 0));
+  const afterRetry = {{
+    status: ctx.ktmDecisionState.detail?.re_brief_status?.status,
+    replyId: ctx.ktmDecisionState.detail?.re_brief_status?.reply_message_id,
+    watermark: ctx.ktmDecisionState.lastRefreshMsgId,
+  }};
+
+  // 3) Same-room race: event #34 starts GET A (slow), event #35 starts GET B (fast) -> GET B commits #35, late GET A MUST NOT overwrite #35!
+  const dSlow34 = mkDeferred();
+  const dFast35 = mkDeferred();
+  queue.push(dSlow34, dFast35);
+  ctx.maybeRefreshKtmDecisionBarOnRoomMessages('direct:hunter', [
+    {{ id: 34, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: 28, text: '재브리핑 정정 1' }},
+  ]);
+  ctx.maybeRefreshKtmDecisionBarOnRoomMessages('direct:hunter', [
+    {{ id: 35, room_id: 'direct:hunter', from_id: 'hunter', reply_to_id: 28, text: '재브리핑 최신 정정 2' }},
+  ]);
+  dFast35.resolve(makeDetail('replied', 35, '재브리핑 최신 정정 2'));
+  await new Promise(r => setTimeout(r, 0));
+  dSlow34.resolve(makeDetail('replied', 34, '재브리핑 정정 1'));
+  await new Promise(r => setTimeout(r, 0));
+  const afterLate34 = {{
+    replyId: ctx.ktmDecisionState.detail?.re_brief_status?.reply_message_id,
+    preview: ctx.ktmDecisionState.detail?.re_brief_status?.reply_preview,
+    watermark: ctx.ktmDecisionState.lastRefreshMsgId,
+  }};
+
+  console.log(JSON.stringify({{ callsAfterUnrelated, watermarkAfterFail, afterRetry, afterLate34 }}));
+}})().catch(err => {{ console.error(err); process.exit(1); }});
+"""
+        res = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, f"Node VM harness failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}")
+        out = json.loads(res.stdout.strip())
+        self.assertEqual(out["callsAfterUnrelated"], 0)
+        self.assertEqual(out["watermarkAfterFail"], 0)
+        self.assertEqual(out["afterRetry"]["status"], "replied")
+        self.assertEqual(out["afterRetry"]["replyId"], 33)
+        self.assertEqual(out["afterRetry"]["watermark"], 33)
+        self.assertEqual(out["afterLate34"]["replyId"], 35)
+        self.assertIn("최신 정정 2", out["afterLate34"]["preview"])
+        self.assertEqual(out["afterLate34"]["watermark"], 35)
 
     def test_06_real_chrome_cross_room_race_e2e(self) -> None:
         """Real headless Chrome CDP test wrapping window.fetch with deferred promises to prove:

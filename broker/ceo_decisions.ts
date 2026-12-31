@@ -1258,24 +1258,32 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const roomId = typeof rb.room_id === "string" ? rb.room_id : null;
     const targetBotId = typeof rb.target_bot_id === "string" ? rb.target_bot_id : null;
 
-    // Look for an actual bot reply referencing reqMsgId or posted in roomId after reqMsgId.
+    // Require strict correlation for re-briefing replies:
+    // 1) Primary: explicit reply_to_id === reqMsgId in the EXACT room_id from the EXACT target_bot_id.
+    // 2) Secondary: explicit whole-token structured reference to canonicalId (e.g. `question:12`)
+    //    in the EXACT room_id from the EXACT target_bot_id after reqMsgId.
+    // Unrelated same-room messages (reply_to_id IS NULL and no structured decision reference) MUST
+    // remain `pending_reply` and NEVER hijack the card's re_brief_status.
     let reply: MessageRow | null = null;
-    if (reqMsgId) {
+    if (reqMsgId && roomId && targetBotId) {
       reply = safeQueryGet<MessageRow>(
         `SELECT id, room_id, from_id, from_alias, text, sent_at
            FROM messages
-          WHERE reply_to_id = ?
-          ORDER BY id ASC LIMIT 1`,
-        [reqMsgId],
+          WHERE reply_to_id = ? AND room_id = ? AND from_id = ?
+          ORDER BY id DESC LIMIT 1`,
+        [reqMsgId, roomId, targetBotId],
       );
-      if (!reply && roomId && targetBotId) {
-        reply = safeQueryGet<MessageRow>(
+      if (!reply) {
+        const candidates = safeQueryAll<MessageRow>(
           `SELECT id, room_id, from_id, from_alias, text, sent_at
              FROM messages
-            WHERE room_id = ? AND id > ? AND from_id = ?
-            ORDER BY id ASC LIMIT 1`,
-          [roomId, reqMsgId, targetBotId],
+            WHERE room_id = ? AND id > ? AND from_id = ? AND instr(COALESCE(text, ''), ?) > 0
+            ORDER BY id DESC LIMIT 10`,
+          [roomId, reqMsgId, targetBotId, canonicalId],
         );
+        const escaped = canonicalId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const exactRefRe = new RegExp(`(?:^|[^A-Za-z0-9_:])${escaped}(?:[^A-Za-z0-9_:]|$)`);
+        reply = candidates.find((c) => exactRefRe.test(String(c.text || ""))) ?? null;
       }
     }
     if (reply) {
