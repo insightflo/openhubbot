@@ -520,7 +520,7 @@ const pairingBootstrap = createPairingBootstrapModule({
     return resolvePrimaryHumanRecipient().id;
   },
   pollMessages: (input) => handlePollMessages(input),
-  sendMessage: (input) => handleSendMessage(input),
+  sendMessage: (input) => handleSendMessage(input, { includeMessageMeta: true }),
   filterOwnedUndeliveredIds: (peerId, candidateIds) => {
     const clean = [...new Set(candidateIds)].filter((n) => Number.isInteger(n) && n > 0);
     if (clean.length === 0) return [];
@@ -21493,6 +21493,7 @@ function canonicalizeBotToBotDirectRoom(input: {
 
 function handleSendMessage(
   body: SendMessageRequest,
+  opts?: { includeMessageMeta?: boolean },
 ): { ok: boolean; error?: string; message_id?: number; to_id?: string; to_alias?: string | null; room_id?: string | null; accepted_as?: string } {
   const sender = db.query("SELECT id, alias, kind, role, status, host_id FROM peers WHERE id = ?").get(body.from_id) as {
     id: string;
@@ -21859,7 +21860,10 @@ function handleSendMessage(
       }
     }
   }
-  return { ok: true, message_id: id, to_id: target.id, to_alias: target.alias, room_id: roomId };
+  if (proactive || opts?.includeMessageMeta) {
+    return { ok: true, message_id: id, to_id: target.id, to_alias: target.alias, room_id: roomId };
+  }
+  return { ok: true, to_id: target.id, to_alias: target.alias };
 }
 
 const peerInterruptState = new Map<string, { seq: number; requested_at: string; room_id: string | null }>();
