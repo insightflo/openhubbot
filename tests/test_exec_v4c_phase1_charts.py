@@ -987,6 +987,65 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
+        # 3g. Sub-0.05h nonzero duration formatting + zero denominator honest Unmeasured gate
+        sub_audit = json.loads(self.js("""JSON.stringify((() => {
+            const subData = {
+                window: '7d',
+                activity_time: {
+                    window: '7d',
+                    has_history: true,
+                    bot_count: 3,
+                    coverage_pct: 33.3,
+                    utilization_pct: 50,
+                    wall_clock_observed_hours: 0,
+                    wall_clock_observed_ms: 45000,
+                    observed_bot_hours: 0,
+                    observed_bot_ms: 45000,
+                    denominator_bot_hours: 0,
+                    denominator_bot_ms: 135000,
+                    by_bot: [],
+                },
+            };
+            const c1 = execV4cBuildUtilizationCard(subData);
+            const s1 = execV4cBuildActivityUnitStrip(subData.activity_time);
+            const zeroData = {
+                window: '7d',
+                activity_time: {
+                    window: '7d',
+                    has_history: false,
+                    bot_count: 3,
+                    coverage_pct: 0,
+                    utilization_pct: null,
+                    wall_clock_observed_hours: 0,
+                    wall_clock_observed_ms: 0,
+                    observed_bot_hours: 0,
+                    observed_bot_ms: 0,
+                    denominator_bot_hours: 0,
+                    denominator_bot_ms: 0,
+                    by_bot: [],
+                },
+            };
+            const c0 = execV4cBuildUtilizationCard(zeroData);
+            const s0 = execV4cBuildActivityUnitStrip(zeroData.activity_time);
+            return {
+                subCardTxt: c1.textContent,
+                subStripTxt: s1.textContent,
+                zeroCardTxt: c0.textContent,
+                zeroStripTxt: s0.textContent,
+                apiHasRawMs: typeof window.execV4State.data.activity_time.wall_clock_observed_ms === 'number'
+                    && typeof window.execV4State.data.activity_time.observed_bot_ms === 'number'
+                    && typeof window.execV4State.data.activity_time.denominator_bot_ms === 'number',
+            };
+        })())"""))
+        self.assertTrue(sub_audit["apiHasRawMs"])
+        self.assertNotIn("0h", sub_audit["subCardTxt"])
+        self.assertNotIn("0 / 0", sub_audit["subCardTxt"])
+        self.assertIn("45초", sub_audit["subCardTxt"])
+        self.assertIn("2분", sub_audit["subCardTxt"])
+        self.assertNotIn("0h", sub_audit["subStripTxt"])
+        self.assertIn("미측정", sub_audit["zeroCardTxt"])
+        self.assertIn("미측정", sub_audit["zeroStripTxt"])
+
 
 if __name__ == "__main__":
     unittest.main()

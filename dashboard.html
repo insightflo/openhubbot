@@ -19844,17 +19844,42 @@ function execV4cBuildDecisionsCard(data) {
  return card;
 }
 
+// Format sub-0.05h nonzero durations truthfully (never round nonzero ms to "0h").
+function execV4cFormatDuration(hoursVal, rawMsVal) {
+ const hasMs = rawMsVal !== undefined && rawMsVal !== null && Number.isFinite(Number(rawMsVal));
+ if (hasMs) {
+  const ms = Math.max(0, Number(rawMsVal));
+  if (ms === 0) return '0h';
+  if (ms < 60000) return Math.max(1, Math.round(ms / 1000)) + execT('초', 's');
+  if (ms < 180000) return Math.max(1, Math.round(ms / 60000)) + execT('분', 'm');
+  return (Math.round((ms / 3600000) * 10) / 10) + 'h';
+ }
+ const h = execNum(hoursVal);
+ if (h === 0) return '0h';
+ if (h > 0 && h < 0.05) return '<0.1h';
+ return h + 'h';
+}
+
+function execV4cHasZeroDenominator(act) {
+ const a = act || {};
+ if (a.denominator_bot_ms !== undefined && a.denominator_bot_ms !== null) {
+  return Number(a.denominator_bot_ms) <= 0;
+ }
+ return execNum(a.denominator_bot_hours) <= 0 && !a.has_history;
+}
+
 // --- Row 1 Card 4: Observed Utilization (Wall-Clock vs Bot-Hours Honest Gate) ---
 function execV4cBuildUtilizationCard(data) {
  const act = (data && data.activity_time) || {};
  const winKey = execStr(data && data.window) || execV4State.window || '7d';
  const winTag = winKey === '24h' ? '24h' : winKey === '30d' ? execT('30일', '30d') : execT('7일', '7d');
- const measured = Boolean(act.has_history && act.utilization_pct !== null && act.utilization_pct !== undefined);
+ const zeroDenom = execV4cHasZeroDenominator(act);
+ const measured = Boolean(!zeroDenom && act.has_history && act.utilization_pct !== null && act.utilization_pct !== undefined);
  const valStr = measured ? (Math.round(Number(act.utilization_pct)) + '%') : execT('미측정', 'Unmeasured');
  const covPct = execNum(act.coverage_pct);
- const wallH = execNum(act.wall_clock_observed_hours);
- const obsBotH = execNum(act.observed_bot_hours);
- const denomBotH = execNum(act.denominator_bot_hours);
+ const wallStr = execV4cFormatDuration(act.wall_clock_observed_hours, act.wall_clock_observed_ms);
+ const obsBotStr = execV4cFormatDuration(act.observed_bot_hours, act.observed_bot_ms);
+ const denomBotStr = execV4cFormatDuration(act.denominator_bot_hours, act.denominator_bot_ms);
  const botCnt = execNum(act.bot_count || (Array.isArray(act.by_bot) ? act.by_bot.length : (data && data.kpis && data.kpis.bots ? data.kpis.bots.total : 0)));
 
  const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
@@ -19863,7 +19888,7 @@ function execV4cBuildUtilizationCard(data) {
 
  const head = execEl('div', 'exec-panel-head v4c-row1-head');
  const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('관측 가동률 (' + winTag + ')', 'Observed Util (' + winTag + ')'));
- head.append(title, execEl('span', 'v4c-row1-meta', execT('관측률 ' + covPct + '%', 'Cov ' + covPct + '%')));
+ head.append(title, execEl('span', 'v4c-row1-meta', zeroDenom ? execT('관측 미측정', 'Unmeasured') : execT('관측률 ' + covPct + '%', 'Cov ' + covPct + '%')));
 
  const body = execEl('div', 'v4c-stat-body');
  const utilBtn = execEl('button', 'v4c-big-val-btn');
@@ -19874,8 +19899,12 @@ function execV4cBuildUtilizationCard(data) {
  utilBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (measured ? ' is-teal' : ' is-muted-val'), valStr));
  utilBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 활동 시간 · 관측 가동률', 'Bot Activity & Utilization') }, ev.currentTarget));
 
- const wallSub = execEl('div', 'v4c-stat-sub', execT('벽시계 수집 ' + wallH + 'h (' + botCnt + '봇)', 'Wall-clock ' + wallH + 'h (' + botCnt + ' bots)'));
- const botHSub = execEl('div', 'v4c-stat-sub', execT('합산 ' + obsBotH + ' / ' + denomBotH + ' 봇·시간', 'Sum ' + obsBotH + ' / ' + denomBotH + ' bot-hrs'));
+ const wallSub = execEl('div', 'v4c-stat-sub', zeroDenom
+  ? execT('벽시계 수집 미측정 (' + botCnt + '봇)', 'Wall-clock unmeasured (' + botCnt + ' bots)')
+  : execT('벽시계 수집 ' + wallStr + ' (' + botCnt + '봇)', 'Wall-clock ' + wallStr + ' (' + botCnt + ' bots)'));
+ const botHSub = execEl('div', 'v4c-stat-sub', zeroDenom
+  ? execT('봇·시간 분모 없음 (미측정)', 'No bot-hour denominator (unmeasured)')
+  : execT('합산 ' + obsBotStr + ' / ' + denomBotStr + ' (봇·시간)', 'Sum ' + obsBotStr + ' / ' + denomBotStr + ' (bot-time)'));
 
  body.append(utilBtn, wallSub, botHSub);
  card.append(head, body);
@@ -20377,18 +20406,23 @@ function execV4cBuildOpsAgeHistogram(data) {
 // --- Phase 2 Honest Gates: Activity Unit Strip, KST Heatmap (Detail), Matrix Heatmap Tone ---
 function execV4cBuildActivityUnitStrip(act) {
  const a = act || {};
- const wallH = execNum(a.wall_clock_observed_hours);
- const obsBotH = execNum(a.observed_bot_hours);
- const denomBotH = execNum(a.denominator_bot_hours);
+ const zeroDenom = execV4cHasZeroDenominator(a);
+ const wallStr = execV4cFormatDuration(a.wall_clock_observed_hours, a.wall_clock_observed_ms);
+ const obsBotStr = execV4cFormatDuration(a.observed_bot_hours, a.observed_bot_ms);
+ const denomBotStr = execV4cFormatDuration(a.denominator_bot_hours, a.denominator_bot_ms);
  const covPct = execNum(a.coverage_pct);
  const botCnt = execNum(a.bot_count || (Array.isArray(a.by_bot) ? a.by_bot.length : 0));
 
  const box = execEl('div', 'v4c-act-unit-strip');
  box.dataset.v4cUnitSep = '1';
+ if (zeroDenom) {
+  box.append(execEl('span', 'v4c-act-unit-item', execT('관측 분모 없음 · 미측정 (' + botCnt + '봇)', 'No denominator · Unmeasured (' + botCnt + ' bots)')));
+  return box;
+ }
  box.append(
-  execEl('span', 'v4c-act-unit-item', execT('벽시계 관측 ' + wallH + 'h (' + botCnt + '봇)', 'Wall-clock ' + wallH + 'h (' + botCnt + ' bots)')),
+  execEl('span', 'v4c-act-unit-item', execT('벽시계 관측 ' + wallStr + ' (' + botCnt + '봇)', 'Wall-clock ' + wallStr + ' (' + botCnt + ' bots)')),
   execEl('span', 'v4c-act-unit-sep', '≠'),
-  execEl('span', 'v4c-act-unit-item', execT('합산 ' + obsBotH + ' / ' + denomBotH + ' 봇·시간 (' + covPct + '%)', 'Sum ' + obsBotH + ' / ' + denomBotH + ' bot-hrs (' + covPct + '%)')),
+  execEl('span', 'v4c-act-unit-item', execT('합산 ' + obsBotStr + ' / ' + denomBotStr + ' 봇·시간 (' + covPct + '%)', 'Sum ' + obsBotStr + ' / ' + denomBotStr + ' bot-hrs (' + covPct + '%)')),
  );
  return box;
 }
@@ -20440,6 +20474,8 @@ function execV4cMatrixHeatmapTone(count, maxCount) {
 
 if (typeof window !== 'undefined') {
  window.execV4cBuildUnifiedRow1 = execV4cBuildUnifiedRow1;
+ window.execV4cBuildUtilizationCard = execV4cBuildUtilizationCard;
+ window.execV4cFormatDuration = execV4cFormatDuration;
  window.execV4cBuildOrgStackedTable = execV4cBuildOrgStackedTable;
  window.execV4cBuildBusinessBullets = execV4cBuildBusinessBullets;
  window.execV4cBuildOpsAgeHistogram = execV4cBuildOpsAgeHistogram;

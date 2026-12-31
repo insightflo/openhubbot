@@ -384,8 +384,11 @@ export interface ActivityWindowSummary {
   has_history: boolean;
   bot_count: number;
   wall_clock_observed_hours: number;
+  wall_clock_observed_ms: number;
   observed_bot_hours: number;
+  observed_bot_ms: number;
   denominator_bot_hours: number;
+  denominator_bot_ms: number;
   coverage_pct: number;
   utilization_pct: number | null;
   idle_pct: number | null;
@@ -547,8 +550,11 @@ export function summarizePeerActivityWindow(params: {
       has_history: false,
       bot_count: 0,
       wall_clock_observed_hours: 0,
+      wall_clock_observed_ms: 0,
       observed_bot_hours: 0,
+      observed_bot_ms: 0,
       denominator_bot_hours: 0,
+      denominator_bot_ms: 0,
       coverage_pct: 0,
       utilization_pct: null,
       idle_pct: null,
@@ -856,8 +862,11 @@ export function summarizePeerActivityWindow(params: {
     has_history: byBot.some((bot) => bot.measured),
     bot_count: uniquePeers.length,
     wall_clock_observed_hours: round1(wallClockObservedMs / HOUR_MS),
+    wall_clock_observed_ms: wallClockObservedMs,
     observed_bot_hours: round1(overallCur.observable_ms / HOUR_MS),
+    observed_bot_ms: overallCur.observable_ms,
     denominator_bot_hours: round1(overallCur.eff_duration_ms / HOUR_MS),
+    denominator_bot_ms: overallCur.eff_duration_ms,
     coverage_pct: overallCur.coverage_pct,
     utilization_pct: overallCur.utilization_pct,
     idle_pct: overallCur.idle_pct,
