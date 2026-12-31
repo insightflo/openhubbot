@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use hubbot_rig::engine::{
     CancellationToken, OrderCheckRequest, OrgCaseRequest, OrgReviewRequest, OwedAnswersRequest,
     PersonQuestionsRequest, RoutineRunRequest, RoutineRunResponse, SameRequestsRequest,
-    ScheduleFollowupsRequest, TaskStatusCheckRequest, WatchdogTriageRequest,
+    ScheduleFollowupsRequest, TaskStatusCheckRequest, VerifiedDeployRequest, WatchdogTriageRequest,
     WatchdogTriageResponse,
 };
 use hubbot_rig::org_case::OrgCaseResponse;
@@ -20,6 +20,7 @@ use hubbot_rig::person_questions::PersonQuestionsResponse;
 use hubbot_rig::same_request::SameRequestsResponse;
 use hubbot_rig::schedule_followups::ScheduleFollowupsResponse;
 use hubbot_rig::task_status_check::TaskStatusCheckResponse;
+use hubbot_rig::verified_deploy::VerifiedDeployResponse;
 use hubbot_rig::{
     BotReportInput, BrokerClient, HubBotEngine, HubBotJobInput, HubBotJobRecord, HubBotRuntimeEnv,
     HubBotTurnRequest, parse_job_status,
@@ -198,6 +199,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/schedule-followups", post(handle_schedule_followups))
         .route("/person-questions", post(handle_person_questions))
         .route("/same-requests", post(handle_same_requests))
+        .route("/verified-deploy", post(handle_verified_deploy))
         .route("/org-review", post(handle_org_review))
         .route("/org-case", post(handle_org_case))
         .route("/owed-answers", post(handle_owed_answers))
@@ -341,6 +343,13 @@ async fn handle_task_status_check(
     Json(request): Json<TaskStatusCheckRequest>,
 ) -> Json<TaskStatusCheckResponse> {
     Json(state.engine.check_task_status(request).await)
+}
+
+async fn handle_verified_deploy(
+    State(state): State<AppState>,
+    Json(request): Json<VerifiedDeployRequest>,
+) -> Json<VerifiedDeployResponse> {
+    Json(state.engine.check_deploy_request(request).await)
 }
 
 async fn handle_same_requests(

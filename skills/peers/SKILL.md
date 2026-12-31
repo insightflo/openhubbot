@@ -196,6 +196,8 @@ request_approval({
 
 If the operator answered the same question within the last day, the hub closes the new card and sends you that earlier answer. The answer covers one run: never act twice on it. If things changed since, or it has to be done anew, ask again with `repeat_reason` (one sentence, shown to the operator).
 
+When you ask to deploy or merge, write in the summary what is true of these four: the test result, the review by another bot, the backup, and the way back. An operator can let the hub approve such a request at once; the hub then sends it back to you when one of the four is missing. Never claim a check that was not done.
+
 Even without explicit `options`, the hub conservatively extracts 2-6 numbered `1) ...` choice lines from the summary when the title/summary clearly asks a choice question — but always pass `options` explicitly when you know the choices.
 
 Without MCP, use the stdlib client:

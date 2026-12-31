@@ -6,6 +6,7 @@
 
 pub mod activation_gate;
 pub mod approval_policy;
+pub(crate) mod approved_work;
 pub(crate) mod ask_rules;
 pub(crate) mod autonomy;
 pub(crate) mod bot_identity;
@@ -41,6 +42,7 @@ pub mod task_status_check;
 pub mod task_watch;
 pub mod tool_journal;
 pub mod tools;
+pub mod verified_deploy;
 mod working_notes;
 
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};
@@ -59,8 +61,8 @@ pub use deferred_queue::{
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
     SameRequestsRequest, ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest,
-    WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text, is_confirm_text,
-    parse_job_status, strip_trailing_choice_blocks,
+    VerifiedDeployRequest, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
+    is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
@@ -97,6 +99,7 @@ pub use tools::{
     execute_broker_action_with_jobs, hubbot_tool_definitions, is_broker_error_result,
     parse_peer_infos, parse_tool_call, resolve_peer, unknown_peer_target,
 };
+pub use verified_deploy::VerifiedDeployResponse;
 
 #[cfg(test)]
 pub(crate) mod test_support {

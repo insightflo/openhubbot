@@ -13,6 +13,8 @@ extension _HubBotSettingsOptionsPart on _HubBotSettingsSheetState {
         'confirm_before_action': _confirmBeforeAction,
         if (_worksAlone != null)
           'action_autonomy': _worksAlone! ? 'operator' : 'ask_each',
+        if (_deploysAlone != null)
+          'deploy_autonomy': _deploysAlone! ? 'verified' : 'ask',
         'auto_welcome': _autoWelcome,
         'proactive_watchdog': _proactiveWatchdog,
         'stall_threshold_minutes': _stallThresholdMinutes(),
@@ -185,6 +187,26 @@ extension _HubBotSettingsOptionsPart on _HubBotSettingsSheetState {
             onChanged: _busy || !_confirmBeforeAction
                 ? null
                 : (value) => _setSheetState(() { _worksAlone = value; _markOpsDirty(); }),
+          ),
+        if (_deploysAlone != null)
+          SwitchListTile(
+            key: const ValueKey('hubbot-deploys-alone-switch'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(
+              s.t('확인이 끝난 배포는 묻지 않기', 'Do not ask about checked deploys'),
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              s.t(
+                '시험, 검토, 백업이 끝났고 되돌릴 수 있는 배포는 묻지 않고 하고 결과만 브리핑에서 알려 드립니다. 빠진 것이 있으면 봇에게 돌려보냅니다. 돈, 삭제, 글 발행, 권한이 걸린 일은 계속 묻습니다.',
+                'A deploy that was tested, reviewed and backed up, and that can be undone, goes ahead and you read the result in the briefing. If one of these is missing, it goes back to its bot. Money, deletion, publishing posts and permissions still ask.',
+              ),
+              style: const TextStyle(fontSize: 11.5),
+            ),
+            value: _deploysAlone!,
+            onChanged: _busy
+                ? null
+                : (value) => _setSheetState(() { _deploysAlone = value; _markOpsDirty(); }),
           ),
         HubBotAskRulesSection(controller: _controller),
         SwitchListTile(
