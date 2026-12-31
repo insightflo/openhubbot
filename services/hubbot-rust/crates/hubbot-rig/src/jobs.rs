@@ -10260,4 +10260,996 @@ mod tests {
             );
         }
     }
+
+    // ---- PR #505 strict applied/unapplied settlement regression tests ----
+
+    /// A minimal staged pending-inbox row for one bot report.
+    fn staged_inbox_row(bot_id: &str, report_message_id: i64) -> PendingReportInboxRow {
+        PendingReportInboxRow {
+            report_key: PendingReportInboxRow::report_key(bot_id, report_message_id),
+            bot_id: bot_id.to_owned(),
+            bot_name: format!("Bot {bot_id}"),
+            room_id: Some(format!("direct:{bot_id}")),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            goal_scope_key: Some("direct:hubbot".to_owned()),
+            goal_instance_id: None,
+            target_job_id: None,
+            report_message_id,
+            text: format!("{report_message_id}번 보고 내용"),
+            attachments_json: "[]".to_owned(),
+            file_report_ids_json: "[]".to_owned(),
+            followup_prompt: None,
+            report_context_json: None,
+            status: "pending".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            applied_at_ms: None,
+        }
+    }
+
+    /// A background-job input claiming one staged inbox row for consumption.
+    fn background_input_claiming(title: &str, prompt: &str, report_key: &str) -> HubBotJobInput {
+        let mut input = HubBotJobInput::background(title, prompt)
+            .from_room("direct:hubbot")
+            .requested_by("human");
+        input.inbox_report_keys = vec![report_key.to_owned()];
+        input
+    }
+
+    /// `(status, applied_at_ms, unapplied_reason)` of one inbox row.
+    fn inbox_row_state(
+        conn: &Connection,
+        report_key: &str,
+    ) -> (String, Option<i64>, Option<String>) {
+        conn.query_row(
+            "SELECT status, applied_at_ms, unapplied_reason
+             FROM hubbot_pending_report_inbox WHERE report_key = ?",
+            params![report_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("inbox row exists")
+    }
+
+    /// The pending-report claim ledger row count: `stage_pending_report`
+    /// claims exactly once, and settlement itself never inserts a new row.
+    fn reconciliation_ledger_count(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM hubbot_report_reconciliations",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reconciliation ledger count")
+    }
+
+    /// Write and link a 2-step plan with one unfinished step so the job
+    /// settles into `waiting` instead of a terminal state.
+    fn plan_with_unfinished_step(pool: &WorkSessionPool, job_id: i64, goal: &str) {
+        let redactor = SecretRedactor::default();
+        let scope = format!("job:{job_id}");
+        let plan = pool
+            .write_working_plan(
+                &scope,
+                &WorkingPlanWrite {
+                    goal: goal.to_owned(),
+                    phase: "active".to_owned(),
+                    steps: vec![
+                        WorkingPlanStep {
+                            content: "1단계 완료".to_owned(),
+                            status: "completed".to_owned(),
+                            owner_bot_id: None,
+                            evidence: Some("ok".to_owned()),
+                        },
+                        WorkingPlanStep {
+                            content: "2단계 진행 중".to_owned(),
+                            status: "in_progress".to_owned(),
+                            owner_bot_id: None,
+                            evidence: None,
+                        },
+                    ],
+                    ..WorkingPlanWrite::default()
+                },
+                &redactor,
+            )
+            .expect("write plan")
+            .expect("plan created");
+        pool.save_job_plan(job_id, &plan).expect("link plan");
+    }
+
+    /// Mark every step of the job's linked plan completed so a resumed turn
+    /// settles the job terminally in confirmed success.
+    fn complete_linked_plan(pool: &WorkSessionPool, job_id: i64) {
+        let redactor = SecretRedactor::default();
+        let scope = format!("job:{job_id}");
+        let current = pool.read_working_plan(&scope).expect("read").expect("plan");
+        let steps = current
+            .steps
+            .into_iter()
+            .map(|mut step| {
+                step.status = "completed".to_owned();
+                step
+            })
+            .collect();
+        let updated = pool
+            .write_working_plan(
+                &scope,
+                &WorkingPlanWrite {
+                    goal: current.goal,
+                    phase: "complete".to_owned(),
+                    steps,
+                    expected_instance_id: Some(current.instance_id),
+                    expected_revision: Some(current.revision),
+                    ..WorkingPlanWrite::default()
+                },
+                &redactor,
+            )
+            .expect("complete plan")
+            .expect("plan");
+        pool.save_job_plan(job_id, &updated).expect("save plan");
+    }
+
+    /// Re-strand one inbox row as `queued` on `target_job_id` — the crash-gap
+    /// state `reconcile_stranded_queued_reports` drains.
+    fn strand_inbox_row_as_queued(pool: &WorkSessionPool, report_key: &str, target_job_id: i64) {
+        pool.lock_db()
+            .execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'queued', target_job_id = ?, updated_at_ms = 2
+                 WHERE report_key = ?",
+                params![target_job_id, report_key],
+            )
+            .expect("strand inbox row");
+    }
+
+    /// Attach a staged inbox row to a job through the REAL attach path (the
+    /// same code the `waiting -> queued` resume transition runs), reproducing
+    /// the torn attach state a crash between attach and execution leaves.
+    fn attach_inbox_row_to_job(pool: &WorkSessionPool, report_key: &str, job_id: i64) {
+        let mut conn = pool.lock_db();
+        let tx = conn.transaction().expect("attach transaction");
+        attach_pending_reports_tx(
+            &tx,
+            job_id,
+            &PendingReportAttach {
+                report_keys: vec![report_key.to_owned()],
+                followup_prompt: Some("[봇 보고 통합] 2단계 처리".to_owned()),
+                report_context_json: None,
+            },
+        )
+        .expect("attach inbox row");
+        tx.commit().expect("commit attach");
+    }
+
+    /// `TerminalOutcome::Failed` with a permanent (non-transient) error
+    /// settles the attached inbox row explicitly `unapplied` — NEVER
+    /// `applied` — preserving the failure reason for CEO inspection and
+    /// writing no new processed row into the reconciliation ledger (PR
+    /// #505 strict applied semantics).
+    #[tokio::test]
+    async fn terminal_failure_settles_attached_report_unapplied_not_applied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+
+        let row = staged_inbox_row("bot-writer", 901);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        let job = pool
+            .enqueue(
+                background_input_claiming("인증 오류 목표", "보고 반영 실행", &row.report_key),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move {
+                    Err("LLM provider error: HTTP 401 Unauthorized".to_owned())
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("LLM provider error: HTTP 401 Unauthorized")
+        );
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "terminal failure must never mark the report applied"
+        );
+        assert!(
+            applied_at.is_none(),
+            "unapplied rows never record an applied timestamp"
+        );
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("401 Unauthorized")),
+            "failure reason preserved for CEO inspection: {reason:?}"
+        );
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "settlement never inserts a processed reconciliation row"
+        );
+    }
+
+    /// `TerminalOutcome::Cancelled` settles the attached row `unapplied`
+    /// (never `applied`) with the operator reason preserved, and a late
+    /// executor completion cannot overwrite the decision afterwards.
+    #[tokio::test]
+    async fn cancelled_settlement_marks_attached_report_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let row = staged_inbox_row("bot-writer", 902);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_executor = Arc::clone(&saw_cancel);
+        let job = pool
+            .enqueue(
+                background_input_claiming("중단 목표", "보고 반영 실행", &row.report_key),
+                move |_job: HubBotJobRecord, token: CancellationToken, _rx: SteeringReceiver| {
+                    let saw_cancel = Arc::clone(&saw_cancel_executor);
+                    async move {
+                        token.cancelled().await;
+                        saw_cancel.store(true, Ordering::SeqCst);
+                        Err("executor observed cancellation".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| pool.running_len() == 1).await;
+        {
+            let conn = pool.lock_db();
+            let (status, ..) = inbox_row_state(&conn, &row.report_key);
+            assert_eq!(
+                status, "queued",
+                "claim attaches the row to the running job"
+            );
+        }
+
+        let cancelled = pool
+            .cancel_job(job.id, Some("사용자 중단"))
+            .expect("cancel");
+        assert_eq!(cancelled.status, HubBotJobStatus::Cancelled);
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "cancellation must never mark the report applied"
+        );
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("사용자 중단")),
+            "cancellation reason preserved for inspection: {reason:?}"
+        );
+
+        // The cancelled executor still finishes; its late settle must not
+        // resurrect the row or flip it to any other status.
+        wait_until(|| saw_cancel.load(Ordering::SeqCst)).await;
+        let (status_late, applied_at_late, _) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status_late, "unapplied",
+            "late completion cannot resurrect the row"
+        );
+        assert!(applied_at_late.is_none());
+    }
+
+    /// `TerminalOutcome::ForceCompleted` (operator closeout through
+    /// `complete_waiting_job`) never confirms execution of the report turn:
+    /// the attached row settles `unapplied` (never `applied`) and the
+    /// confirmed-completion bit stays clear.
+    #[tokio::test]
+    async fn force_completed_settlement_marks_attached_report_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("강제 완료 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "강제 완료 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        let row = staged_inbox_row("bot-writer", 903);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        attach_inbox_row_to_job(&pool, &row.report_key, job.id);
+        {
+            let conn = pool.lock_db();
+            let (status, ..) = inbox_row_state(&conn, &row.report_key);
+            assert_eq!(status, "queued", "torn attach leaves the row queued");
+        }
+
+        let completed = pool
+            .complete_waiting_job(job.id, Some("관리자 강제 완료"))
+            .expect("force complete");
+        assert_eq!(completed.status, HubBotJobStatus::Completed);
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "force completion must never mark the report applied"
+        );
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("force-completed")),
+            "force-completion reason preserved for inspection: {reason:?}"
+        );
+        {
+            let conn = pool.lock_db();
+            let flags: i64 = conn
+                .query_row(
+                    "SELECT resume_flags FROM hubbot_jobs WHERE id = ?",
+                    params![job.id],
+                    |row| row.get(0),
+                )
+                .expect("resume flags");
+            assert_eq!(
+                flags & RESUME_FLAG_COMPLETED_CONFIRMED,
+                0,
+                "a force completion never records confirmed execution"
+            );
+        }
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "force completion never inserts a processed reconciliation row"
+        );
+    }
+
+    /// A transient failure on an unfinished working plan (retry budget
+    /// unused) parks the job in `waiting` and keeps the attached row
+    /// retryable at `pending` — NOT `applied`, NOT `unapplied` — still
+    /// linked to its target job; the successful retry then settles the row
+    /// `applied` exactly once.
+    #[tokio::test]
+    async fn transient_failure_keeps_report_pending_until_successful_retry_applies_it() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let row = staged_inbox_row("bot-writer", 904);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                background_input_claiming("일시적 오류 목표", "보고 반영 실행", &row.report_key),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "일시적 오류 목표");
+                        Err("LLM provider error: HTTP 503 Service Unavailable".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+        assert_eq!(pool.recovery_attempts(job.id).expect("attempts"), 1);
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        let target: Option<i64> = {
+            let conn = pool.lock_db();
+            conn.query_row(
+                "SELECT target_job_id FROM hubbot_pending_report_inbox
+                 WHERE report_key = ?",
+                params![row.report_key],
+                |row| row.get(0),
+            )
+            .expect("target job")
+        };
+        assert_eq!(
+            status, "pending",
+            "a transient failure keeps the row retryable, never applied or unapplied"
+        );
+        assert!(applied_at.is_none());
+        assert!(reason.is_none(), "retryable rows carry no unapplied reason");
+        assert_eq!(
+            target,
+            Some(job.id),
+            "the retryable row stays linked to its target job"
+        );
+
+        // Retry: the resume re-attaches the exact row through the real
+        // `waiting -> queued` path and completes every remaining step.
+        let payload = PendingResumePayload {
+            turn_prompt_override: Some("[봇 보고 통합] 2단계 처리".to_owned()),
+            is_bot_report_child: true,
+            inbox_report_keys: vec![row.report_key.clone()],
+            ..PendingResumePayload::default()
+        };
+        let pool_retry = pool.clone();
+        pool.resume_waiting_job_with_payload(
+            job.id,
+            Some("재시도"),
+            Some(&payload),
+            move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                let pool = pool_retry.clone();
+                async move {
+                    complete_linked_plan(&pool, job.id);
+                    Ok("보고 반영 완료".to_owned())
+                }
+            },
+        )
+        .expect("resume");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "applied",
+            "the successful retry applies the row exactly once"
+        );
+        assert!(applied_at.is_some(), "applied_at recorded at settlement");
+        assert!(reason.is_none());
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "applying on retry never inserts a new reconciliation row"
+        );
+    }
+
+    /// An exhausted multi-step recovery budget turns the next transient
+    /// failure into a terminal `Failed` settle: the attached row goes
+    /// `unapplied` (never `applied`) and the CEO recovery alert fires.
+    #[tokio::test]
+    async fn exhausted_recovery_budget_fails_terminally_and_marks_report_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        // Turn 1 completes one step cleanly and parks the job waiting with
+        // the per-step transient retry latch unused.
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("예산 소진 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "예산 소진 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        // Lifetime recovery budget consumed by earlier lease-expiry
+        // recoveries (the same seeded state the restart tests use).
+        pool.lock_db()
+            .execute(
+                "UPDATE hubbot_jobs SET recovery_attempts = ? WHERE id = ?",
+                params![MAX_MULTI_STEP_RECOVERY_ATTEMPTS, job.id],
+            )
+            .expect("seed exhausted budget");
+
+        let row = staged_inbox_row("bot-writer", 905);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        // The retry attaches the row, then transiently fails: no budget
+        // left, so settlement is terminally Failed, never another park.
+        let payload = PendingResumePayload {
+            is_bot_report_child: true,
+            inbox_report_keys: vec![row.report_key.clone()],
+            ..PendingResumePayload::default()
+        };
+        pool.resume_waiting_job_with_payload(
+            job.id,
+            Some("재시도"),
+            Some(&payload),
+            move |_job: HubBotJobRecord,
+                  _token: CancellationToken,
+                  _rx: SteeringReceiver| async move {
+                Err("LLM provider error: HTTP 503 Service Unavailable".to_owned())
+            },
+        )
+        .expect("resume");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("LLM provider error: HTTP 503 Service Unavailable")
+        );
+        assert_eq!(
+            pool.recovery_attempts(job.id).expect("attempts"),
+            MAX_MULTI_STEP_RECOVERY_ATTEMPTS
+        );
+        assert!(
+            pool.pending_recovery_alerts()
+                .expect("alerts")
+                .iter()
+                .any(|record| record.id == job.id),
+            "budget exhaustion flags the CEO recovery alert"
+        );
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "exhausted-budget failure must never mark the report applied"
+        );
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("503 Service Unavailable")),
+            "failure reason preserved for inspection: {reason:?}"
+        );
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "budget-exhausted settlement never inserts a processed row"
+        );
+    }
+
+    /// `reconcile_stranded_queued_reports()` covers all four outcome
+    /// branches for stranded `queued` rows: confirmed completion applies;
+    /// completion without the confirmed bit (force completion) closes
+    /// `unapplied`; `failed`/`cancelled` targets close `unapplied` with the
+    /// target error preserved; a still-`waiting` target hands the row back
+    /// to the drain as `pending`.
+    #[tokio::test]
+    async fn reconcile_stranded_queued_reports_covers_all_outcome_branches() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        // Branch 1: a genuine completion records the confirmed bit.
+        let confirmed = pool
+            .enqueue(
+                HubBotJobInput::background("정상 완료 목표", "실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move { Ok("완료".to_owned()) },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(confirmed.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        // Branch 2: a force completion leaves the confirmed bit clear.
+        let pool_force = pool.clone();
+        let forced = pool
+            .enqueue(
+                HubBotJobInput::background("강제 완료 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_force.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "강제 완료 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(forced.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+        let forced_done = pool
+            .complete_waiting_job(forced.id, Some("관리자 완료"))
+            .expect("force complete");
+        assert_eq!(forced_done.status, HubBotJobStatus::Completed);
+
+        // Branch 3a: a failed target preserves its error in the reason.
+        let failed = pool
+            .enqueue(
+                HubBotJobInput::background("실패 목표", "실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move {
+                    Err("LLM provider error: HTTP 401 Unauthorized".to_owned())
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(failed.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        // Branch 3b: a cancelled target preserves its reason.
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_executor = Arc::clone(&saw_cancel);
+        let cancelled = pool
+            .enqueue(
+                HubBotJobInput::background("중단 목표", "실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |_job: HubBotJobRecord, token: CancellationToken, _rx: SteeringReceiver| {
+                    let saw_cancel = Arc::clone(&saw_cancel_executor);
+                    async move {
+                        token.cancelled().await;
+                        saw_cancel.store(true, Ordering::SeqCst);
+                        Err("executor observed cancellation".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| pool.running_len() == 1).await;
+        let cancelled_row = pool
+            .cancel_job(cancelled.id, Some("사용자 중단"))
+            .expect("cancel");
+        assert_eq!(cancelled_row.status, HubBotJobStatus::Cancelled);
+        wait_until(|| saw_cancel.load(Ordering::SeqCst)).await;
+
+        // Branch 4: a still-waiting target hands the row back to the drain.
+        let pool_waiting = pool.clone();
+        let waiting = pool
+            .enqueue(
+                HubBotJobInput::background("대기 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_waiting.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "대기 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(waiting.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        // One stranded queued row per target (the crash-gap state).
+        let stranded: Vec<(PendingReportInboxRow, i64)> = vec![
+            (staged_inbox_row("bot-writer", 911), confirmed.id),
+            (staged_inbox_row("bot-writer", 912), forced.id),
+            (staged_inbox_row("bot-writer", 913), failed.id),
+            (staged_inbox_row("bot-writer", 914), cancelled.id),
+            (staged_inbox_row("bot-writer", 915), waiting.id),
+        ];
+        for (row, target) in &stranded {
+            assert!(pool.stage_pending_report(row).expect("stage"));
+            strand_inbox_row_as_queued(&pool, &row.report_key, *target);
+        }
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        // The branch selectors themselves: only the genuine completion
+        // recorded confirmed execution.
+        {
+            let conn = pool.lock_db();
+            let confirmed_flags: i64 = conn
+                .query_row(
+                    "SELECT resume_flags FROM hubbot_jobs WHERE id = ?",
+                    params![confirmed.id],
+                    |row| row.get(0),
+                )
+                .expect("confirmed flags");
+            let forced_flags: i64 = conn
+                .query_row(
+                    "SELECT resume_flags FROM hubbot_jobs WHERE id = ?",
+                    params![forced.id],
+                    |row| row.get(0),
+                )
+                .expect("forced flags");
+            assert_ne!(
+                confirmed_flags & RESUME_FLAG_COMPLETED_CONFIRMED,
+                0,
+                "genuine completion records the confirmed bit"
+            );
+            assert_eq!(
+                forced_flags & RESUME_FLAG_COMPLETED_CONFIRMED,
+                0,
+                "force completion leaves the confirmed bit clear"
+            );
+        }
+
+        assert_eq!(
+            pool.reconcile_stranded_queued_reports().expect("reconcile"),
+            stranded.len(),
+            "every stranded row closes on exactly one branch"
+        );
+
+        {
+            let conn = pool.lock_db();
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[0].0.report_key);
+            assert_eq!(
+                status, "applied",
+                "completed + confirmed applies the stranded row"
+            );
+            assert!(applied_at.is_some());
+            assert!(reason.is_none());
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[1].0.report_key);
+            assert_eq!(
+                status, "unapplied",
+                "completion without the confirmed bit never applies"
+            );
+            assert!(applied_at.is_none());
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("force completion")),
+                "unconfirmed-completion reason preserved: {reason:?}"
+            );
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[2].0.report_key);
+            assert_eq!(status, "unapplied", "a failed target closes unapplied");
+            assert!(applied_at.is_none());
+            assert!(
+                reason.as_deref().is_some_and(|reason| {
+                    reason.contains("failed") && reason.contains("401 Unauthorized")
+                }),
+                "target failure error preserved in the reason: {reason:?}"
+            );
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[3].0.report_key);
+            assert_eq!(status, "unapplied", "a cancelled target closes unapplied");
+            assert!(applied_at.is_none());
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("cancelled")),
+                "target cancellation reason preserved: {reason:?}"
+            );
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[4].0.report_key);
+            assert_eq!(
+                status, "pending",
+                "a waiting target hands the row back to the drain"
+            );
+            assert!(applied_at.is_none());
+            assert!(reason.is_none());
+        }
+        assert!(
+            pool.drainable_pending_reports()
+                .expect("drainable")
+                .iter()
+                .any(|row| row.report_key == stranded[4].0.report_key),
+            "the waiting branch's row is drainable again"
+        );
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "reconciliation never inserts processed rows"
+        );
+    }
+
+    /// `settle_job` with an attached pending report must never self-deadlock
+    /// (settlement re-acquiring the non-reentrant `lock_db()` guard inside
+    /// its own transaction was the PR #505 regression) and must commit the
+    /// `hubbot_jobs` transition together with the inbox settlement in ONE
+    /// transaction — an outside reader never observes a terminal job with
+    /// an unsettled row. Runs under a tight 2s wall-clock budget.
+    #[tokio::test]
+    async fn settle_job_with_attached_pending_report_never_deadlocks_and_commits_atomically() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let row = staged_inbox_row("bot-writer", 916);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+
+        // Outside reader on its own connection: every observation is a
+        // single JOIN snapshot, so a torn (terminal job, unsettled row)
+        // pair can only exist if settlement split its commit. SQLITE_BUSY
+        // (writer mid-commit) is skipped and retried on the next tick.
+        let db_path = db.path.clone();
+        let report_key = row.report_key.clone();
+        let torn = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher_torn = Arc::clone(&torn);
+        let watcher_stop = Arc::clone(&stop);
+        let watcher = tokio::spawn(async move {
+            let conn = Connection::open(&db_path).expect("watcher connection");
+            while !watcher_stop.load(Ordering::SeqCst) {
+                let observed: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT j.status, i.status
+                         FROM hubbot_jobs j
+                         JOIN hubbot_pending_report_inbox i ON i.target_job_id = j.id
+                         WHERE i.report_key = ?",
+                        params![report_key.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok();
+                if let Some((job_status, row_status)) = observed
+                    && matches!(job_status.as_str(), "completed" | "failed" | "cancelled")
+                    && row_status != "applied"
+                {
+                    watcher_torn
+                        .lock()
+                        .expect("torn observations")
+                        .push((job_status, row_status));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+
+        let job = pool
+            .enqueue(
+                background_input_claiming("원자성 목표", "보고 반영 실행", &row.report_key),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move { Ok("보고 반영 완료".to_owned()) },
+            )
+            .expect("enqueue");
+
+        // Tight wall-clock budget: poll on a SEPARATE connection so a
+        // deadlocked settle (which would hold `lock_db()` forever) still
+        // lets this deadline fire instead of blocking the poll itself.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let poll = Connection::open(&db.path).expect("poll connection");
+        let job_id = job.id;
+        loop {
+            let settled: Option<String> = poll
+                .query_row(
+                    "SELECT status FROM hubbot_jobs WHERE id = ?",
+                    params![job_id],
+                    |row| row.get(0),
+                )
+                .ok();
+            if settled.as_deref() == Some("completed") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settle_job with an attached pending report deadlocked or \
+                 stalled past the 2s budget"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // One snapshot sees one coherent state: the job transition and the
+        // inbox settlement committed together.
+        {
+            let conn = pool.lock_db();
+            let (job_status, row_status, applied_at): (String, String, Option<i64>) = conn
+                .query_row(
+                    "SELECT j.status, i.status, i.applied_at_ms
+                     FROM hubbot_jobs j
+                     JOIN hubbot_pending_report_inbox i ON i.target_job_id = j.id
+                     WHERE i.report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("joined settle state");
+            assert_eq!(job_status, "completed");
+            assert_eq!(row_status, "applied");
+            assert!(applied_at.is_some());
+            assert_eq!(
+                reconciliation_ledger_count(&conn),
+                1,
+                "the claim ledger row only; settlement adds no processed row"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_millis(500), watcher)
+            .await
+            .expect("watcher stops promptly")
+            .expect("watcher task finishes");
+        let torn = torn.lock().expect("torn observations").clone();
+        assert!(
+            torn.is_empty(),
+            "settlement must commit atomically: torn (job, inbox) observations: {torn:?}"
+        );
+    }
 }

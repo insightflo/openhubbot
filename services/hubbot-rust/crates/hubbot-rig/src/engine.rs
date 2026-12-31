@@ -13371,11 +13371,6 @@ fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> H
     bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
 }
 
-/// Bounded exponential backoff (50ms -> 100ms -> 200ms, three retries) for
-/// non-`NotActive` errors while resuming a `waiting` job for a bot report.
-/// `NotActive` is a pure state race and re-queries immediately; every other
-/// error backs off here and, once the budget is exhausted, gives up with the
-/// report still durable in the `pending` inbox so nothing busy-spins the CPU.
 /// Rebuild the report intake payload from a durable pending-inbox row for
 /// the startup drain. The bot's turn `config` is never persisted, so the
 /// drained batch re-resolves its LLM configuration at dispatch time.
@@ -13394,6 +13389,11 @@ fn pending_report_inbox_row_to_input(row: &crate::jobs::PendingReportInboxRow) -
     }
 }
 
+/// Bounded exponential backoff (50ms -> 100ms -> 200ms, three retries) for
+/// non-`NotActive` errors while resuming a `waiting` job for a bot report.
+/// `NotActive` is a pure state race and re-queries immediately; every other
+/// error backs off here and, once the budget is exhausted, gives up with the
+/// report still durable in the `pending` inbox so nothing busy-spins the CPU.
 fn waiting_resume_backoff_delay(attempt: usize) -> Option<Duration> {
     const BASE_MS: u64 = 50;
     const MAX_RETRIES: usize = 3;
