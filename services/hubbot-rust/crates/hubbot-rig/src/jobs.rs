@@ -8,6 +8,7 @@ use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::long_replies::clip_reply;
 use crate::redact::SecretRedactor;
 use crate::request_thread::RequestAnchor;
+use crate::tools::HUBBOT_ROOM_ID;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,12 @@ const RESUME_FLAG_TRANSIENT_RETRY_PENDING: i64 = 16;
 /// incremented `recovery_attempts` on requeue so `try_pump_queue` does not
 /// double-charge the same recovery attempt on dispatch.
 const RESUME_FLAG_ATTEMPT_COUNTED: i64 = 32;
+/// Set when a job settles through a genuine `TerminalOutcome::Completed` —
+/// the consuming turn actually ran to confirmed success. Only this bit
+/// (never `status = 'completed'` alone) lets stranded-inbox reconciliation
+/// mark queued rows `applied`; force completions and out-of-band closeouts
+/// (plan sync) leave it clear so their rows reconcile as `unapplied`.
+const RESUME_FLAG_COMPLETED_CONFIRMED: i64 = 64;
 
 /// Hard lifetime cap on total transient-error / restart recoveries for a
 /// multi-step goal so alternating partial progress and transient errors can
@@ -185,6 +192,12 @@ pub struct HubBotJobInput {
     pub request_anchor: Option<RequestAnchor>,
     #[serde(default, skip_serializing)]
     pub report_context: Option<BotReportTurnContext>,
+    /// Claimed durable pending-inbox keys (`hubbot_pending_report_inbox`)
+    /// this job will consume. In-memory routing metadata like
+    /// `report_context`: the keys themselves are only persisted through the
+    /// resume payload, never through the serialized job input.
+    #[serde(default, skip)]
+    pub(crate) inbox_report_keys: Vec<String>,
 }
 
 impl HubBotJobInput {
@@ -202,6 +215,7 @@ impl HubBotJobInput {
             is_bot_report_child: false,
             request_anchor: None,
             report_context: None,
+            inbox_report_keys: Vec::new(),
         }
     }
 
@@ -259,6 +273,13 @@ impl HubBotJobInput {
     /// deliberately in-memory only and is never written into the durable prompt.
     pub fn with_report_context(mut self, context: BotReportTurnContext) -> Self {
         self.report_context = Some(context);
+        self
+    }
+
+    /// Link this job to the claimed durable pending-inbox rows it consumes so
+    /// enqueue can mark them `queued` on this job atomically with the insert.
+    pub fn with_inbox_report_keys(mut self, report_keys: Vec<String>) -> Self {
+        self.inbox_report_keys = report_keys;
         self
     }
 }
@@ -651,6 +672,99 @@ pub struct BotReportTurnContext {
     /// Reports of this batch that carry files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_report_ids: Vec<i64>,
+}
+
+/// One durable pending bot-report inbox row (`hubbot_pending_report_inbox`).
+///
+/// Staging (claiming) a trusted report inserts this row atomically with the
+/// claim itself: the row's existence — in any status — is the dedupe marker,
+/// so a crash between claim and dispatch can never silently lose the report
+/// payload, and redelivery of the same report message id stays a no-op until
+/// the row is pruned behind the bot's reconciliation watermark. The payload
+/// columns carry everything the startup drain needs to rebuild the exact
+/// digestion batch: text, attachments, provenance, and the resolved goal
+/// binding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingReportInboxRow {
+    /// Unique dedupe key: `"{stable_bot_id}:{report_message_id}"`.
+    pub report_key: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub room_id: Option<String>,
+    pub origin_room_id: Option<String>,
+    pub origin_room_resolved: bool,
+    pub origin_outreach_id: Option<i64>,
+    /// Working-plan scope the report was bound to at claim time, if any.
+    pub goal_scope_key: Option<String>,
+    pub goal_instance_id: Option<String>,
+    /// Job the report was attached to (`status = 'queued'`), once dispatched.
+    pub target_job_id: Option<i64>,
+    pub report_message_id: i64,
+    pub text: String,
+    /// JSON array of `ReportFile` entries attached to this report.
+    pub attachments_json: String,
+    /// JSON array of the ids of file-carrying reports (this row's own id when
+    /// it carries attachments).
+    pub file_report_ids_json: String,
+    /// Built digestion prompt, recorded once the row is attached to a job.
+    pub followup_prompt: Option<String>,
+    /// Serialized `BotReportTurnContext`, recorded once attached to a job.
+    pub report_context_json: Option<String>,
+    /// `'pending'` (claimed, not dispatched) | `'queued'` (attached to a job)
+    /// | `'applied'` (consumed by a turn that settled in confirmed success)
+    /// | `'unapplied'` (the target job ended — failed, cancelled,
+    /// force-completed, or over budget — without executing the report;
+    /// never silently `applied`).
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub applied_at_ms: Option<i64>,
+}
+
+impl PendingReportInboxRow {
+    /// Canonical dedupe key from the stable bot id and the trusted report
+    /// message id.
+    pub fn report_key(bot_id: &str, report_message_id: i64) -> String {
+        format!("{}:{}", bot_id.trim(), report_message_id)
+    }
+}
+
+/// Durable attach metadata: which claimed inbox rows a job or turn will
+/// consume. Applied atomically with the job-row transition so the inbox can
+/// never disagree with the job state it is attached to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PendingReportAttach {
+    pub report_keys: Vec<String>,
+    pub followup_prompt: Option<String>,
+    pub report_context_json: Option<String>,
+}
+
+/// Crash-safe resume payload persisted on `hubbot_jobs.pending_resume_json`.
+///
+/// Written in the same SQLite transaction as the `waiting -> queued` commit
+/// (and at job insert for freshly spawned report jobs), then restored by
+/// restart recovery: the follow-up prompt, bot-report context, attachments
+/// metadata (`file_report_ids`), and request anchor all survive a crash that
+/// happens after the commit but before the in-memory executor closure runs.
+/// `inbox_report_keys` lets settlement mark exactly those inbox rows applied.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PendingResumePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_prompt_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_context: Option<BotReportTurnContext>,
+    #[serde(default)]
+    pub is_outreach_followup: bool,
+    #[serde(default)]
+    pub is_bot_report_child: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_anchor: Option<RequestAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_scope_override: Option<String>,
+    /// Claimed inbox rows this step will consume; settlement marks exactly
+    /// these keys applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_report_keys: Vec<String>,
 }
 
 const WORKING_PLAN_RENDER_CAP: usize = 3_500;
@@ -1231,15 +1345,22 @@ impl PoolInner {
     ) -> Result<bool, JobsError> {
         let now = Utc::now();
         {
-            let conn = self.lock_db();
-            let current = query_optional_record(&conn, id)?;
+            // ONE guard, ONE SQLite transaction: the `hubbot_jobs` status
+            // transition, the linked-plan bookkeeping, and the pending-inbox
+            // settlement below all commit atomically. No helper called in
+            // this scope may re-acquire `lock_db()` — the guard is already
+            // held here, so a recursive acquisition would self-deadlock the
+            // whole pool (PR #505).
+            let mut conn = self.lock_db();
+            let tx = conn.transaction()?;
+            let current = query_optional_record(&tx, id)?;
             let Some(current) = current else {
                 return Err(JobsError::NotFound(id));
             };
             if current.is_terminal() {
                 return Ok(false);
             }
-            let (current_recovery_attempts, current_resume_flags): (i64, i64) = conn.query_row(
+            let (current_recovery_attempts, current_resume_flags): (i64, i64) = tx.query_row(
                 "SELECT recovery_attempts, resume_flags FROM hubbot_jobs WHERE id = ?",
                 params![id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1254,50 +1375,58 @@ impl PoolInner {
                 next_resume_flags,
                 recovery_alert_pending,
             ) = match terminal {
-                TerminalOutcome::Completed { summary } => {
-                    let linked_plan = linked_working_plan_for_job(&conn, &current)?;
+                TerminalOutcome::Completed { ref summary } => {
+                    let linked_plan = linked_working_plan_for_job(&tx, &current)?;
                     if let Some(plan) = linked_plan
                         .as_ref()
                         .filter(|plan| plan.has_unfinished_steps())
                     {
                         (
                             HubBotJobStatus::Waiting,
-                            Some(summary),
+                            Some(summary.clone()),
                             None,
                             plan.waiting_progress_detail(),
                             None,
                             // Keep recovery_attempts strictly monotonic for audit
                             // telemetry; clear only the per-step transient retry
-                            // latch because this step succeeded cleanly.
+                            // latch because this step succeeded cleanly. The
+                            // confirmed-completion bit records that this turn
+                            // genuinely ran to success — reconciliation may
+                            // trust it (and only it) to mark inbox rows applied.
                             current_recovery_attempts,
-                            current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                            (current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING)
+                                | RESUME_FLAG_COMPLETED_CONFIRMED,
                             false,
                         )
                     } else {
                         (
                             HubBotJobStatus::Completed,
-                            Some(summary),
+                            Some(summary.clone()),
                             None,
                             None,
                             Some(format_time(now)),
                             current_recovery_attempts,
-                            current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                            (current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING)
+                                | RESUME_FLAG_COMPLETED_CONFIRMED,
                             false,
                         )
                     }
                 }
-                TerminalOutcome::ForceCompleted { summary } => (
+                TerminalOutcome::ForceCompleted { ref summary } => (
                     HubBotJobStatus::Completed,
-                    summary,
+                    summary.clone(),
                     None,
                     None,
                     Some(format_time(now)),
                     current_recovery_attempts,
-                    current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                    // A force completion never executed the consuming turn,
+                    // so it can never confirm one.
+                    current_resume_flags
+                        & !(RESUME_FLAG_TRANSIENT_RETRY_PENDING | RESUME_FLAG_COMPLETED_CONFIRMED),
                     false,
                 ),
-                TerminalOutcome::Failed { error } => {
-                    let linked_plan = linked_working_plan_for_job(&conn, &current)?;
+                TerminalOutcome::Failed { ref error } => {
+                    let linked_plan = linked_working_plan_for_job(&tx, &current)?;
                     if let Some(plan) = linked_plan
                         .as_ref()
                         .filter(|plan| plan.has_unfinished_steps())
@@ -1306,7 +1435,7 @@ impl PoolInner {
                             current_resume_flags & RESUME_FLAG_TRANSIENT_RETRY_PENDING == 0;
                         let lifetime_budget_left =
                             current_recovery_attempts < MAX_MULTI_STEP_RECOVERY_ATTEMPTS;
-                        if is_transient_job_error(&error)
+                        if is_transient_job_error(error)
                             && step_retry_unused
                             && lifetime_budget_left
                         {
@@ -1314,21 +1443,25 @@ impl PoolInner {
                                 HubBotJobStatus::Waiting,
                                 None,
                                 Some(error.clone()),
-                                Some(transient_waiting_progress_detail(plan, &error)),
+                                Some(transient_waiting_progress_detail(plan, error)),
                                 None,
                                 current_recovery_attempts.saturating_add(1),
-                                current_resume_flags | RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                                // A transient retry parks the turn — it did
+                                // NOT run to success, so the confirmed bit
+                                // must stay clear for reconciliation.
+                                (current_resume_flags | RESUME_FLAG_TRANSIENT_RETRY_PENDING)
+                                    & !RESUME_FLAG_COMPLETED_CONFIRMED,
                                 false,
                             )
                         } else {
                             (
                                 HubBotJobStatus::Failed,
                                 None,
-                                Some(error),
+                                Some(error.clone()),
                                 None,
                                 Some(format_time(now)),
                                 current_recovery_attempts,
-                                current_resume_flags,
+                                current_resume_flags & !RESUME_FLAG_COMPLETED_CONFIRMED,
                                 true,
                             )
                         }
@@ -1336,18 +1469,18 @@ impl PoolInner {
                         (
                             HubBotJobStatus::Failed,
                             None,
-                            Some(error),
+                            Some(error.clone()),
                             None,
                             Some(format_time(now)),
                             current_recovery_attempts,
-                            current_resume_flags,
+                            current_resume_flags & !RESUME_FLAG_COMPLETED_CONFIRMED,
                             false,
                         )
                     }
                 }
-                TerminalOutcome::Cancelled { reason } => {
-                    if let Some(plan) = linked_working_plan_for_job(&conn, &current)? {
-                        let _ = conn.execute(
+                TerminalOutcome::Cancelled { ref reason } => {
+                    if let Some(plan) = linked_working_plan_for_job(&tx, &current)? {
+                        let _ = tx.execute(
                             "DELETE FROM hubbot_working_plans
                              WHERE scope_key = ? AND instance_id = ?",
                             params![plan.scope_key, plan.instance_id],
@@ -1356,11 +1489,13 @@ impl PoolInner {
                     (
                         HubBotJobStatus::Cancelled,
                         None,
-                        Some(reason),
+                        Some(reason.clone()),
                         None,
                         Some(format_time(now)),
                         current_recovery_attempts,
-                        current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                        current_resume_flags
+                            & !(RESUME_FLAG_TRANSIENT_RETRY_PENDING
+                                | RESUME_FLAG_COMPLETED_CONFIRMED),
                         false,
                     )
                 }
@@ -1369,7 +1504,41 @@ impl PoolInner {
             let receipt_values = receipt_sql_values(merged_receipt.as_ref());
             let effective_trace = trace.as_ref().or(current.trace.as_ref());
             let trace_json = effective_trace.and_then(|trace| serde_json::to_string(trace).ok());
-            let updated = conn.execute(
+            // A settle that leaves the job waiting for a transient retry keeps
+            // the resume payload: the retry still needs the follow-up prompt
+            // and report context that drove the failed step. Every other
+            // settle consumed that step, so the payload is cleared, and the
+            // inbox rows attached to this job settle with it in the SAME
+            // transaction below — never at claim time, and `applied` only
+            // for a turn that ran to confirmed success.
+            let keep_pending_resume = next_resume_flags & RESUME_FLAG_TRANSIENT_RETRY_PENDING != 0;
+            // Strict applied semantics (PR #505): ONLY a genuine
+            // `TerminalOutcome::Completed` marks the consumed rows `applied`.
+            // A transient failure parks them back in `pending` so the retry
+            // (or the next reopen's drain) re-applies them exactly once;
+            // every other terminal outcome — Failed, Cancelled,
+            // ForceCompleted, exhausted recovery budget — marks them
+            // explicitly `unapplied` so an unprocessed report is NEVER
+            // silently recorded as applied.
+            let inbox_settlement = match &terminal {
+                TerminalOutcome::Completed { .. } => PendingReportSettlement::Applied,
+                TerminalOutcome::ForceCompleted { .. } => PendingReportSettlement::Unapplied(
+                    "job force-completed without executing the report turn".to_owned(),
+                ),
+                TerminalOutcome::Cancelled { reason } => PendingReportSettlement::Unapplied(
+                    format!("job cancelled before consuming the report: {reason}"),
+                ),
+                TerminalOutcome::Failed { error } => {
+                    if keep_pending_resume {
+                        PendingReportSettlement::RetryPending
+                    } else {
+                        PendingReportSettlement::Unapplied(format!(
+                            "job failed before consuming the report: {error}"
+                        ))
+                    }
+                }
+            };
+            let updated = tx.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, progress_detail = ?, result_summary = ?, error = ?, finished_at = ?,
                      recovery_attempts = ?, resume_flags = ?, recovery_alert_pending = ?,
@@ -1377,7 +1546,8 @@ impl PoolInner {
                      tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
                      cost_usd = ?, cost_status = ?, trace_json = ?,
                      lease_owner = NULL, lease_expires_at_ms = NULL,
-                     heartbeat_at_ms = NULL
+                     heartbeat_at_ms = NULL,
+                     pending_resume_json = CASE WHEN ? THEN pending_resume_json ELSE NULL END
                  WHERE id = ? AND status IN ('queued','running','waiting')",
                 params![
                     status.as_str(),
@@ -1398,12 +1568,18 @@ impl PoolInner {
                     receipt_values.cost_usd,
                     receipt_values.cost_status,
                     trace_json,
+                    keep_pending_resume,
                     id,
                 ],
             )?;
             if updated == 0 {
                 return Ok(false);
             }
+            // Same transaction as the status transition above: the job row
+            // and its inbox rows can never disagree, and a crash between the
+            // two is impossible — there is no "in between" left to crash in.
+            settle_pending_reports_tx(&tx, id, inbox_settlement)?;
+            tx.commit()?;
         }
         self.lock_running().remove(&id);
         self.job_state_changed.notify_waiters();
@@ -1817,11 +1993,29 @@ impl WorkSessionPool {
         // Read before the database lock: a turn's lock always comes first.
         let request_message_id = current_request_message_id();
         let id = {
-            let conn = self.inner.lock_db();
-            let id = insert_job_row(&conn, &input, HubBotJobStatus::Queued, false)?;
+            let mut conn = self.inner.lock_db();
+            let tx = conn.transaction()?;
+            let id = insert_job_row(&tx, &input, HubBotJobStatus::Queued, false)?;
             if is_card_job(&input) {
-                insert_progress_row(&conn, id, request_message_id)?;
+                insert_progress_row(&tx, id, request_message_id)?;
             }
+            // Same transaction as the insert: the claimed inbox rows become
+            // `queued` on this job, and the resume payload names them, so a
+            // crash between commit and executor start re-attaches the exact
+            // report batch instead of double-digesting it.
+            attach_pending_reports_tx(
+                &tx,
+                id,
+                &PendingReportAttach {
+                    report_keys: input.inbox_report_keys.clone(),
+                    followup_prompt: Some(input.prompt.clone()),
+                    report_context_json: input
+                        .report_context
+                        .as_ref()
+                        .and_then(|context| serde_json::to_string(context).ok()),
+                },
+            )?;
+            tx.commit()?;
             id
         };
         let (steering_tx, steering_rx) = steering_channel();
@@ -1952,9 +2146,34 @@ impl WorkSessionPool {
     where
         E: JobExecutor,
     {
+        self.resume_waiting_job_with_payload(id, steering_note, None, executor)
+    }
+
+    /// Resume a `waiting` job while persisting the crash-safe resume intent
+    /// (`hubbot_jobs.pending_resume_json`) and the claimed inbox-row attach
+    /// in the SAME SQLite transaction as the `waiting -> queued` commit.
+    ///
+    /// A crash after that commit but before the in-memory executor closure
+    /// runs leaves the job `queued` with the full resume payload on disk:
+    /// restart recovery ([`crate::engine`]) restores the follow-up prompt,
+    /// bot-report context, attachments metadata, and request anchor instead
+    /// of falling back to the job's original prompt, and settlement marks
+    /// exactly the attached inbox rows `applied`. `pending_resume` of `None`
+    /// keeps any previously persisted resume intent untouched.
+    pub(crate) fn resume_waiting_job_with_payload<E>(
+        &self,
+        id: i64,
+        steering_note: Option<&str>,
+        pending_resume: Option<&PendingResumePayload>,
+        executor: E,
+    ) -> Result<HubBotJobRecord, JobsError>
+    where
+        E: JobExecutor,
+    {
         {
-            let conn = self.inner.lock_db();
-            let current = query_optional_record(&conn, id)?.ok_or(JobsError::NotFound(id))?;
+            let mut conn = self.inner.lock_db();
+            let tx = conn.transaction()?;
+            let current = query_optional_record(&tx, id)?.ok_or(JobsError::NotFound(id))?;
             if current.status != HubBotJobStatus::Waiting {
                 return Err(JobsError::NotActive(id));
             }
@@ -1968,17 +2187,45 @@ impl WorkSessionPool {
             } else {
                 current.steering_notes_json.clone()
             };
-            let updated = conn.execute(
+            let pending_resume_json = match pending_resume {
+                Some(payload) => serde_json::to_string(payload)?,
+                // `NULL` keeps any previously persisted resume intent intact
+                // (see the `COALESCE` below) — a plain resume never wipes a
+                // durable follow-up a crash left queued.
+                None => String::new(),
+            };
+            let updated = tx.execute(
                 "UPDATE hubbot_jobs
-                 SET status = 'queued', finished_at = NULL, progress_detail = NULL,
-                     error = NULL, steering_notes_json = ?,
-                     resume_flags = resume_flags | ?
-                 WHERE id = ? AND status = 'waiting'",
-                params![notes_json, RESUME_FLAG_RESUMED_FROM_WAITING, id],
+                     SET status = 'queued', finished_at = NULL, progress_detail = NULL,
+                         error = NULL, steering_notes_json = ?,
+                         pending_resume_json = COALESCE(NULLIF(?, ''), pending_resume_json),
+                         resume_flags = resume_flags | ?
+                     WHERE id = ? AND status = 'waiting'",
+                params![
+                    notes_json,
+                    pending_resume_json,
+                    RESUME_FLAG_RESUMED_FROM_WAITING,
+                    id
+                ],
             )?;
             if updated == 0 {
                 return Err(JobsError::NotActive(id));
             }
+            if let Some(payload) = pending_resume {
+                attach_pending_reports_tx(
+                    &tx,
+                    id,
+                    &PendingReportAttach {
+                        report_keys: payload.inbox_report_keys.clone(),
+                        followup_prompt: payload.turn_prompt_override.clone(),
+                        report_context_json: payload
+                            .report_context
+                            .as_ref()
+                            .and_then(|context| serde_json::to_string(context).ok()),
+                    },
+                )?;
+            }
+            tx.commit()?;
         }
         let (steering_tx, steering_rx) = steering_channel();
         self.inner.lock_queue().push_back(QueuedJob {
@@ -3172,42 +3419,295 @@ impl WorkSessionPool {
             return Ok(false);
         }
 
-        let mut statement = tx.prepare(
-            "SELECT report_id, bot_id FROM hubbot_report_reconciliations ORDER BY report_id DESC",
+        prune_report_reconciliations(&tx)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Stage (claim) one trusted bot report into the durable pending inbox.
+    ///
+    /// Unlike [`Self::claim_report_reconciliation`], which only records the
+    /// dedupe ledger, this atomically persists the full report payload —
+    /// text, attachments, provenance, and the goal binding resolved at claim
+    /// time — as a `pending` inbox row in the SAME transaction as the
+    /// reconciliation claim. The row's existence in ANY status is the dedupe
+    /// marker (together with the legacy reconciliation row), so:
+    ///
+    /// * a crash between claim and dispatch never silently drops the report —
+    ///   startup drains `pending` rows and applies them exactly once;
+    /// * redelivery of the same report message id stays a no-op in every
+    ///   state (`pending`, `queued`, `applied`, `unapplied`, or legacy
+    ///   reconciled);
+    /// * the row only becomes `applied` when the job that consumed it
+    ///   settles in confirmed success (never at claim time); a transient
+    ///   failure keeps it `pending` for retry, and a terminal
+    ///   failure/cancellation/force-completion marks it `unapplied`.
+    pub fn stage_pending_report(&self, row: &PendingReportInboxRow) -> Result<bool, JobsError> {
+        let bot_id = row.bot_id.trim();
+        if row.report_message_id <= 0 || bot_id.is_empty() {
+            return Ok(false);
+        }
+        let expected_key = PendingReportInboxRow::report_key(bot_id, row.report_message_id);
+        if row.report_key != expected_key {
+            return Err(JobsError::Validation(format!(
+                "pending report inbox key mismatch: {} != {}",
+                row.report_key, expected_key
+            )));
+        }
+        let claim_scope = match row.goal_scope_key.as_deref() {
+            Some(scope) => validate_scope_key(scope)?,
+            None => HUBBOT_ROOM_ID.to_owned(),
+        };
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let watermark = tx
+            .query_row(
+                "SELECT min_retained_report_id FROM hubbot_report_watermarks WHERE bot_id = ?",
+                params![bot_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if row.report_message_id <= watermark {
+            tx.commit()?;
+            return Ok(false);
+        }
+        // Dedupe against BOTH the legacy reconciliation ledger (existing rows
+        // are treated as already applied) and the durable inbox itself.
+        let legacy_claimed = tx
+            .query_row(
+                "SELECT 1 FROM hubbot_report_reconciliations WHERE report_id = ?",
+                params![row.report_message_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if legacy_claimed.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let inbox_claimed = tx
+            .query_row(
+                "SELECT 1 FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![row.report_key],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if inbox_claimed.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO hubbot_report_reconciliations (
+                report_id, bot_id, scope_key, processed_at
+             ) VALUES (?, ?, ?, ?)",
+            params![row.report_message_id, bot_id, claim_scope, now],
+        )?;
+        tx.execute(
+            "INSERT INTO hubbot_pending_report_inbox (
+                report_key, bot_id, bot_name, room_id, origin_room_id,
+                origin_room_resolved, origin_outreach_id, goal_scope_key,
+                goal_instance_id, target_job_id, report_message_id, text,
+                attachments_json, file_report_ids_json, followup_prompt,
+                report_context_json, status, created_at_ms, updated_at_ms,
+                applied_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, NULL)",
+            params![
+                row.report_key,
+                bot_id,
+                if row.bot_name.trim().is_empty() {
+                    bot_id
+                } else {
+                    row.bot_name.trim()
+                },
+                row.room_id,
+                row.origin_room_id,
+                row.origin_room_resolved,
+                row.origin_outreach_id,
+                row.goal_scope_key,
+                row.goal_instance_id,
+                row.report_message_id,
+                row.text,
+                row.attachments_json,
+                row.file_report_ids_json,
+                now,
+                now,
+            ],
+        )?;
+        prune_report_reconciliations(&tx)?;
+        // Applied inbox rows behind this bot's watermark can no longer be
+        // redelivered (the claim above rejects them), so prune them with the
+        // same bounds the reconciliation ledger uses. `pending`/`queued`
+        // rows are never deleted: they are still awaiting application.
+        tx.execute(
+            "DELETE FROM hubbot_pending_report_inbox
+             WHERE bot_id = ? AND status = 'applied' AND report_message_id <= ?",
+            params![bot_id, watermark],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Durable pending-inbox rows still awaiting application, oldest first.
+    /// `pending` rows were claimed but never dispatched (crash between claim
+    /// and dispatch, or a dispatch that gave up after bounded retries); they
+    /// drain on every engine reopen.
+    pub fn drainable_pending_reports(&self) -> Result<Vec<PendingReportInboxRow>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT report_key, bot_id, bot_name, room_id, origin_room_id,
+                    origin_room_resolved, origin_outreach_id, goal_scope_key,
+                    goal_instance_id, target_job_id, report_message_id, text,
+                    attachments_json, file_report_ids_json, followup_prompt,
+                    report_context_json, status, created_at_ms, updated_at_ms,
+                    applied_at_ms
+             FROM hubbot_pending_report_inbox
+             WHERE status = 'pending'
+             ORDER BY created_at_ms, report_key",
         )?;
         let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
+            .query_map([], pending_report_inbox_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        if rows.len() > MAX_REPORT_RECONCILIATIONS {
-            let evicted = &rows[MAX_REPORT_RECONCILIATIONS..];
-            let mut by_bot: HashMap<String, i64> = HashMap::new();
-            for (evicted_id, bot_id) in evicted {
-                by_bot
-                    .entry(bot_id.clone())
-                    .and_modify(|current| *current = (*current).max(*evicted_id))
-                    .or_insert(*evicted_id);
-            }
-            for (bot_id, max_evicted) in by_bot {
-                tx.execute(
-                    "INSERT INTO hubbot_report_watermarks (bot_id, min_retained_report_id)
-                     VALUES (?, ?)
-                     ON CONFLICT(bot_id) DO UPDATE SET
-                        min_retained_report_id = MAX(min_retained_report_id, excluded.min_retained_report_id)",
-                    params![bot_id, max_evicted],
+        Ok(rows)
+    }
+
+    /// Close `queued` inbox rows whose target job can no longer consume
+    /// them — WITHOUT ever trusting `job.status` alone for `applied` (PR
+    /// #505). Per target-job outcome:
+    ///
+    /// * `waiting` → the row returns to `pending` so the reopen drain
+    ///   re-dispatches and executes it cleanly (the stale-attempt fence in
+    ///   `attach_pending_reports_tx` prevents double execution of an
+    ///   already-applied report);
+    /// * `completed` → `applied` ONLY when the job's settlement itself
+    ///   recorded confirmed completion (`RESUME_FLAG_COMPLETED_CONFIRMED`);
+    ///   a force completion or out-of-band closeout never confirms
+    ///   execution, so its rows become `unapplied`;
+    /// * `failed` / `cancelled` / missing row → explicitly `unapplied`
+    ///   (NEVER `applied`), preserving the reason for CEO inspection.
+    ///
+    /// `queued`/`running` targets keep their rows: the attached turn may
+    /// still run and settle them.
+    pub(crate) fn reconcile_stranded_queued_reports(&self) -> Result<usize, JobsError> {
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let stranded: Vec<(String, Option<i64>)> = {
+            let mut statement = tx.prepare(
+                "SELECT report_key, target_job_id FROM hubbot_pending_report_inbox
+                 WHERE status = 'queued'",
+            )?;
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut updated = 0;
+        for (report_key, target_job_id) in stranded {
+            let Some(target) = target_job_id else {
+                // A queued row that was never actually attached to a job is a
+                // torn attach, not a consumed report: it goes back to
+                // `pending` so the drain dispatches it.
+                updated += tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET status = 'pending', updated_at_ms = ?
+                     WHERE report_key = ? AND status = 'queued'",
+                    params![now, report_key],
                 )?;
-            }
-            for (evicted_id, _) in evicted {
-                tx.execute(
-                    "DELETE FROM hubbot_report_reconciliations WHERE report_id = ?",
-                    params![evicted_id],
+                continue;
+            };
+            let target_state: Option<(String, i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, resume_flags, error FROM hubbot_jobs WHERE id = ?",
+                    params![target],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((status, flags, target_error)) = target_state else {
+                updated += close_stranded_row_tx(
+                    &tx,
+                    &report_key,
+                    now,
+                    format!("target job {target} no longer exists"),
                 )?;
+                continue;
+            };
+            if matches!(status.as_str(), "queued" | "running") {
+                // Active target: the attached turn may still run and settle.
+                continue;
+            }
+            if status == "waiting" {
+                // The consuming turn never completed (for example a transient
+                // failure from the pre-transactional build, or a torn settle):
+                // hand the report back to the drain instead of guessing.
+                updated += tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET status = 'pending', updated_at_ms = ?
+                     WHERE report_key = ? AND status = 'queued'",
+                    params![now, report_key],
+                )?;
+                continue;
+            }
+            let confirmed_completion =
+                status == "completed" && (flags & RESUME_FLAG_COMPLETED_CONFIRMED) != 0;
+            if confirmed_completion {
+                // The settling turn ran to confirmed success but the row was
+                // left behind by the pre-transactional build's crash gap:
+                // apply it — the only path besides settlement itself that
+                // may ever write `applied`.
+                updated += tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET status = 'applied', applied_at_ms = ?, updated_at_ms = ?,
+                         unapplied_reason = NULL
+                     WHERE report_key = ? AND status = 'queued'",
+                    params![now, now, report_key],
+                )?;
+            } else {
+                let reason = match status.as_str() {
+                    "completed" => "target job completed without confirmed execution \
+                         (force completion or out-of-band closeout)"
+                        .to_owned(),
+                    "failed" => format!(
+                        "target job {target} failed: {}",
+                        target_error.as_deref().unwrap_or("unknown error")
+                    ),
+                    "cancelled" => format!(
+                        "target job {target} cancelled: {}",
+                        target_error.as_deref().unwrap_or("unknown reason")
+                    ),
+                    other => format!("target job {target} is {other}"),
+                };
+                updated += close_stranded_row_tx(&tx, &report_key, now, reason)?;
             }
         }
         tx.commit()?;
-        Ok(true)
+        Ok(updated)
+    }
+
+    /// Parsed crash-safe resume payload stored on `hubbot_jobs`.
+    pub(crate) fn pending_resume_payload(
+        &self,
+        id: i64,
+    ) -> Result<Option<PendingResumePayload>, JobsError> {
+        let raw: Option<String> = self
+            .inner
+            .lock_db()
+            .query_row(
+                "SELECT pending_resume_json FROM hubbot_jobs WHERE id = ?",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        match raw {
+            None => Ok(None),
+            Some(json) => Ok(serde_json::from_str(&json)?),
+        }
     }
 
     /// Upsert one pending outreach follow-up row (idempotent by outreach
@@ -3663,6 +4163,73 @@ fn tool_spill_from_row(row: &Row<'_>) -> rusqlite::Result<ToolSpill> {
     })
 }
 
+fn pending_report_inbox_from_row(row: &Row<'_>) -> rusqlite::Result<PendingReportInboxRow> {
+    Ok(PendingReportInboxRow {
+        report_key: row.get("report_key")?,
+        bot_id: row.get("bot_id")?,
+        bot_name: row.get("bot_name")?,
+        room_id: row.get("room_id")?,
+        origin_room_id: row.get("origin_room_id")?,
+        origin_room_resolved: row.get::<_, i64>("origin_room_resolved")? != 0,
+        origin_outreach_id: row.get("origin_outreach_id")?,
+        goal_scope_key: row.get("goal_scope_key")?,
+        goal_instance_id: row.get("goal_instance_id")?,
+        target_job_id: row.get("target_job_id")?,
+        report_message_id: row.get("report_message_id")?,
+        text: row.get("text")?,
+        attachments_json: row.get("attachments_json")?,
+        file_report_ids_json: row.get("file_report_ids_json")?,
+        followup_prompt: row.get("followup_prompt")?,
+        report_context_json: row.get("report_context_json")?,
+        status: row.get("status")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+        applied_at_ms: row.get("applied_at_ms")?,
+    })
+}
+
+/// Bound the reconciliation ledger to [`MAX_REPORT_RECONCILIATIONS`] newest
+/// rows, advancing each evicted owner's watermark in the same transaction
+/// before deletion. Shared by the legacy claim and the durable inbox stage
+/// paths so both dedupe ledgers prune identically.
+fn prune_report_reconciliations(tx: &Connection) -> Result<(), JobsError> {
+    let mut statement = tx.prepare(
+        "SELECT report_id, bot_id FROM hubbot_report_reconciliations ORDER BY report_id DESC",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    if rows.len() > MAX_REPORT_RECONCILIATIONS {
+        let evicted = &rows[MAX_REPORT_RECONCILIATIONS..];
+        let mut by_bot: HashMap<String, i64> = HashMap::new();
+        for (evicted_id, bot_id) in evicted {
+            by_bot
+                .entry(bot_id.clone())
+                .and_modify(|current| *current = (*current).max(*evicted_id))
+                .or_insert(*evicted_id);
+        }
+        for (bot_id, max_evicted) in by_bot {
+            tx.execute(
+                "INSERT INTO hubbot_report_watermarks (bot_id, min_retained_report_id)
+                 VALUES (?, ?)
+                 ON CONFLICT(bot_id) DO UPDATE SET
+                    min_retained_report_id = MAX(min_retained_report_id, excluded.min_retained_report_id)",
+                params![bot_id, max_evicted],
+            )?;
+        }
+        for (evicted_id, _) in evicted {
+            tx.execute(
+                "DELETE FROM hubbot_report_reconciliations WHERE report_id = ?",
+                params![evicted_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn pending_outreach_row_from_sql(row: &Row<'_>) -> rusqlite::Result<PendingOutreachRow> {
     Ok(PendingOutreachRow {
         outreach_key: row.get("outreach_key")?,
@@ -3883,6 +4450,70 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
         if !existing.contains(name) {
             conn.execute_batch(&format!("ALTER TABLE hubbot_jobs ADD COLUMN {definition}"))?;
         }
+    }
+    Ok(())
+}
+
+/// Install the durable pending-report inbox and the crash-safe resume intent
+/// column on `hubbot_jobs`.
+///
+/// Legacy compatibility is conservative: existing
+/// `hubbot_report_reconciliations` rows have no inbox counterpart and are
+/// therefore treated as already `applied` — they are never re-drained, and a
+/// redelivery of their report ids keeps hitting the reconciliation dedupe.
+fn ensure_pending_report_inbox_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hubbot_pending_report_inbox (
+            report_key TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL,
+            bot_name TEXT NOT NULL,
+            room_id TEXT,
+            origin_room_id TEXT,
+            origin_room_resolved INTEGER NOT NULL DEFAULT 0,
+            origin_outreach_id INTEGER,
+            goal_scope_key TEXT,
+            goal_instance_id TEXT,
+            target_job_id INTEGER,
+            report_message_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            file_report_ids_json TEXT NOT NULL DEFAULT '[]',
+            followup_prompt TEXT,
+            report_context_json TEXT,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'queued', 'applied', 'unapplied')),
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            applied_at_ms INTEGER,
+            unapplied_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_pending_report_inbox_status
+            ON hubbot_pending_report_inbox(status, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_hubbot_pending_report_inbox_target
+            ON hubbot_pending_report_inbox(target_job_id);",
+    )?;
+    // `unapplied` is a new status (PR #505 strict applied semantics): a job
+    // that ended without executing its report turn marks the row
+    // `unapplied` instead of silently `applied`. Fresh databases get the
+    // four-value CHECK above; existing tables get the new nullable reason
+    // column via ALTER (SQLite cannot rewrite a table's CHECK without a
+    // full rebuild, and every writer of the column is this module, so the
+    // stale CHECK on upgraded tables is acceptable).
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_pending_report_inbox)")?;
+    let inbox_columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    drop(statement);
+    if !inbox_columns.contains("unapplied_reason") {
+        conn.execute_batch(
+            "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN unapplied_reason TEXT",
+        )?;
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_jobs)")?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    if !existing.contains("pending_resume_json") {
+        conn.execute_batch("ALTER TABLE hubbot_jobs ADD COLUMN pending_resume_json TEXT")?;
     }
     Ok(())
 }
@@ -4473,6 +5104,7 @@ fn ensure_waiting_status_constraint(conn: &Connection) -> Result<(), rusqlite::E
         "recovery_alert_pending",
         "resume_flags",
         "request_anchor",
+        "pending_resume_json",
     ];
     let copy_cols: Vec<&str> = CANONICAL_COLS
         .iter()
@@ -4527,7 +5159,8 @@ fn ensure_waiting_status_constraint(conn: &Connection) -> Result<(), rusqlite::E
             recovery_attempts INTEGER NOT NULL DEFAULT 0,
             recovery_alert_pending INTEGER NOT NULL DEFAULT 0,
             resume_flags INTEGER NOT NULL DEFAULT 0,
-            request_anchor TEXT
+            request_anchor TEXT,
+            pending_resume_json TEXT
         );",
     )?;
     tx.execute_batch(&format!(
@@ -4721,6 +5354,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     ensure_waiting_status_constraint(conn)?;
     ensure_compaction_columns(conn)?;
     ensure_confirm_card_columns(conn)?;
+    ensure_pending_report_inbox_schema(conn)?;
     initialize_progress_schema(conn)
 }
 
@@ -4746,8 +5380,8 @@ fn insert_job_row(
             batch_id, title, prompt, kind, source_room_id, requested_by,
             allow_safe_outreach, status, progress_detail, steering_notes_json,
             result_summary, error, reply_message_id, created_at, started_at, finished_at,
-            resume_flags, request_anchor
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?, ?)",
+            resume_flags, request_anchor, pending_resume_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?)",
         params![
             input
                 .batch_id
@@ -4781,9 +5415,151 @@ fn insert_job_row(
                 .request_anchor
                 .as_ref()
                 .and_then(|anchor| serde_json::to_string(anchor).ok()),
+            pending_resume_json_for_input(input),
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Durable crash-safe resume intent for a freshly inserted job: the
+/// bot-report turn context and claimed inbox keys, so a crash between the
+/// job insert and the in-memory executor start still restores the exact
+/// digestion binding (never just the original prompt).
+fn pending_resume_json_for_input(input: &HubBotJobInput) -> Option<String> {
+    if input.report_context.is_none() && input.inbox_report_keys.is_empty() {
+        return None;
+    }
+    let payload = PendingResumePayload {
+        turn_prompt_override: None,
+        report_context: input.report_context.clone(),
+        is_outreach_followup: input.is_outreach_followup,
+        is_bot_report_child: input.is_bot_report_child || input.report_context.is_some(),
+        // The durable `request_anchor` column already carries the anchor for
+        // freshly inserted rows; recovery falls back to it.
+        request_anchor: None,
+        plan_scope_override: None,
+        inbox_report_keys: input.inbox_report_keys.clone(),
+    };
+    serde_json::to_string(&payload).ok()
+}
+
+/// What settlement means for the `queued` inbox rows attached to the settled
+/// turn. Strict applied semantics (PR #505): only a turn that actually ran
+/// to completion may mark its consumed rows `applied`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingReportSettlement {
+    /// The turn ran to confirmed success — the rows were applied.
+    Applied,
+    /// The turn failed transiently and the job parks for retry — the rows go
+    /// back to `pending` (still linked to their target job) so the retry or
+    /// the next reopen's drain re-applies them exactly once. The report is
+    /// never lost and never silently recorded as applied.
+    RetryPending,
+    /// The job ended without executing the report turn — the rows are marked
+    /// explicitly `unapplied` (NEVER `applied`), preserving the reason for
+    /// CEO inspection, and no fake processed marker is written.
+    Unapplied(String),
+}
+
+/// Atomically settle the `queued` inbox rows attached to `job_id`, inside the
+/// SAME SQLite transaction as the `hubbot_jobs` status transition so the two
+/// can never disagree.
+///
+/// Takes the open transaction directly and must NEVER acquire `lock_db()`
+/// itself: settlement already holds the database guard when it calls this,
+/// and the guard is a non-reentrant mutex — a re-acquisition would
+/// self-deadlock the whole pool (the PR #505 regression).
+fn settle_pending_reports_tx(
+    tx: &Connection,
+    job_id: i64,
+    settlement: PendingReportSettlement,
+) -> Result<(), JobsError> {
+    let now = Utc::now().timestamp_millis();
+    match settlement {
+        PendingReportSettlement::Applied => {
+            tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'applied', applied_at_ms = ?, updated_at_ms = ?,
+                     unapplied_reason = NULL
+                 WHERE target_job_id = ? AND status = 'queued'",
+                params![now, now, job_id],
+            )?;
+        }
+        PendingReportSettlement::RetryPending => {
+            tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'pending', applied_at_ms = NULL, updated_at_ms = ?
+                 WHERE target_job_id = ? AND status = 'queued'",
+                params![now, job_id],
+            )?;
+        }
+        PendingReportSettlement::Unapplied(reason) => {
+            tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'unapplied', applied_at_ms = NULL,
+                     unapplied_reason = ?, updated_at_ms = ?
+                 WHERE target_job_id = ? AND status = 'queued'",
+                params![reason, now, job_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Mark one stranded inbox row explicitly `unapplied` (NEVER `applied`),
+/// preserving the reason for CEO inspection. Runs inside the reconciliation
+/// transaction.
+fn close_stranded_row_tx(
+    tx: &Connection,
+    report_key: &str,
+    now: i64,
+    reason: String,
+) -> Result<usize, JobsError> {
+    Ok(tx.execute(
+        "UPDATE hubbot_pending_report_inbox
+         SET status = 'unapplied', applied_at_ms = NULL,
+             unapplied_reason = ?, updated_at_ms = ?
+         WHERE report_key = ? AND status = 'queued'",
+        params![reason, now, report_key],
+    )?)
+}
+
+/// Mark the claimed inbox rows `queued` on `job_id` (atomically with the job
+/// transition that consumes them) so settlement can later mark exactly these
+/// rows `applied`, and a crash before execution still recovers them through
+/// the job's `pending_resume_json`.
+fn attach_pending_reports_tx(
+    tx: &Connection,
+    job_id: i64,
+    attach: &PendingReportAttach,
+) -> Result<(), JobsError> {
+    if attach.report_keys.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp_millis();
+    for key in &attach.report_keys {
+        let updated = tx.execute(
+            "UPDATE hubbot_pending_report_inbox
+             SET status = 'queued', target_job_id = ?1, followup_prompt = ?2,
+                 report_context_json = ?3, updated_at_ms = ?4
+             WHERE report_key = ?5 AND status IN ('pending', 'queued')",
+            params![
+                job_id,
+                attach.followup_prompt,
+                attach.report_context_json,
+                now,
+                key
+            ],
+        )?;
+        if updated == 0 {
+            tracing::warn!(
+                job_id,
+                report_key = %key,
+                "pending report inbox attach skipped: row missing or already applied"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn query_optional_record(conn: &Connection, id: i64) -> Result<Option<HubBotJobRecord>, JobsError> {
@@ -9236,5 +10012,252 @@ mod tests {
         assert_eq!(receipt.tool_calls, 5);
         assert_eq!(receipt.duration_ms, 1300);
         assert!((receipt.cost_usd.unwrap() - 0.035).abs() < 1e-9);
+    }
+
+    /// Durable pending-inbox lifecycle at the pool level (PR #505 fix):
+    /// staging is idempotent against redelivery, the `waiting -> queued`
+    /// attach lands atomically with the resume payload, rows only become
+    /// `applied` AFTER the consuming turn settles, the resume intent is
+    /// cleared on settle, and stranded `queued` rows close on reconcile.
+    #[tokio::test]
+    async fn pending_report_inbox_stages_once_attaches_atomically_and_applies_after_settlement() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+
+        // Turn 1: a 2-step plan with step 1 done settles the job into waiting.
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("수명 주기 목표", "수명 주기 작업 실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "수명 주기 목표".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계 수집".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: Some("수집 완료".to_owned()),
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계 초안".to_owned(),
+                                            status: "in_progress".to_owned(),
+                                            owner_bot_id: Some("bot-writer".to_owned()),
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write plan")
+                            .expect("plan created");
+                        pool.save_job_plan(job.id, &plan).expect("link plan");
+                        Ok("1단계 완료, bot-writer 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue turn 1");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        // Durable claim: first stage persists the payload, redelivery of the
+        // same report key is a dedupe no-op, and the row stays drainable.
+        let attachments = serde_json::to_string(&[serde_json::json!({
+            "name": "report.md",
+            "mime": "text/markdown",
+            "size": 12_u64,
+        })])
+        .expect("serialize attachments");
+        let row = PendingReportInboxRow {
+            report_key: PendingReportInboxRow::report_key("bot-writer", 701),
+            bot_id: "bot-writer".to_owned(),
+            bot_name: "Bot Writer".to_owned(),
+            room_id: Some("direct:bot-writer".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            goal_scope_key: Some("direct:hubbot".to_owned()),
+            goal_instance_id: None,
+            target_job_id: None,
+            report_message_id: 701,
+            text: "2단계 초안을 보냅니다".to_owned(),
+            attachments_json: attachments,
+            file_report_ids_json: "[701]".to_owned(),
+            followup_prompt: None,
+            report_context_json: None,
+            status: "pending".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            applied_at_ms: None,
+        };
+        assert!(
+            pool.stage_pending_report(&row).expect("stage"),
+            "first claim must persist the report payload"
+        );
+        assert!(
+            !pool.stage_pending_report(&row).expect("re-stage"),
+            "redelivery of the same report key must be a no-op"
+        );
+        let drainable = pool.drainable_pending_reports().expect("drainable");
+        assert_eq!(drainable.len(), 1);
+        assert_eq!(drainable[0].report_key, row.report_key);
+        assert!(drainable[0].attachments_json.contains("report.md"));
+        assert_eq!(drainable[0].file_report_ids_json, "[701]");
+
+        // The waiting -> queued transition attaches the claimed row and the
+        // follow-up prompt atomically with the resume payload.
+        let payload = PendingResumePayload {
+            turn_prompt_override: Some("[봇 보고 통합 분석] 2단계 초안".to_owned()),
+            is_bot_report_child: true,
+            inbox_report_keys: vec![row.report_key.clone()],
+            ..PendingResumePayload::default()
+        };
+        let pool_turn2 = pool.clone();
+        let job_id = job.id;
+        pool.resume_waiting_job_with_payload(
+            job.id,
+            Some("보고 반영"),
+            Some(&payload),
+            move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                let pool = pool_turn2.clone();
+                async move {
+                    let redactor = SecretRedactor::default();
+                    let scope = format!("job:{}", job.id);
+                    let current = pool.read_working_plan(&scope).expect("read").expect("plan");
+                    let steps = current
+                        .steps
+                        .into_iter()
+                        .map(|mut step| {
+                            step.status = "completed".to_owned();
+                            step
+                        })
+                        .collect();
+                    let updated = pool
+                        .write_working_plan(
+                            &scope,
+                            &WorkingPlanWrite {
+                                goal: current.goal,
+                                phase: "complete".to_owned(),
+                                steps,
+                                expected_instance_id: Some(current.instance_id),
+                                expected_revision: Some(current.revision),
+                                ..WorkingPlanWrite::default()
+                            },
+                            &redactor,
+                        )
+                        .expect("complete plan")
+                        .expect("plan");
+                    pool.save_job_plan(job.id, &updated).expect("save");
+                    Ok("보고 반영 완료".to_owned())
+                }
+            },
+        )
+        .expect("resume with payload");
+        {
+            let conn = pool.lock_db();
+            let (status, target, followup): (String, Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, target_job_id, followup_prompt
+                     FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("attached inbox row");
+            assert_eq!(status, "queued", "attach lands with the queued transition");
+            assert_eq!(target, Some(job_id));
+            assert!(
+                followup
+                    .as_deref()
+                    .is_some_and(|prompt| prompt.contains("봇 보고")),
+                "follow-up prompt persisted with the attach: {followup:?}"
+            );
+        }
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        // Applied strictly AFTER settlement; the resume intent is cleared.
+        {
+            let conn = pool.lock_db();
+            let (status, applied_at): (String, Option<i64>) = conn
+                .query_row(
+                    "SELECT status, applied_at_ms FROM hubbot_pending_report_inbox
+                     WHERE report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("applied inbox row");
+            assert_eq!(status, "applied");
+            assert!(applied_at.is_some(), "applied_at recorded at settlement");
+            let resume_json: Option<String> = conn
+                .query_row(
+                    "SELECT pending_resume_json FROM hubbot_jobs WHERE id = ?",
+                    params![job.id],
+                    |row| row.get(0),
+                )
+                .expect("read resume payload");
+            assert!(
+                resume_json.is_none(),
+                "settled turn clears the durable resume intent"
+            );
+        }
+
+        // Stranded queued rows never close as `applied` from job status
+        // alone: a target job that no longer exists cannot confirm
+        // execution, so the row closes explicitly `unapplied` (PR #505).
+        {
+            let conn = pool.lock_db();
+            conn.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'queued', target_job_id = 999, updated_at_ms = 2
+                 WHERE report_key = ?",
+                params![row.report_key],
+            )
+            .expect("strand the row");
+        }
+        assert_eq!(
+            pool.reconcile_stranded_queued_reports().expect("reconcile"),
+            1,
+            "stranded queued row closes"
+        );
+        {
+            let conn = pool.lock_db();
+            let (status, applied_at, reason): (String, Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, applied_at_ms, unapplied_reason
+                     FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("reconciled inbox row");
+            assert_eq!(status, "unapplied");
+            assert!(applied_at.is_none());
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("999")),
+                "missing-target reason preserved for inspection: {reason:?}"
+            );
+        }
     }
 }

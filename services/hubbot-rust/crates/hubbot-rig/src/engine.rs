@@ -37,8 +37,8 @@ use crate::job_progress::DETACHED_JOB_PREFIX;
 use crate::jobs::{
     BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
     HubBotJobRecord, HubBotJobStatus, JobsError, OwnActRow, PendingOutreachRow,
-    RESUME_FLAG_BOT_REPORT, RESUME_FLAG_OUTREACH_FOLLOWUP, TurnDigestInput, WorkSessionPool,
-    WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
+    RESUME_FLAG_BOT_REPORT, RESUME_FLAG_OUTREACH_FOLLOWUP, ReportPlanBinding, TurnDigestInput,
+    WorkSessionPool, WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
     format_jobs_context_block_with_live, render_working_plan_block, validate_scope_key,
 };
 use crate::live_turn::{
@@ -108,6 +108,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6117,6 +6119,12 @@ pub struct HubBotEngine {
     /// In-memory map of queued bot-report digestion `job_id` -> origin metadata
     /// so completion routing knows whether a report had a user-initiated origin room.
     digest_origins: Arc<Mutex<HashMap<i64, DigestOriginMeta>>>,
+    /// Test-only fault injection: when non-zero, the next that many
+    /// `resume_waiting_job_with_config` calls fail with a synthetic
+    /// non-`NotActive` error so the dispatch backoff path is exercisable
+    /// without corrupting real SQLite state.
+    #[cfg(test)]
+    test_fail_waiting_resume: Arc<AtomicUsize>,
 }
 
 impl HubBotEngine {
@@ -6430,6 +6438,8 @@ impl HubBotEngine {
             propose_after_turn: None,
             proposing: Arc::default(),
             digest_origins: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            test_fail_waiting_resume: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -6446,6 +6456,36 @@ impl HubBotEngine {
     pub fn with_report_coalesce_ms(mut self, coalesce_ms: u64) -> Self {
         self.report_coalesce_ms = coalesce_ms;
         self
+    }
+
+    /// Test-only fault injection: make the next `count` calls of
+    /// [`Self::resume_waiting_job_with_config`] fail with a synthetic
+    /// non-`NotActive` error (see `dispatch_bot_report_for_open_job`'s
+    /// bounded backoff path).
+    #[cfg(test)]
+    fn fail_waiting_resume_with(&self, count: usize) {
+        self.test_fail_waiting_resume
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn take_injected_waiting_resume_failure(&self) -> Option<EngineError> {
+        use std::sync::atomic::Ordering;
+        loop {
+            let remaining = self.test_fail_waiting_resume.load(Ordering::SeqCst);
+            if remaining == 0 {
+                return None;
+            }
+            if self
+                .test_fail_waiting_resume
+                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some(EngineError::Jobs(JobsError::InvalidData(
+                    "injected transient waiting-resume failure".to_owned(),
+                )));
+            }
+        }
     }
 
     /// Override heartbeat timing without touching the process environment.
@@ -7352,6 +7392,105 @@ impl HubBotEngine {
             );
             return;
         };
+
+        // Resolve the unique server-side plan assignment before claiming. Zero
+        // or multiple matches deliberately carry no binding, so the report job
+        // can digest text/schedules but cannot write any room's plan.
+        let bindings = self
+            .pool
+            .matching_report_plan_bindings(bot_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(bot = %bot_id, error = %error, "bot-report plan binding lookup failed");
+                Vec::new()
+            });
+        let binding = if bindings.len() == 1 {
+            bindings.into_iter().next()
+        } else {
+            if bindings.len() > 1 {
+                tracing::warn!(
+                    bot = %bot_id,
+                    matches = bindings.len(),
+                    "ambiguous bot-report plan bindings; plan injection and writes disabled"
+                );
+            }
+            None
+        };
+
+        // Stage (claim) every trusted numeric report id durably BEFORE
+        // dispatching. The claim and the full report payload land in the
+        // pending inbox in one transaction: duplicates are dropped from a
+        // mixed batch, reports without a trusted positive id can still be
+        // digested (but their batch is forbidden from writing a plan because
+        // reconciliation is unsafe), and a crash between claim and dispatch
+        // leaves the payload `pending` for the startup drain instead of
+        // silently losing it.
+        let mut reports_to_digest = Vec::with_capacity(reports.len());
+        let mut inbox_report_keys = Vec::new();
+        let mut duplicate_count = 0_usize;
+        for report in reports {
+            match report.report_message_id {
+                Some(report_id) if report_id > 0 => {
+                    let row = pending_report_inbox_row(bot_id, &report, binding.as_ref());
+                    match self.pool.stage_pending_report(&row) {
+                        Ok(true) => {
+                            inbox_report_keys.push(row.report_key);
+                            reports_to_digest.push(report);
+                        }
+                        Ok(false) => {
+                            duplicate_count = duplicate_count.saturating_add(1);
+                        }
+                        Err(error) => {
+                            // The claim failed (for example a transient SQLite
+                            // error), not a replay. Keep the report in the
+                            // in-memory batch so one durable-store hiccup never
+                            // silently drops a live report; redelivery safety
+                            // is unchanged because nothing was claimed.
+                            tracing::warn!(
+                                bot = %bot_id,
+                                report_id,
+                                error = %error,
+                                "bot-report durable inbox staging failed; digesting report without durable claim"
+                            );
+                            reports_to_digest.push(report);
+                        }
+                    }
+                }
+                _ => {
+                    reports_to_digest.push(report);
+                }
+            }
+        }
+        if reports_to_digest.is_empty() {
+            tracing::info!(
+                bot = %bot_id,
+                duplicates = duplicate_count,
+                "bot-report digestion skipped: every report was an already-claimed replay"
+            );
+            return;
+        }
+
+        self.dispatch_claimed_bot_reports(
+            bot_id,
+            reports_to_digest,
+            inbox_report_keys,
+            duplicate_count,
+            config,
+        )
+        .await;
+    }
+
+    /// Dispatch one batch of durably claimed bot reports: resolve the plan
+    /// binding and open job, build the digestion input (carrying the claimed
+    /// inbox keys so the consuming job marks them applied on settle), and
+    /// route it onto the open job or a fresh background job.
+    async fn dispatch_claimed_bot_reports(
+        &self,
+        bot_id: &str,
+        reports_to_digest: Vec<BotReportInput>,
+        inbox_report_keys: Vec<String>,
+        duplicate_count: usize,
+        config: HubBotConfig,
+    ) {
         let active_schedules = tokio::time::timeout(
             Duration::from_secs(3),
             self.broker
@@ -7384,54 +7523,10 @@ impl HubBotEngine {
             None
         };
 
-        // Claim every trusted numeric report id individually before enqueueing
-        // the follow-up. Duplicates are dropped from a mixed batch; reports
-        // without a trusted positive id can still be digested, but their batch
-        // is forbidden from writing a plan because reconciliation is unsafe.
-        let mut reports_to_digest = Vec::with_capacity(reports.len());
-        let mut duplicate_count = 0_usize;
-        let mut missing_id_count = 0_usize;
-        for report in reports {
-            match report.report_message_id {
-                Some(report_id) if report_id > 0 => {
-                    let claim_scope = binding
-                        .as_ref()
-                        .map(|binding| binding.scope_key.as_str())
-                        .unwrap_or(HUBBOT_ROOM_ID);
-                    match self
-                        .pool
-                        .claim_report_reconciliation(report_id, bot_id, claim_scope)
-                    {
-                        Ok(true) => reports_to_digest.push(report),
-                        Ok(false) => {
-                            duplicate_count = duplicate_count.saturating_add(1);
-                        }
-                        Err(error) => {
-                            duplicate_count = duplicate_count.saturating_add(1);
-                            tracing::warn!(
-                                bot = %bot_id,
-                                report_id,
-                                error = %error,
-                                "bot-report reconciliation claim failed; dropping report from batch"
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    missing_id_count = missing_id_count.saturating_add(1);
-                    reports_to_digest.push(report);
-                }
-            }
-        }
-        if reports_to_digest.is_empty() {
-            tracing::info!(
-                bot = %bot_id,
-                duplicates = duplicate_count,
-                "bot-report digestion skipped: every report was an already-claimed replay"
-            );
-            return;
-        }
-
+        let missing_id_count = reports_to_digest
+            .iter()
+            .filter(|report| !report.report_message_id.is_some_and(|id| id > 0))
+            .count();
         let plan_write_allowed = binding.is_some() && missing_id_count == 0;
         let resolved_origin_room_id = reports_to_digest.iter().rev().find_map(|report| {
             report
@@ -7465,6 +7560,7 @@ impl HubBotEngine {
             active_schedules.as_ref(),
         )
         .for_request(request_anchor)
+        .with_inbox_report_keys(inbox_report_keys)
         .with_report_context(BotReportTurnContext {
             stable_bot_id: bot_id.to_owned(),
             binding,
@@ -7513,6 +7609,81 @@ impl HubBotEngine {
         }
     }
 
+    /// Startup drain of the durable pending report inbox.
+    ///
+    /// Reports claimed right before a crash (crash between claim and
+    /// dispatch), or stranded while waiting on an open job whose dispatch
+    /// gave up after bounded backoff, sit in `hubbot_pending_report_inbox`
+    /// with `status = 'pending'`. On every reopen this drains them through
+    /// the normal dispatch path so each report is applied exactly once:
+    /// the rows go `pending -> queued` only when a job actually consumes
+    /// them, and `applied` only when that job settles in confirmed success
+    /// (a failed/cancelled/force-completed turn leaves them `unapplied`,
+    /// never silently applied). Without a usable LLM configuration the rows
+    /// stay durably `pending` (never dropped) and drain on the next reopen.
+    async fn drain_pending_report_inbox(&self) {
+        let rows = match self.pool.drainable_pending_reports() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to read durable pending report inbox; rows stay pending"
+                );
+                return;
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let Some(config) = self.resolve_digestion_config().await else {
+            tracing::info!(
+                rows = rows.len(),
+                "pending report inbox drain deferred: no usable LLM configuration yet"
+            );
+            return;
+        };
+        // Group by the coalesce key so reports from the same bot for different
+        // origin rooms still never merge (Issue #239).
+        let mut by_coalesce: HashMap<
+            (String, Option<String>),
+            Vec<crate::jobs::PendingReportInboxRow>,
+        > = HashMap::new();
+        let mut order: Vec<(String, Option<String>)> = Vec::new();
+        for row in rows {
+            let key = (row.bot_id.clone(), row.origin_room_id.clone());
+            if !by_coalesce.contains_key(&key) {
+                order.push(key.clone());
+            }
+            by_coalesce.entry(key).or_default().push(row);
+        }
+        for (bot_id, origin_room_id) in order {
+            let Some(group) = by_coalesce.remove(&(bot_id.clone(), origin_room_id)) else {
+                continue;
+            };
+            let reports: Vec<BotReportInput> = group
+                .iter()
+                .map(pending_report_inbox_row_to_input)
+                .collect();
+            let inbox_report_keys = group
+                .iter()
+                .map(|row| row.report_key.clone())
+                .collect::<Vec<_>>();
+            tracing::info!(
+                bot = %bot_id,
+                reports = reports.len(),
+                "draining durable pending bot reports after reopen"
+            );
+            self.dispatch_claimed_bot_reports(
+                &bot_id,
+                reports,
+                inbox_report_keys,
+                0,
+                config.clone(),
+            )
+            .await;
+        }
+    }
+
     /// Route a plan-bound bot report onto an existing open (`waiting`,
     /// `queued`, or `running`) job for the same working plan instance so
     /// concurrent bot reports never fragment into duplicate job cards.
@@ -7549,7 +7720,8 @@ impl HubBotEngine {
         };
 
         let mut waited_for_active = false;
-        loop {
+        let mut transient_resume_attempts = 0usize;
+        'dispatch: loop {
             // Register BEFORE reading SQLite so no transition out of
             // `Queued`/`Running` can slip between the read and `.await`.
             let notified = self.pool.job_state_notified();
@@ -7571,11 +7743,41 @@ impl HubBotEngine {
                         config.clone(),
                     ) {
                         Ok(job) => return Ok((job, true)),
-                        Err(_) => {
+                        Err(EngineError::Jobs(JobsError::NotActive(_))) => {
                             // Another concurrent caller just transitioned
                             // `target_id` out of `Waiting`; re-check immediately.
                             waited_for_active = true;
-                            continue;
+                            continue 'dispatch;
+                        }
+                        Err(error) => {
+                            // Any other error (transient SQLite/DB trouble,
+                            // validation, corrupt row) is NOT a state race:
+                            // re-querying in a tight loop would busy-spin the
+                            // CPU. Back off exponentially with a bounded retry
+                            // budget, then give up and leave the report safely
+                            // in the durable `pending` inbox for the startup
+                            // drain (and redelivery stays a no-op).
+                            let Some(backoff) =
+                                waiting_resume_backoff_delay(transient_resume_attempts)
+                            else {
+                                tracing::warn!(
+                                    job_id = target_id,
+                                    bot = %bot_id,
+                                    error = %error,
+                                    attempts = transient_resume_attempts,
+                                    "gave up resuming waiting job for bot report after bounded backoff; report stays durable in the pending inbox"
+                                );
+                                return Err(error);
+                            };
+                            transient_resume_attempts += 1;
+                            tracing::warn!(
+                                job_id = target_id,
+                                bot = %bot_id,
+                                error = %error,
+                                retry_in_ms = backoff.as_millis() as u64,
+                                "transient error resuming waiting job for bot report; backing off"
+                            );
+                            tokio::time::sleep(backoff).await;
                         }
                     }
                 }
@@ -8952,6 +9154,27 @@ impl HubBotEngine {
     /// CEO alert for jobs whose recovery budget ran out. Must be called from
     /// within a tokio runtime. Returns the number of jobs being resumed.
     pub fn resume_recovered_jobs(&self) -> Result<usize, EngineError> {
+        // Stranded queued inbox rows (their target job settled out-of-band,
+        // for example a restart failed it over the recovery budget) close
+        // now — strictly by the target's outcome (never `applied` from
+        // `job.status` alone): failed/cancelled/force-completed targets mark
+        // the row `unapplied`, waiting targets hand it back to the drain
+        // below, and only a settlement-confirmed completion marks `applied`.
+        if let Err(error) = self.pool.reconcile_stranded_queued_reports() {
+            tracing::warn!(
+                error = %error,
+                "pending report inbox stranded-row reconcile failed"
+            );
+        }
+        // Durable pending bot reports claimed before a crash (or stranded
+        // while waiting on an open job) drain on every reopen so no report is
+        // ever silently lost — the payload survived the crash in SQLite.
+        {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drain_pending_report_inbox().await;
+            });
+        }
         let jobs = self.pool.resumable_jobs()?;
         let alerts = self.pool.pending_recovery_alerts()?;
         let count = jobs.len();
@@ -8973,6 +9196,7 @@ impl HubBotEngine {
             jobs,
             alerts,
             Arc::clone(&self.config_ready),
+            Arc::clone(&self.digest_origins),
         ));
         Ok(count)
     }
@@ -9026,6 +9250,10 @@ impl HubBotEngine {
         followup: HubBotJobInput,
         config: HubBotConfig,
     ) -> Result<HubBotJobRecord, EngineError> {
+        #[cfg(test)]
+        if let Some(error) = self.take_injected_waiting_resume_failure() {
+            return Err(error);
+        }
         let runtime = BackgroundRuntime {
             broker: Arc::clone(&self.broker),
             pool: self.pool.clone(),
@@ -9048,12 +9276,21 @@ impl HubBotEngine {
                     .flatten()
                     .map(|plan| plan.scope_key)
             });
+        let pending_resume = crate::jobs::PendingResumePayload {
+            turn_prompt_override: Some(followup.prompt.clone()),
+            report_context: followup.report_context.clone(),
+            is_outreach_followup: followup.is_outreach_followup,
+            is_bot_report_child: followup.is_bot_report_child || followup.report_context.is_some(),
+            request_anchor: followup.request_anchor.clone(),
+            plan_scope_override: plan_scope_override.clone(),
+            inbox_report_keys: followup.inbox_report_keys.clone(),
+        };
         let extras = BackgroundJobExtras {
             report_context: followup.report_context.clone(),
             is_outreach_followup: followup.is_outreach_followup,
-            is_bot_report_child: followup.is_bot_report_child,
+            is_bot_report_child: pending_resume.is_bot_report_child,
             request_anchor: followup.request_anchor.clone(),
-            turn_prompt_override: Some(followup.prompt),
+            turn_prompt_override: pending_resume.turn_prompt_override.clone(),
             plan_scope_override,
         };
         let digest_origin = extras.report_context.as_ref().map(|ctx| DigestOriginMeta {
@@ -9068,15 +9305,19 @@ impl HubBotEngine {
         });
         let launch = |runtime: BackgroundRuntime, extras: BackgroundJobExtras| {
             let job_runtime = runtime.clone();
-            runtime
-                .pool
-                .resume_waiting_job(job_id, steering_note, move |job, cancellation, steering| {
+            let pending_resume = pending_resume.clone();
+            runtime.pool.resume_waiting_job_with_payload(
+                job_id,
+                steering_note,
+                Some(&pending_resume),
+                move |job, cancellation, steering| {
                     let runtime = job_runtime.clone();
                     let extras = extras.clone();
                     async move {
                         run_background_job(runtime, job, cancellation, steering, extras).await
                     }
-                })
+                },
+            )
         };
         if let Some(meta) = digest_origin {
             let mut map = lock_mutex(&self.digest_origins);
@@ -13130,6 +13371,91 @@ fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> H
     bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
 }
 
+/// Bounded exponential backoff (50ms -> 100ms -> 200ms, three retries) for
+/// non-`NotActive` errors while resuming a `waiting` job for a bot report.
+/// `NotActive` is a pure state race and re-queries immediately; every other
+/// error backs off here and, once the budget is exhausted, gives up with the
+/// report still durable in the `pending` inbox so nothing busy-spins the CPU.
+/// Rebuild the report intake payload from a durable pending-inbox row for
+/// the startup drain. The bot's turn `config` is never persisted, so the
+/// drained batch re-resolves its LLM configuration at dispatch time.
+fn pending_report_inbox_row_to_input(row: &crate::jobs::PendingReportInboxRow) -> BotReportInput {
+    BotReportInput {
+        bot_id: row.bot_id.clone(),
+        bot_name: row.bot_name.clone(),
+        text: row.text.clone(),
+        report_message_id: Some(row.report_message_id),
+        attachments: serde_json::from_str(&row.attachments_json).unwrap_or_default(),
+        room_id: row.room_id.clone(),
+        origin_room_id: row.origin_room_id.clone(),
+        origin_room_resolved: row.origin_room_resolved,
+        origin_outreach_id: row.origin_outreach_id,
+        config: None,
+    }
+}
+
+fn waiting_resume_backoff_delay(attempt: usize) -> Option<Duration> {
+    const BASE_MS: u64 = 50;
+    const MAX_RETRIES: usize = 3;
+    if attempt >= MAX_RETRIES {
+        return None;
+    }
+    Some(Duration::from_millis(BASE_MS << attempt))
+}
+
+/// Build the durable pending-inbox row for one trusted report at claim time.
+///
+/// The row persists the exact payload the startup drain needs to rebuild the
+/// digestion batch — text, attachments, provenance, and the goal binding
+/// resolved at claim time. The caller's [`HubBotConfig`] is deliberately NOT
+/// persisted: credentials never land in SQLite, and recovery re-resolves a
+/// usable configuration.
+fn pending_report_inbox_row(
+    bot_id: &str,
+    report: &BotReportInput,
+    binding: Option<&ReportPlanBinding>,
+) -> crate::jobs::PendingReportInboxRow {
+    let now_ms = Utc::now().timestamp_millis();
+    let report_message_id = report.report_message_id.unwrap_or_default();
+    crate::jobs::PendingReportInboxRow {
+        report_key: crate::jobs::PendingReportInboxRow::report_key(bot_id, report_message_id),
+        bot_id: bot_id.to_owned(),
+        bot_name: report.bot_name.clone(),
+        room_id: report
+            .room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|room| !room.is_empty())
+            .map(str::to_owned),
+        origin_room_id: report
+            .origin_room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|room| !room.is_empty())
+            .map(str::to_owned),
+        origin_room_resolved: report.origin_room_resolved,
+        origin_outreach_id: report.origin_outreach_id,
+        goal_scope_key: binding.map(|binding| binding.scope_key.clone()),
+        goal_instance_id: binding.map(|binding| binding.instance_id.clone()),
+        target_job_id: None,
+        report_message_id,
+        text: report.text.clone(),
+        attachments_json: serde_json::to_string(&report.attachments)
+            .unwrap_or_else(|_| "[]".to_owned()),
+        file_report_ids_json: if report.attachments.is_empty() {
+            "[]".to_owned()
+        } else {
+            serde_json::to_string(&[report_message_id]).unwrap_or_else(|_| "[]".to_owned())
+        },
+        followup_prompt: None,
+        report_context_json: None,
+        status: "pending".to_owned(),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        applied_at_ms: None,
+    }
+}
+
 fn format_bot_report_steering_note(bot_id: &str, reports: &[BotReportInput]) -> String {
     let mut ordered: Vec<&BotReportInput> = reports.iter().collect();
     ordered.sort_by_key(|report| report.report_message_id.unwrap_or(0));
@@ -13760,6 +14086,7 @@ async fn resume_after_restart(
     jobs: Vec<HubBotJobRecord>,
     alerts: Vec<HubBotJobRecord>,
     config_ready: Arc<Notify>,
+    digest_origins: Arc<Mutex<HashMap<i64, DigestOriginMeta>>>,
 ) {
     // Alert delivery retries must not hold back resumable jobs.
     for job in alerts {
@@ -13790,20 +14117,71 @@ async fn resume_after_restart(
             tracing::warn!(error = %error, job_id = job.id, "failed to read resume flags");
             RESUME_FLAG_OUTREACH_FOLLOWUP | RESUME_FLAG_BOT_REPORT
         });
-        let plan_scope_override = runtime
+        // Crash-safe resume intent: when this job was committed
+        // `waiting -> queued` (or freshly queued for a bot report) with a
+        // follow-up prompt, bot-report context, attachments metadata, or
+        // request anchor on disk, recovery rebuilds the exact turn instead
+        // of falling back to the job's original prompt.
+        let pending_resume = runtime
             .pool
-            .linked_working_plan(job.id)
-            .ok()
-            .flatten()
-            .map(|plan| plan.scope_key);
+            .pending_resume_payload(job.id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %error,
+                    job_id = job.id,
+                    "failed to parse pending resume payload; resuming with durable defaults"
+                );
+                None
+            });
+        let report_context = pending_resume
+            .as_ref()
+            .and_then(|payload| payload.report_context.clone());
+        let plan_scope_override = pending_resume
+            .as_ref()
+            .and_then(|payload| payload.plan_scope_override.clone())
+            .or_else(|| {
+                runtime
+                    .pool
+                    .linked_working_plan(job.id)
+                    .ok()
+                    .flatten()
+                    .map(|plan| plan.scope_key)
+            });
         let extras = BackgroundJobExtras {
-            report_context: None,
-            is_outreach_followup: flags & RESUME_FLAG_OUTREACH_FOLLOWUP != 0,
-            is_bot_report_child: flags & RESUME_FLAG_BOT_REPORT != 0,
-            request_anchor: runtime.pool.request_anchor(job.id),
-            turn_prompt_override: None,
+            report_context: report_context.clone(),
+            is_outreach_followup: (flags & RESUME_FLAG_OUTREACH_FOLLOWUP != 0)
+                || pending_resume
+                    .as_ref()
+                    .is_some_and(|payload| payload.is_outreach_followup),
+            is_bot_report_child: (flags & RESUME_FLAG_BOT_REPORT != 0)
+                || pending_resume
+                    .as_ref()
+                    .is_some_and(|payload| payload.is_bot_report_child),
+            request_anchor: pending_resume
+                .as_ref()
+                .and_then(|payload| payload.request_anchor.clone())
+                .or_else(|| runtime.pool.request_anchor(job.id)),
+            turn_prompt_override: pending_resume
+                .as_ref()
+                .and_then(|payload| payload.turn_prompt_override.clone()),
             plan_scope_override,
         };
+        // Re-insert the digest-origin metadata BEFORE executing so the
+        // completion callback routes attachments and the origin room exactly
+        // as it would have without the crash.
+        if let Some(context) = report_context.as_ref() {
+            let meta = DigestOriginMeta {
+                bot_id: context.stable_bot_id.clone(),
+                origin_room_id: context
+                    .origin_room_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|room| !room.is_empty())
+                    .map(str::to_owned),
+                file_report_ids: context.file_report_ids.clone(),
+            };
+            lock_mutex(&digest_origins).insert(job.id, meta);
+        }
         let job_runtime = runtime.clone();
         runtime
             .pool

@@ -99,6 +99,40 @@ fn quoted_plan_version(result_body: &str) -> (String, i64) {
     (format!("wp-{instance}"), 1)
 }
 
+/// A turn's FIRST LLM request opens a fresh conversation: only `system` and
+/// `user` messages, no assistant/tool history yet. Later rounds of the SAME
+/// turn replay the earlier user message behind assistant + tool entries, so
+/// counting raw substring matches double-counts (and triple-counts) one
+/// turn. Digestion-turn counts must therefore count fresh conversations.
+fn is_fresh_conversation(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|payload| {
+            payload
+                .get("messages")
+                .and_then(serde_json::Value::as_array)
+                .map(|messages| {
+                    messages.iter().all(|message| {
+                        matches!(
+                            message.get("role").and_then(serde_json::Value::as_str),
+                            Some("system") | Some("user")
+                        )
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn fresh_conversation_bodies_containing<'a>(
+    bodies: &'a [String],
+    needle: &str,
+) -> Vec<&'a String> {
+    bodies
+        .iter()
+        .filter(|body| body.contains(needle) && is_fresh_conversation(body))
+        .collect()
+}
+
 async fn job_card_engine(model_url: &str) -> (HubBotEngine, MockHttpServer, TestTempDir) {
     let config_url = model_url.to_owned();
     let broker = MockHttpServer::start(move |request| {
@@ -1638,4 +1672,806 @@ async fn mid_flight_cancel_during_waiting_blocks_late_bot_report_resurrection() 
     );
     assert_eq!(cards.cards[0]["id"], job_id);
     assert_eq!(cards.cards[0]["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------
+// Durable pending report inbox — crash-point regression tests (PR #505 fix).
+// ---------------------------------------------------------------------------
+
+/// `todo_write` arguments for the 5-step "크래시 복구 5단계" goal shared by the
+/// crash-point tests: steps `0..completed` are completed (with evidence),
+/// step `in_progress` (when given) is `in_progress` owned by `owner`, the
+/// rest stay pending, and `expected` carries the plan CAS guard parsed from
+/// the live request body. When `in_progress` is `None`, the last completed
+/// step is the reporting bot's bound step and keeps its `owner_bot_id`
+/// (a bot-report plan write may change only the bound step's status/evidence,
+/// so the owner must survive the completion).
+fn crash_plan_args(
+    completed: usize,
+    in_progress: Option<usize>,
+    owner: Option<&str>,
+    expected: Option<(String, i64)>,
+) -> Value {
+    const CONTENTS: [&str; 5] = ["요구 정리", "초안 작성", "QA 검증", "문서 보완", "배포 확인"];
+    let mut steps = Vec::with_capacity(CONTENTS.len());
+    for (idx, content) in CONTENTS.iter().enumerate() {
+        let mut step = json!({"content": format!("{}단계 {content}", idx + 1)});
+        if idx < completed {
+            step["status"] = json!("completed");
+            step["evidence"] = json!("완료 확인");
+            if in_progress.is_none()
+                && idx + 1 == completed
+                && let Some(owner) = owner
+            {
+                step["owner_bot_id"] = json!(owner);
+            }
+        } else if in_progress == Some(idx) {
+            step["status"] = json!("in_progress");
+            if let Some(owner) = owner {
+                step["owner_bot_id"] = json!(owner);
+            }
+        } else {
+            step["status"] = json!("pending");
+        }
+        steps.push(step);
+    }
+    let mut args = json!({
+        "goal": "크래시 복구 5단계",
+        "phase": "active",
+        "steps": steps,
+        "facts": []
+    });
+    if let Some((instance, revision)) = expected {
+        args["expected_instance_id"] = json!(instance);
+        args["expected_revision"] = json!(revision);
+    }
+    args
+}
+
+/// Turn 1 model responses: writes the 5-step plan with only step 1 done and
+/// step 2 handed to `worker-a`, then closes the turn. Turns 2+ are scripted
+/// per crash-point test.
+fn crash_turn1_response(call: usize) -> Option<Value> {
+    match call {
+        0 => Some(openai_response_tool(&[(
+            "todo_write",
+            crash_plan_args(1, Some(1), Some("worker-a"), None),
+        )])),
+        1 => Some(openai_response_tool(&[(
+            "list_tasks",
+            json!({"status": "all", "limit": 1}),
+        )])),
+        2 => Some(openai_response_text(
+            "1단계를 마쳤고 worker-a의 2단계 결과를 기다립니다.",
+        )),
+        _ => None,
+    }
+}
+
+/// Trusted bot-report intake used by the crash-point tests: one report from
+/// `worker-a` carrying a single attachment so `file_report_ids` routing is
+/// observable in the digestion prompt.
+fn crash_report_input(text: &str, message_id: i64, file_name: &str, llm_url: &str) -> BotReportInput {
+    BotReportInput {
+        bot_id: "worker-a".to_owned(),
+        bot_name: "Worker A".to_owned(),
+        text: text.to_owned(),
+        report_message_id: Some(message_id),
+        attachments: vec![ReportFile {
+            name: file_name.to_owned(),
+            mime: "text/markdown".to_owned(),
+            size: 2048,
+        }],
+        room_id: Some("direct:worker-a".to_owned()),
+        origin_room_id: Some("direct:hubbot".to_owned()),
+        origin_room_resolved: true,
+        origin_outreach_id: None,
+        config: Some(test_config(llm_url)),
+    }
+}
+
+/// `(status, target_job_id, applied_at_ms)` of one durable inbox row.
+fn pending_inbox_row(
+    db_path: &std::path::Path,
+    report_key: &str,
+) -> (String, Option<i64>, Option<i64>) {
+    let conn = rusqlite::Connection::open(db_path).expect("open crash db");
+    conn.query_row(
+        "SELECT status, target_job_id, applied_at_ms
+         FROM hubbot_pending_report_inbox WHERE report_key = ?",
+        rusqlite::params![report_key],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .expect("pending report inbox row exists")
+}
+
+/// Engine + LLM + broker + shared SQLite file for the crash-point tests.
+/// Reopening through [`Self::open_engine`] on the same `db_path` is the
+/// simulated process restart.
+struct CrashInboxFixture {
+    llm: MockHttpServer,
+    broker: MockHttpServer,
+    db_path: std::path::PathBuf,
+    _dir: TestTempDir,
+}
+
+impl CrashInboxFixture {
+    async fn start(work: impl Fn(usize, &str) -> Value + Send + Sync + 'static) -> Self {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let work_calls = Arc::clone(&calls);
+        let llm = MockHttpServer::start(move |request| {
+            if request.body.contains("부탁받은 방향으로") {
+                return (200, openai_response_text("{\"off_request\": false}"));
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let call = work_calls.fetch_add(1, Ordering::SeqCst);
+            (200, work(call, &request.body))
+        })
+        .await;
+        let llm_url = llm.base_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": test_config(&llm_url), "peers": []}))
+            } else {
+                (200, json!({"ok": true, "message_id": 951}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let db_path = dir.path.join("crash-inbox.db");
+        Self {
+            llm,
+            broker,
+            db_path,
+            _dir: dir,
+        }
+    }
+
+    /// Reopen the engine on the shared SQLite file — the simulated restart.
+    fn open_engine(&self, max_concurrent_jobs: usize) -> HubBotEngine {
+        let client = Arc::new(
+            BrokerClient::new(self.broker.base_url.clone(), "hub-token").expect("broker client"),
+        );
+        let mut engine = HubBotEngine::open(client, &self.db_path, max_concurrent_jobs)
+            .expect("open engine")
+            .with_direction_check_after(0);
+        engine.text_soft_detach_env = Some(100);
+        engine.report_coalesce_ms = 10;
+        engine.record_turn_config(&test_config(&self.llm.base_url));
+        engine
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        self.llm
+            .requests()
+            .into_iter()
+            .map(|request| request.body)
+            .collect()
+    }
+
+    /// Run turn 1 to completion: the 5-step goal enters `waiting` with
+    /// `worker-a` owning the unfinished step 2, and returns its job id.
+    async fn start_waiting_goal(&self, message_id: i64) -> i64 {
+        let engine = self.open_engine(2);
+        let mut request = turn_request(
+            "5단계 크래시 복구 작업을 시작해줘",
+            test_config(&self.llm.base_url),
+        );
+        request.message_id = Some(message_id);
+        let response = engine.handle_turn(request).await;
+        let job_id = response.job_id.expect("turn 1 soft-detached");
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if engine
+                    .pool()
+                    .get_job(job_id)
+                    .unwrap()
+                    .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("turn 1 enters waiting");
+        job_id
+    }
+}
+
+#[test]
+fn waiting_resume_backoff_delay_is_bounded_and_exponential() {
+    assert_eq!(
+        waiting_resume_backoff_delay(0),
+        Some(Duration::from_millis(50))
+    );
+    assert_eq!(
+        waiting_resume_backoff_delay(1),
+        Some(Duration::from_millis(100))
+    );
+    assert_eq!(
+        waiting_resume_backoff_delay(2),
+        Some(Duration::from_millis(200))
+    );
+    assert_eq!(waiting_resume_backoff_delay(3), None, "retry budget exhausted");
+    assert_eq!(waiting_resume_backoff_delay(9), None, "far past the budget stays None");
+}
+
+/// Crash Point 1 — right after the durable claim, before open-job dispatch.
+///
+/// The claim commits the full report payload into the pending inbox and the
+/// process dies before any dispatch decision. Reopening the engine on the
+/// same SQLite file drains the row: the report is applied exactly once onto
+/// the SAME waiting job, attachments survive, and redelivery of the same
+/// report message id stays a no-op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_point_right_after_claim_drains_and_applies_exactly_once_on_reopen() {
+    const REPORT_TEXT: &str = "2단계 초안과 첨부 파일을 보냅니다";
+    const REPORT_MESSAGE_ID: i64 = 7801;
+    let fixture = CrashInboxFixture::start(|call, body| {
+        if let Some(response) = crash_turn1_response(call) {
+            return response;
+        }
+        match call {
+            // Drained report turn: completes step 2 (revision 1 -> 2).
+            3 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    crash_plan_args(2, None, Some("worker-a"), Some((instance, 1))),
+                )])
+            }
+            _ => openai_response_text("보고된 2단계를 반영했습니다. 3단계를 기다립니다."),
+        }
+    })
+    .await;
+
+    let engine1 = fixture.open_engine(2);
+    let job_id = fixture.start_waiting_goal(5801).await;
+
+    // Durable claim only: the report payload lands in the pending inbox
+    // (atomically with the reconciliation dedupe row) and no dispatch runs.
+    let report = crash_report_input(REPORT_TEXT, REPORT_MESSAGE_ID, "draft-v2.md", &fixture.llm.base_url);
+    let bindings = engine1
+        .pool()
+        .matching_report_plan_bindings("worker-a")
+        .expect("bindings");
+    assert_eq!(bindings.len(), 1, "worker-a owns exactly one unfinished step");
+    let binding = bindings.into_iter().next().expect("binding");
+    let row = pending_report_inbox_row("worker-a", &report, Some(&binding));
+    assert!(
+        engine1
+            .pool()
+            .stage_pending_report(&row)
+            .expect("durable claim"),
+        "first claim must persist the report"
+    );
+    let staged = engine1
+        .pool()
+        .drainable_pending_reports()
+        .expect("drainable rows");
+    assert_eq!(staged.len(), 1, "claimed report waits as pending");
+    assert!(staged[0].attachments_json.contains("draft-v2.md"));
+    drop(engine1); // simulated process crash between claim and dispatch
+
+    // Reopen: startup drain applies the claimed report exactly once.
+    let engine2 = fixture.open_engine(2);
+    assert_eq!(
+        engine2.resume_recovered_jobs().expect("no restart work"),
+        0,
+        "waiting job is not restart-resumable; only the inbox drain runs"
+    );
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine2
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine2.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 2 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup drain applies the pending report once");
+
+    assert_eq!(
+        engine2.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "drain must resume the SAME job row rather than fragmenting"
+    );
+    let (status, target, applied_at) = pending_inbox_row(&fixture.db_path, &row.report_key);
+    assert_eq!(status, "applied", "inbox row applied only after the turn settled");
+    assert_eq!(target, Some(job_id));
+    assert!(applied_at.is_some());
+    let bodies = fixture.bodies();
+    let report_bodies = fresh_conversation_bodies_containing(&bodies, REPORT_TEXT);
+    assert_eq!(report_bodies.len(), 1, "report digested exactly once");
+    assert!(
+        report_bodies[0].contains("첨부 파일") && report_bodies[0].contains("draft-v2.md"),
+        "attachments preserved through the durable claim and drain"
+    );
+    let card = engine2.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(card["steps"][1]["status"], "completed");
+
+    // Redelivering the same report message id is a no-op: the durable claim
+    // (inbox row + legacy reconciliation row) blocks re-digestion.
+    engine2
+        .handle_bot_report(crash_report_input(
+            REPORT_TEXT,
+            REPORT_MESSAGE_ID,
+            "draft-v2.md",
+            &fixture.llm.base_url,
+        ))
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    let plan = engine2
+        .pool()
+        .read_working_plan("direct:hubbot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.revision, 2, "redelivery must not re-apply the report");
+    assert_eq!(engine2.pool().list_jobs(None, 20).unwrap().len(), 1);
+    assert_eq!(
+        fresh_conversation_bodies_containing(&fixture.bodies(), REPORT_TEXT).len(),
+        1,
+        "redelivery must not issue a second digestion turn"
+    );
+    let (status, _, _) = pending_inbox_row(&fixture.db_path, &row.report_key);
+    assert_eq!(status, "applied");
+}
+
+/// Crash Point 2 — during the open-job wait while another step is running.
+///
+/// The goal job is mid-step (crashed `running` row, reopened as
+/// restart-recoverable) when worker-a's report arrives: it is durably staged
+/// `pending` and the dispatch parks waiting for the open job. A second crash
+/// drops the waiting dispatch. On the next reopen the job recovers and
+/// settles, and the durable pending report drains and applies exactly once
+/// with attachments intact on the SAME `job_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_point_during_open_job_wait_drains_once_after_job_recovery() {
+    const REPORT_TEXT: &str = "3단계 QA 검증을 마쳤습니다";
+    const REPORT_MESSAGE_ID: i64 = 7901;
+    let fixture = CrashInboxFixture::start(|call, body| {
+        if let Some(response) = crash_turn1_response(call) {
+            return response;
+        }
+        match call {
+            // Recovery turn (original prompt re-run after the crash): step 2
+            // completed, step 3 delegated to worker-a (revision 1 -> 2).
+            3 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    crash_plan_args(2, Some(2), Some("worker-a"), Some((instance, 1))),
+                )])
+            }
+            4 => openai_response_text("복구 후 2단계를 마쳤고 worker-a에게 3단계를 맡겼습니다."),
+            // Drained report turn: completes step 3 (revision 2 -> 3).
+            5 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    crash_plan_args(3, None, Some("worker-a"), Some((instance, 2))),
+                )])
+            }
+            6 => openai_response_text("보고된 3단계까지 반영했습니다. 4단계를 기다립니다."),
+            _ => openai_response_text("크래시 복구 5단계를 계속 진행합니다."),
+        }
+    })
+    .await;
+
+    let engine1 = fixture.open_engine(2);
+    let job_id = fixture.start_waiting_goal(5901).await;
+    drop(engine1);
+
+    // Simulate a mid-step process crash: the row is `running` under a dead
+    // owner's lease when the next process opens the same SQLite file.
+    {
+        let conn = rusqlite::Connection::open(&fixture.db_path).expect("open db");
+        conn.execute(
+            "UPDATE hubbot_jobs SET status = 'running', lease_owner = 'crashed-proc' WHERE id = ?",
+            rusqlite::params![job_id],
+        )
+        .expect("simulate mid-run crash");
+    }
+
+    // Reopen #1: the interrupted job is requeued for recovery, and while it
+    // is still open the report is durably claimed and its dispatch parks in
+    // the open-job wait.
+    let engine2 = fixture.open_engine(2);
+    engine2
+        .handle_bot_report(crash_report_input(
+            REPORT_TEXT,
+            REPORT_MESSAGE_ID,
+            "qa-report-v2.md",
+            &fixture.llm.base_url,
+        ))
+        .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine2
+                .pool()
+                .drainable_pending_reports()
+                .unwrap()
+                .len()
+                == 1
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("report durably staged pending during the open-job wait");
+    let job_now = engine2.pool().get_job(job_id).unwrap().unwrap();
+    assert!(
+        matches!(
+            job_now.status,
+            HubBotJobStatus::Queued | HubBotJobStatus::Running
+        ),
+        "report waits for the open job instead of fragmenting: {:?}",
+        job_now.status
+    );
+    drop(engine2); // crash while the dispatch is still waiting
+
+    // Reopen #2: the job itself recovers and settles, then the durable
+    // pending report drains and applies exactly once on the same row.
+    let engine3 = fixture.open_engine(2);
+    assert_eq!(engine3.resume_recovered_jobs().expect("resume"), 1);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine3
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine3.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 3 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recovery turn settles, then the drained report advances step 3");
+
+    assert_eq!(
+        engine3.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "recovery + drain must stay on a single job row"
+    );
+    let report_key =
+        crate::jobs::PendingReportInboxRow::report_key("worker-a", REPORT_MESSAGE_ID);
+    let (status, target, applied_at) = pending_inbox_row(&fixture.db_path, &report_key);
+    assert_eq!(status, "applied");
+    assert_eq!(target, Some(job_id), "report applied on the SAME job_id");
+    assert!(applied_at.is_some());
+    let bodies = fixture.bodies();
+    let report_bodies = fresh_conversation_bodies_containing(&bodies, REPORT_TEXT);
+    assert_eq!(report_bodies.len(), 1, "report applied exactly once");
+    assert!(
+        report_bodies[0].contains("첨부 파일") && report_bodies[0].contains("qa-report-v2.md"),
+        "attachments intact through the open-job wait crash"
+    );
+    let card = engine3.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(card["id"], job_id);
+    assert_eq!(card["steps"][1]["status"], "completed");
+    assert_eq!(card["steps"][2]["status"], "completed");
+}
+
+/// Crash Point 3 — right after the `waiting -> queued` commit, before the
+/// executor closure runs.
+///
+/// The real dispatch path commits the follow-up report turn (prompt override,
+/// bot-report context, attachments, claimed inbox keys) onto the job row and
+/// its pending inbox, but the in-memory executor never starts (the pool's
+/// only slot is held). After the simulated crash, restart recovery restores
+/// the follow-up report prompt + attachments — NOT just the original job
+/// prompt — and applies it exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_point_after_waiting_to_queued_commit_restores_followup_report() {
+    const REPORT_TEXT: &str = "2단계 초안 결과와 첨부 파일입니다";
+    const REPORT_MESSAGE_ID: i64 = 8001;
+    const TURN1_REQUEST: &str = "5단계 크래시 복구 작업을 시작해줘";
+    let fixture = CrashInboxFixture::start(|call, body| {
+        if let Some(response) = crash_turn1_response(call) {
+            return response;
+        }
+        match call {
+            // Restored follow-up report turn: completes step 2 (revision 1 -> 2).
+            3 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    crash_plan_args(2, None, Some("worker-a"), Some((instance, 1))),
+                )])
+            }
+            _ => openai_response_text("후속 보고를 반영했습니다. 3단계를 기다립니다."),
+        }
+    })
+    .await;
+
+    let engine1 = fixture.open_engine(2);
+    let job_id = fixture.start_waiting_goal(6001).await;
+    drop(engine1);
+
+    // Reopen with a single execution slot held by a permanently parked job:
+    // the real report dispatch commits `waiting -> queued` with the durable
+    // resume payload, but the executor closure can never start.
+    let engine2 = fixture.open_engine(1);
+    let blocker = engine2
+        .pool()
+        .enqueue(
+            HubBotJobInput::background("slot blocker", "slot blocker"),
+            |_job: HubBotJobRecord,
+             _token: CancellationToken,
+             _rx: SteeringReceiver| {
+                std::future::pending::<crate::jobs::JobExecutionResult>()
+            },
+        )
+        .expect("enqueue slot blocker");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine2
+                .pool()
+                .get_job(blocker.id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Running)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("slot blocker running");
+
+    engine2
+        .handle_bot_report(crash_report_input(
+            REPORT_TEXT,
+            REPORT_MESSAGE_ID,
+            "followup-draft.md",
+            &fixture.llm.base_url,
+        ))
+        .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine2
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Queued)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting -> queued commit lands durably before any execution");
+    drop(engine2); // crash between the commit and the executor closure
+    // Discard the slot-blocker row so reopen recovery only sees the crash
+    // state under test.
+    {
+        let conn = rusqlite::Connection::open(&fixture.db_path).expect("open db");
+        conn.execute(
+            "DELETE FROM hubbot_jobs WHERE id = ?",
+            rusqlite::params![blocker.id],
+        )
+        .expect("remove slot blocker row");
+    }
+
+    // Reopen: recovery restores the follow-up report turn from the durable
+    // resume payload and applies it exactly once.
+    let engine3 = fixture.open_engine(2);
+    assert_eq!(
+        engine3.resume_recovered_jobs().expect("resume"),
+        1,
+        "crash-committed queued job must be recovered with its resume payload"
+    );
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine3
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine3.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 2 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restored follow-up report advances step 2");
+
+    let bodies = fixture.bodies();
+    let report_bodies = fresh_conversation_bodies_containing(&bodies, REPORT_TEXT);
+    assert_eq!(report_bodies.len(), 1, "follow-up report applied exactly once");
+    assert!(
+        report_bodies[0].contains("첨부 파일") && report_bodies[0].contains("followup-draft.md"),
+        "restored turn carries the report attachments"
+    );
+    // Only turn 1 itself may run the ORIGINAL goal prompt as a fresh,
+    // report-free conversation: the restored follow-up turn must carry the
+    // report prompt instead of replaying the job's first prompt (direction
+    // checks embed the latest exchange and are excluded by their marker).
+    assert_eq!(
+        bodies
+            .iter()
+            .filter(|body| {
+                body.contains(TURN1_REQUEST)
+                    && !body.contains(REPORT_TEXT)
+                    && !body.contains("부탁받은 방향으로")
+                    && is_fresh_conversation(body)
+            })
+            .count(),
+        1,
+        "recovery must replay the follow-up report prompt, not the original job prompt"
+    );
+    let report_key =
+        crate::jobs::PendingReportInboxRow::report_key("worker-a", REPORT_MESSAGE_ID);
+    let (status, target, applied_at) = pending_inbox_row(&fixture.db_path, &report_key);
+    assert_eq!(status, "applied");
+    assert_eq!(target, Some(job_id));
+    assert!(applied_at.is_some());
+    {
+        // The resume intent is cleared once the restored turn settles.
+        let conn = rusqlite::Connection::open(&fixture.db_path).expect("open db");
+        let resume_json: Option<String> = conn
+            .query_row(
+                "SELECT pending_resume_json FROM hubbot_jobs WHERE id = ?",
+                rusqlite::params![job_id],
+                |row| row.get(0),
+            )
+            .expect("read resume payload");
+        assert!(
+            resume_json.is_none(),
+            "settled turn must clear the durable resume intent"
+        );
+    }
+    assert_eq!(
+        engine3.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "restored follow-up stays on the single goal job row"
+    );
+    let card = engine3.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(card["id"], job_id);
+    assert_eq!(card["steps"][1]["status"], "completed");
+}
+
+/// Non-`NotActive` resume errors back off exponentially with a bounded retry
+/// budget instead of busy-spinning: four injected transient failures consume
+/// the 50/100/200ms backoffs, give up cleanly, and leave the report durably
+/// `pending` in the inbox for the next reopen's drain (which then applies it
+/// exactly once). `NotActive` state races keep re-querying immediately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_notactive_waiting_resume_error_backs_off_boundedly_and_keeps_report_pending() {
+    const REPORT_TEXT: &str = "2단계 초안을 전달합니다";
+    const REPORT_MESSAGE_ID: i64 = 8101;
+    let fixture = CrashInboxFixture::start(|call, body| {
+        if let Some(response) = crash_turn1_response(call) {
+            return response;
+        }
+        match call {
+            // Drained report turn after reopen: completes step 2 (revision 1 -> 2).
+            3 => {
+                let (instance, _) = quoted_plan_version(body);
+                openai_response_tool(&[(
+                    "todo_write",
+                    crash_plan_args(2, None, Some("worker-a"), Some((instance, 1))),
+                )])
+            }
+            _ => openai_response_text("보고된 2단계를 반영했습니다."),
+        }
+    })
+    .await;
+
+    let engine1 = fixture.open_engine(2);
+    let job_id = fixture.start_waiting_goal(6101).await;
+
+    // Four consecutive non-`NotActive` failures: three backed-off retries
+    // (50ms -> 100ms -> 200ms) plus the final give-up.
+    engine1.fail_waiting_resume_with(4);
+    let started = Instant::now();
+    engine1
+        .handle_bot_report(crash_report_input(
+            REPORT_TEXT,
+            REPORT_MESSAGE_ID,
+            "backoff-draft.md",
+            &fixture.llm.base_url,
+        ))
+        .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine1.test_fail_waiting_resume.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("injected failures exhaust after the bounded backoff budget");
+    sleep(Duration::from_millis(100)).await;
+
+    assert!(
+        started.elapsed() >= Duration::from_millis(350),
+        "backoff must sleep 50+100+200ms instead of busy-spinning (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "dispatch must give up after bounded retries, not spin forever"
+    );
+    let untouched = engine1.pool().get_job(job_id).unwrap().unwrap();
+    assert_eq!(untouched.status, HubBotJobStatus::Waiting);
+    assert_eq!(untouched.error, None);
+    assert_eq!(
+        engine1
+            .pool()
+            .read_working_plan("direct:hubbot")
+            .unwrap()
+            .unwrap()
+            .revision,
+        1,
+        "gave-up dispatch must not partially apply the report"
+    );
+    assert_eq!(engine1.pool().list_jobs(None, 20).unwrap().len(), 1);
+    let staged = engine1
+        .pool()
+        .drainable_pending_reports()
+        .expect("drainable rows");
+    assert_eq!(
+        staged.len(),
+        1,
+        "gave-up report stays safely durable in the pending inbox"
+    );
+    assert_eq!(
+        fixture
+            .bodies()
+            .iter()
+            .filter(|body| body.contains(REPORT_TEXT))
+            .count(),
+        0,
+        "no digestion turn ran while backing off"
+    );
+
+    // The stranded report drains and applies exactly once on the next reopen.
+    drop(engine1);
+    let engine2 = fixture.open_engine(2);
+    assert_eq!(engine2.resume_recovered_jobs().expect("no resumable rows"), 0);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine2
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine2.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 2 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reopen drain applies the stranded report");
+    let report_key =
+        crate::jobs::PendingReportInboxRow::report_key("worker-a", REPORT_MESSAGE_ID);
+    let (status, target, applied_at) = pending_inbox_row(&fixture.db_path, &report_key);
+    assert_eq!(status, "applied");
+    assert_eq!(target, Some(job_id));
+    assert!(applied_at.is_some());
+    assert_eq!(
+        fresh_conversation_bodies_containing(&fixture.bodies(), REPORT_TEXT).len(),
+        1,
+        "stranded report digested exactly once after the bounded give-up"
+    );
+    assert_eq!(engine2.pool().list_jobs(None, 20).unwrap().len(), 1);
 }
