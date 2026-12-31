@@ -514,3 +514,549 @@ async fn multi_step_goal_enters_waiting_and_resumes_same_job_through_bot_report_
     assert_eq!(final_card["status"], "completed");
     assert!(final_card["steps"].as_array().unwrap().iter().all(|s| s["status"] == "completed"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_step_detached_goal_survives_waiting_restart_running_restart_and_transient_error() {
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&model_calls);
+    let llm = MockHttpServer::start(move |request| {
+        if request.body.contains("부탁받은 방향으로 가는지") {
+            return (200, openai_response_text("{\"off_request\": false}"));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        match call {
+            // Turn 1 (soft-detached foreground turn): completes step 1 of 5, leaves steps 2..5 open.
+            0 => (
+                200,
+                openai_response_tool(&[(
+                    "todo_write",
+                    json!({
+                        "goal": "연속성 검증 5단계",
+                        "phase": "active",
+                        "steps": [
+                            {"content": "1단계 범위 정리", "status": "completed", "evidence": "정리 완료"},
+                            {"content": "2단계 초안 작성", "status": "in_progress", "owner_bot_id": "worker-a"},
+                            {"content": "3단계 재시작 복구 점검", "status": "pending"},
+                            {"content": "4단계 일시 오류 복구", "status": "pending"},
+                            {"content": "5단계 최종 마감", "status": "pending"}
+                        ],
+                        "facts": []
+                    }),
+                )]),
+            ),
+            1 => (
+                200,
+                openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            ),
+            2 => (
+                200,
+                openai_response_text("1단계 완료, worker-a 2단계 보고를 기다리고 있어요."),
+            ),
+            // Turn 2 (bound bot report AFTER Restart #1): completes step 2 (revision 1 -> 2).
+            3 => {
+                let (instance, _) = quoted_plan_version(&request.body);
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "연속성 검증 5단계",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 1,
+                            "steps": [
+                                {"content": "1단계 범위 정리", "status": "completed", "evidence": "정리 완료"},
+                                {"content": "2단계 초안 작성", "status": "completed", "owner_bot_id": "worker-a", "evidence": "초안 도착"},
+                                {"content": "3단계 재시작 복구 점검", "status": "pending"},
+                                {"content": "4단계 일시 오류 복구", "status": "pending"},
+                                {"content": "5단계 최종 마감", "status": "pending"}
+                            ],
+                            "facts": ["worker-a 초안 반영"]
+                        }),
+                    )]),
+                )
+            }
+            4 => (
+                200,
+                openai_response_text("2단계 반영 완료, 3단계 진행 대기 중입니다."),
+            ),
+            // Turn 3 (recovered resumed detached_turn AFTER Restart #2): completes step 3 (revision 2 -> 3).
+            5 => {
+                let (instance, _) = quoted_plan_version(&request.body);
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "연속성 검증 5단계",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 2,
+                            "steps": [
+                                {"content": "1단계 범위 정리", "status": "completed", "evidence": "정리 완료"},
+                                {"content": "2단계 초안 작성", "status": "completed", "owner_bot_id": "worker-a", "evidence": "초안 도착"},
+                                {"content": "3단계 재시작 복구 점검", "status": "completed", "evidence": "재시작 복구 확인"},
+                                {"content": "4단계 일시 오류 복구", "status": "in_progress"},
+                                {"content": "5단계 최종 마감", "status": "pending"}
+                            ],
+                            "facts": ["worker-a 초안 반영"]
+                        }),
+                    )]),
+                )
+            }
+            6 => (
+                200,
+                openai_response_text("재시작 복구 후 3단계까지 마쳤고 4단계 진행을 기다립니다."),
+            ),
+            // Turn 4 (transient 503 failure on step 4 — 2 calls because complete_with_transient_retry retries once).
+            7 | 8 => (
+                503,
+                json!({"error": {"message": "HTTP 503 Service Unavailable"}}),
+            ),
+            // Turn 5 (retry follow-up on SAME job_id): completes steps 4..5 (revision 3 -> 4).
+            9 => {
+                let (instance, _) = quoted_plan_version(&request.body);
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "연속성 검증 5단계",
+                            "phase": "complete",
+                            "expected_instance_id": instance,
+                            "expected_revision": 3,
+                            "steps": [
+                                {"content": "1단계 범위 정리", "status": "completed", "evidence": "정리 완료"},
+                                {"content": "2단계 초안 작성", "status": "completed", "owner_bot_id": "worker-a", "evidence": "초안 도착"},
+                                {"content": "3단계 재시작 복구 점검", "status": "completed", "evidence": "재시작 복구 확인"},
+                                {"content": "4단계 일시 오류 복구", "status": "completed", "evidence": "재시도 성공"},
+                                {"content": "5단계 최종 마감", "status": "completed", "evidence": "최종 확인"}
+                            ],
+                            "facts": ["worker-a 초안 반영"]
+                        }),
+                    )]),
+                )
+            }
+            _ => (200, openai_response_text("5단계 연속성 점검을 모두 완료했습니다.")),
+        }
+    })
+    .await;
+
+    let llm_url = llm.base_url.clone();
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": test_config(&broker_llm_url), "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 914}))
+        }
+    })
+    .await;
+
+    let dir = TestTempDir::new();
+    let db_path = dir.path.join("continuity.db");
+    let open_engine = || {
+        let client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let mut engine = HubBotEngine::open(client, &db_path, 2)
+            .expect("open engine")
+            .with_direction_check_after(0);
+        engine.text_soft_detach_env = Some(100);
+        engine.report_coalesce_ms = 10;
+        engine.record_turn_config(&test_config(&llm_url));
+        engine
+    };
+
+    // Phase 1: Step 1 finishes -> detached_turn enters Waiting.
+    let engine1 = open_engine();
+    let mut request = turn_request("연속성 검증 5단계 진행해줘", test_config(&llm_url));
+    request.message_id = Some(6601);
+    let response = engine1.handle_turn(request).await;
+    let job_id = response.job_id.expect("turn 1 soft-detached");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine1
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("phase 1 enters waiting");
+    assert_eq!(
+        engine1.pool().get_job(job_id).unwrap().unwrap().kind,
+        HubBotJobKind::DetachedTurn
+    );
+    assert!(engine1.pool().get_job(job_id).unwrap().unwrap().finished_at.is_none());
+    assert_eq!(engine1.pool().list_jobs(None, 20).unwrap().len(), 1);
+    drop(engine1);
+
+    // Phase 2: Simulated Process Restart #1 while `waiting`.
+    let engine2 = open_engine();
+    assert_eq!(
+        engine2.resume_recovered_jobs().expect("no restart work for waiting"),
+        0
+    );
+    let after_restart1 = engine2.pool().get_job(job_id).unwrap().unwrap();
+    assert_eq!(after_restart1.status, HubBotJobStatus::Waiting);
+    assert!(after_restart1.finished_at.is_none());
+    assert_eq!(engine2.pool().list_jobs(None, 20).unwrap().len(), 1);
+    assert_eq!(
+        engine2
+            .pool()
+            .read_working_plan("direct:hubbot")
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+
+    // Phase 3: Bound bot report AFTER Restart #1 -> resumes SAME job_id (sets RESUME_FLAG_RESUMED_FROM_WAITING).
+    engine2
+        .handle_bot_report(BotReportInput {
+            bot_id: "worker-a".to_owned(),
+            bot_name: "Worker A".to_owned(),
+            text: "2단계 초안 작성 완료했습니다.".to_owned(),
+            report_message_id: Some(8801),
+            attachments: Vec::new(),
+            room_id: Some("direct:worker-a".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            config: Some(test_config(&llm_url)),
+        })
+        .await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine2
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine2.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 2 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("phase 3 bot report advances step 2 on same job");
+    assert_eq!(engine2.pool().list_jobs(None, 20).unwrap().len(), 1);
+    drop(engine2);
+
+    // Phase 4: Simulated Process Restart #2 while resumed `detached_turn` is `running`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute(
+            "UPDATE hubbot_jobs SET status = 'running', lease_owner = 'crashed-proc' WHERE id = ?",
+            rusqlite::params![job_id],
+        )
+        .expect("simulate mid-run crash");
+    }
+    let engine3 = open_engine();
+    let resumable = engine3.pool().resumable_jobs().expect("resumable");
+    assert_eq!(
+        resumable.iter().map(|j| j.id).collect::<Vec<_>>(),
+        vec![job_id],
+        "resumed detached_turn MUST be recovered on restart instead of silently failing"
+    );
+    assert_eq!(engine3.resume_recovered_jobs().expect("resume recovered"), 1);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let plan = engine3
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine3.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 3 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("phase 4 recovered detached_turn advances step 3 and returns to waiting");
+    assert_eq!(engine3.pool().list_jobs(None, 20).unwrap().len(), 1);
+    assert_eq!(
+        engine3.pool().recovery_attempts(job_id).unwrap(),
+        1,
+        "recovery_attempts stays strictly monotonic for audit telemetry after restart recovery"
+    );
+
+    // Phase 5: Transient 503 failure on step 4 -> preserves Waiting on SAME job_id (not Failed!).
+    let resumed_for_step4 = engine3
+        .steer_or_resume_job(job_id, "4단계 진행해줘")
+        .await
+        .expect("resume for step 4");
+    assert_eq!(resumed_for_step4.id, job_id);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let job = engine3.pool().get_job(job_id).unwrap().unwrap();
+            if job.status == HubBotJobStatus::Waiting && job.error.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("phase 5 transient error parks job in waiting");
+    let after_transient = engine3.pool().get_job(job_id).unwrap().unwrap();
+    assert_eq!(after_transient.status, HubBotJobStatus::Waiting);
+    assert!(after_transient.finished_at.is_none());
+    assert!(
+        after_transient
+            .progress_detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("일시적 오류")),
+        "expected Korean transient waiting progress_detail: {:?}",
+        after_transient.progress_detail
+    );
+    assert_eq!(engine3.pool().recovery_attempts(job_id).unwrap(), 2);
+    assert_eq!(engine3.pool().list_jobs(None, 20).unwrap().len(), 1);
+
+    // Phase 6: Retry follow-up resumes SAME job_id and completes steps 4..5 -> Completed!
+    let retried = engine3
+        .steer_or_resume_job(job_id, "다시 이어서 4~5단계 마무리해줘")
+        .await
+        .expect("retry after transient error");
+    assert_eq!(retried.id, job_id);
+    let finished = wait_for_terminal_job(&engine3, job_id).await;
+    assert_eq!(finished.id, job_id);
+    assert_eq!(finished.status, HubBotJobStatus::Completed);
+    assert!(finished.finished_at.is_some());
+    assert_eq!(
+        engine3.pool().recovery_attempts(job_id).unwrap(),
+        2,
+        "final job row preserves full recovery_attempts telemetry (1 restart + 1 transient retry)"
+    );
+    assert_eq!(
+        engine3.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "entire lifecycle across 2 restarts + transient error must remain 1 job row"
+    );
+    let final_card = engine3.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(final_card["id"], job_id);
+    assert_eq!(final_card["status"], "completed");
+    assert!(
+        final_card["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step["status"] == "completed")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_bot_reports_for_same_goal_stay_on_single_job_card() {
+    let model = CardModel::start(
+        false,
+        |_| openai_response_text("{\"off_request\": false}"),
+        |call, body| match call {
+            // Turn 1: creates 4-step plan with worker-a on step 2 and worker-b on step 3.
+            0 => openai_response_tool(&[(
+                "todo_write",
+                json!({
+                    "goal": "병렬 봇 보고 통합",
+                    "phase": "active",
+                    "steps": [
+                        {"content": "1단계 착수", "status": "completed", "evidence": "착수 완료"},
+                        {"content": "2단계 디자인 시안", "status": "in_progress", "owner_bot_id": "worker-a"},
+                        {"content": "3단계 백엔드 점검", "status": "in_progress", "owner_bot_id": "worker-b"},
+                        {"content": "4단계 최종 확인", "status": "pending"}
+                    ],
+                    "facts": []
+                }),
+            )]),
+            1 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": 1}))]),
+            2 => openai_response_text("worker-a와 worker-b의 보고를 기다립니다."),
+            // Turn 2 & Turn 3: whichever bot runs first gets revision 1, the second gets revision 2!
+            _ => {
+                if body.contains("stable_bot_id: worker-a")
+                    && !body.contains("[todo_write]")
+                    && body.contains("revision: 1")
+                {
+                    let (instance, _) = quoted_plan_version(body);
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "병렬 봇 보고 통합",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 1,
+                            "steps": [
+                                {"content": "1단계 착수", "status": "completed", "evidence": "착수 완료"},
+                                {"content": "2단계 디자인 시안", "status": "completed", "owner_bot_id": "worker-a", "evidence": "시안 완료"},
+                                {"content": "3단계 백엔드 점검", "status": "in_progress", "owner_bot_id": "worker-b"},
+                                {"content": "4단계 최종 확인", "status": "pending"}
+                            ],
+                            "facts": ["worker-a 완료"]
+                        }),
+                    )])
+                } else if body.contains("stable_bot_id: worker-b")
+                    && !body.contains("[todo_write]")
+                    && body.contains("revision: 1")
+                {
+                    let (instance, _) = quoted_plan_version(body);
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "병렬 봇 보고 통합",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 1,
+                            "steps": [
+                                {"content": "1단계 착수", "status": "completed", "evidence": "착수 완료"},
+                                {"content": "2단계 디자인 시안", "status": "in_progress", "owner_bot_id": "worker-a"},
+                                {"content": "3단계 백엔드 점검", "status": "completed", "owner_bot_id": "worker-b", "evidence": "점검 완료"},
+                                {"content": "4단계 최종 확인", "status": "pending"}
+                            ],
+                            "facts": ["worker-b 완료"]
+                        }),
+                    )])
+                } else if body.contains("stable_bot_id: worker-a")
+                    && !body.contains("[todo_write]")
+                    && body.contains("revision: 2")
+                {
+                    let (instance, _) = quoted_plan_version(body);
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "병렬 봇 보고 통합",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 2,
+                            "steps": [
+                                {"content": "1단계 착수", "status": "completed", "evidence": "착수 완료"},
+                                {"content": "2단계 디자인 시안", "status": "completed", "owner_bot_id": "worker-a", "evidence": "시안 완료"},
+                                {"content": "3단계 백엔드 점검", "status": "completed", "owner_bot_id": "worker-b", "evidence": "점검 완료"},
+                                {"content": "4단계 최종 확인", "status": "pending"}
+                            ],
+                            "facts": ["worker-b 완료", "worker-a 완료"]
+                        }),
+                    )])
+                } else if body.contains("stable_bot_id: worker-b")
+                    && !body.contains("[todo_write]")
+                    && body.contains("revision: 2")
+                {
+                    let (instance, _) = quoted_plan_version(body);
+                    openai_response_tool(&[(
+                        "todo_write",
+                        json!({
+                            "goal": "병렬 봇 보고 통합",
+                            "phase": "active",
+                            "expected_instance_id": instance,
+                            "expected_revision": 2,
+                            "steps": [
+                                {"content": "1단계 착수", "status": "completed", "evidence": "착수 완료"},
+                                {"content": "2단계 디자인 시안", "status": "completed", "owner_bot_id": "worker-a", "evidence": "시안 완료"},
+                                {"content": "3단계 백엔드 점검", "status": "completed", "owner_bot_id": "worker-b", "evidence": "점검 완료"},
+                                {"content": "4단계 최종 확인", "status": "pending"}
+                            ],
+                            "facts": ["worker-a 완료", "worker-b 완료"]
+                        }),
+                    )])
+                } else {
+                    openai_response_text("보고를 반영했고 4단계 확인을 기다립니다.")
+                }
+            }
+        },
+    )
+    .await;
+
+    let (mut engine, _broker, _dir) = job_card_engine(&model.server.base_url).await;
+    engine.text_soft_detach_env = Some(100);
+    engine.report_coalesce_ms = 10;
+
+    let mut request = turn_request("병렬 봇 보고 통합 작업 시작해줘", test_config(&model.server.base_url));
+    request.message_id = Some(6701);
+    let response = engine.handle_turn(request).await;
+    let job_id = response.job_id.expect("soft-detached");
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if engine
+                .pool()
+                .get_job(job_id)
+                .unwrap()
+                .is_some_and(|job| job.status == HubBotJobStatus::Waiting)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("job enters waiting");
+
+    // Fire BOTH worker-a and worker-b reports concurrently!
+    let report_a = BotReportInput {
+        bot_id: "worker-a".to_owned(),
+        bot_name: "Worker A".to_owned(),
+        text: "디자인 시안 완료했습니다.".to_owned(),
+        report_message_id: Some(9101),
+        attachments: Vec::new(),
+        room_id: Some("direct:worker-a".to_owned()),
+        origin_room_id: Some("direct:hubbot".to_owned()),
+        origin_room_resolved: true,
+        origin_outreach_id: None,
+        config: Some(test_config(&model.server.base_url)),
+    };
+    let report_b = BotReportInput {
+        bot_id: "worker-b".to_owned(),
+        bot_name: "Worker B".to_owned(),
+        text: "백엔드 점검 완료했습니다.".to_owned(),
+        report_message_id: Some(9102),
+        attachments: Vec::new(),
+        room_id: Some("direct:worker-b".to_owned()),
+        origin_room_id: Some("direct:hubbot".to_owned()),
+        origin_room_resolved: true,
+        origin_outreach_id: None,
+        config: Some(test_config(&model.server.base_url)),
+    };
+    tokio::join!(
+        engine.handle_bot_report(report_a),
+        engine.handle_bot_report(report_b),
+    );
+
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let plan = engine
+                .pool()
+                .read_working_plan("direct:hubbot")
+                .unwrap()
+                .unwrap();
+            let job = engine.pool().get_job(job_id).unwrap().unwrap();
+            if plan.revision >= 3 && job.status == HubBotJobStatus::Waiting {
+                break;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("both concurrent bot reports advance plan cleanly");
+
+    assert_eq!(
+        engine.pool().list_jobs(None, 20).unwrap().len(),
+        1,
+        "concurrent bot reports must never spawn duplicate job rows"
+    );
+    let plan = engine
+        .pool()
+        .read_working_plan("direct:hubbot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.steps[1].status, "completed");
+    assert_eq!(plan.steps[2].status, "completed");
+    assert_eq!(plan.steps[3].status, "pending");
+    let card = engine.pool().job_cards(10).expect("cards").cards.remove(0);
+    assert_eq!(card["id"], job_id);
+    assert_eq!(card["status"], "waiting");
+}

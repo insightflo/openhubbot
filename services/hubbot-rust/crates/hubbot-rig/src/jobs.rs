@@ -39,6 +39,20 @@ pub(crate) const RESUME_FLAG_BOT_REPORT: i64 = 2;
 /// Set by startup recovery and cleared when the resumed run is dispatched,
 /// which is when the recovery attempt is consumed.
 const RESUME_FLAG_PENDING: i64 = 4;
+/// Set when a job is resumed out of `waiting` (`resume_waiting_job` or the
+/// `register_detached` waiting-adoption path) so even a `detached_turn`
+/// multi-step goal recovers safely across a process restart.
+const RESUME_FLAG_RESUMED_FROM_WAITING: i64 = 8;
+/// Set when a multi-step job with unfinished steps parks in `waiting` after a
+/// transient error, and cleared on a clean `Completed` step transition. Bounds
+/// consecutive transient failures per step to 1 while keeping `recovery_attempts`
+/// strictly monotonic for audit telemetry.
+const RESUME_FLAG_TRANSIENT_RETRY_PENDING: i64 = 16;
+
+/// Hard lifetime cap on total transient-error / restart recoveries for a
+/// multi-step goal so alternating partial progress and transient errors can
+/// never loop unboundedly.
+const MAX_MULTI_STEP_RECOVERY_ATTEMPTS: i64 = 3;
 
 /// Structured failure reason for expired leases on job kinds that must never
 /// be re-queued automatically (detached turns already delivered effects).
@@ -1217,7 +1231,21 @@ impl PoolInner {
             if current.is_terminal() {
                 return Ok(false);
             }
-            let (status, result_summary, error, progress_detail, finished_at) = match terminal {
+            let (current_recovery_attempts, current_resume_flags): (i64, i64) = conn.query_row(
+                "SELECT recovery_attempts, resume_flags FROM hubbot_jobs WHERE id = ?",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let (
+                status,
+                result_summary,
+                error,
+                progress_detail,
+                finished_at,
+                next_recovery_attempts,
+                next_resume_flags,
+                recovery_alert_pending,
+            ) = match terminal {
                 TerminalOutcome::Completed { summary } => {
                     let linked_plan = linked_working_plan_for_job(&conn, &current)?;
                     if let Some(plan) = linked_plan
@@ -1230,6 +1258,12 @@ impl PoolInner {
                             None,
                             plan.waiting_progress_detail(),
                             None,
+                            // Keep recovery_attempts strictly monotonic for audit
+                            // telemetry; clear only the per-step transient retry
+                            // latch because this step succeeded cleanly.
+                            current_recovery_attempts,
+                            current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                            false,
                         )
                     } else {
                         (
@@ -1238,6 +1272,9 @@ impl PoolInner {
                             None,
                             None,
                             Some(format_time(now)),
+                            current_recovery_attempts,
+                            current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                            false,
                         )
                     }
                 }
@@ -1247,20 +1284,68 @@ impl PoolInner {
                     None,
                     None,
                     Some(format_time(now)),
+                    current_recovery_attempts,
+                    current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                    false,
                 ),
-                TerminalOutcome::Failed { error } => (
-                    HubBotJobStatus::Failed,
-                    None,
-                    Some(error),
-                    None,
-                    Some(format_time(now)),
-                ),
+                TerminalOutcome::Failed { error } => {
+                    let linked_plan = linked_working_plan_for_job(&conn, &current)?;
+                    if let Some(plan) = linked_plan
+                        .as_ref()
+                        .filter(|plan| plan.has_unfinished_steps())
+                    {
+                        let step_retry_unused =
+                            current_resume_flags & RESUME_FLAG_TRANSIENT_RETRY_PENDING == 0;
+                        let lifetime_budget_left =
+                            current_recovery_attempts < MAX_MULTI_STEP_RECOVERY_ATTEMPTS;
+                        if is_transient_job_error(&error)
+                            && step_retry_unused
+                            && lifetime_budget_left
+                        {
+                            (
+                                HubBotJobStatus::Waiting,
+                                None,
+                                Some(error.clone()),
+                                Some(transient_waiting_progress_detail(plan, &error)),
+                                None,
+                                current_recovery_attempts.saturating_add(1),
+                                current_resume_flags | RESUME_FLAG_TRANSIENT_RETRY_PENDING,
+                                false,
+                            )
+                        } else {
+                            (
+                                HubBotJobStatus::Failed,
+                                None,
+                                Some(error),
+                                None,
+                                Some(format_time(now)),
+                                current_recovery_attempts,
+                                current_resume_flags,
+                                true,
+                            )
+                        }
+                    } else {
+                        (
+                            HubBotJobStatus::Failed,
+                            None,
+                            Some(error),
+                            None,
+                            Some(format_time(now)),
+                            current_recovery_attempts,
+                            current_resume_flags,
+                            false,
+                        )
+                    }
+                }
                 TerminalOutcome::Cancelled { reason } => (
                     HubBotJobStatus::Cancelled,
                     None,
                     Some(reason),
                     None,
                     Some(format_time(now)),
+                    current_recovery_attempts,
+                    current_resume_flags,
+                    false,
                 ),
             };
             let receipt = receipt.map(normalize_usage_receipt);
@@ -1271,6 +1356,7 @@ impl PoolInner {
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, progress_detail = ?, result_summary = ?, error = ?, finished_at = ?,
+                     recovery_attempts = ?, resume_flags = ?, recovery_alert_pending = ?,
                      input_tokens = ?, output_tokens = ?, total_tokens = ?,
                      tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
                      cost_usd = ?, cost_status = ?, trace_json = ?,
@@ -1283,6 +1369,9 @@ impl PoolInner {
                     result_summary,
                     error,
                     finished_at,
+                    next_recovery_attempts,
+                    next_resume_flags,
+                    recovery_alert_pending,
                     receipt_values.input_tokens,
                     receipt_values.output_tokens,
                     receipt_values.total_tokens,
@@ -1492,10 +1581,12 @@ impl WorkSessionPool {
     }
 
     /// Settle rows orphaned by a previous process. `background` / `routine`
-    /// rows with recovery budget go back to `queued`; over budget they fail
-    /// and are flagged for a CEO alert. `detached_turn` rows always fail
-    /// (their effects were already delivered live). Returns the number of
-    /// rows changed.
+    /// rows — plus `detached_turn` rows that were resumed from `waiting` or
+    /// carry an unfinished linked working plan — go back to `queued` when
+    /// recovery budget remains; over budget they fail and are flagged for a
+    /// CEO alert. Plain one-shot `detached_turn` rows fail immediately without
+    /// re-queueing (their effects were already delivered live). Returns the
+    /// number of rows changed.
     pub fn recover_interrupted_jobs(&self) -> Result<usize, JobsError> {
         let mut live: HashSet<i64> = self.inner.lock_running().keys().copied().collect();
         live.extend(self.inner.lock_queue().iter().map(|queued| queued.id));
@@ -1510,7 +1601,7 @@ impl WorkSessionPool {
         let tx = conn.transaction()?;
         let rows = {
             let mut statement = tx.prepare(
-                "SELECT id, kind, recovery_attempts FROM hubbot_jobs
+                "SELECT id, kind, recovery_attempts, resume_flags FROM hubbot_jobs
                  WHERE status IN ('queued', 'running') ORDER BY id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -1518,6 +1609,7 @@ impl WorkSessionPool {
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -1525,11 +1617,11 @@ impl WorkSessionPool {
         let finished_at = format_time(Utc::now());
         let mut changed = 0;
         let mut requeued = Vec::new();
-        for (id, kind, attempts) in rows {
+        for (id, kind, attempts, resume_flags) in rows {
             if live.contains(&id) {
                 continue;
             }
-            let resumable = kind != HubBotJobKind::DetachedTurn.as_str();
+            let resumable = is_job_resumable_on_restart(&tx, id, &kind, resume_flags)?;
             changed += if resumable && attempts < DEFAULT_MAX_RECOVERY_ATTEMPTS {
                 requeued.push(id);
                 tx.execute(
@@ -1564,15 +1656,33 @@ impl WorkSessionPool {
     /// Re-queued rows that still have no executor in this process.
     pub fn resumable_jobs(&self) -> Result<Vec<HubBotJobRecord>, JobsError> {
         let queued: HashSet<i64> = self.inner.lock_queue().iter().map(|job| job.id).collect();
-        let ids = self.select_job_ids(&format!(
-            "SELECT id FROM hubbot_jobs
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(&format!(
+            "SELECT id, kind, resume_flags FROM hubbot_jobs
              WHERE status = 'queued' AND resume_flags & {RESUME_FLAG_PENDING} != 0
-               AND kind IN ('background', 'routine') ORDER BY id"
+             ORDER BY id"
         ))?;
-        ids.into_iter()
-            .filter(|id| !queued.contains(id))
-            .map(|id| self.inner.require_job(id))
-            .collect()
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut resumable = Vec::new();
+        for (id, kind, resume_flags) in rows {
+            if queued.contains(&id) {
+                continue;
+            }
+            if is_job_resumable_on_restart(&conn, id, &kind, resume_flags)?
+                && let Some(record) = query_optional_record(&conn, id)?
+            {
+                resumable.push(record);
+            }
+        }
+        Ok(resumable)
     }
 
     /// Attach a fresh executor to a re-queued row and schedule it.
@@ -1726,9 +1836,10 @@ impl WorkSessionPool {
             if let Some(waiting) = waiting_match {
                 let updated = conn.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'running', finished_at = NULL, progress_detail = NULL, error = NULL
+                     SET status = 'running', finished_at = NULL, progress_detail = NULL,
+                         error = NULL, resume_flags = resume_flags | ?
                      WHERE id = ? AND status = 'waiting'",
-                    params![waiting.id],
+                    params![RESUME_FLAG_RESUMED_FROM_WAITING, waiting.id],
                 )?;
                 if updated == 1 {
                     if let Err(error) = acquire_job_lease(
@@ -1822,9 +1933,10 @@ impl WorkSessionPool {
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = 'queued', finished_at = NULL, progress_detail = NULL,
-                     error = NULL, steering_notes_json = ?
+                     error = NULL, steering_notes_json = ?,
+                     resume_flags = resume_flags | ?
                  WHERE id = ? AND status = 'waiting'",
-                params![notes_json, id],
+                params![notes_json, RESUME_FLAG_RESUMED_FROM_WAITING, id],
             )?;
             if updated == 0 {
                 return Err(JobsError::NotActive(id));
@@ -1884,6 +1996,20 @@ impl WorkSessionPool {
         let scope_key = validate_scope_key(scope_key)?;
         let conn = self.inner.lock_db();
         find_waiting_job_for_plan_conn(&conn, &scope_key, instance_id)
+    }
+
+    /// Find the newest open (`waiting`, `running`, or `queued`) job linked to
+    /// `(scope_key, instance_id)`. Prefers `waiting` when present so callers
+    /// can resume directly, otherwise returns an active `running`/`queued` job
+    /// so concurrent bot reports steer or sequence onto the same goal card.
+    pub fn find_open_job_for_plan(
+        &self,
+        scope_key: &str,
+        instance_id: Option<&str>,
+    ) -> Result<Option<HubBotJobRecord>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let conn = self.inner.lock_db();
+        find_open_job_for_plan_conn(&conn, &scope_key, instance_id)
     }
 
     /// Find the newest `waiting` job in `room_id` whose linked working plan is
@@ -2333,7 +2459,7 @@ impl WorkSessionPool {
                  WHERE scope_key = ? AND instance_id = ? AND revision = ?",
                 params![scope_key, existing.instance_id, existing.revision],
             )?;
-            sync_waiting_jobs_for_plan_tx(
+            let completed_waiting_ids = sync_waiting_jobs_for_plan_tx(
                 &tx,
                 &scope_key,
                 Some(existing.instance_id.as_str()),
@@ -2341,6 +2467,8 @@ impl WorkSessionPool {
                 &format_time(Utc::now()),
             )?;
             tx.commit()?;
+            drop(conn);
+            self.emit_batch_reports_for_completed_jobs(&completed_waiting_ids);
             return Ok(None);
         }
 
@@ -2397,7 +2525,7 @@ impl WorkSessionPool {
                 plan.updated_at,
             ],
         )?;
-        sync_waiting_jobs_for_plan_tx(
+        let completed_waiting_ids = sync_waiting_jobs_for_plan_tx(
             &tx,
             &scope_key,
             prev_instance_id
@@ -2407,6 +2535,8 @@ impl WorkSessionPool {
             &format_time(Utc::now()),
         )?;
         tx.commit()?;
+        drop(conn);
+        self.emit_batch_reports_for_completed_jobs(&completed_waiting_ids);
         Ok(Some(plan))
     }
 
@@ -2519,7 +2649,7 @@ impl WorkSessionPool {
                 binding.revision,
             ],
         )?;
-        sync_waiting_jobs_for_plan_tx(
+        let completed_waiting_ids = sync_waiting_jobs_for_plan_tx(
             &tx,
             &scope_key,
             Some(binding.instance_id.as_str()),
@@ -2527,7 +2657,28 @@ impl WorkSessionPool {
             &format_time(Utc::now()),
         )?;
         tx.commit()?;
+        drop(conn);
+        self.emit_batch_reports_for_completed_jobs(&completed_waiting_ids);
         Ok(plan)
+    }
+
+    /// Emit consolidated batch reports for any batched `waiting` jobs that were
+    /// closed out-of-band by a working-plan completion or clear so batches
+    /// never get stuck waiting on a silently completed member.
+    fn emit_batch_reports_for_completed_jobs(&self, completed_ids: &[i64]) {
+        for &job_id in completed_ids {
+            let Ok(record) = self.inner.require_job(job_id) else {
+                continue;
+            };
+            if record
+                .batch_id
+                .as_deref()
+                .is_some_and(|batch| !batch.trim().is_empty())
+                && let Ok(Some(report)) = self.inner.report_for_terminal(&record)
+            {
+                self.inner.emit_or_defer(report);
+            }
+        }
     }
 
     /// Find every active/blocked unfinished plan step owned by one stable bot id.
@@ -3752,70 +3903,196 @@ pub fn recover_expired_running_jobs(
 ) -> Result<LeaseRecoveryOutcome, JobsError> {
     let mut outcome = LeaseRecoveryOutcome::default();
 
-    let requeue_ids: Vec<i64> = {
+    let expired_rows: Vec<(i64, String, i64, i64)> = {
         let mut statement = conn.prepare(
-            "SELECT id FROM hubbot_jobs
-             WHERE status = 'running'
-               AND kind IN ('background', 'routine')
-               AND recovery_attempts < ?1
-               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?2
-             ORDER BY id ASC",
-        )?;
-        let rows = statement.query_map(params![max_recovery_attempts, now_ms], |row| {
-            row.get::<_, i64>(0)
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    for id in &requeue_ids {
-        conn.execute(
-            "UPDATE hubbot_jobs
-             SET status = 'queued', recovery_attempts = recovery_attempts + 1,
-                 lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL,
-                 error = NULL
-             WHERE id = ?1 AND status = 'running'
-               AND kind IN ('background', 'routine')
-               AND recovery_attempts < ?2
-               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?3",
-            params![id, max_recovery_attempts, now_ms],
-        )?;
-    }
-    outcome.requeued_job_ids = requeue_ids;
-
-    let failed_ids: Vec<i64> = {
-        let mut statement = conn.prepare(
-            "SELECT id FROM hubbot_jobs
+            "SELECT id, kind, recovery_attempts, resume_flags FROM hubbot_jobs
              WHERE status = 'running'
                AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?1
              ORDER BY id ASC",
         )?;
-        let rows = statement.query_map(params![now_ms], |row| row.get::<_, i64>(0))?;
+        let rows = statement.query_map(params![now_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    if !failed_ids.is_empty() {
-        let finished_at = format_time(parse_time_millis(now_ms));
-        for id in &failed_ids {
-            conn.execute(
+    let finished_at = format_time(parse_time_millis(now_ms));
+    for (id, kind, attempts, resume_flags) in expired_rows {
+        let resumable = is_job_resumable_on_restart(conn, id, &kind, resume_flags)?;
+        if resumable && attempts < max_recovery_attempts {
+            let updated = conn.execute(
+                "UPDATE hubbot_jobs
+                 SET status = 'queued', recovery_attempts = recovery_attempts + 1,
+                     lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL,
+                     error = NULL
+                 WHERE id = ?1 AND status = 'running'
+                   AND recovery_attempts < ?2
+                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?3",
+                params![id, max_recovery_attempts, now_ms],
+            )?;
+            if updated > 0 {
+                outcome.requeued_job_ids.push(id);
+            }
+        } else {
+            let error = if resumable {
+                LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR
+            } else {
+                LEASE_EXPIRED_NON_REQUEUEABLE_ERROR
+            };
+            let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = 'failed',
-                     error = CASE WHEN kind IN ('background', 'routine')
-                                 THEN ?2 ELSE ?3 END,
-                     finished_at = ?4,
+                     error = ?2,
+                     finished_at = ?3,
                      lease_owner = NULL, lease_expires_at_ms = NULL,
                      heartbeat_at_ms = NULL
                  WHERE id = ?1 AND status = 'running'
-                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?5",
-                params![
-                    id,
-                    LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR,
-                    LEASE_EXPIRED_NON_REQUEUEABLE_ERROR,
-                    finished_at,
-                    now_ms,
-                ],
+                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?4",
+                params![id, error, finished_at, now_ms],
             )?;
+            if updated > 0 {
+                outcome.failed_job_ids.push(id);
+            }
         }
     }
-    outcome.failed_job_ids = failed_ids;
     Ok(outcome)
+}
+
+/// Whether an interrupted `running`/`queued` job is safe to recover across a
+/// process restart or expired lease. `background` and `routine` jobs are
+/// always eligible; `detached_turn` rows are eligible ONLY when they were
+/// resumed out of `waiting` (`RESUME_FLAG_RESUMED_FROM_WAITING`) or still
+/// hold an unfinished linked working plan. Plain one-shot detached turns stay
+/// non-requeueable because their live effects may already have been delivered.
+fn is_job_resumable_on_restart(
+    conn: &Connection,
+    id: i64,
+    kind: &str,
+    resume_flags: i64,
+) -> Result<bool, JobsError> {
+    if kind != HubBotJobKind::DetachedTurn.as_str() {
+        return Ok(true);
+    }
+    if resume_flags & RESUME_FLAG_RESUMED_FROM_WAITING != 0 {
+        return Ok(true);
+    }
+    let Some(record) = query_optional_record(conn, id)? else {
+        return Ok(false);
+    };
+    Ok(linked_working_plan_for_job(conn, &record)?.is_some_and(|plan| plan.has_unfinished_steps()))
+}
+
+fn contains_status_code(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(code) {
+        let idx = start + pos;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after = idx + needle.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Conservative classifier for job execution errors that are safe to park in
+/// `waiting` (bounded by `DEFAULT_MAX_RECOVERY_ATTEMPTS`) when a multi-step
+/// working plan still has unfinished steps.
+///
+/// Cancellation, hard auth/config rejections, and 4xx client errors are never
+/// transient and always fail terminally.
+pub(crate) fn is_transient_job_error(error: &str) -> bool {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    const NON_TRANSIENT_MARKERS: [&str; 17] = [
+        "cancelled",
+        "canceled",
+        "취소",
+        "unsupported hubbot llm provider",
+        "invalid hubbot llm configuration",
+        "llm config unavailable",
+        "at least one chat message is required",
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "invalid api key",
+        "authentication failed",
+        "bad request",
+        "unprocessable",
+        "model not found",
+        "permission denied",
+        "access denied",
+    ];
+    if NON_TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || ["400", "401", "403", "404", "422"]
+            .iter()
+            .any(|code| contains_status_code(&lower, code))
+    {
+        return false;
+    }
+
+    const TRANSIENT_MARKERS: [&str; 24] = [
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "overloaded",
+        "overload",
+        "service unavailable",
+        "temporarily unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "timed out",
+        "timeout",
+        "deadline elapsed",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connection error",
+        "reset by peer",
+        "broken pipe",
+        "unexpected eof",
+        "dns error",
+        "failed to connect",
+        "connect error",
+        "broker request failed",
+    ];
+    TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || ["408", "429", "500", "502", "503", "504", "529"]
+            .iter()
+            .any(|code| contains_status_code(&lower, code))
+}
+
+fn transient_waiting_progress_detail(plan: &WorkingPlan, error: &str) -> String {
+    let next = plan
+        .waiting_progress_detail()
+        .unwrap_or_else(|| "남은 단계 진행 대기".to_owned());
+    clip(
+        &format!(
+            "일시적 오류로 대기 전환 (재시도 가능) · {next} · 사유: {}",
+            error.trim()
+        ),
+        160,
+    )
 }
 
 /// Whether the row is still actively running. Waiting, queued, terminal, or
@@ -3863,7 +4140,10 @@ fn linked_working_plan_for_job(
             _ => Ok(None),
         };
     }
-    if job.kind == HubBotJobKind::Background {
+    if matches!(
+        job.kind,
+        HubBotJobKind::Background | HubBotJobKind::DetachedTurn
+    ) {
         return query_working_plan(conn, &format!("job:{}", job.id));
     }
     Ok(None)
@@ -3888,6 +4168,39 @@ fn find_waiting_job_for_plan_conn(
         .and_then(|raw| raw.parse::<i64>().ok())
         && let Some(job) = query_optional_record(conn, job_id)?
         && job.status == HubBotJobStatus::Waiting
+    {
+        return Ok(Some(job));
+    }
+    Ok(None)
+}
+
+fn find_open_job_for_plan_conn(
+    conn: &Connection,
+    scope_key: &str,
+    instance_id: Option<&str>,
+) -> Result<Option<HubBotJobRecord>, JobsError> {
+    if let Some(waiting) = find_waiting_job_for_plan_conn(conn, scope_key, instance_id)? {
+        return Ok(Some(waiting));
+    }
+    for status in [HubBotJobStatus::Running, HubBotJobStatus::Queued] {
+        let jobs = query_records(conn, Some(status), 100)?;
+        for job in jobs {
+            if let Some(plan) = linked_working_plan_for_job(conn, &job)?
+                && plan.scope_key == scope_key
+                && instance_id.is_none_or(|expected| plan.instance_id == expected)
+            {
+                return Ok(Some(job));
+            }
+        }
+    }
+    if let Some(job_id) = scope_key
+        .strip_prefix("job:")
+        .and_then(|raw| raw.parse::<i64>().ok())
+        && let Some(job) = query_optional_record(conn, job_id)?
+        && matches!(
+            job.status,
+            HubBotJobStatus::Waiting | HubBotJobStatus::Running | HubBotJobStatus::Queued
+        )
     {
         return Ok(Some(job));
     }
@@ -3928,7 +4241,7 @@ fn sync_waiting_jobs_for_plan_tx(
     match_instance_id: Option<&str>,
     new_plan: Option<&WorkingPlan>,
     finished_at_rfc3339: &str,
-) -> Result<(), JobsError> {
+) -> Result<Vec<i64>, JobsError> {
     let mut matched_ids = Vec::new();
     {
         let mut statement = conn.prepare(
@@ -3957,6 +4270,7 @@ fn sync_waiting_jobs_for_plan_tx(
         }
     }
     let new_plan_json = new_plan.map(serde_json::to_string).transpose()?;
+    let mut completed_ids = Vec::new();
     for job_id in matched_ids {
         if let Some(ref json) = new_plan_json {
             conn.execute(
@@ -3972,16 +4286,19 @@ fn sync_waiting_jobs_for_plan_tx(
                 )?;
             }
             _ => {
-                conn.execute(
+                let updated = conn.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'completed', progress_detail = NULL, finished_at = ?
+                     SET status = 'completed', progress_detail = NULL, error = NULL, finished_at = ?
                      WHERE id = ? AND status = 'waiting'",
                     params![finished_at_rfc3339, job_id],
                 )?;
+                if updated > 0 {
+                    completed_ids.push(job_id);
+                }
             }
         }
     }
-    Ok(())
+    Ok(completed_ids)
 }
 
 /// Idempotently migrate legacy `hubbot_jobs` tables whose SQLite `CHECK`
@@ -4714,12 +5031,13 @@ pub fn format_job_start_ack(job: &HubBotJobRecord) -> String {
 /// background jobs and non-completed states keep the clean work-session
 /// report card (`📋 [작업 완료 · 제목]` / `⚠️ [작업 중단 · 제목]`).
 pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
+    let primary_detail = if job.status == HubBotJobStatus::Waiting && job.result_summary.is_none() {
+        job.progress_detail.as_deref().or(job.error.as_deref())
+    } else {
+        job.result_summary.as_deref().or(job.error.as_deref())
+    };
     if job.kind == HubBotJobKind::DetachedTurn {
-        let detail = job
-            .result_summary
-            .as_deref()
-            .or(job.error.as_deref())
-            .unwrap_or("");
+        let detail = primary_detail.unwrap_or("");
         return match job.status {
             HubBotJobStatus::Completed | HubBotJobStatus::Waiting => {
                 let text = clip_reply(detail);
@@ -4759,12 +5077,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             || job.title.starts_with("봇 보고 분석")
             || job.title.starts_with("외부 봇 회신 확인"))
     {
-        let detail = job
-            .result_summary
-            .as_deref()
-            .or(job.error.as_deref())
-            .unwrap_or("")
-            .trim();
+        let detail = primary_detail.unwrap_or("").trim();
         return if detail.is_empty() {
             "세부 결과 없음".to_owned()
         } else {
@@ -4780,11 +5093,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             format!("🔎 [작업 진행 중 · {}]", clip(&job.title, 80))
         }
     };
-    let detail = job
-        .result_summary
-        .as_deref()
-        .or(job.error.as_deref())
-        .unwrap_or("세부 결과 없음");
+    let detail = primary_detail.unwrap_or("세부 결과 없음");
     format!("{heading}\n{}", clip_reply(detail))
 }
 
@@ -8091,5 +8400,507 @@ mod tests {
             Some("5단계 모두 완료했습니다.")
         );
         assert_eq!(done.steering_notes(), vec!["2~4단계 진행", "5단계 마무리"]);
+    }
+
+    #[test]
+    fn transient_job_error_classifier_distinguishes_retryable_from_hard_failures() {
+        for retryable in [
+            "LLM provider error: HTTP 429 Too Many Requests",
+            "LLM provider error: rate_limit_exceeded",
+            "LLM turn timed out after 30000ms",
+            "LLM provider error: HTTP 500 Internal Server Error",
+            "LLM provider error: HTTP 502 Bad Gateway",
+            "LLM provider error: HTTP 503 Service Unavailable",
+            "LLM provider error: HTTP 504 Gateway Timeout",
+            "LLM provider error: HTTP 529 overloaded",
+            "broker returned HTTP 502: upstream gateway error",
+            "broker request failed: connection refused",
+            "connection reset by peer",
+            "HTTP 408 Request Timeout",
+        ] {
+            assert!(
+                is_transient_job_error(retryable),
+                "expected transient error: {retryable}"
+            );
+        }
+
+        for terminal in [
+            "",
+            "job cancelled",
+            "LLM turn was cancelled",
+            "작업이 취소되었습니다",
+            "unsupported HubBot LLM provider: unknown",
+            "invalid HubBot LLM configuration: missing api_key",
+            "LLM config unavailable",
+            "LLM provider error: HTTP 401 Unauthorized: invalid_api_key",
+            "LLM provider error: HTTP 403 Forbidden",
+            "LLM provider error: HTTP 400 Bad Request",
+            "LLM provider error: HTTP 404 Not Found: model not found",
+            "LLM provider error: HTTP 422 Unprocessable Entity",
+            "unexpected internal logic bug",
+            "job 15032 failed validation",
+        ] {
+            assert!(
+                !is_transient_job_error(terminal),
+                "expected non-transient error: {terminal}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_failure_on_unfinished_plan_preserves_waiting_until_cap_then_fails_terminally()
+     {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let pool_turn1 = pool.clone();
+
+        // Turn 1 writes a 3-step plan (step 1 done, 2..3 pending) then hits a transient 503 error.
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("다단계 점검", "3단계 점검 실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "3단계 점검".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계 완료".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: Some("ok".to_owned()),
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계 분석".to_owned(),
+                                            status: "in_progress".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                        WorkingPlanStep {
+                                            content: "3단계 보고".to_owned(),
+                                            status: "pending".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write plan")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save card plan");
+                        Err("LLM provider error: HTTP 503 Service Unavailable".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        let paused = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(paused.status, HubBotJobStatus::Waiting);
+        assert!(paused.finished_at.is_none());
+        assert_eq!(
+            paused.error.as_deref(),
+            Some("LLM provider error: HTTP 503 Service Unavailable")
+        );
+        assert!(
+            paused.progress_detail.as_deref().is_some_and(
+                |detail| detail.contains("일시적 오류") && detail.contains("2단계 대기")
+            ),
+            "unexpected progress_detail: {:?}",
+            paused.progress_detail
+        );
+        assert_eq!(pool.recovery_attempts(job.id).expect("attempts"), 1);
+        assert!(pool.pending_recovery_alerts().expect("alerts").is_empty());
+
+        // Turn 2 resumes the SAME job_id and hits another transient error -> budget exhausted -> terminal Failed + alert!
+        pool.resume_waiting_job(
+            job.id,
+            Some("재시도"),
+            |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| async {
+                Err("LLM turn timed out after 30000ms".to_owned())
+            },
+        )
+        .expect("resume");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("LLM turn timed out after 30000ms")
+        );
+        let alerts = pool.pending_recovery_alerts().expect("alerts");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].id, job.id);
+    }
+
+    #[tokio::test]
+    async fn non_transient_failure_on_unfinished_plan_fails_terminally_immediately() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let pool_turn = pool.clone();
+
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("인증 오류 테스트", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "인증 테스트".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![WorkingPlanStep {
+                                        content: "1단계 대기".to_owned(),
+                                        status: "in_progress".to_owned(),
+                                        owner_bot_id: None,
+                                        evidence: None,
+                                    }],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write plan")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save card plan");
+                        Err("LLM provider error: HTTP 401 Unauthorized: invalid_api_key".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert_eq!(pool.recovery_attempts(job.id).expect("attempts"), 0);
+        let alerts = pool.pending_recovery_alerts().expect("alerts");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].id, job.id);
+    }
+
+    #[tokio::test]
+    async fn detached_turn_with_unfinished_plan_or_resumed_flag_recovers_on_restart() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = SecretRedactor::default();
+
+        let (plain_id, plan_id, resumed_id, over_budget_id) = {
+            let conn = pool.lock_db();
+            let plain_id = insert_raw_job(
+                &conn,
+                "plain detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            let plan_id = insert_raw_job(
+                &conn,
+                "planned detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            let resumed_id = insert_raw_job(
+                &conn,
+                "resumed detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            conn.execute(
+                "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+                params![RESUME_FLAG_RESUMED_FROM_WAITING, resumed_id],
+            )
+            .expect("flag resumed");
+            let over_budget_id = insert_raw_job(
+                &conn,
+                "over budget detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                DEFAULT_MAX_RECOVERY_ATTEMPTS,
+            );
+            conn.execute(
+                "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+                params![RESUME_FLAG_RESUMED_FROM_WAITING, over_budget_id],
+            )
+            .expect("flag over_budget");
+            insert_progress_row(&conn, plan_id, None).expect("progress row");
+            (plain_id, plan_id, resumed_id, over_budget_id)
+        };
+
+        let plan = pool
+            .write_working_plan(
+                "task:212",
+                &WorkingPlanWrite {
+                    goal: "장기 목표".to_owned(),
+                    phase: "active".to_owned(),
+                    steps: vec![
+                        WorkingPlanStep {
+                            content: "1단계 완료".to_owned(),
+                            status: "completed".to_owned(),
+                            owner_bot_id: None,
+                            evidence: None,
+                        },
+                        WorkingPlanStep {
+                            content: "2단계 진행 중".to_owned(),
+                            status: "in_progress".to_owned(),
+                            owner_bot_id: None,
+                            evidence: None,
+                        },
+                    ],
+                    ..WorkingPlanWrite::default()
+                },
+                &redactor,
+            )
+            .expect("write plan")
+            .expect("plan");
+        pool.save_job_plan(plan_id, &plan).expect("save plan");
+        drop(pool);
+
+        // Simulated process restart: re-open pool on the same DB.
+        let (restarted, _) = pool_with_reports(&db, 1);
+
+        // Plain detached_turn still fails immediately without alert.
+        let plain = restarted.get_job(plain_id).expect("get").expect("row");
+        assert_eq!(plain.status, HubBotJobStatus::Failed);
+        assert_eq!(plain.error.as_deref(), Some(INTERRUPTED_ERROR));
+
+        // Detached turns with unfinished working plan OR RESUME_FLAG_RESUMED_FROM_WAITING are re-queued!
+        let resumable_ids: Vec<i64> = restarted
+            .resumable_jobs()
+            .expect("resumable")
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(resumable_ids, vec![plan_id, resumed_id]);
+
+        // Resumed detached_turn over budget fails terminally AND flags CEO recovery alert.
+        let over = restarted
+            .get_job(over_budget_id)
+            .expect("get")
+            .expect("row");
+        assert_eq!(over.status, HubBotJobStatus::Failed);
+        assert_eq!(over.error.as_deref(), Some(RESTART_BUDGET_EXHAUSTED_ERROR));
+        let alert_ids: Vec<i64> = restarted
+            .pending_recovery_alerts()
+            .expect("alerts")
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(alert_ids, vec![over_budget_id]);
+    }
+
+    #[test]
+    fn recover_expired_running_jobs_requeues_resumed_or_planned_detached_turn() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let plain_id = insert_raw_job(
+            &conn,
+            "plain detached",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+        let resumed_id = insert_raw_job(
+            &conn,
+            "resumed detached",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+        conn.execute(
+            "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+            params![RESUME_FLAG_RESUMED_FROM_WAITING, resumed_id],
+        )
+        .expect("set resumed flag");
+        let over_budget_id = insert_raw_job(
+            &conn,
+            "resumed over budget",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            DEFAULT_MAX_RECOVERY_ATTEMPTS,
+        );
+        conn.execute(
+            "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+            params![RESUME_FLAG_RESUMED_FROM_WAITING, over_budget_id],
+        )
+        .expect("set over-budget resumed flag");
+
+        let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+            .expect("recover expired");
+        assert_eq!(outcome.requeued_job_ids, vec![resumed_id]);
+        assert_eq!(outcome.failed_job_ids, vec![plain_id, over_budget_id]);
+
+        assert_eq!(
+            lease_columns(&conn, plain_id).error.as_deref(),
+            Some(LEASE_EXPIRED_NON_REQUEUEABLE_ERROR)
+        );
+        let resumed_row = lease_columns(&conn, resumed_id);
+        assert_eq!(resumed_row.status, "queued");
+        assert_eq!(resumed_row.recovery_attempts, 1);
+        assert_eq!(
+            lease_columns(&conn, over_budget_id).error.as_deref(),
+            Some(LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR)
+        );
+    }
+
+    #[tokio::test]
+    async fn completing_plan_out_of_band_flushes_waiting_batch_report() {
+        let db = TestDb::new();
+        let (pool, reports) = pool_with_reports(&db, 2);
+        let pool_for_job = pool.clone();
+
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("배치 다단계", "2단계 작업")
+                    .in_batch("batch-plan-sync")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_for_job.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "배치 목표".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계".to_owned(),
+                                            status: "pending".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save");
+                        Ok("1단계 완료".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+        // Waiting batched job must NEVER emit a premature batch report.
+        assert!(reports.lock().unwrap().is_empty());
+
+        // Completing the linked plan out-of-band closes the waiting job AND flushes its batch report!
+        let scope = format!("job:{}", job.id);
+        let plan = pool.read_working_plan(&scope).expect("read").expect("plan");
+        pool.write_working_plan(
+            &scope,
+            &WorkingPlanWrite {
+                goal: plan.goal,
+                phase: "complete".to_owned(),
+                steps: plan
+                    .steps
+                    .into_iter()
+                    .map(|mut step| {
+                        step.status = "completed".to_owned();
+                        step
+                    })
+                    .collect(),
+                expected_instance_id: Some(plan.instance_id),
+                expected_revision: Some(plan.revision),
+                ..WorkingPlanWrite::default()
+            },
+            &SecretRedactor::default(),
+        )
+        .expect("complete plan");
+
+        let finished = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(finished.status, HubBotJobStatus::Completed);
+        assert!(finished.finished_at.is_some());
+        let emitted = reports.lock().unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].batch_id.as_deref(), Some("batch-plan-sync"));
     }
 }

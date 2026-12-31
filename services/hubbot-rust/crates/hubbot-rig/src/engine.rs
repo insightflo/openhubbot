@@ -7450,13 +7450,15 @@ impl HubBotEngine {
                     .filter_map(|report| report.origin_outreach_id)
                     .max(),
             });
-        let resume_waiting_id = binding.as_ref().and_then(|binding| {
+        let open_job = binding.as_ref().and_then(|binding| {
             self.pool
-                .find_waiting_job_for_plan(&binding.scope_key, Some(binding.instance_id.as_str()))
+                .find_open_job_for_plan(&binding.scope_key, Some(binding.instance_id.as_str()))
                 .ok()
                 .flatten()
-                .map(|job| job.id)
         });
+        let binding_identity = binding
+            .as_ref()
+            .map(|b| (b.scope_key.clone(), b.instance_id.clone()));
         let input = bot_report_digestion_job_input_with_schedules(
             bot_id,
             &reports_to_digest,
@@ -7474,23 +7476,28 @@ impl HubBotEngine {
                 .filter_map(|report| report.report_message_id)
                 .collect(),
         });
-        let dispatch_result = if let Some(waiting_id) = resume_waiting_id {
-            match self.resume_waiting_job_with_config(
-                waiting_id,
-                None,
-                input.clone(),
-                config.clone(),
-            ) {
-                Ok(job) => Ok(job),
-                Err(_) => self.spawn_background_job_with_config(input, config),
-            }
+        let dispatch_result = if let (Some(target_job), Some((scope_key, instance_id))) =
+            (open_job, binding_identity)
+        {
+            self.dispatch_bot_report_for_open_job(
+                target_job.id,
+                bot_id,
+                &scope_key,
+                &instance_id,
+                missing_id_count,
+                &reports_to_digest,
+                input,
+                config,
+            )
+            .await
         } else {
             self.spawn_background_job_with_config(input, config)
+                .map(|job| (job, false))
         };
         match dispatch_result {
-            Ok(job) => tracing::info!(
+            Ok((job, attached_to_existing)) => tracing::info!(
                 job_id = job.id,
-                resumed = resume_waiting_id == Some(job.id),
+                resumed = attached_to_existing,
                 bot = %bot_id,
                 reports = reports_to_digest.len(),
                 duplicate_reports = duplicate_count,
@@ -7504,6 +7511,106 @@ impl HubBotEngine {
                 "failed to queue bot-report digestion job"
             ),
         }
+    }
+
+    /// Route a plan-bound bot report onto an existing open (`waiting`,
+    /// `queued`, or `running`) job for the same working plan instance so
+    /// concurrent bot reports never fragment into duplicate job cards.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_bot_report_for_open_job(
+        &self,
+        target_id: i64,
+        bot_id: &str,
+        scope_key: &str,
+        instance_id: &str,
+        missing_id_count: usize,
+        reports_to_digest: &[BotReportInput],
+        mut input: HubBotJobInput,
+        config: HubBotConfig,
+    ) -> Result<(HubBotJobRecord, bool), EngineError> {
+        let refresh_binding = |input: &mut HubBotJobInput| {
+            let Some(ctx) = input.report_context.as_mut() else {
+                return;
+            };
+            let fresh = self
+                .pool
+                .matching_report_plan_bindings(bot_id)
+                .unwrap_or_default();
+            if fresh.len() == 1
+                && fresh[0].scope_key == scope_key
+                && fresh[0].instance_id == instance_id
+            {
+                ctx.binding = fresh.into_iter().next();
+                ctx.plan_write_allowed = missing_id_count == 0;
+            } else {
+                ctx.binding = None;
+                ctx.plan_write_allowed = false;
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut waited_for_active = false;
+        loop {
+            let Some(current) = self.pool.get_job(target_id)? else {
+                break;
+            };
+            match current.status {
+                HubBotJobStatus::Waiting => {
+                    if waited_for_active {
+                        refresh_binding(&mut input);
+                    }
+                    match self.resume_waiting_job_with_config(
+                        target_id,
+                        None,
+                        input.clone(),
+                        config.clone(),
+                    ) {
+                        Ok(job) => return Ok((job, true)),
+                        Err(_) => {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            waited_for_active = true;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+                HubBotJobStatus::Queued | HubBotJobStatus::Running => {
+                    let active_report_bot = lock_mutex(&self.digest_origins)
+                        .get(&target_id)
+                        .map(|meta| meta.bot_id.clone());
+                    let can_steer_directly = active_report_bot
+                        .as_deref()
+                        .is_none_or(|active_bot| active_bot == bot_id);
+                    if can_steer_directly {
+                        let steering_note =
+                            format_bot_report_steering_note(bot_id, reports_to_digest);
+                        if self.pool.steer_job(target_id, &steering_note).is_ok() {
+                            tracing::info!(
+                                job_id = target_id,
+                                bot = %bot_id,
+                                reports = reports_to_digest.len(),
+                                "steered concurrent bot report into active goal job"
+                            );
+                            return Ok((current, true));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    waited_for_active = true;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                HubBotJobStatus::Completed
+                | HubBotJobStatus::Failed
+                | HubBotJobStatus::Cancelled => {
+                    break;
+                }
+            }
+        }
+        refresh_binding(&mut input);
+        self.spawn_background_job_with_config(input, config)
+            .map(|job| (job, false))
     }
 
     /// Resolve an LLM configuration usable for background digestion.
@@ -13013,6 +13120,31 @@ fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> H
     bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
 }
 
+fn format_bot_report_steering_note(bot_id: &str, reports: &[BotReportInput]) -> String {
+    let mut ordered: Vec<&BotReportInput> = reports.iter().collect();
+    ordered.sort_by_key(|report| report.report_message_id.unwrap_or(0));
+    let bot_name = ordered
+        .iter()
+        .rev()
+        .find_map(|report| {
+            let name = report.bot_name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .unwrap_or_else(|| bot_id.to_owned());
+    let mut note = format!("[봇 보고 추가 수신 · {bot_name} ({bot_id})]");
+    for report in ordered {
+        let id_label = report
+            .report_message_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "(id 없음)".to_owned());
+        note.push_str(&format!(
+            "\n- {id_label}: {}",
+            clip_chars(&report.text, BOT_REPORT_PROMPT_CLIP_CHARS)
+        ));
+    }
+    note
+}
+
 fn bot_report_digestion_job_input_with_schedules(
     bot_id: &str,
     reports: &[BotReportInput],
@@ -13648,13 +13780,19 @@ async fn resume_after_restart(
             tracing::warn!(error = %error, job_id = job.id, "failed to read resume flags");
             RESUME_FLAG_OUTREACH_FOLLOWUP | RESUME_FLAG_BOT_REPORT
         });
+        let plan_scope_override = runtime
+            .pool
+            .linked_working_plan(job.id)
+            .ok()
+            .flatten()
+            .map(|plan| plan.scope_key);
         let extras = BackgroundJobExtras {
             report_context: None,
             is_outreach_followup: flags & RESUME_FLAG_OUTREACH_FOLLOWUP != 0,
             is_bot_report_child: flags & RESUME_FLAG_BOT_REPORT != 0,
             request_anchor: runtime.pool.request_anchor(job.id),
             turn_prompt_override: None,
-            plan_scope_override: None,
+            plan_scope_override,
         };
         let job_runtime = runtime.clone();
         runtime
@@ -13723,7 +13861,12 @@ fn resumed_job_context_block(
     let mut block = String::from(
         "[재개된 작업 맥락]\n이 작업은 프로세스 재시작으로 중단된 뒤 다시 실행 중입니다. 이미 성공한 도구 호출은 반복하지 마세요. 결과를 알 수 없는 호출은 절대 재시도하지 말고 대표님께 실제 처리 여부를 확인해 달라고 요청하세요.",
     );
-    if let Ok(Some(plan)) = pool.read_working_plan(&scope_key) {
+    let linked_plan = pool
+        .linked_working_plan(job.id)
+        .ok()
+        .flatten()
+        .or_else(|| pool.read_working_plan(&scope_key).ok().flatten());
+    if let Some(plan) = linked_plan {
         block.push_str("\n\n");
         block.push_str(&render_working_plan_block(&plan));
     }
