@@ -95,7 +95,9 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         after2 = self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (relay2_id,))[0][0]
         self.assertEqual(after2, 1, "cancelling approval must mark virtual 'dashboard' relay delivered=1")
 
-        # 3) HubBot-requested approval decided -> receipt to 'hubbot' MUST NOT stay delivered=0
+        # 3) HubBot-requested approval decided -> relay starts at delivered=0, transitions to 1,
+        #    receipt to 'hubbot' and async processHubBotTurn offline fallback to 'dashboard' are
+        #    both born atomically with delivered=1 (never transiently observed as delivered=0!).
         st, ap3 = self.h.req("POST", "/api/approvals", {
             "requester_id": "hubbot",
             "title": "허브봇 자체 승인 테스트",
@@ -103,12 +105,47 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
         })
         self.assertEqual(st, 201, ap3)
         ap3_id = int(ap3["approval"]["id"])
+        relay3_id = int(ap3["approval"]["relay_message_id"])
+        row3 = self.h.sql_all("SELECT to_id, delivered FROM messages WHERE id = ?", (relay3_id,))[0]
+        self.assertEqual(row3[0], "dashboard")
+        self.assertEqual(row3[1], 0, "pending approval relay must start delivered=0 before decision")
+
         st, dec3 = self.h.req_as_person("POST", f"/api/approvals/{ap3_id}/decide", {"decision": "approved", "decided_by": "dashboard"})
         self.assertEqual(st, 200, dec3)
-        undelivered_virtual = self.h.sql_all(
-            "SELECT id, to_id FROM messages WHERE delivered = 0 AND to_id IN ('dashboard', 'hubbot')",
+        self.assertEqual(
+            self.h.sql_all("SELECT delivered FROM messages WHERE id = ?", (relay3_id,))[0][0],
+            1,
+            "deciding ap3 must mark its dashboard relay delivered=1",
         )
-        self.assertEqual(undelivered_virtual, [], f"virtual targets leaked undelivered rows: {undelivered_virtual}")
+
+        # Actively read SQLite WAL while async processHubBotTurn writes the hubbot -> dashboard
+        # offline fallback reply: assert ZERO transient delivered=0 rows on every read snapshot,
+        # and verify the fallback row actually lands born-settled with delivered=1.
+        deadline = time.monotonic() + 5.0
+        fallback_rows: list[tuple[Any, ...]] = []
+        while time.monotonic() < deadline:
+            undelivered_virtual = self.h.sql_all(
+                "SELECT id, to_id FROM messages WHERE delivered = 0 AND to_id IN ('dashboard', 'hubbot')",
+            )
+            self.assertEqual(
+                undelivered_virtual,
+                [],
+                f"virtual targets leaked transient/persisted undelivered rows: {undelivered_virtual}",
+            )
+            fallback_rows = self.h.sql_all(
+                "SELECT id, delivered FROM messages WHERE from_id = 'hubbot' AND to_id = 'dashboard' AND id > ?",
+                (relay3_id,),
+            )
+            if fallback_rows:
+                break
+        self.assertTrue(
+            fallback_rows,
+            "expected async processHubBotTurn offline fallback row (hubbot -> dashboard) to be written",
+        )
+        self.assertTrue(
+            all(int(r[1]) == 1 for r in fallback_rows),
+            f"hubbot -> dashboard fallback row must be born atomically with delivered=1: {fallback_rows}",
+        )
 
     def test_4b_readonly_history_vs_explicit_bot_receipt_contract(self) -> None:
         st, human = self.h.req("POST", "/api/peers", {"alias": "대표", "role": "human", "summary": "CEO"})
