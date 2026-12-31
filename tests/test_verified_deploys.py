@@ -95,6 +95,23 @@ class VerifiedDeploysTest(OneCardTestCase):
         })
         self.assertEqual(turn["sender_id"], "dashboard")
 
+    def test_hubbot_hears_what_is_missing_before_its_card(self) -> None:
+        self.engine.verdict = LACKS
+        body = {"requester_id": "hubbot", "title": TITLE, "summary": "CI 6/6 통과. v1.2를 배포할까요?", "options": ["진행", "보류"]}
+        status, payload = self.request("POST", "/api/approvals", body)
+        self.assertEqual((status, payload["ok"]), (200, False), payload)
+        for part in ("검토:", "백업:", "다시 올리면 바로 승인"):
+            self.assertIn(part, payload["lacking"])
+        # No card, and no line in the owner's room.
+        self.assertEqual((self.pending(), self.engine.turns, self.said("direct:hubbot")), ([], [], []))
+        # Still missing: now the person is asked, on the reading just made.
+        read = len(self.engine.read)
+        card = self.deploy("hubbot", summary="CI 6/6 통과, 검토는 아직. v1.2를 배포할까요?")
+        time.sleep(0.5)
+        self.assertEqual(self.pending(), [card["id"]])
+        self.assertEqual(len(self.engine.read), read + 1)
+        self.assertEqual(self.engine.turns, [])
+
     def test_what_is_missing_goes_back_once_and_then_to_the_person(self) -> None:
         self.engine.verdict = LACKS
         first = self.deploy(summary="CI 6/6 통과. v1.2를 배포할까요?")

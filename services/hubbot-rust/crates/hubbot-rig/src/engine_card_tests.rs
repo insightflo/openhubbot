@@ -310,6 +310,29 @@ async fn what_was_just_answered_is_not_asked_again() {
 }
 
 #[tokio::test]
+async fn a_card_that_lacks_a_check_comes_back_to_hubbot() {
+    let llm = new_work_model(vec![
+        tidy_card(json!([])),
+        openai_response_text("검토를 먼저 받겠습니다."),
+    ])
+    .await;
+    let broker = MockHttpServer::start(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (200, json!({"config": {}, "rooms": [], "peers": []})),
+            ("POST", "/api/approvals") => (200, json!({"ok": false, "lacking": "요청에 없는 것:\n- 검토"})),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    engine
+        .handle_turn(turn_request("배포 준비해", test_config(&llm.url("/v1"))))
+        .await;
+    let next = &llm.requests()[1].body;
+    assert!(next.contains("카드를 올리지 않았습니다. 요청에 없는 것"), "{next}");
+}
+
+#[tokio::test]
 async fn an_approval_in_the_tasks_own_room_can_close_that_task() {
     // The card goes to the task's room although it was asked for elsewhere.
     let bound = json!([{

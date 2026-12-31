@@ -11750,21 +11750,30 @@ function hubBotVirtualApprovalRequester(): PeerWithAlias {
   };
 }
 
-/** What the person already answered to the very question HubBot is about to ask, unless it says why it asks again. */
-async function alreadyAnsweredForHubBot(body: Record<string, unknown>): Promise<Response | null> {
+/**
+ * Why a card HubBot is about to make does not come: the person already answered
+ * that very question, or it is a deploy that lacks a check (verified_deploys.ts).
+ * Not when HubBot says why it asks again.
+ */
+async function refusalForHubBot(body: Record<string, unknown>): Promise<Response | null> {
   if (typeof body.requester_id !== "string" || body.requester_id.trim().toLowerCase() !== HUBBOT_ID) return null;
   if (typeof body.repeat_reason === "string" && body.repeat_reason.trim()) return null;
   if (Array.isArray(body.fields) && body.fields.length) return null;
   const { title, summary } = validateApprovalTextFields(body.title, body.summary);
+  const options = normalizeApprovalOptions(body.options !== undefined ? body.options : body.choices, title, summary);
+  const lacking = verifiedDeploys.beforeCard({ requesterId: HUBBOT_ID, title, summary, options, multiSelect: body.multi_select === true });
   const answered = await approvalMerge.answeredBefore({
     title,
     summary,
-    options: normalizeApprovalOptions(body.options !== undefined ? body.options : body.choices, title, summary),
+    options,
     targetHumanId: resolveApprovalTargetHuman(body.target_human_id).id,
     roomId: resolveApprovalTaskBinding(body.task_id, normalizeRoomId(body.source_room_id)).roomId,
     multiSelect: body.multi_select === true,
   });
-  return answered ? Response.json({ ok: false, already_answered: answered }, { headers: { "Cache-Control": "no-store" } }) : null;
+  const refusal = answered ? { already_answered: answered } : { lacking: await lacking };
+  return answered || "lacking" in refusal && refusal.lacking
+    ? Response.json({ ok: false, ...refusal }, { headers: { "Cache-Control": "no-store" } })
+    : null;
 }
 
 function handleCreateHumanApproval(body: Record<string, unknown>): { approval: HumanApprovalPublic; message_id: number } {
@@ -26962,6 +26971,7 @@ const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
     };
   },
   compared: (id) => approvalMerge.compared(id),
+  isHubBot: isHubBotTargetId,
   approve: (id, choice) => {
     const card = getHumanApproval(id);
     const picks = Boolean(card && card.options.length >= APPROVAL_OPTION_MIN_COUNT);
@@ -29097,8 +29107,8 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/approvals": {
           // A bot asks for approval only as itself (never as hubbot / another bot).
           bindPeerIdentity(req, body, ["requester_id"]);
-          const answered = await alreadyAnsweredForHubBot(body);
-          if (answered) return answered;
+          const refusal = await refusalForHubBot(body);
+          if (refusal) return refusal;
           // HubBot gave up waiting: it would never hear of this card and make another one.
           if (req.signal.aborted) return Response.json({ error: "request_aborted" }, { status: 499 });
           const result = handleCreateHumanApproval(body);

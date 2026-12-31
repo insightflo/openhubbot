@@ -11574,6 +11574,13 @@ pub async fn execute_broker_action_with_jobs(
                         &value["already_answered"],
                     ))
                 }
+                // Nor here: a deploy that lacks a check the person counts on.
+                Ok(value) if value["lacking"].is_string() => {
+                    ActionExecutionResult::failure(format!(
+                        "카드를 올리지 않았습니다. {}",
+                        value["lacking"].as_str().unwrap_or_default()
+                    ))
+                }
                 Ok(value) => {
                     let mut message =
                         format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60));
