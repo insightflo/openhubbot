@@ -336,6 +336,7 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
    - 신규:
      - `task_id=<u64>`: **정확한 매칭만 허용** (`WHERE task_id = ?1`). 공유방 `room_id` 기반 광범위 매칭은 절대 수행하지 않는다.
      - `schedule_id=<u64>`: `WHERE schedule_id = ?1`.
+     - `jobs_cursor=<job_id>` / `jobs_limit=<1..200>`: 작업 목록 명시적 커서 페이지네이션(`jobs_cursor` 미지정 시 첫 페이지, `jobs_limit` 기본 `50`, 상한 `200`). 응답은 항상 `jobs_total` / `jobs_has_more` / `jobs_next_cursor` 메타데이터를 포함하며, `jobs_limit` 뒤의 연결 작업을 **절대 묵시적으로 잘라내지 않는다**(남은 개수는 메타데이터로 명시).
      - `unlinked_with_task_room=1`: 브로커 권위 백필 전용 후보 조회(`WHERE task_id IS NULL AND source_room_id LIKE 'task:%'`).
      - `include=<csv>` (`plan,handoffs,progress,outreach`):
        - `progress`: `WHERE job_id IN (<matched_job_ids>)`
@@ -353,8 +354,8 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
 
 | Method & Path | Auth Boundary (Least Privilege) | Contract, Pagination & Failure Semantics |
 | :--- | :--- | :--- |
-| **`GET /api/tasks/:id/workspace`** | **Operator Hub Token 또는 Authenticated Dashboard Cookie ONLY** (`broker.remote-hub.ts` `/api/executive-overview`와 동일하게 모든 Bot/Human Peer Token `403 Forbidden`; Flutter Mobile은 Operator Hub Token 사용) | 단일 요청 4계층 집계. `peers.db` 배치 조회(`tasks` 1건 + `bot_schedules WHERE task_id = ?` + `bot_schedule_series` + `bot_schedule_wake_attempts WHERE schedule_id IN (...)` + **`human_approvals WHERE task_id = ?`** + `rooms` 메타) + Rust `GET /internal/jobs?task_id=:id&include=plan,handoffs,progress,outreach&limit=50` 1회 호출. 사이드카 타임아웃/5xx 시에도 **HTTP 200**으로 `task`/`room`/`schedules`/`approvals`를 정상 반환하되 `execution.status = "unmeasured"`, `execution.runtime_available = false`, `execution.degraded_reason = "rust_sidecar_unavailable"`를 명시한다(절대 `0`으로 위장 금지). |
-| **`GET /api/tasks?include_execution_summary=1`** | **`include_execution_summary=1`은 Operator Hub Token / Dashboard Cookie ONLY** (Bot/Human Peer Token이 해당 쿼리를 요청하면 **`403 Forbidden`** -> 타 봇 진행 내용/사용량/플랜 누출 원천 차단; 플래그 없는 기본 `GET /api/tasks`는 기존 봇 피어 접근 100% 유지) | **>200 업무 페이지네이션/청킹 계약**: `GET /api/tasks`는 `limit` 최대 500(`broker.remote-hub.ts:10418`)을 허용하므로, 브로커는 조회된 `task_ids`를 **200개 단위 청크**(최대 3청크)로 분할해 Rust `GET /internal/jobs?view=task_summary&task_ids=...`를 배치 호출한다(UI 기본 목록은 `limit <= 200` + `after_id` 커서 권장). 사이드카 실패 시 각 업무의 `execution_summary`는 `null`(절대 `0` 금지)로, 최상위 필드는 `execution_summary_state: "unmeasured"` (일부 청크만 실패 시 `"partial"`) + `execution_summary_reason`으로 반환한다. |
+| **`GET /api/tasks/:id/workspace`** | **Operator Hub Token 또는 Authenticated Dashboard Cookie ONLY** (`broker.remote-hub.ts` `/api/executive-overview`와 동일하게 모든 Bot/Human Peer Token `403 Forbidden`; Flutter Mobile은 Operator Hub Token 사용) | 단일 요청 4계층 집계. `peers.db` 배치 조회(`tasks` 1건 + `bot_schedules WHERE task_id = ?` + `bot_schedule_series` + `bot_schedule_wake_attempts WHERE schedule_id IN (...)` + **`human_approvals WHERE task_id = ?`** + `rooms` 메타) + Rust `GET /internal/jobs?task_id=:id&include=plan,handoffs,progress,outreach&jobs_limit=50` 1회 호출(클라이언트가 보낸 선택적 `jobs_cursor` / `jobs_limit` 쿼리 파라미터를 그대로 전달). 응답 `execution`에는 **항상** `execution.jobs_total` / `execution.jobs_has_more` / `execution.jobs_next_cursor`가 포함된다 — `jobs_limit`(기본 `50`) 뒤의 연결 작업은 **절대 묵시적으로 잘리지 않는다**(`jobs_has_more = true`면 UI가 남은 개수를 명시 표시하고 `[더 보기]`로 `jobs_cursor = jobs_next_cursor` 재요청해 이어 불러온다). 사이드카 타임아웃/5xx 시에도 **HTTP 200**으로 `task`/`room`/`schedules`/`approvals`를 정상 반환하되 `execution.status = "unmeasured"`, `execution.runtime_available = false`, `execution.degraded_reason = "rust_sidecar_unavailable"`를 명시한다(절대 `0`으로 위장 금지). |
+| **`GET /api/tasks?include_execution_summary=1`** | **`include_execution_summary=1`은 Operator Hub Token / Dashboard Cookie ONLY** (Bot/Human Peer Token이 해당 쿼리를 요청하면 **`403 Forbidden`** -> 타 봇 진행 내용/사용량/플랜 누출 원천 차단; 플래그 없는 기본 `GET /api/tasks`는 기존 봇 피어 접근 100% 유지) | **>200 업무 페이지네이션/청킹 계약(필수, `#504` 정합)**: `include_execution_summary=1` 조회는 **`limit <= 200` + `after_id` 커서 페이지네이션을 필수**로 강제한다 — 서버는 `limit > 200` 요청을 명시적으로 거부(`400 Bad Request`)하거나 `200`으로 클램프하고, 어느 경우든 `has_more` / `next_cursor`를 항상 반환해 잔여 업무를 이어 조회하게 한다(플래그 없는 기본 `GET /api/tasks`의 기존 `limit <= 500`(`broker.remote-hub.ts:10418`) 호환성은 유지). 이로써 요청당 `task_ids`는 항상 **200-ID 서버 배치 불변식**(단일 Rust `GET /internal/jobs?view=task_summary&task_ids=...` 호출, **Zero N+1**) 안에 들어온다. 사이드카 실패 시 각 업무의 `execution_summary`는 `null`(절대 `0` 금지)로, 최상위 필드는 `execution_summary_state: "unmeasured"` (일부 배치만 실패 시 `"partial"`) + `execution_summary_reason`으로 반환한다. |
 | **`POST /api/hubbot/jobs/:id/promote-task`** | **Operator Hub Token 또는 Authenticated Dashboard Cookie ONLY** (모든 Peer Token `403 Forbidden`) | 3.4B의 `hubbot_job_task_promotions` UNIQUE 클레임 + 아웃박스 프로토콜 적용. Rust 링크 확인 전 절대 `ok: true` 반환 금지(`202 Accepted`, `link_state: "pending_link"`). |
 
 #### C. Shared-Room Exact Correlation Rules (`grp:*`, `direct:*`)
@@ -432,6 +433,9 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
       "revision": 3
     },
     "pending_outreach": [],
+    "jobs_total": 3,
+    "jobs_has_more": false,
+    "jobs_next_cursor": null,
     "jobs": [],
     "handoffs": []
   }
@@ -488,6 +492,8 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
 +------------------------------------+---------------------------------------------+
 ```
 
+**작업 목록 묵시적 잘림 0건 (SECTION 4)**: `execution.jobs_has_more = true`면 남은 개수(`jobs_total - 렌더링된 작업 수`)를 `외 N건` 배지로 명시하고 `[더 보기]` 버튼이 `jobs_cursor = execution.jobs_next_cursor` 쿼리로 다음 페이지를 이어 불러온다(커서 페이지네이션, `jobs_limit` 기본 `50`). `jobs_limit` 뒤에 연결된 작업이 조용히 잘려 보이는 경우는 허용하지 않는다.
+
 ### 4.4 1-Click "업무로 연결/승격" Flow (`direct:hubbot` Multi-Step Jobs)
 
 1. `job.task_id == null`이고 카드 표시 대상(`job_progress.rs: CARD_MIN_SECONDS = 60` 이상 다단계 작업)인 경우에만 `.job-card` / `#ktmJobPanel` 및 `#hubbotJobList`에 `업무로 연결/승격` 버튼을 노출한다.
@@ -531,9 +537,10 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
      - (a) 사이드카 크래시 mid-promote -> `202 pending_link` 반환(절대 `ok: true` 금지) + 사이드카 복구 후 리컨실러가 `linked` 완료.
      - (b) 늦은 사이드카 응답(HTTP 타임아웃 후 뒤늦게 커밋) -> 재시도 멱등 `200 OK`, 중복 업무 0건.
      - (c) **서로 다른 `mutation_id`를 가진 두 클라이언트의 동일 `job_id` 동시 레이스** -> 정확히 1개의 업무만 생성되고 2번째 클라이언트는 기존 클레임/충돌을 받음.
-  6. **Auth, Zero-N+1, `>200` Chunking & `unmeasured` Semantics**:
+  6. **Auth, Zero-N+1, Mandatory `>200` Cursor Pagination & `unmeasured` Semantics**:
      - `/api/tasks/:id/workspace`, `/api/hubbot/jobs/:id/promote-task`, `GET /api/tasks?include_execution_summary=1` 모두 Bot/Human Peer Token 요청 시 `403 Forbidden`.
-     - 250건 업무 조회 시 200+50 2청크 배치 호출로 Zero N+1 및 전체 요약 정합성 검증.
+     - 250건 업무 조회 시 `limit <= 200` + `after_id` 커서로 2페이지(200 + 50)를 나눠 요청하고, 각 요청이 단일 200-ID 배치 호출(Zero N+1)로 전체 요약 정합성을 유지함을 검증한다. `limit > 200` 요청은 명시 거부(`400`) 또는 `200` 클램프 + `has_more`/`next_cursor` 반환을 테스트로 증명한다.
+     - `GET /api/tasks/:id/workspace`가 **항상** `execution.jobs_total` / `execution.jobs_has_more` / `execution.jobs_next_cursor`를 반환함을 증명한다: 연결 작업 60건 + `jobs_limit = 50` 요청 시 50건 + `jobs_has_more = true` + `jobs_next_cursor`가 반환되고(묵시적 잘림 0건), `jobs_cursor` 재요청으로 나머지 10건을 이어 조회한다.
      - 사이드카 503 시 `execution.status = "unmeasured"` / `execution_summary: null` 반환(`0` 위장 0건).
   7. **Non-Regression**: `GET /tasks/:id` JSON API 호환성 100% 유지, `cargo test` + 브로커/pytest 회귀 스위트 100% 통과.
 
@@ -547,7 +554,7 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
 - **Acceptance Criteria**:
   1. 모든 진입점(Home, Board, List, Schedule, Chat Job Card, HubBot Jobs 탭, `#object=task:<id>`)이 해시 라우트 **`#tasks/:id`** 풀폭 워크스페이스로 수렴하며 `GET /tasks/:id` JSON 경로를 건드리지 않는다.
   2. `← 돌아가기` / `Alt+Left` / 브라우저 Back 시 직전 화면의 필터·기간(`24h`/`7d`/`30d`)·스크롤·포커스가 100% 복원된다(`resetBoardFiltersForRoute()` 미호출).
-  3. 4개 섹션(목표 헤더 + 명시/파생 org/biz 구분 배지 + `.chat-launch` 점프, 진행·대기·승인, 일정, 작업·재시도·핸드오프)이 렌더링되고, 사이드카 장애 시 `unmeasured` 배너를 표시한다.
+  3. 4개 섹션(목표 헤더 + 명시/파생 org/biz 구분 배지 + `.chat-launch` 점프, 진행·대기·승인, 일정, 작업·재시도·핸드오프)이 렌더링되고, 사이드카 장애 시 `unmeasured` 배너를 표시한다. SECTION 4 작업 목록은 `jobs_has_more = true` 시 남은 개수 배지(`외 N건`) + `[더 보기]` 커서 페이지네이션(`jobs_cursor = jobs_next_cursor`)을 표시해 **묵시적 잘림 0건**을 보장한다.
   4. `direct:hubbot` 다단계 카드에서 1클릭 `업무로 연결/승격` 시 `200 linked` / `202 pending_link` / `409 conflict` 상태를 정확히 표시한다.
   5. UI Gate 전 항목 통과(`--teal`, WCAG AA 다크/라이트, `innerHTML`/`eval`/`state.peers`/em-dash 0건, SSE 포커스 보호, `bun` & `node scripts/build_dashboard.mjs --check`, Ego Lite 실렌더 스크린샷 검증).
 
@@ -561,7 +568,7 @@ CREATE INDEX IF NOT EXISTS idx_hjtp_task_id
   - Web Home KPI Enhancement: `web/dashboard/js/07c-exec-dashboard-v4.js`, `07e-exec-detail-workspace.js` (execution summary badges with explicit `unmeasured` handling via batched `GET /api/tasks?include_execution_summary=1`)
 - **Acceptance Criteria**:
   1. 모바일이 Web과 동일한 클라이언트 중립 API(`GET /api/tasks/:id/workspace`, `POST /api/hubbot/jobs/:id/promote-task`)만 소비하며 도메인 로직을 복제하지 않는다.
-  2. Board, Schedule, Chat `JobCard` / `JobProgressSheet`에서 동일한 4섹션 `TaskWorkspaceScreen`으로 진입하고 뒤로가기 시 필터/탭 상태를 유지한다.
+  2. Board, Schedule, Chat `JobCard` / `JobProgressSheet`에서 동일한 4섹션 `TaskWorkspaceScreen`으로 진입하고 뒤로가기 시 필터/탭 상태를 유지한다. SECTION 4 작업 목록의 남은 개수 배지 + `[더 보기]` 커서 페이지네이션(`jobs_cursor`/`jobs_limit`)도 Web과 동일하게 지원한다(묵시적 잘림 0건).
   3. `direct:hubbot` 작업 카드 1클릭 승격의 `200 linked` / `202 pending_link` / `409` 처리 및 사이드카 503 시 `unmeasured` 비파괴 폴백을 지원한다.
   4. Home KPI/드릴다운 실행 요약 배지가 `unmeasured`와 `0`을 엄격히 구분해 표시한다.
   5. `flutter analyze` 0 issues + `flutter test` + Web UI Gate 회귀 테스트 100% 통과.
