@@ -511,3 +511,88 @@ async fn runs_side_by_side_share_the_hourly_limit() {
     engine.pool.release_own_send(first).unwrap();
     assert!(claim(3).is_some());
 }
+
+/// Probe with the real model: which cards that came right after an answered
+/// card would not come any more, and whether additions get through. Nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real model"]
+async fn probe_approved() {
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let mut config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    config.confirm_before_action = true;
+    config.action_autonomy = "operator".to_owned();
+    let dir = TestTempDir::new();
+    let pool = Arc::new(WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).unwrap());
+    let broker = Arc::new(BrokerClient::new("http://127.0.0.1:9", "").unwrap());
+    let context = Arc::new(BrokerContext {
+        config,
+        peers: input["peers"].as_array().unwrap().clone(),
+        tasks: input["tasks"].as_array().unwrap().clone(),
+        ..BrokerContext::default()
+    });
+    let person = input["person"].as_str().unwrap().to_owned();
+    let gate = Arc::new(tokio::sync::Semaphore::new(5));
+    let mut running = Vec::new();
+    for case in input["cases"].as_array().unwrap().clone() {
+        let (pool, broker, context, gate, person) =
+            (pool.clone(), broker.clone(), context.clone(), gate.clone(), person.clone());
+        running.push(tokio::spawn(async move {
+            let _permit = gate.acquire().await.unwrap();
+            let action: HubBotAction = match serde_json::from_value(case["action"].clone()) {
+                Ok(action) => action,
+                Err(error) => return json!({"case": case["id"], "error": error.to_string()}),
+            };
+            let decision: ApprovalDecision = serde_json::from_value(case["decision"].clone()).unwrap();
+            let peers = parse_peer_infos(&context.peers);
+            let usage = SharedUsageAccumulator::default();
+            let cancellation = CancellationToken::new();
+            let errand = Errand {
+                pool: &pool,
+                broker: &broker,
+                context: &context,
+                usage: &usage,
+                cancellation: &cancellation,
+                person: &person,
+                said: None,
+                answered: None,
+                decided: Some(&decision),
+                job_id: None,
+                reporter: None,
+            };
+            let around = crate::autonomy::Around {
+                peers: &peers,
+                tasks: &context.tasks,
+                person: &person,
+                unattended: false,
+                reporter: None,
+            };
+            let text = crate::ask_rules::readable(&action, &around).unwrap_or_default();
+            let named = !crate::approved_work::beyond_the_card(&text, &decision);
+            let started = std::time::Instant::now();
+            let goes = matches!(
+                errand.by_the_answer(&action, &around).await,
+                Clearance::Go { .. }
+            );
+            let ms = started.elapsed().as_millis() as u64;
+            let readings = if goes || !named || text.is_empty() {
+                Value::Null
+            } else {
+                let what = action_preview_lines_with_context(&action, &peers, Some(&context)).join("\n");
+                json!(errand
+                    .read(
+                        crate::approved_work::APPROVED_READER_PROMPT,
+                        &crate::approved_work::facts(&decision, &what, &text),
+                    )
+                    .await)
+            };
+            json!({"case": case["id"], "goes": goes, "named": named, "ms": ms, "reading": readings})
+        }));
+    }
+    let mut out = Vec::new();
+    for task in running {
+        out.push(task.await.unwrap());
+    }
+    std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
