@@ -341,7 +341,8 @@ class McpOAuthTests(unittest.TestCase):
             self.assertEqual(data["resource"], f"{self.base_url}/mcp")
             self.assertEqual(data["authorization_servers"], [self.base_url])
             self.assertEqual(data["bearer_methods_supported"], ["header"])
-            self.assertEqual(data["scopes_supported"], ["mcp"])
+            # G2 PR-A item 1: `offline_access` is advertised for discovery.
+            self.assertEqual(data["scopes_supported"], ["mcp", "offline_access"])
             self.assertEqual(headers.get("access-control-allow-origin"), "*")
             self.assertNotIn("access-control-allow-credentials", headers)
             self.assertEqual(headers.get("cache-control"), "no-store")
@@ -363,7 +364,7 @@ class McpOAuthTests(unittest.TestCase):
             data["token_endpoint_auth_methods_supported"],
             ["none", "client_secret_post", "client_secret_basic"],
         )
-        self.assertEqual(data["scopes_supported"], ["mcp"])
+        self.assertEqual(data["scopes_supported"], ["mcp", "offline_access"])
         self.assertEqual(headers.get("access-control-allow-origin"), "*")
 
         opt_status, opt_headers, _ = self._req("OPTIONS", "/register")
@@ -465,7 +466,9 @@ class McpOAuthTests(unittest.TestCase):
         status, _, data = self._token_request(basic_client, code=code, verifier=verifier, method="basic")
         self.assertEqual(status, 200, data)
         # Basic-family clients must authenticate with Basic; a body-only secret is rejected.
-        code2 = self._authorize_code(basic_client, verifier)
+        # (Distinct bot names: the peer is bound at approval time now, so re-approving
+        # the same name would trigger the duplicate-name warning flow.)
+        code2 = self._authorize_code(basic_client, verifier, bot_name="ClaudeBasic2")
         status, _, err = self._token_request(basic_client, code=code2, verifier=verifier, method="wrong")
         self.assertEqual(status, 401, err)
         self.assertEqual(err.get("error"), "invalid_client")
@@ -475,7 +478,7 @@ class McpOAuthTests(unittest.TestCase):
             "/oauth/token",
             form={
                 "grant_type": "authorization_code",
-                "code": self._authorize_code(basic_client, verifier),
+                "code": self._authorize_code(basic_client, verifier, bot_name="ClaudeBasic3"),
                 "redirect_uri": REDIRECT_URI,
                 "code_verifier": verifier,
                 "client_id": basic_client["client_id"],
@@ -486,7 +489,7 @@ class McpOAuthTests(unittest.TestCase):
         self.assertIn("www-authenticate", headers)
 
         post_client = self._register(auth_method="client_secret_post", client_name="ChatGPT")
-        status, _, data = self._token_request(post_client, code=self._authorize_code(post_client, verifier), verifier=verifier, method="post")
+        status, _, data = self._token_request(post_client, code=self._authorize_code(post_client, verifier, bot_name="ChatGPT"), verifier=verifier, method="post")
         self.assertEqual(status, 200, data)
 
     def test_static_hub_token_still_works_on_mcp_and_api(self) -> None:
@@ -1291,9 +1294,12 @@ console.log("CLOCK_OK");
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("UPDATE peers SET role = 'human' WHERE alias_key = 'laterhumanbot'")
             conn.commit()
+        # G2 immutable peer binding: the bound peer exists but is now
+        # privileged, so the token fails closed with 401 invalid_token instead
+        # of ever re-resolving or resurrecting the peer.
         st, _, body = self._mcp_call(access)
-        self.assertEqual(st, 403, body)
-        self.assertEqual(body.get("error"), "peer_token_forbidden", body)
+        self.assertEqual(st, 401, body)
+        self.assertEqual(body.get("error"), "invalid_token", body)
 
     def test_oauth_check_inbox_bounded_pagination_and_safe_ack(self) -> None:
         import sqlite3

@@ -20798,6 +20798,10 @@ function deletePeerCascade(id: string, { forget = false } = {}) {
     for (const target of [id, ...childIds]) {
       peerTokens.revokeAllForPeer(target);
       pairingBootstrap.revokeAllForPeer(target);
+      // Deleting an OAuth-connected bot must kill its whole OAuth footprint in
+      // the same flow: access + refresh tokens answer 401/invalid_grant on
+      // next use, and not-yet-exchanged auth codes are consumed (G2 PR-A).
+      mcpOAuth.revokeAllForPeer(target);
       if (forget) peerResume.forget(target);
     }
   })();
@@ -22999,7 +23003,13 @@ function autoAckBotReadMessages(
     botPeerId = caller.peerId;
   } else if (!caller) {
     const oauth = requestMcpOAuthAccess.get(req);
-    if (oauth?.alias?.trim()) {
+    const oauthBoundPeerId = (oauth?.peer_id ?? "").trim();
+    if (oauthBoundPeerId) {
+      const bound = getPeer(oauthBoundPeerId);
+      if (bound && (bound.role ?? "").toLowerCase() !== "human") {
+        botPeerId = bound.id;
+      }
+    } else if (oauth?.alias?.trim()) {
       const resolved = resolvePeer(oauth.alias.trim());
       if (resolved && (resolved.role ?? "").toLowerCase() !== "human") {
         botPeerId = resolved.id;
@@ -26764,11 +26774,48 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
       assertMcpUrlPeerClaims(url, tokenPeerId);
       boundPeerId = tokenPeerId;
     } else if (oauthAccess) {
-      const oauthAlias = oauthAccess.alias.trim();
-      if (!oauthAlias) {
-        throw new PeerTokenIdentityError("OAuth access token is missing its bound bot alias");
+      const boundPeerIdFromToken = (oauthAccess.peer_id ?? "").trim();
+      if (boundPeerIdFromToken) {
+        // Immutable peer binding (G2): look up ONLY the stored peer id — never
+        // resolve-or-create by alias. A deleted (or privileged) bound peer
+        // fails closed with 401 invalid_token: zero zombie peer resurrection,
+        // and a renamed peer keeps the exact same id (zero phantom duplicates).
+        const bound = getPeer(boundPeerIdFromToken);
+        const boundPrivileged = bound !== null && (
+          bound.id.trim().toLowerCase() === "hubbot" ||
+          bound.id.trim().toLowerCase() === "dashboard" ||
+          (bound.role ?? "").trim().toLowerCase() === "human" ||
+          bound.kind === "openbot-host"
+        );
+        if (!bound || boundPrivileged) {
+          return Response.json(
+            { jsonrpc: "2.0", id: null, error: "invalid_token", message: "The OAuth token's bound peer is no longer available" },
+            { status: 401, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+          );
+        }
+        boundPeerId = bound.id;
+      } else {
+        // Legacy rows (bound before the peer_id migration): resolve by alias
+        // WITHOUT ever auto-creating; a deleted peer fails closed the same way.
+        const oauthAlias = oauthAccess.alias.trim();
+        if (!oauthAlias) {
+          throw new PeerTokenIdentityError("OAuth access token is missing its bound bot alias");
+        }
+        const resolved = resolvePeer(oauthAlias);
+        const resolvedPrivileged = resolved !== null && (
+          resolved.id.trim().toLowerCase() === "hubbot" ||
+          resolved.id.trim().toLowerCase() === "dashboard" ||
+          (resolved.role ?? "").trim().toLowerCase() === "human" ||
+          resolved.kind === "openbot-host"
+        );
+        if (!resolved || resolvedPrivileged) {
+          return Response.json(
+            { jsonrpc: "2.0", id: null, error: "invalid_token", message: "The OAuth token's bound peer is no longer available" },
+            { status: 401, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+          );
+        }
+        boundPeerId = resolved.id;
       }
-      boundPeerId = resolveOrCreateMcpAliasPeer(oauthAlias, { forOAuth: true });
       assertMcpUrlPeerClaims(url, boundPeerId, credentialLabel);
       assertHeaderPeerClaim(req, boundPeerId);
     } else {
@@ -26950,6 +26997,29 @@ const mcpOAuth = createMcpOAuthModule({
     }
   },
   fallbackOrigin: (req, url) => reportHtmlViewOrigin(req, url),
+  // Resolve/create the bound non-privileged peer exactly once, at approval
+  // time; the returned id is stored immutably on the code and its tokens.
+  resolvePeerForBinding: (alias) => {
+    try {
+      return resolveOrCreateMcpAliasPeer(alias, { forOAuth: true });
+    } catch {
+      return null;
+    }
+  },
+  // An api-scoped dashboard session cookie or a verified Cloudflare Access
+  // SSO JWT may approve /oauth/authorize without the raw hub token.
+  isAuthorizedOperator: (req) => {
+    try {
+      const session = sseCookie.verifyCookie(req.headers.get("Cookie"));
+      if (session && session.caller.kind === "hub" && session.scope === "api") return true;
+    } catch {
+      /* fall through to Cloudflare Access */
+    }
+    // Only probe Cloudflare Access when an assertion is actually present, so
+    // ordinary authorize page views never spam cf-access rejection logs.
+    if (!extractCfJwt(req)) return false;
+    return verifyCloudflareAccess(req).then((user) => Boolean(user));
+  },
 });
 const mcpOAuthCleanupTimer = mcpOAuth.startCleanup();
 
@@ -28450,6 +28520,12 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
   const isFcmTestOptionalBodyPost = method === "POST" && path === "/api/push/fcm/test";
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
+  // Operator-only OAuth session management (G2 PR-A item 4): listing and
+  // immediate family/peer revocation. The two POSTs take no body at all.
+  const mcpOauthSessionsRoute = method === "GET" && path === "/api/mcp/oauth/sessions";
+  const mcpOauthFamilyRevokeMatch = /^\/api\/mcp\/oauth\/families\/([^/]+)\/revoke$/.exec(path);
+  const mcpOauthPeerRevokeMatch = /^\/api\/mcp\/oauth\/peers\/([^/]+)\/revoke$/.exec(path);
+  const isMcpOauthRevokePost = method === "POST" && (mcpOauthFamilyRevokeMatch !== null || mcpOauthPeerRevokeMatch !== null);
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   const emptyOptionalBody = !contentType || (req.headers.get("Content-Length") ?? "") === "0";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&
@@ -28462,6 +28538,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       !(isScheduleWakeupSweepOptionalBodyPost && !contentType) &&
       !(isFcmTestOptionalBodyPost && emptyOptionalBody) &&
       !(isSharedStatesListRpc && emptyOptionalBody) &&
+      !(isMcpOauthRevokePost && !contentType) &&
       !contentType.startsWith("application/json")) {
     return Response.json({ error: "unsupported_media_type" }, { status: 415 });
   }
@@ -28478,6 +28555,40 @@ async function route(req: Request, url: URL): Promise<Response> {
       });
     }
     if (authSessionProbe) return await authSessionProbeResponse(req, url);
+    // --- Operator-only OAuth session listing & revocation (G2 PR-A) ---------
+    // Hub token / authenticated dashboard cookie / Cloudflare Access only;
+    // every peer token (bot or human role) is refused with 403. The auth gate's
+    // fail-closed peer-token allowlist already blocks these routes; this check
+    // keeps them operator-only even if that allowlist is ever widened.
+    if (mcpOauthSessionsRoute || mcpOauthFamilyRevokeMatch || mcpOauthPeerRevokeMatch) {
+      if (!mcpOAuth.enabled) return Response.json({ error: "not_found" }, { status: 404 });
+      if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
+      if (HUB_TOKEN && requestCaller(req)?.kind !== "hub" && requestAuthSources.get(req) !== "cf_access") {
+        return peerTokenForbiddenResponse();
+      }
+      if (mcpOauthSessionsRoute) {
+        return Response.json(
+          { ok: true, sessions: mcpOAuth.listSessions() },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      if (mcpOauthFamilyRevokeMatch) {
+        const familyId = decodeURIComponent(mcpOauthFamilyRevokeMatch[1]);
+        const revoked = mcpOAuth.revokeFamilyForOperator(familyId);
+        return Response.json(
+          { ok: true, family_id: revoked.family_id, revoked_count: revoked.revoked_count },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      if (mcpOauthPeerRevokeMatch) {
+        const peerId = decodeURIComponent(mcpOauthPeerRevokeMatch[1]);
+        const revokedCount = mcpOAuth.revokeAllForPeer(peerId);
+        return Response.json(
+          { ok: true, peer_id: peerId, revoked_count: revokedCount },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+    }
     if (method === "POST" && path === "/api/auth/session") {
       // Mint only from an explicit Bearer credential: never from an existing
       // cookie or a Cloudflare Access identity, so the cookie cannot renew itself.
