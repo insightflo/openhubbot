@@ -2250,6 +2250,16 @@ function handleHubBotBotReport(input: {
     broadcastDashboardMessage(id);
     broadcastSnapshot();
     const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
+    const effectiveOriginRoomId = originRoomId ?? validateHubBotOriginRoomId(replyRowSourceRoomId);
+    const effectiveOriginReplyToId = effectiveOriginRoomId && originalReplyToId != null
+      ? (() => {
+          const row = db.query("SELECT id FROM messages WHERE id = ? AND room_id = ?").get(
+            originalReplyToId,
+            effectiveOriginRoomId,
+          ) as { id: number } | null;
+          return row ? Number(row.id) : null;
+        })()
+      : null;
     void processHubBotBotReport({
       botId: input.from_id,
       botName,
@@ -2257,8 +2267,9 @@ function handleHubBotBotReport(input: {
       attachments: input.attachments,
       reportMessageId: id,
       roomId: `direct:${input.from_id}`,
-      originRoomId,
+      originRoomId: effectiveOriginRoomId,
       originOutreachId: origin?.outreachId ?? null,
+      originReplyToId: effectiveOriginReplyToId,
     });
     return {
       ok: true,
@@ -2328,6 +2339,16 @@ function handleHubBotBotReport(input: {
     taskStatusChecks.isQuestion(input.from_id, originalReplyToId) || orgReview.isQuestion(input.from_id, originalReplyToId)
   )) return accepted;
   const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
+  const effectiveOriginRoomId = originRoomId ?? validateHubBotOriginRoomId(replyRowSourceRoomId);
+  const effectiveOriginReplyToId = effectiveOriginRoomId && originalReplyToId != null
+    ? (() => {
+        const row = db.query("SELECT id FROM messages WHERE id = ? AND room_id = ?").get(
+          originalReplyToId,
+          effectiveOriginRoomId,
+        ) as { id: number } | null;
+        return row ? Number(row.id) : null;
+      })()
+    : null;
   void processHubBotBotReport({
     botId: input.from_id,
     botName,
@@ -2335,8 +2356,9 @@ function handleHubBotBotReport(input: {
     attachments: input.attachments,
     reportMessageId: id,
     roomId: `direct:${input.from_id}`,
-    originRoomId,
+    originRoomId: effectiveOriginRoomId,
     originOutreachId: origin?.outreachId ?? null,
+    originReplyToId: effectiveOriginReplyToId,
   });
   return accepted;
 }
@@ -4604,7 +4626,7 @@ function handleHubBotRoomMessageSearchRoute(url: URL): Response {
  * never emits a duplicate fallback relay.
  */
 async function pushHubBotRuntimeConfigToRust(): Promise<void> {
-  if (hubBotRuntime() !== "rust") return;
+  if (hubBotRuntime() !== "rust" || !HUB_TOKEN) return;
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     await callRustHubBot("POST", "/internal/config", { config }, { timeoutMs: hubBotRustTimeoutMs(3_000) });
@@ -4613,126 +4635,465 @@ async function pushHubBotRuntimeConfigToRust(): Promise<void> {
   }
 }
 
-async function processHubBotBotReport(input: {
+type RustBotReportAck = {
+  digested?: unknown;
+  accepted?: unknown;
+  staged?: unknown;
+  status?: unknown;
+  duplicate?: unknown;
+  reason?: unknown;
+};
+
+type RustBotReportStatusResponse = {
+  ok?: unknown;
+  found?: unknown;
+  report_message_id?: unknown;
+  status?: unknown;
+  target_job_id?: unknown;
+  drain_attempts?: unknown;
+  reason?: unknown;
+};
+
+type BotReportDeliveryInput = {
   botId: string;
   botName: string;
   text: string;
   attachments: AttachmentRef[];
   reportMessageId: number;
-  /** Room the report lives in (bot's direct room), forwarded to Rust when known. */
   roomId?: string;
-  /** Recovered owner-facing origin room (validated before forwarding/relay). */
   originRoomId?: string | null;
-  /** HubBot message this report answers; anchors the human request behind it. */
   originOutreachId?: number | null;
-}): Promise<void> {
+  originReplyToId?: number | null;
+};
+
+const HUBBOT_REPORT_RECONCILE_INTERVAL_MS = (() => {
+  const raw = process.env.HUBBOT_REPORT_RECONCILE_INTERVAL_MS;
+  if (raw === undefined || raw.trim() === "") return 2_000;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 50 ? Math.floor(value) : 2_000;
+})();
+
+const HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS = (() => {
+  const raw = process.env.HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS;
+  if (raw === undefined || raw.trim() === "") return 6;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 1 ? Math.floor(value) : 6;
+})();
+
+let reconcileUnknownBotReportDeliveriesInFlight = false;
+let reconcileUnknownBotReportDeliveriesTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isRustBotReportDurablyReceived(
+  res: { ok: boolean; status: number; data?: RustBotReportAck | null },
+): { handled: boolean; state: "confirmed_applied" | "confirmed_staged" | null } {
+  if (!res.ok || res.status < 200 || res.status >= 300) {
+    return { handled: false, state: null };
+  }
+  const ackStatus = typeof res.data?.status === "string"
+    ? res.data.status.trim().toLowerCase()
+    : "";
+  if (res.data?.digested === true || ackStatus === "applied") {
+    return { handled: true, state: "confirmed_applied" };
+  }
+  if (
+    res.data?.accepted === true
+    && res.data?.staged === true
+    && (ackStatus === "pending" || ackStatus === "queued")
+  ) {
+    return { handled: true, state: "confirmed_staged" };
+  }
+  return { handled: false, state: null };
+}
+
+function buildRustBotReportPayload(input: BotReportDeliveryInput, report: string, originRoomId: string | null) {
+  const config = loadHubBotConfig(hubBotSettingStore);
+  return {
+    bot_id: input.botId,
+    bot_name: input.botName,
+    text: report,
+    attachments: input.attachments.map(({ name, mime, size }) => ({ name, mime, size })),
+    report_message_id: input.reportMessageId,
+    room_id: input.roomId ?? null,
+    origin_room_id: originRoomId,
+    origin_room_resolved: true,
+    origin_outreach_id: originRoomId ? input.originOutreachId ?? null : null,
+    config,
+  };
+}
+
+function resolveFallbackTargetReplyToId(targetRoomId: string, candidateId: number | null | undefined): number | null {
+  if (typeof candidateId !== "number" || !Number.isFinite(candidateId) || candidateId <= 0) return null;
+  const row = db.query("SELECT id FROM messages WHERE id = ? AND room_id = ?").get(
+    candidateId,
+    targetRoomId,
+  ) as { id: number } | null;
+  return row ? Number(row.id) : null;
+}
+
+function emitRawBotReportRelayOnce(input: BotReportDeliveryInput, report: string, originRoomId: string | null): void {
+  // `owedAnswers` passes this answer on, in the bot's own words if need be. Files go out here.
+  if (originRoomId && !input.attachments.length && owedAnswers.tellsAnswerOf(input.originOutreachId ?? 0)) return;
+  const recipient = resolvePrimaryHumanRecipient();
+  if (recipient.id === input.botId) return;
+  const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
+  const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
+  const text = `📩 **${name} 보고 도착**\n${body}`;
+  const targetRoomId = originRoomId || HUBBOT_ROOM_ID;
+  const targetReplyToId = resolveFallbackTargetReplyToId(targetRoomId, input.originReplyToId);
+  const nowMs = Date.now();
+  // Single atomic SQLite transaction: durable once-only raw-relay guard +
+  // raw fallback message insert + delivery ledger transition commit together
+  // or roll back together. A crash or insert failure never leaves an orphan
+  // guard row that would permanently drop retries, and SSE/snapshot broadcasts
+  // fire ONLY after the transaction commits.
+  const relayedMessageId = db.transaction((): number | null => {
+    const guard = db.query(
+      `INSERT INTO hubbot_bot_report_raw_relays (hub_id, report_message_id, relayed_at)
+         VALUES ('default', ?, ?)
+         ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
+    ).run(input.reportMessageId, new Date(nowMs).toISOString());
+    if (Number(guard.changes ?? 0) === 0) {
+      db.query(
+        `UPDATE hubbot_bot_report_deliveries
+           SET state = 'fallback_relayed', updated_at_ms = ?
+         WHERE hub_id = 'default' AND report_message_id = ? AND state = 'unknown'`,
+      ).run(nowMs, input.reportMessageId);
+      return null;
+    }
+    const insertedId = insertMessageRow(
+      HUBBOT_ID,
+      recipient.id,
+      text,
+      HUBBOT_NAME,
+      "peer",
+      input.attachments,
+      targetRoomId,
+      targetReplyToId,
+      null,
+      input.roomId ? { source_room_id: input.roomId } : null,
+      null,
+      { delivered: recipient.id === "dashboard" || !isHumanPeerId(recipient.id) },
+    );
+    db.query(
+      `UPDATE hubbot_bot_report_deliveries
+         SET state = 'fallback_relayed', updated_at_ms = ?
+       WHERE hub_id = 'default' AND report_message_id = ?`,
+    ).run(nowMs, input.reportMessageId);
+    return insertedId;
+  }).immediate();
+  if (relayedMessageId == null) return;
+  // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
+  // until POST /api/messages/read.
+  broadcastDashboardMessage(relayedMessageId);
+  broadcastSnapshot();
+}
+
+function emitUnknownDeliveryTerminalAlarmOnce(
+  input: BotReportDeliveryInput,
+  originRoomId: string | null,
+  attempts: number,
+  lastError: string,
+): void {
+  const recipient = resolvePrimaryHumanRecipient();
+  if (recipient.id === input.botId) return;
+  const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
+  const targetRoomId = originRoomId || HUBBOT_ROOM_ID;
+  const targetReplyToId = resolveFallbackTargetReplyToId(targetRoomId, input.originReplyToId);
+  const text = `⚠️ **[전달 확인 불가 · 중복 방지]** ${name} 보고(메시지 #${input.reportMessageId})의 사이드카 수신 상태가 ${attempts}회 재확인 후에도 응답하지 않았습니다. 원문 중복 발송은 차단했으며, 허브봇 사이드카 상태를 확인해 주세요.`;
+  const nowMs = Date.now();
+  const alarmMessageId = db.transaction((): number | null => {
+    const guard = db.query(
+      `INSERT INTO hubbot_bot_report_raw_relays (hub_id, report_message_id, relayed_at)
+         VALUES ('default', ?, ?)
+         ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
+    ).run(input.reportMessageId, new Date(nowMs).toISOString());
+    if (Number(guard.changes ?? 0) === 0) {
+      db.query(
+        `UPDATE hubbot_bot_report_deliveries
+           SET state = 'terminal_alarm', updated_at_ms = ?, last_error = ?
+         WHERE hub_id = 'default' AND report_message_id = ? AND state = 'unknown'`,
+      ).run(nowMs, lastError, input.reportMessageId);
+      return null;
+    }
+    const insertedId = insertMessageRow(
+      HUBBOT_ID,
+      recipient.id,
+      text,
+      HUBBOT_NAME,
+      "peer",
+      [],
+      targetRoomId,
+      targetReplyToId,
+      null,
+      input.roomId ? { source_room_id: input.roomId } : null,
+      null,
+      { delivered: recipient.id === "dashboard" || !isHumanPeerId(recipient.id) },
+    );
+    db.query(
+      `UPDATE hubbot_bot_report_deliveries
+         SET state = 'terminal_alarm', updated_at_ms = ?, last_error = ?
+       WHERE hub_id = 'default' AND report_message_id = ?`,
+    ).run(nowMs, lastError, input.reportMessageId);
+    return insertedId;
+  }).immediate();
+  if (alarmMessageId == null) return;
+  broadcastDashboardMessage(alarmMessageId);
+  broadcastSnapshot();
+}
+
+function scheduleUnknownBotReportReconcile(delayMs: number): void {
+  if (hubBotRuntime() !== "rust") return;
+  const boundedDelay = Math.max(25, Math.min(delayMs, 30_000));
+  if (reconcileUnknownBotReportDeliveriesTimer) {
+    clearTimeout(reconcileUnknownBotReportDeliveriesTimer);
+    reconcileUnknownBotReportDeliveriesTimer = null;
+  }
+  reconcileUnknownBotReportDeliveriesTimer = setTimeout(() => {
+    reconcileUnknownBotReportDeliveriesTimer = null;
+    void reconcileUnknownBotReportDeliveries();
+  }, boundedDelay);
+}
+
+function stageUnknownBotReportDelivery(
+  input: BotReportDeliveryInput,
+  report: string,
+  originRoomId: string | null,
+  lastError: string,
+): void {
+  const nowMs = Date.now();
+  const nextRetryAtMs = nowMs + HUBBOT_REPORT_RECONCILE_INTERVAL_MS;
+  db.query(
+    `INSERT INTO hubbot_bot_report_deliveries (
+       hub_id, report_message_id, bot_id, bot_name, room_id,
+       origin_room_id, origin_outreach_id, origin_reply_to_id,
+       report_text, attachments_json, state, attempts,
+       next_retry_at_ms, created_at_ms, updated_at_ms, last_error
+     ) VALUES (
+       'default', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', 0, ?, ?, ?, ?
+     )
+     ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
+  ).run(
+    input.reportMessageId,
+    input.botId,
+    input.botName,
+    input.roomId ?? null,
+    originRoomId,
+    input.originOutreachId ?? null,
+    input.originReplyToId ?? null,
+    report,
+    JSON.stringify(input.attachments ?? []),
+    nextRetryAtMs,
+    nowMs,
+    nowMs,
+    lastError,
+  );
+  scheduleUnknownBotReportReconcile(HUBBOT_REPORT_RECONCILE_INTERVAL_MS);
+}
+
+function markBotReportDeliveryConfirmed(
+  reportMessageId: number,
+  state: "confirmed_staged" | "confirmed_applied",
+): void {
+  if (reportMessageId <= 0) return;
+  db.query(
+    `UPDATE hubbot_bot_report_deliveries
+       SET state = ?, updated_at_ms = ?, last_error = NULL
+     WHERE hub_id = 'default' AND report_message_id = ?`,
+  ).run(state, Date.now(), reportMessageId);
+}
+
+async function reconcileUnknownBotReportDeliveries(): Promise<void> {
+  if (hubBotRuntime() !== "rust") return;
+  if (reconcileUnknownBotReportDeliveriesInFlight) return;
+  reconcileUnknownBotReportDeliveriesInFlight = true;
+  try {
+    type DeliveryRow = {
+      report_message_id: number;
+      bot_id: string;
+      bot_name: string;
+      room_id: string | null;
+      origin_room_id: string | null;
+      origin_outreach_id: number | null;
+      origin_reply_to_id: number | null;
+      report_text: string;
+      attachments_json: string;
+      attempts: number;
+      next_retry_at_ms: number;
+    };
+    const nowMs = Date.now();
+    const dueRows = db.query(
+      `SELECT report_message_id, bot_id, bot_name, room_id, origin_room_id,
+              origin_outreach_id, origin_reply_to_id, report_text,
+              attachments_json, attempts, next_retry_at_ms
+         FROM hubbot_bot_report_deliveries
+        WHERE hub_id = 'default' AND state = 'unknown' AND next_retry_at_ms <= ?
+        ORDER BY created_at_ms ASC
+        LIMIT 20`,
+    ).all(nowMs) as DeliveryRow[];
+
+    for (const row of dueRows) {
+      let attachments: AttachmentRef[] = [];
+      try {
+        const parsed = JSON.parse(row.attachments_json || "[]");
+        if (Array.isArray(parsed)) attachments = parsed as AttachmentRef[];
+      } catch {
+        attachments = [];
+      }
+      const originRoomId = validateHubBotOriginRoomId(row.origin_room_id);
+      const deliveryInput: BotReportDeliveryInput = {
+        botId: row.bot_id,
+        botName: row.bot_name,
+        text: row.report_text,
+        attachments,
+        reportMessageId: Number(row.report_message_id),
+        roomId: row.room_id ?? undefined,
+        originRoomId,
+        originOutreachId: row.origin_outreach_id,
+        originReplyToId: row.origin_reply_to_id,
+      };
+
+      // Step 1: Read-only status probe distinguishes confirmed staged/applied vs
+      // confirmed unapplied vs confirmed not_found vs still unreachable (unknown).
+      const statusRes = await callRustHubBot<RustBotReportStatusResponse>(
+        "GET",
+        `/internal/bot-report/${deliveryInput.reportMessageId}/status`,
+        undefined,
+        { timeoutMs: hubBotRustTimeoutMs(5_000) },
+      );
+
+      let resolved = false;
+      let errNote = statusRes.error || `status_http_${statusRes.status}`;
+
+      if (statusRes.ok && statusRes.status >= 200 && statusRes.status < 300) {
+        const st = typeof statusRes.data?.status === "string"
+          ? statusRes.data.status.trim().toLowerCase()
+          : "";
+        if (statusRes.data?.found === true) {
+          if (st === "applied") {
+            markBotReportDeliveryConfirmed(deliveryInput.reportMessageId, "confirmed_applied");
+            resolved = true;
+          } else if (st === "pending" || st === "queued") {
+            markBotReportDeliveryConfirmed(deliveryInput.reportMessageId, "confirmed_staged");
+            resolved = true;
+          } else if (st === "unapplied") {
+            emitRawBotReportRelayOnce(deliveryInput, row.report_text, originRoomId);
+            resolved = true;
+          }
+        } else if (statusRes.data?.found === false || st === "not_found") {
+          // Confirmed NOT staged on Rust sidecar — safe to re-POST idempotently.
+          const replayPayload = buildRustBotReportPayload(deliveryInput, row.report_text, originRoomId);
+          const replayRes = await callRustHubBot<RustBotReportAck>(
+            "POST",
+            "/internal/bot-report",
+            replayPayload,
+            { timeoutMs: hubBotRustTimeoutMs(5_000) },
+          );
+          const verdict = isRustBotReportDurablyReceived(replayRes);
+          if (verdict.handled && verdict.state) {
+            markBotReportDeliveryConfirmed(deliveryInput.reportMessageId, verdict.state);
+            resolved = true;
+          } else if (replayRes.status > 0) {
+            // Sidecar explicitly answered non-2xx (e.g. 503 backpressure) or
+            // explicit unapplied/not-accepted — confirmed unstaged, safe to fall back.
+            emitRawBotReportRelayOnce(deliveryInput, row.report_text, originRoomId);
+            resolved = true;
+          } else {
+            errNote = replayRes.error || "replay_transport_timeout";
+          }
+        }
+      } else if (statusRes.status === 404) {
+        // Older pre-#507 sidecar without /status route: idempotent re-POST.
+        const replayPayload = buildRustBotReportPayload(deliveryInput, row.report_text, originRoomId);
+        const replayRes = await callRustHubBot<RustBotReportAck>(
+          "POST",
+          "/internal/bot-report",
+          replayPayload,
+          { timeoutMs: hubBotRustTimeoutMs(5_000) },
+        );
+        const verdict = isRustBotReportDurablyReceived(replayRes);
+        if (verdict.handled && verdict.state) {
+          markBotReportDeliveryConfirmed(deliveryInput.reportMessageId, verdict.state);
+          resolved = true;
+        } else if (replayRes.status > 0) {
+          emitRawBotReportRelayOnce(deliveryInput, row.report_text, originRoomId);
+          resolved = true;
+        } else {
+          errNote = replayRes.error || "legacy_replay_transport_timeout";
+        }
+      }
+
+      if (!resolved) {
+        const nextAttempts = Number(row.attempts) + 1;
+        if (nextAttempts >= HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS) {
+          emitUnknownDeliveryTerminalAlarmOnce(deliveryInput, originRoomId, nextAttempts, errNote);
+        } else {
+          const backoffMs = Math.min(
+            30_000,
+            HUBBOT_REPORT_RECONCILE_INTERVAL_MS * Math.pow(2, Math.min(nextAttempts - 1, 4)),
+          );
+          const now2 = Date.now();
+          db.query(
+            `UPDATE hubbot_bot_report_deliveries
+               SET attempts = ?, next_retry_at_ms = ?, updated_at_ms = ?, last_error = ?
+             WHERE hub_id = 'default' AND report_message_id = ? AND state = 'unknown'`,
+          ).run(nextAttempts, now2 + backoffMs, now2, errNote, deliveryInput.reportMessageId);
+        }
+      }
+    }
+
+    // Re-arm timer for the soonest remaining unknown row (if any).
+    const nextRow = db.query(
+      `SELECT MIN(next_retry_at_ms) AS next_at
+         FROM hubbot_bot_report_deliveries
+        WHERE hub_id = 'default' AND state = 'unknown'`,
+    ).get() as { next_at: number | null } | null;
+    if (nextRow && typeof nextRow.next_at === "number") {
+      scheduleUnknownBotReportReconcile(Math.max(50, nextRow.next_at - Date.now()));
+    }
+  } catch {
+    /* Reconciler failure must never crash the broker. */
+  } finally {
+    reconcileUnknownBotReportDeliveriesInFlight = false;
+  }
+}
+
+async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<void> {
   try {
     const report = (input.text ?? "").trim() || (input.attachments.length ? "(글 없이 파일만 보냈습니다)" : "");
     if (!report) return;
     const originRoomId = validateHubBotOriginRoomId(input.originRoomId);
     if (hubBotRuntime() === "rust") {
-      const config = loadHubBotConfig(hubBotSettingStore);
-      const reportPayload = {
-        bot_id: input.botId,
-        bot_name: input.botName,
-        text: report,
-        attachments: input.attachments.map(({ name, mime, size }) => ({ name, mime, size })),
-        report_message_id: input.reportMessageId,
-        room_id: input.roomId ?? null,
-        origin_room_id: originRoomId,
-        origin_room_resolved: true,
-        origin_outreach_id: originRoomId ? input.originOutreachId ?? null : null,
-        config,
-      };
-      type RustBotReportAck = {
-        digested?: unknown;
-        accepted?: unknown;
-        staged?: unknown;
-        status?: unknown;
-        duplicate?: unknown;
-        reason?: unknown;
-      };
-      // Durable-receipt decision (see the contract above). Older sidecars that
-      // omit `staged`/`status` keep working: `digested === true` suppresses the
-      // raw relay exactly as before, anything else still falls back.
-      const isDurablyReceived = (res: { ok: boolean; status: number; data?: RustBotReportAck | null }): boolean => {
-        const ackStatus = typeof res.data?.status === "string"
-          ? res.data.status.trim().toLowerCase()
-          : "";
-        return res.ok
-          && res.status >= 200
-          && res.status < 300
-          && (
-            res.data?.digested === true
-            || (
-              res.data?.accepted === true
-              && res.data?.staged === true
-              && (ackStatus === "pending" || ackStatus === "queued" || ackStatus === "applied")
-            )
-          );
-      };
+      const reportPayload = buildRustBotReportPayload(input, report, originRoomId);
       const rustResult = await callRustHubBot<RustBotReportAck>(
         "POST",
         "/internal/bot-report",
         reportPayload,
         { timeoutMs: hubBotRustTimeoutMs(5_000) },
       );
-      if (isDurablyReceived(rustResult)) return;
-      // Timeout-after-stage-commit guard: a transport timeout (status === 0)
-      // may occur AFTER Rust already committed the durable inbox row. Perform
-      // one idempotent status re-check with the same report_message_id — on
-      // G1-B sidecars an already-staged row answers immediately from the
-      // read-only inbox lookup (202 duplicate pending/queued or 200 applied),
-      // preventing raw + digested double reporting.
+      const verdict = isRustBotReportDurablyReceived(rustResult);
+      if (verdict.handled && verdict.state) {
+        markBotReportDeliveryConfirmed(input.reportMessageId, verdict.state);
+        return;
+      }
+      // Transport timeout / connection error (status === 0): delivery state is
+      // UNKNOWN — Rust may ALREADY have committed the durable inbox row before
+      // the response timed out (even across repeated proxy/network stalls).
+      // NEVER emit an immediate raw fallback on unknown delivery; persist to
+      // `hubbot_bot_report_deliveries` (`state='unknown'`) so the bounded
+      // reconciler queries `GET /internal/bot-report/:id/status` and only falls
+      // back when confirmed unstaged/unapplied (or emits a bounded non-duplicate
+      // terminal alarm after max attempts).
       if (!rustResult.ok && rustResult.status === 0 && input.reportMessageId > 0) {
-        const recheck = await callRustHubBot<RustBotReportAck>(
-          "POST",
-          "/internal/bot-report",
-          reportPayload,
-          { timeoutMs: hubBotRustTimeoutMs(5_000) },
+        stageUnknownBotReportDelivery(
+          input,
+          report,
+          originRoomId,
+          rustResult.error || "transport_timeout",
         );
-        if (isDurablyReceived(recheck)) return;
+        return;
       }
     }
-    // `owedAnswers` passes this answer on, in the bot's own words if need be. Files go out here.
-    if (originRoomId && !input.attachments.length && owedAnswers.tellsAnswerOf(input.originOutreachId ?? 0)) return;
-    const recipient = resolvePrimaryHumanRecipient();
-    if (recipient.id === input.botId) return;
-    const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
-    const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
-    const text = `📩 **${name} 보고 도착**\n${body}`;
-    // Single atomic SQLite transaction: durable once-only raw-relay guard +
-    // raw fallback message insert commit together or roll back together. A
-    // crash or insert failure never leaves an orphan guard row that would
-    // permanently drop retries, and SSE/snapshot broadcasts fire ONLY after
-    // the transaction commits.
-    const relayedMessageId = db.transaction((): number | null => {
-      const guard = db.query(
-        `INSERT INTO hubbot_bot_report_raw_relays (hub_id, report_message_id, relayed_at)
-           VALUES ('default', ?, ?)
-           ON CONFLICT(hub_id, report_message_id) DO NOTHING`,
-      ).run(input.reportMessageId, new Date().toISOString());
-      if (Number(guard.changes ?? 0) === 0) return null;
-      return insertMessageRow(
-        HUBBOT_ID,
-        recipient.id,
-        text,
-        HUBBOT_NAME,
-        "peer",
-        input.attachments,
-        originRoomId || HUBBOT_ROOM_ID,
-        null,
-        null,
-        null,
-        null,
-        { delivered: recipient.id === "dashboard" || !isHumanPeerId(recipient.id) },
-      );
-    }).immediate();
-    if (relayedMessageId == null) return;
-    // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
-    // until POST /api/messages/read.
-    broadcastDashboardMessage(relayedMessageId);
-    broadcastSnapshot();
+    emitRawBotReportRelayOnce(input, report, originRoomId);
   } catch { /* a relay failure must never break the bot's message path */ }
 }
 
@@ -5261,19 +5622,25 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     return Response.json(buildHubBotInternalContext(), { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "GET" && sub === "/internal/runtime-config") {
-    // Trusted sidecar-only runtime credential fetch: NEVER accepts dashboard
-    // session cookies or per-peer tokens — requires exact HUB_TOKEN Bearer
-    // (defense-in-depth on top of the /api/hubbot/internal/ route gate).
-    // Public `/internal/context` stays strictly masked.
-    if (HUB_TOKEN) {
-      const auth = req.headers.get("Authorization") ?? "";
-      const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-      if (!bearer || !isHubToken(bearer)) {
-        return Response.json(
-          { ok: false, error: "unauthorized" },
-          { status: 401, headers: { "Cache-Control": "no-store" } },
-        );
-      }
+    // Trusted sidecar-only runtime credential fetch: FAIL CLOSED when HUB_TOKEN
+    // is unset (even in tokenless self-host mode, raw LLM credentials are NEVER
+    // served unauthenticated). NEVER accepts dashboard session cookies,
+    // Cloudflare Access headers alone, or per-peer tokens — requires exact
+    // HUB_TOKEN Bearer (defense-in-depth on top of the /api/hubbot/internal/
+    // route gate). Public `/internal/context` stays strictly masked.
+    if (!HUB_TOKEN) {
+      return Response.json(
+        { ok: false, error: "runtime_config_requires_hub_token" },
+        { status: 503, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const auth = req.headers.get("Authorization") ?? "";
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    if (!bearer || !isHubToken(bearer)) {
+      return Response.json(
+        { ok: false, error: "unauthorized" },
+        { status: 401, headers: { "Cache-Control": "no-store" } },
+      );
     }
     return Response.json(
       { ok: true, config: loadHubBotConfig(hubBotSettingStore) },
@@ -7013,6 +7380,38 @@ db.run(`
     relayed_at TEXT NOT NULL,
     PRIMARY KEY (hub_id, report_message_id)
   )
+`);
+
+// Durable unknown-delivery reconciliation ledger for Rust HubBot bot reports:
+// transport timeouts leave delivery state UNKNOWN (Rust may already have
+// committed). Rows stay `unknown` until `GET /internal/bot-report/:id/status`
+// confirms staged/applied (zero raw relay), confirms not_found/unapplied (safe
+// atomic fallback in exact origin room/reply), or exhausts bounded attempts
+// (explicit non-duplicate terminal alarm). Survives broker restarts.
+db.run(`
+  CREATE TABLE IF NOT EXISTS hubbot_bot_report_deliveries (
+    hub_id TEXT NOT NULL DEFAULT 'default',
+    report_message_id INTEGER NOT NULL,
+    bot_id TEXT NOT NULL,
+    bot_name TEXT NOT NULL,
+    room_id TEXT,
+    origin_room_id TEXT,
+    origin_outreach_id INTEGER,
+    origin_reply_to_id INTEGER,
+    report_text TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK (state IN ('unknown', 'confirmed_staged', 'confirmed_applied', 'fallback_relayed', 'terminal_alarm')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    last_error TEXT,
+    PRIMARY KEY (hub_id, report_message_id)
+  )
+`);
+db.run(`
+  CREATE INDEX IF NOT EXISTS idx_hubbot_bot_report_deliveries_state
+    ON hubbot_bot_report_deliveries(hub_id, state, next_retry_at_ms)
 `);
 
 db.run(`
@@ -28568,7 +28967,6 @@ async function route(req: Request, url: URL): Promise<Response> {
     ((method === "GET" || method === "POST") && path === "/hubbot/jobs") ||
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
-    (method === "GET" && path === "/hubbot/internal/runtime-config") ||
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/share-files") ||
@@ -31048,6 +31446,10 @@ const hubBotProbeTimer = hubBotProbeOff
   : setInterval(() => void probeHubBotRuntime(), HUBBOT_RUNTIME_PROBE_MS);
 // Jobs that were running before this hub restarted.
 void hubBotBackgroundWork.refresh();
+// Drain any persisted unknown-delivery bot reports left across a broker restart.
+if (hubBotRuntime() === "rust") {
+  scheduleUnknownBotReportReconcile(Math.min(500, HUBBOT_REPORT_RECONCILE_INTERVAL_MS));
+}
 gcAttachments();
 const gcAttachmentsTimer = setInterval(gcAttachments, ATTACHMENT_GC_MS);
 // Deterministic background watchdog: HUBBOT_WATCHDOG_INTERVAL_MS=0 disables the

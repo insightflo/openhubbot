@@ -1519,6 +1519,38 @@ class MockBotReportSidecar:
                     self._record("GET")
                     self._json(200, {"ok": True, "runtime": "rust", "healthy": True})
                     return
+                m = re.fullmatch(r"/internal/bot-report/(\d+)/status", parsed.path)
+                if m:
+                    rid = int(m.group(1))
+                    self._record("GET")
+                    with outer.lock:
+                        mode = outer.mode
+                    if mode == "timeout":
+                        time.sleep(6.0)
+                        self._json(200, {"ok": True, "found": False, "report_message_id": rid, "status": "not_found"})
+                        return
+                    if mode == "timeout_then_staged_duplicate":
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                "found": True,
+                                "report_message_id": rid,
+                                "status": "pending",
+                            },
+                        )
+                        return
+                    if mode == "new_unapplied":
+                        self._json(
+                            200,
+                            {
+                                "ok": True,
+                                "found": True,
+                                "report_message_id": rid,
+                                "status": "unapplied",
+                            },
+                        )
+                        return
                 self._record("GET")
                 self._json(404, {"ok": False, "error": "not_found"})
 
@@ -1656,7 +1688,11 @@ class MockBotReportSidecar:
 
 
 class G2PrBHubBotBotReportCrossBoundaryTests(_G2PrBHarness):
-    env_overrides = {"HUBBOT_RUST_TIMEOUT_MS": "2000"}
+    env_overrides = {
+        "HUBBOT_RUST_TIMEOUT_MS": "1200",
+        "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "150",
+        "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "2",
+    }
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1766,39 +1802,101 @@ class G2PrBHubBotBotReportCrossBoundaryTests(_G2PrBHarness):
         self.assertEqual(self._guard_rows(report_b), 1)
 
     def test_timeout_after_commit_recheck_suppresses_raw_relay(self) -> None:
-        """Timeout AFTER Rust committed stage: broker's idempotent re-check
-        sees 202 duplicate pending and suppresses the raw fallback relay so
-        raw + digested double reporting cannot happen."""
+        """Timeout AFTER Rust committed stage: broker persists 'unknown' in
+        hubbot_bot_report_deliveries, reconciler queries GET /internal/bot-report/:id/status,
+        sees found=true status=pending, marks confirmed_staged, and suppresses raw relay."""
         self.rust.set_mode("timeout_then_staged_duplicate", status_code=202)
         text = f"timeout after commit recheck {secrets.token_hex(4)}"
         report_id = self._bot_report("G2RptTimeoutRecheck", text)
         self._wait_for(
-            lambda: sum(
-                1 for r in self.rust.bot_report_requests() if r["body"].get("report_message_id") == report_id
-            ) >= 2,
+            lambda: (
+                (row := self._db_row(
+                    "SELECT state FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                    (report_id,),
+                )) is not None
+                and row["state"] == "confirmed_staged"
+            ),
             timeout=10.0,
         )
-        time.sleep(0.8)
-        self.assertEqual(self._relay_count(text), 0, "idempotent recheck seeing staged pending must suppress raw relay")
+        time.sleep(0.5)
+        self.assertEqual(self._relay_count(text), 0, "status probe seeing staged pending must suppress raw relay")
         self.assertEqual(self._guard_rows(report_id), 0)
 
     def test_timeout_after_commit_relays_once_with_durable_guard(self) -> None:
-        """When BOTH initial call and idempotent re-check time out (sidecar
-        genuinely unreachable), broker falls back to ONE raw relay + guard."""
-        self.rust.set_mode("timeout")  # both calls sleep 6s > 2s timeout
+        """When sidecar remains unreachable past bounded reconcile attempts
+        (delivery state still UNKNOWN), broker MUST NOT emit a duplicate raw
+        `보고 도착` relay; instead it emits ONE bounded explicit terminal alarm
+        guarded by hubbot_bot_report_raw_relays and marks state='terminal_alarm'."""
+        self.rust.set_mode("timeout")  # all calls sleep 6s > 1.2s timeout
         text = f"timeout unreachable report {secrets.token_hex(4)}"
         report_id = self._bot_report("G2RptTimeout", text)
-        self._wait_relay(text, timeout=12.0)
-        self.assertEqual(self._relay_count(text), 1)
-        self.assertEqual(self._guard_rows(report_id), 1)
-        time.sleep(1.0)
-        self.assertEqual(self._relay_count(text), 1)
-        row = self._db_row(
-            "SELECT * FROM hubbot_bot_report_raw_relays WHERE hub_id = 'default' AND report_message_id = ?",
-            (report_id,),
+        self._wait_for(
+            lambda: (
+                (row := self._db_row(
+                    "SELECT state, attempts FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                    (report_id,),
+                )) is not None
+                and row["state"] == "terminal_alarm"
+            ),
+            timeout=12.0,
         )
-        self.assertIsNotNone(row)
-        self.assertIsNotNone(row["relayed_at"])
+        # Zero raw `보고 도착` duplicate relays; exactly one explicit terminal alarm.
+        self.assertEqual(self._relay_count(text), 0, "unknown delivery must not emit raw duplicate relay")
+        alarms = self._db_rows(
+            "SELECT id, room_id, reply_to_id, text FROM messages WHERE from_id = 'hubbot' AND text LIKE ?",
+            (f"%전달 확인 불가%메시지 #{report_id}%",),
+        )
+        self.assertEqual(len(alarms), 1, f"expected 1 bounded terminal alarm, got {alarms}")
+        self.assertEqual(self._guard_rows(report_id), 1)
+        time.sleep(0.8)
+        alarms_after = self._db_rows(
+            "SELECT id FROM messages WHERE from_id = 'hubbot' AND text LIKE ?",
+            (f"%전달 확인 불가%메시지 #{report_id}%",),
+        )
+        self.assertEqual(len(alarms_after), 1)
+
+    def test_confirmed_503_fallback_preserves_exact_origin_room_and_reply_to(self) -> None:
+        """When sidecar explicitly rejects (503 confirmed unstaged), raw fallback
+        must preserve exact origin room_id AND same-room reply_to_id rather than
+        dropping them to direct:hubbot / reply_to_id=null."""
+        self.rust.set_mode("http_503", status_code=503)
+        bot_id = self.create_bot("G2RptRoomAnchor")
+        room_id = f"grp:g2-fallback-room-{secrets.token_hex(4)}"
+        st_rm, rm_body, _ = self.req(
+            "POST",
+            "/api/rooms",
+            {"id": room_id, "name": "Fallback Room", "members": [self.human_id, bot_id]},
+        )
+        self.assertIn(st_rm, (200, 201), rm_body)
+        st_a, anchor, _ = self.req(
+            "POST",
+            "/api/messages",
+            {"from_id": self.human_id, "to_id": bot_id, "room_id": room_id, "text": "원래 요청 앵커"},
+        )
+        self.assertEqual(st_a, 201, anchor)
+        anchor_id = int(anchor["id"])
+
+        text = f"503 room anchor report {secrets.token_hex(4)}"
+        st_r, r_body, _ = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": bot_id,
+                "to_id": "hubbot",
+                "room_id": room_id,
+                "reply_to_id": anchor_id,
+                "text": text,
+            },
+        )
+        self.assertEqual(st_r, 201, r_body)
+        self._wait_relay(text)
+        relays = self._db_rows(
+            "SELECT room_id, reply_to_id, text FROM messages WHERE from_id = 'hubbot' AND text LIKE ?",
+            (f"%{text}%",),
+        )
+        self.assertEqual(len(relays), 1, relays)
+        self.assertEqual(relays[0]["room_id"], room_id, f"fallback lost origin room: {dict(relays[0])}")
+        self.assertEqual(relays[0]["reply_to_id"], anchor_id, f"fallback lost reply_to_id: {dict(relays[0])}")
 
     def test_raw_relay_guard_and_insert_are_atomic_on_insert_failure(self) -> None:
         """If insertMessageRow fails inside processHubBotBotReport, the
@@ -2019,15 +2117,17 @@ class _MockOpenAiServer:
 
 
 class _TimeoutAfterCommitProxy:
-    """Forwards HTTP to real Rust peers-hubbot; delays the 1st /internal/bot-report
-    response AFTER real Rust has already returned 202 and committed to SQLite."""
+    """Forwards HTTP to real Rust peers-hubbot; delays the first `delay_count`
+    `/internal/bot-report*` responses AFTER real Rust has already committed to
+    SQLite (reproducing Maradot's double-timeout fault-injection scenario)."""
 
-    def __init__(self, upstream_url: str, first_delay_sec: float = 3.2) -> None:
+    def __init__(self, upstream_url: str, first_delay_sec: float = 3.0, delay_count: int = 2) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.first_delay_sec = first_delay_sec
-        self.bot_report_statuses: list[tuple[int, dict[str, Any]]] = []
+        self.delay_count = delay_count
+        self.bot_report_statuses: list[tuple[str, str, int, dict[str, Any]]] = []
         self.lock = threading.Lock()
-        self._delayed_once = False
+        self._delayed_so_far = 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -2058,19 +2158,19 @@ class _TimeoutAfterCommitProxy:
                 except (urllib.error.URLError, OSError):
                     status = 503
                     body = b'{"ok":false,"error":"upstream_unavailable"}'
-                if method == "POST" and self.path.startswith("/internal/bot-report"):
+                if self.path.startswith("/internal/bot-report"):
                     try:
                         parsed = json.loads(body.decode("utf-8"))
                     except Exception:
                         parsed = {}
                     should_delay = False
                     with outer.lock:
-                        outer.bot_report_statuses.append((status, parsed))
-                        if not outer._delayed_once:
-                            outer._delayed_once = True
+                        outer.bot_report_statuses.append((method, self.path, status, parsed))
+                        if outer._delayed_so_far < outer.delay_count:
+                            outer._delayed_so_far += 1
                             should_delay = True
                     if should_delay:
-                        # Real Rust ALREADY committed to SQLite and returned 202;
+                        # Real Rust ALREADY committed to SQLite and answered;
                         # now delay the HTTP response past broker's timeout.
                         time.sleep(outer.first_delay_sec)
                 try:
@@ -2445,31 +2545,40 @@ class G2PrBRealTwoProcessCombinedTests(unittest.TestCase):
         self.assertEqual(len(digested), 1, f"expected exactly 1 digested message, got {digested}")
         self.assertEqual(
             digested[0]["room_id"],
-            "direct:hubbot",
-            f"proactive report without registered outreach posts digested summary to direct:hubbot: {digested[0]}",
+            origin_room,
+            f"proactive report in explicit group room must deliver digested summary to exact origin room: {digested[0]}",
         )
         with self.llm.lock:
             report_llm_calls = [c for c in self.llm.calls if report_text in json.dumps(c["body"], ensure_ascii=False)]
         self.assertEqual(len(report_llm_calls), 1, f"expected exactly 1 LLM digestion call, got {len(report_llm_calls)}")
 
     def test_real_two_process_timeout_after_stage_commit_zero_double_report(self) -> None:
-        """Real Broker (#508) -> Timeout-after-commit Proxy -> Real Rust (#507):
-        1st /internal/bot-report commits to real Rust SQLite (202 staged pending),
-        proxy delays response past broker's 1.5s timeout -> broker's idempotent
-        re-check hits real Rust fast path (202 duplicate pending/queued or 200 applied)
-        -> broker suppresses raw fallback relay -> human sees ONLY 1 digested reply
-        and 0 raw relays."""
-        digest_reply = f"[선택지] 타임아웃 후 단건 소화 {secrets.token_hex(4)}"
+        """Exact Maradot 08:44 double-timeout fault-injection scenario:
+        Real Broker (#508) -> Double-Timeout Proxy (delays BOTH 1st POST and
+        1st GET /status by 3.0s > broker 1.2s timeout AFTER real Rust committed)
+        -> Real Rust (#507).
+        Broker persists 'unknown' in hubbot_bot_report_deliveries, NEVER emits
+        premature raw fallback on unknown timeouts, reconciler retries GET
+        /internal/bot-report/:id/status until Rust confirms staged/applied ->
+        0 raw relays, 0 terminal alarms, 1 LLM digestion, 1 digested reply!"""
+        digest_reply = f"[선택지] 이중타임아웃 후 단건 소화 {secrets.token_hex(4)}"
         self.llm = _MockOpenAiServer(digest_reply)
-        self.proxy = _TimeoutAfterCommitProxy(self.rust_url, first_delay_sec=3.0)
-        self._start_broker(self.proxy.base_url, extra_env={"HUBBOT_RUST_TIMEOUT_MS": "1200"})
+        self.proxy = _TimeoutAfterCommitProxy(self.rust_url, first_delay_sec=3.0, delay_count=2)
+        self._start_broker(
+            self.proxy.base_url,
+            extra_env={
+                "HUBBOT_RUST_TIMEOUT_MS": "1200",
+                "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "200",
+                "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "5",
+            },
+        )
         self._start_rust()
         self._configure_mock_llm(self.llm.base_url)
         if not self._rust_has_g1b_inbox():
             self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
 
-        bot_id, origin_room = self._create_bot_and_room("CombTimeoutBot")
-        report_text = f"타임아웃 커밋후 중복방지 보고 {secrets.token_hex(4)}"
+        bot_id, origin_room = self._create_bot_and_room("CombDoubleTimeoutBot")
+        report_text = f"이중타임아웃 커밋후 중복방지 보고 {secrets.token_hex(4)}"
         st, msg = self._api(
             self.broker_url,
             "POST",
@@ -2479,13 +2588,26 @@ class G2PrBRealTwoProcessCombinedTests(unittest.TestCase):
         self.assertEqual(st, 201, msg)
         report_id = int(msg["id"])
 
-        # Wait until proxy saw BOTH the 1st delayed 202 AND the 2nd fast re-check,
+        def _delivery_confirmed() -> bool:
+            conn = sqlite3.connect(self.broker_db, timeout=5)
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute(
+                    "SELECT state FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                    (report_id,),
+                ).fetchone()
+                return row is not None and row["state"] in ("confirmed_staged", "confirmed_applied")
+            finally:
+                conn.close()
+
+        # Wait until BOTH delayed responses passed, reconciler confirmed via GET /status,
         # and real Rust settled the row to 'applied'.
         self.assertTrue(
             self._wait_until(
-                lambda: len(self.proxy.bot_report_statuses) >= 2
+                lambda: len(self.proxy.bot_report_statuses) >= 3
+                and _delivery_confirmed()
                 and any(r["report_message_id"] == report_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
-                timeout=18.0,
+                timeout=20.0,
             ),
             f"proxy={self.proxy.bot_report_statuses}, inbox={self._rust_inbox_rows()}",
         )
@@ -2493,20 +2615,111 @@ class G2PrBRealTwoProcessCombinedTests(unittest.TestCase):
 
         with self.proxy.lock:
             statuses = list(self.proxy.bot_report_statuses)
-        self.assertEqual(statuses[0][0], 202, statuses)
-        self.assertTrue(statuses[0][1].get("staged"), statuses)
-        self.assertIn(statuses[1][0], (200, 202), statuses)
-        self.assertTrue(statuses[1][1].get("duplicate"), statuses)
+        self.assertEqual(statuses[0][0], "POST", statuses)
+        self.assertEqual(statuses[0][2], 202, statuses)
+        self.assertTrue(statuses[0][3].get("staged"), statuses)
+        self.assertEqual(statuses[1][0], "GET", statuses)
+        self.assertEqual(statuses[2][0], "GET", statuses)
+        self.assertEqual(statuses[2][2], 200, statuses)
+        self.assertTrue(statuses[2][3].get("found"), statuses)
 
         msgs = self._broker_messages()
         raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        alarms = [m for m in msgs if m["from_id"] == "hubbot" and "전달 확인 불가" in (m["text"] or "")]
         digested = [m for m in msgs if m["from_id"] == "hubbot" and digest_reply in (m["text"] or "")]
-        self.assertEqual(len(raw_relays), 0, f"timeout-after-commit recheck must prevent raw relay: {raw_relays}")
+        self.assertEqual(len(raw_relays), 0, f"double-timeout must NOT emit raw fallback relay: {raw_relays}")
+        self.assertEqual(len(alarms), 0, f"recovered double-timeout must NOT emit terminal alarm: {alarms}")
         self.assertEqual(self._broker_guard_count(report_id), 0)
         with self.llm.lock:
             report_llm_calls = [c for c in self.llm.calls if report_text in json.dumps(c["body"], ensure_ascii=False)]
         self.assertEqual(len(report_llm_calls), 1, f"expected 1 LLM digestion call, got {len(report_llm_calls)}")
         self.assertEqual(len(digested), 1, f"expected exactly 1 digested message, got all_msgs={msgs}")
+
+    def test_real_two_process_broker_restart_reconciles_unknown_delivery_zero_duplicate(self) -> None:
+        """If broker crashes (SIGKILL) while a timed-out report is persisted as
+        'unknown' in hubbot_bot_report_deliveries, startup reconciliation queries
+        real Rust GET /internal/bot-report/:id/status, confirms applied, and emits
+        0 raw fallback relays."""
+        digest_reply = f"[선택지] 브로커 재기동 후 unknown 조정 {secrets.token_hex(4)}"
+        self.llm = _MockOpenAiServer(digest_reply)
+        self.proxy = _TimeoutAfterCommitProxy(self.rust_url, first_delay_sec=3.5, delay_count=1)
+        self._start_broker(
+            self.proxy.base_url,
+            extra_env={
+                "HUBBOT_RUST_TIMEOUT_MS": "1000",
+                "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "15000",
+                "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "4",
+            },
+        )
+        self._start_rust()
+        self._configure_mock_llm(self.llm.base_url)
+        if not self._rust_has_g1b_inbox():
+            self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
+
+        bot_id, origin_room = self._create_bot_and_room("CombBrokerRestartBot")
+        report_text = f"브로커재기동 unknown 복구 보고 {secrets.token_hex(4)}"
+        st, msg = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "room_id": origin_room, "text": report_text},
+        )
+        self.assertEqual(st, 201, msg)
+        report_id = int(msg["id"])
+
+        def _delivery_state() -> str | None:
+            conn = sqlite3.connect(self.broker_db, timeout=5)
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute(
+                    "SELECT state FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                    (report_id,),
+                ).fetchone()
+                return str(row["state"]) if row else None
+            finally:
+                conn.close()
+
+        # Wait until broker recorded 'unknown' after the 1st timeout and Rust applied the report.
+        self.assertTrue(
+            self._wait_until(
+                lambda: _delivery_state() == "unknown"
+                and any(r["report_message_id"] == report_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
+                timeout=15.0,
+            ),
+            f"state={_delivery_state()}, inbox={self._rust_inbox_rows()}",
+        )
+
+        # SIGKILL broker and restart with fast reconcile interval; reset next_retry_at_ms
+        # so startup drain executes immediately.
+        assert self.broker_proc is not None
+        self.broker_proc.kill()
+        self.broker_proc.wait(timeout=5)
+        conn = sqlite3.connect(self.broker_db, timeout=5)
+        try:
+            conn.execute(
+                "UPDATE hubbot_bot_report_deliveries SET next_retry_at_ms = 0 WHERE report_message_id = ?",
+                (report_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        self._start_broker(
+            self.rust_url,
+            extra_env={
+                "HUBBOT_RUST_TIMEOUT_MS": "2000",
+                "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "150",
+                "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "4",
+            },
+        )
+        self.assertTrue(
+            self._wait_until(lambda: _delivery_state() == "confirmed_applied", timeout=12.0),
+            f"expected startup drain to confirm applied, got {_delivery_state()}",
+        )
+        msgs = self._broker_messages()
+        raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        self.assertEqual(len(raw_relays), 0, f"restart reconcile must emit 0 raw relays: {raw_relays}")
+        self.assertEqual(self._broker_guard_count(report_id), 0)
 
     def test_real_two_process_config_restore_without_new_traffic_and_revocation_fence(self) -> None:
         """Exact Maradot 07:52/07:53 combined scenario:
@@ -2628,6 +2841,231 @@ class G2PrBRealTwoProcessCombinedTests(unittest.TestCase):
         with self.llm.lock:
             report_2_llm_calls = [c for c in self.llm.calls if report_2 in json.dumps(c["body"], ensure_ascii=False)]
         self.assertEqual(len(report_2_llm_calls), 0, "revoked credential must never invoke LLM")
+
+
+class G2PrBRuntimeConfigAuthBoundaryTests(unittest.TestCase):
+    """Fail-closed auth boundary for GET /api/hubbot/internal/runtime-config.
+
+    Runs unconditionally in CI (no Rust binary required):
+    - Tokenless self-host hub (HUB_TOKEN unset) MUST fail closed (503) and NEVER
+      serve raw LLM credentials without authentication, while /internal/context
+      stays strictly masked (200, has_api_key=True, no raw key).
+    - Tokenized hub (HUB_TOKEN set) MUST reject unauth (401), wrong Bearer (401),
+      per-peer token (403), valid dashboard session cookie (401), and Cloudflare
+      Access headers without exact HUB_TOKEN Bearer (401), allowing ONLY exact
+      HUB_TOKEN Bearer (200, Cache-Control: no-store, no-cache).
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="g2-prb-rtcfg-auth-")
+        self._procs: list[subprocess.Popen] = []
+
+    def tearDown(self) -> None:
+        for p in reversed(self._procs):
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=3)
+            if p.stdout:
+                p.stdout.close()
+            if p.stderr:
+                p.stderr.close()
+        self._tmp.cleanup()
+
+    def _start_broker(self, hub_token: str | None) -> str:
+        port = _free_port()
+        db_path = Path(self._tmp.name) / f"broker-{port}.db"
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("CLAUDE_PEERS_", "HUBBOT_", "PEERS_"))
+        }
+        env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(db_path),
+                "CLAUDE_PEERS_ATTACHMENTS_DIR": str(Path(self._tmp.name) / f"att-{port}"),
+                "CLAUDE_PEERS_ALLOW_PRIVATE_URLS": "1",
+                "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+                "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+                "PEERS_COMPANY": "off",
+                "PEERS_ORG_CASES": "off",
+            }
+        )
+        if hub_token:
+            env["CLAUDE_PEERS_HUB_TOKEN"] = hub_token
+        proc = subprocess.Popen(
+            ["bun", str(REPO_ROOT / "broker.remote-hub.ts")],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._procs.append(proc)
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace")
+                raise RuntimeError(f"broker exited early: {err}")
+            try:
+                with urllib.request.urlopen(f"{base}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        return base
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("broker did not become healthy")
+
+    def _raw_req(
+        self,
+        base: str,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: dict | None = None,
+    ) -> tuple[int, dict[str, str], str]:
+        req_headers = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(f"{base}{path}", data=data, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as err:
+            return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read().decode("utf-8", "replace")
+
+    def test_tokenless_hub_fails_closed_on_runtime_config_while_context_stays_masked(self) -> None:
+        base = self._start_broker(hub_token=None)
+        secret_key = f"sk-synth-tokenless-{secrets.token_hex(8)}"
+
+        st_put, _, put_txt = self._raw_req(
+            base,
+            "PUT",
+            "/api/hubbot/config",
+            body={
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": "http://127.0.0.1:9999/v1",
+                "api_key": secret_key,
+            },
+        )
+        self.assertEqual(st_put, 200, put_txt)
+        self.assertNotIn(secret_key, put_txt)
+
+        # Public internal context stays 200 & strictly masked (no raw secret).
+        st_ctx, _, ctx_txt = self._raw_req(base, "GET", "/api/hubbot/internal/context")
+        self.assertEqual(st_ctx, 200, ctx_txt)
+        ctx_json = json.loads(ctx_txt)
+        self.assertTrue(ctx_json.get("config", {}).get("has_api_key"), ctx_json)
+        self.assertNotIn(secret_key, ctx_txt)
+
+        # Raw runtime-config MUST fail closed (503) on a tokenless hub regardless of spoofed headers.
+        for label, hdrs in [
+            ("no-auth", {}),
+            ("spoofed-bearer", {"Authorization": "Bearer any-token"}),
+            ("spoofed-cookie", {"Cookie": "ohb_sse=fake"}),
+            ("spoofed-cf-access", {"Cf-Access-Authenticated-User-Email": "ceo@example.com"}),
+        ]:
+            st, hdr, txt = self._raw_req(base, "GET", "/api/hubbot/internal/runtime-config", headers=hdrs)
+            self.assertEqual(st, 503, f"{label}: expected 503, got {st} {txt}")
+            self.assertNotIn(secret_key, txt, f"{label}: leaked secret!")
+            self.assertEqual(json.loads(txt).get("error"), "runtime_config_requires_hub_token")
+            self.assertIn("no-store", hdr.get("cache-control", ""))
+
+    def test_tokenized_hub_denies_unauth_wrong_bearer_peer_cookie_and_cf_headers(self) -> None:
+        hub_token = f"hubtok-{secrets.token_hex(12)}"
+        base = self._start_broker(hub_token=hub_token)
+        secret_key = f"sk-synth-authed-{secrets.token_hex(8)}"
+        hub_hdr = {"Authorization": f"Bearer {hub_token}"}
+
+        st_put, _, put_txt = self._raw_req(
+            base,
+            "PUT",
+            "/api/hubbot/config",
+            headers=hub_hdr,
+            body={
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": "http://127.0.0.1:9999/v1",
+                "api_key": secret_key,
+            },
+        )
+        self.assertEqual(st_put, 200, put_txt)
+        self.assertNotIn(secret_key, put_txt)
+
+        # Register a peer and mint a per-peer token.
+        st_reg, _, reg_txt = self._raw_req(
+            base, "POST", "/api/peers", headers=hub_hdr, body={"alias": "peer-deny-rtcfg", "kind": "peer"}
+        )
+        self.assertIn(st_reg, (200, 201), reg_txt)
+        peer_id = json.loads(reg_txt)["id"]
+        st_pt, _, pt_txt = self._raw_req(
+            base, "POST", f"/api/peers/{peer_id}/tokens", headers=hub_hdr, body={"label": "deny-rtcfg"}
+        )
+        self.assertIn(st_pt, (200, 201), pt_txt)
+        pt_json = json.loads(pt_txt)
+        peer_token = pt_json.get("token") or pt_json.get("plaintext")
+        self.assertTrue(peer_token, pt_json)
+
+        # Mint a valid dashboard session cookie (ohb_sse).
+        st_sess, sess_hdrs, sess_txt = self._raw_req(
+            base, "POST", "/api/auth/session", headers=hub_hdr, body={}
+        )
+        self.assertEqual(st_sess, 200, sess_txt)
+        set_cookie = sess_hdrs.get("set-cookie", "")
+        cookie_pair = set_cookie.split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair.startswith("ohb_sse="), f"expected ohb_sse cookie, got {set_cookie!r}")
+
+        # Negative matrix: every non-HUB_TOKEN caller MUST be denied with ZERO secret exposure.
+        for label, path, hdrs, expected_codes in [
+            ("no-auth", "/api/hubbot/internal/runtime-config", {}, (401,)),
+            ("wrong-bearer", "/api/hubbot/internal/runtime-config", {"Authorization": "Bearer wrong-tok"}, (401,)),
+            ("peer-token", "/api/hubbot/internal/runtime-config", {"Authorization": f"Bearer {peer_token}"}, (401, 403)),
+            ("dashboard-cookie", "/api/hubbot/internal/runtime-config", {"Cookie": cookie_pair}, (401,)),
+            (
+                "cf-access-headers-only",
+                "/api/hubbot/internal/runtime-config",
+                {
+                    "Cf-Access-Authenticated-User-Email": "ceo@example.com",
+                    "Cf-Access-Jwt-Assertion": "eyJhbGciOiJSUzI1NiJ9.fake.sig",
+                },
+                (401,),
+            ),
+            (
+                "cookie-plus-cf-headers",
+                "/api/hubbot/internal/runtime-config",
+                {
+                    "Cookie": cookie_pair,
+                    "Cf-Access-Authenticated-User-Email": "ceo@example.com",
+                },
+                (401,),
+            ),
+            ("direct-alias-removed", "/hubbot/internal/runtime-config", hub_hdr, (200, 404)),
+        ]:
+            st, _, txt = self._raw_req(base, "GET", path, headers=hdrs)
+            self.assertIn(st, expected_codes, f"{label}: expected {expected_codes}, got {st} {txt}")
+            self.assertNotIn(secret_key, txt, f"{label}: leaked secret!")
+            if label == "direct-alias-removed":
+                self.assertNotIn('"config"', txt, f"{label}: alias must not serve runtime-config JSON")
+
+        # Exact HUB_TOKEN Bearer on /api/hubbot/internal/context stays masked.
+        st_ctx, _, ctx_txt = self._raw_req(base, "GET", "/api/hubbot/internal/context", headers=hub_hdr)
+        self.assertEqual(st_ctx, 200, ctx_txt)
+        self.assertTrue(json.loads(ctx_txt).get("config", {}).get("has_api_key"))
+        self.assertNotIn(secret_key, ctx_txt)
+
+        # Exact HUB_TOKEN Bearer on /api/hubbot/internal/runtime-config succeeds with no-store.
+        st_ok, ok_hdrs, ok_txt = self._raw_req(base, "GET", "/api/hubbot/internal/runtime-config", headers=hub_hdr)
+        self.assertEqual(st_ok, 200, ok_txt)
+        self.assertIn("no-store", ok_hdrs.get("cache-control", ""))
+        self.assertEqual(json.loads(ok_txt).get("config", {}).get("api_key"), secret_key)
 
 
 if __name__ == "__main__":
