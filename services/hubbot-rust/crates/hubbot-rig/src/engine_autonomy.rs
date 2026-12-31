@@ -148,7 +148,11 @@ impl Errand<'_> {
 
     /// Whether the act passes on what the person just decided on a card, and
     /// nothing more (see `approved_work`).
-    async fn by_the_answer(&self, action: &HubBotAction, around: &Around<'_>) -> Clearance {
+    pub(super) async fn by_the_answer(
+        &self,
+        action: &HubBotAction,
+        around: &Around<'_>,
+    ) -> Clearance {
         let config = &self.context.config;
         let Some(decision) = self
             .decided
@@ -337,7 +341,7 @@ impl Errand<'_> {
             })
     }
 
-    async fn read(&self, prompt: &str, facts: &str) -> Option<String> {
+    pub(super) async fn read(&self, prompt: &str, facts: &str) -> Option<String> {
         let mut config = self.context.config.clone();
         config.reasoning_effort = Some("auto".to_owned());
         let llm = HubBotLlmClient::from_config(&config).ok()?;
