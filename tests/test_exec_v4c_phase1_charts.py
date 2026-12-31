@@ -1046,6 +1046,20 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         self.assertIn("미측정", sub_audit["zeroCardTxt"])
         self.assertIn("미측정", sub_audit["zeroStripTxt"])
 
+    def test_v4c_chart_css_intentional_hatch_and_gpu_guards(self) -> None:
+        """Verify 43-exec-v4c-charts.css uses repeating-linear-gradient ONLY for unmeasured hatch
+        and keeps zero banned GPU/layout CSS rules."""
+        css_path = Path(__file__).resolve().parents[1] / "web" / "dashboard" / "styles" / "43-exec-v4c-charts.css"
+        css_text = css_path.read_text(encoding="utf-8")
+        # Intentional hatch pattern for unmeasured heatmap cells ONLY (exact 1 occurrence)
+        self.assertEqual(css_text.count("linear-gradient"), 1)
+        self.assertRegex(
+            css_text,
+            r"\.v4c-hm-cell\.is-unmeasured\{[^}]*repeating-linear-gradient\(",
+        )
+        for banned in ("radial-gradient", "will-change", "blur(", "backdrop-filter", "transition: all", "transition:all"):
+            self.assertNotIn(banned, css_text)
+
 
 if __name__ == "__main__":
     unittest.main()
