@@ -307,16 +307,148 @@ function computeOverviewModel(snap, opts) {
  };
 }
 
+function formatHomeWaitAge(min) {
+ if (min === null || min === undefined || !Number.isFinite(Number(min))) return ovT('미측정', 'Unmeasured');
+ const m = Math.max(0, Math.floor(Number(min)));
+ if (m < 60) return ovT(m + '분', m + 'm');
+ const h = Math.floor(m / 60);
+ const rem = m % 60;
+ return rem > 0 ? ovT(h + '시간 ' + rem + '분', h + 'h ' + rem + 'm') : ovT(h + '시간', h + 'h');
+}
+
+function formatHomeSyncKst(iso) {
+ const ms = Date.parse(String(iso || ''));
+ if (!Number.isFinite(ms)) return ovT('대기 중', 'Pending');
+ try {
+  return new Date(ms).toLocaleTimeString(ovIsEn() ? 'en-US' : 'ko-KR', {
+   timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  }) + ' KST';
+ } catch {
+  return String(iso).slice(11, 19);
+ }
+}
+
+function syncHomeLiveOpsStrip(overrideData) {
+ const host = $('homeLiveOpsStrip');
+ if (!host) return;
+ const isOverview = Boolean(document.body && document.body.classList.contains('overview-mode'));
+ host.hidden = !isOverview;
+ if (!isOverview) return;
+
+ const execData = overrideData || (typeof execV4State !== 'undefined' && execV4State && execV4State.data) || null;
+ const snap = typeof displayed !== 'undefined' ? displayed : null;
+ const q = (execData && execData.kpis && execData.kpis.queues) || {};
+ const opSnap = (execData && execData.operations && execData.operations.snapshot) || {};
+ const hasLive = Boolean(execData && !execData._fallback);
+
+ const humanAction = hasLive ? ovNum(q.human_action_total) : 0;
+ const botStuck = hasLive ? ovNum(q.bot_online_stuck_total) : 0;
+ const silentCnt = hasLive ? ovNum(q.human_silent_routine_total) : 0;
+ const orphanCnt = hasLive ? ovNum(q.orphan_total) : 0;
+ const waitMin = hasLive && opSnap.oldest_pending_wait_min !== undefined ? opSnap.oldest_pending_wait_min : null;
+ const waitSrc = hasLive ? String(opSnap.oldest_pending_wait_source || '') : '';
+ const syncIso = (execData && execData.snapshot_at) || (snap && snap.ts) || '';
+
+ const frag = document.createDocumentFragment();
+ const makePill = (id, label, value, tone, ariaLabel, onClick) => {
+  const b = ovEl('button', 'home-strip-pill' + (tone ? ' ' + tone : ''));
+  b.type = 'button';
+  b.id = id;
+  b.setAttribute('aria-label', ariaLabel);
+  b.append(ovEl('span', '', label), ovEl('strong', '', String(value)));
+  b.addEventListener('click', ev => onClick(ev.currentTarget));
+  return b;
+ };
+
+ frag.append(
+  makePill(
+   'homeStripHumanAction',
+   ovT('확인 필요', 'Action needed'),
+   ovT(humanAction + '건', String(humanAction)),
+   humanAction > 0 ? 'is-warn' : 'is-teal',
+   ovT('사람 확인 필요 ' + humanAction + '건 큐 열기', 'Open human action queue: ' + humanAction),
+   trig => { if (typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'action' }, trig); },
+  ),
+  makePill(
+   'homeStripBotStuck',
+   ovT('온라인 정체', 'Online stuck'),
+   ovT(botStuck + '건', String(botStuck)),
+   botStuck > 0 ? 'is-danger' : '',
+   ovT('온라인 봇 정체 ' + botStuck + '건 큐 열기', 'Open online stuck bot delivery queue: ' + botStuck),
+   trig => { if (typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'online' }, trig); },
+  ),
+ );
+
+ if (silentCnt > 0) {
+  frag.append(
+   makePill(
+    'homeStripSilentRoutine',
+    ovT('무음 루틴', 'Silent routines'),
+    ovT(silentCnt + '건', String(silentCnt)),
+    '',
+    ovT('무음 루틴 로그 ' + silentCnt + '건 별도 보기', 'Inspect ' + silentCnt + ' silent routine logs'),
+    trig => { if (typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'silent' }, trig); },
+   ),
+  );
+ }
+
+ if (orphanCnt > 0) {
+  frag.append(
+   makePill(
+    'homeStripOrphans',
+    ovT('레거시 고아', 'Legacy orphans'),
+    ovT(orphanCnt + '건', String(orphanCnt)),
+    '',
+    ovT('레거시 미등록 대상 ' + orphanCnt + '건 보기', 'Inspect ' + orphanCnt + ' legacy orphan items'),
+    trig => { if (typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ focusOrphans: true }, trig); },
+   ),
+  );
+ }
+
+ const waitLabel = formatHomeWaitAge(waitMin);
+ frag.append(
+  makePill(
+   'homeStripOldestWait',
+   ovT('최장 대기', 'Oldest wait'),
+   waitLabel,
+   waitMin != null && waitMin >= 30 ? 'is-warn' : '',
+   ovT('최장 미처리 대기 시간 ' + waitLabel + ' 상세 보기', 'Inspect oldest pending wait: ' + waitLabel),
+   trig => {
+    if (waitSrc === 'bot_stuck' && typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'online' }, trig);
+    else if (waitSrc === 'human_action' && typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'action' }, trig);
+    else if (typeof openExecDrilldown === 'function') openExecDrilldown('kpi_decisions', { title: ovT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, trig);
+   },
+  ),
+ );
+
+ const syncEl = ovEl('span', 'home-strip-sync', ovT('동기화 ', 'Synced ') + formatHomeSyncKst(syncIso));
+ syncEl.id = 'homeStripSyncTime';
+ frag.append(syncEl);
+ host.replaceChildren(frag);
+}
+
 function syncHomeSurfaceNav() {
  const inBoard = document.body && document.body.classList.contains('board-mode');
  const inSched = document.body && document.body.classList.contains('schedule-mode');
  const onHome = !inBoard && !inSched;
  const isOverview = onHome && homeSurfaceMode === 'overview';
+ const isTopology = onHome && homeSurfaceMode === 'topology';
  if (document.body) document.body.classList.toggle('overview-mode', isOverview);
  const ovBtn = $('homeViewOverviewBtn');
  const topoBtn = $('homeViewTopologyBtn');
  if (ovBtn) ovBtn.setAttribute('aria-pressed', String(onHome && homeSurfaceMode === 'overview'));
  if (topoBtn) topoBtn.setAttribute('aria-pressed', String(onHome && homeSurfaceMode === 'topology'));
+ // Topology-only view switches MUST be hidden outside Topology view.
+ const topoSwitches = $('topoViewSwitches') || (document.querySelector ? document.querySelector('#instrumentsBar .switches') : null);
+ if (topoSwitches) topoSwitches.hidden = !isTopology;
+ const instBar = $('instrumentsBar');
+ if (instBar && typeof instBar.querySelector === 'function') {
+  const dialEl = instBar.querySelector('.dial');
+  const deliveryEl = instBar.querySelector('.delivery');
+  if (dialEl) dialEl.hidden = isOverview;
+  if (deliveryEl) deliveryEl.hidden = isOverview;
+ }
+ syncHomeLiveOpsStrip();
 }
 
 function setHomeSurface(mode, opts) {
@@ -820,20 +952,172 @@ function renderQueuePopover(force) {
  const snap = typeof displayed !== 'undefined' ? displayed : null;
  const model = computeOverviewModel(snap);
  const q = model.bots;
+ const execData = (typeof execV4State !== 'undefined' && execV4State && execV4State.data && !execV4State.data._fallback) ? execV4State.data : null;
+ const sq = (execData && execData.kpis && execData.kpis.queues) || null;
+ const hasSeparated = Boolean(sq && typeof openExecHumanUnreadDrawer === 'function' && typeof openExecBotDeliveryDrawer === 'function');
  const sig = [
   ovIsEn() ? 'en' : 'ko',
+  hasSeparated ? 'sep' : 'fb',
   q.queued,
   q.brokerExtraQueued,
+  sq ? [sq.human_unread_total, sq.human_action_total, sq.human_silent_routine_total, sq.bot_delivery_total, sq.bot_online_stuck_total, sq.orphan_total].join(':') : '',
   q.queuedBreakdown.map(r => r.peer.id + ':' + r.count + ':' + (r.online ? '1' : '0')).join(','),
  ].join('|');
  if (!force && sig === queuePopoverLastSig) return;
  queuePopoverLastSig = sig;
 
+ const combinedTotal = hasSeparated
+  ? (ovNum(sq.human_unread_total) + ovNum(sq.bot_delivery_total) + ovNum(sq.orphan_total))
+  : q.queued;
+ const displayTotal = q.queued > 0 ? q.queued : combinedTotal;
+
  if (titleEl) titleEl.textContent = ovT('미전달 메시지 상세', 'Undelivered Messages');
- if (totalEl) totalEl.textContent = ovT(q.queued + '건', String(q.queued));
- if (subEl) subEl.textContent = ovT('사람 미확인·봇 미전달 합산 건수입니다 (확인/수신 전 메시지 전체).', 'Combined server total of unconfirmed human messages and undelivered bot messages.');
+ if (totalEl) totalEl.textContent = ovT(displayTotal + '건', String(displayTotal));
+ if (subEl) subEl.textContent = ovT(
+  '사람 미확인·봇 미전달 합산 기준이며 아래에서 사람 확인 큐·봇 전달 큐·레거시 고아로 분리해 확인합니다.',
+  'Combined server total of unconfirmed human messages and undelivered bot messages, split by SSOT queue below.',
+ );
 
  list.replaceChildren();
+ if (hasSeparated) {
+  const humanTotal = ovNum(sq.human_unread_total);
+  const humanAction = ovNum(sq.human_action_total);
+  const humanSilent = ovNum(sq.human_silent_routine_total);
+  const humanInfo = Math.max(0, humanTotal - humanAction - humanSilent);
+  const botTotal = ovNum(sq.bot_delivery_total);
+  const botStuck = ovNum(sq.bot_online_stuck_total);
+  const botOffline = Math.max(0, botTotal - botStuck);
+  const orphanTotal = ovNum(sq.orphan_total);
+
+  const grid = ovEl('div', 'qp-split-grid');
+
+  // 1) Human confirmation / unread queue card
+  const hCard = ovEl('div', 'qp-split-card' + (humanAction > 0 ? ' is-warn' : ''));
+  const hHead = ovEl('div', 'qp-split-head');
+  hHead.append(
+   ovEl('span', 'qp-split-title', ovT('사람 확인 대기 큐', 'Human Unread Queue')),
+   ovEl('span', 'qp-cnt', ovT(humanTotal + '건', String(humanTotal))),
+  );
+  hCard.append(
+   hHead,
+   ovEl('div', 'qp-split-meta', ovT(
+    '확인 필요 ' + humanAction + ' · 일반 안내 ' + humanInfo + ' · 무음 루틴 ' + humanSilent,
+    'Action ' + humanAction + ' · Info ' + humanInfo + ' · Silent ' + humanSilent,
+   )),
+  );
+  const hActs = ovEl('div', 'qp-split-acts');
+  const hAllBtn = ovEl('button', 'qp-act-btn', ovT('사람 미확인 큐 열기', 'Open Human Queue'));
+  hAllBtn.type = 'button';
+  hAllBtn.dataset.qpAction = 'human-queue';
+  hAllBtn.addEventListener('click', ev => {
+   closeQueuePopover(false);
+   openExecHumanUnreadDrawer({ kind: 'all' }, ev.currentTarget);
+  });
+  hActs.append(hAllBtn);
+  if (humanAction > 0) {
+   const hActBtn = ovEl('button', 'qp-act-btn', ovT('확인 필요 (' + humanAction + ')', 'Action (' + humanAction + ')'));
+   hActBtn.type = 'button';
+   hActBtn.dataset.qpAction = 'human-action';
+   hActBtn.addEventListener('click', ev => {
+    closeQueuePopover(false);
+    openExecHumanUnreadDrawer({ kind: 'action' }, ev.currentTarget);
+   });
+   hActs.append(hActBtn);
+  }
+  if (humanSilent > 0) {
+   const hSilBtn = ovEl('button', 'qp-act-btn', ovT('무음 루틴 (' + humanSilent + ')', 'Silent (' + humanSilent + ')'));
+   hSilBtn.type = 'button';
+   hSilBtn.dataset.qpAction = 'human-silent';
+   hSilBtn.addEventListener('click', ev => {
+    closeQueuePopover(false);
+    openExecHumanUnreadDrawer({ kind: 'silent' }, ev.currentTarget);
+   });
+   hActs.append(hSilBtn);
+  }
+  hCard.append(hActs);
+  grid.append(hCard);
+
+  // 2) Bot delivery queue card (with per-bot rows opening actual undelivered message drawer, NEVER bot inspector!)
+  const bCard = ovEl('div', 'qp-split-card' + (botStuck > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')));
+  const bHead = ovEl('div', 'qp-split-head');
+  bHead.append(
+   ovEl('span', 'qp-split-title', ovT('봇 전달 대기 큐', 'Bot Delivery Queue')),
+   ovEl('span', 'qp-cnt', ovT(botTotal + '건', String(botTotal))),
+  );
+  bCard.append(
+   bHead,
+   ovEl('div', 'qp-split-meta', ovT(
+    '온라인 정체 ' + botStuck + ' · 오프라인 대기 ' + botOffline + ' (사람·고아 제외)',
+    'Online stuck ' + botStuck + ' · Offline ' + botOffline + ' (bots only)',
+   )),
+  );
+  const botQueuedRows = q.queuedBreakdown.filter(entry => entry && entry.peer && String(entry.peer.role || '').toLowerCase() !== 'human');
+  if (botQueuedRows.length) {
+   const ul = ovEl('ul', 'qp-list');
+   for (const entry of botQueuedRows.slice(0, 6)) {
+    const li = ovEl('li', 'qp-row');
+    const meta = ovEl('div', 'qp-meta');
+    const dot = ovEl('i', 'dot ' + (entry.online ? '' : 'off'));
+    dot.setAttribute('aria-hidden', 'true');
+    const stText = entry.online ? ovT('온라인', 'Online') : ovT('오프라인', 'Offline');
+    meta.append(dot, ovEl('span', 'qp-name', entry.label), ovEl('span', 'qp-state', stText));
+    const right = ovEl('div', 'qp-right');
+    right.append(ovEl('span', 'qp-cnt', ovT(entry.count + '건', String(entry.count))));
+    const detailBtn = ovEl('button', 'qp-act-btn', ovT('상세', 'Messages'));
+    detailBtn.type = 'button';
+    detailBtn.dataset.qpBotDetail = entry.peer.id;
+    detailBtn.setAttribute('aria-label', entry.label + ' ' + ovT('미전달 메시지 상세 열기', 'open undelivered messages'));
+    detailBtn.addEventListener('click', ev => {
+     closeQueuePopover(false);
+     openExecBotDeliveryDrawer({ botId: entry.peer.id }, ev.currentTarget);
+    });
+    right.append(detailBtn);
+    li.append(meta, right);
+    ul.append(li);
+   }
+   bCard.append(ul);
+  }
+  const bActs = ovEl('div', 'qp-split-acts');
+  const bAllBtn = ovEl('button', 'qp-act-btn', ovT('봇 전달 큐 전체 열기', 'Open Bot Queue'));
+  bAllBtn.type = 'button';
+  bAllBtn.dataset.qpAction = 'bot-queue';
+  bAllBtn.addEventListener('click', ev => {
+   closeQueuePopover(false);
+   openExecBotDeliveryDrawer({}, ev.currentTarget);
+  });
+  bActs.append(bAllBtn);
+  bCard.append(bActs);
+  grid.append(bCard);
+
+  // 3) Legacy / orphan queue card (strictly separated)
+  if (orphanTotal > 0) {
+   const oCard = ovEl('div', 'qp-split-card');
+   const oHead = ovEl('div', 'qp-split-head');
+   oHead.append(
+    ovEl('span', 'qp-split-title', ovT('레거시 · 미등록 대상', 'Legacy / Orphans')),
+    ovEl('span', 'qp-cnt', ovT(orphanTotal + '건', String(orphanTotal))),
+   );
+   oCard.append(
+    oHead,
+    ovEl('div', 'qp-split-meta', ovT('dashboard/삭제된 봇 등 비등록 대상 별도 분리', 'Unregistered/virtual targets separated from active queues')),
+   );
+   const oActs = ovEl('div', 'qp-split-acts');
+   const oBtn = ovEl('button', 'qp-act-btn', ovT('고아 목록 보기', 'Inspect Orphans'));
+   oBtn.type = 'button';
+   oBtn.dataset.qpAction = 'orphan-queue';
+   oBtn.addEventListener('click', ev => {
+    closeQueuePopover(false);
+    openExecBotDeliveryDrawer({ focusOrphans: true }, ev.currentTarget);
+   });
+   oActs.append(oBtn);
+   oCard.append(oActs);
+   grid.append(oCard);
+  }
+
+  list.append(grid);
+  return;
+ }
+
  if (q.queued === 0) {
   const empty = ovEl('div', 'qp-empty');
   empty.append(ovEl('p', 'qp-empty-msg', ovT('대기 중인 미전달 메시지가 없습니다. 모든 메시지가 정상 전달되었습니다.', 'No queued messages right now. All messages have been delivered.')));
@@ -858,22 +1142,20 @@ function renderQueuePopover(force) {
   meta.append(dot, ovEl('span', 'qp-name', entry.label), ovEl('span', 'qp-state', stText));
   const right = ovEl('div', 'qp-right');
   right.append(ovEl('span', 'qp-cnt', ovT(entry.count + '건', String(entry.count))));
-  const chatBtn = ovEl('button', 'qp-act-btn', ovT('대화', 'Chat'));
-  chatBtn.type = 'button';
-  chatBtn.setAttribute('aria-label', entry.label + ' ' + ovT('대화방 열기', 'open chat'));
-  chatBtn.addEventListener('click', () => {
+  const detailBtn = ovEl('button', 'qp-act-btn', ovT('상세', 'Messages'));
+  detailBtn.type = 'button';
+  detailBtn.dataset.qpBotDetail = entry.peer.id;
+  detailBtn.setAttribute('aria-label', entry.label + ' ' + ovT('미전달 메시지 상세 열기', 'open undelivered messages'));
+  detailBtn.addEventListener('click', ev => {
    closeQueuePopover(false);
-   if (typeof openMessengerRoom === 'function') openMessengerRoom('direct:' + entry.peer.id);
+   if (typeof openExecBotDeliveryDrawer === 'function') {
+    openExecBotDeliveryDrawer({ botId: entry.peer.id }, ev.currentTarget);
+   } else {
+    if (typeof selectPeer === 'function') selectPeer(entry.peer.id, { switchTab: true });
+    if (typeof setInspectorCollapsed === 'function') setInspectorCollapsed(false);
+   }
   });
-  const inspBtn = ovEl('button', 'qp-act-btn', ovT('상세', 'Inspect'));
-  inspBtn.type = 'button';
-  inspBtn.setAttribute('aria-label', entry.label + ' ' + ovT('봇 관리에서 보기', 'inspect bot'));
-  inspBtn.addEventListener('click', () => {
-   closeQueuePopover(false);
-   if (typeof selectPeer === 'function') selectPeer(entry.peer.id, { switchTab: true });
-   if (typeof setInspectorCollapsed === 'function') setInspectorCollapsed(false);
-  });
-  right.append(chatBtn, inspBtn);
+  right.append(detailBtn);
   li.append(meta, right);
   ul.append(li);
  }
@@ -883,6 +1165,15 @@ function renderQueuePopover(force) {
   meta.append(ovEl('span', 'qp-name', ovT('사람 미확인 · 기타 미전달', 'Human unconfirmed · other undelivered')));
   const right = ovEl('div', 'qp-right');
   right.append(ovEl('span', 'qp-cnt', ovT(q.brokerExtraQueued + '건', String(q.brokerExtraQueued))));
+  if (typeof openExecHumanUnreadDrawer === 'function') {
+   const hBtn = ovEl('button', 'qp-act-btn', ovT('상세', 'Inspect'));
+   hBtn.type = 'button';
+   hBtn.addEventListener('click', ev => {
+    closeQueuePopover(false);
+    openExecHumanUnreadDrawer({}, ev.currentTarget);
+   });
+   right.append(hBtn);
+  }
   li.append(meta, right);
   ul.append(li);
  }
@@ -1066,6 +1357,7 @@ function syncHomeOverviewLang() {
  if (baBtn) baBtn.setAttribute('aria-label', ovT('업무 분석 요약 펼치기 또는 접기', 'Toggle board analytics summary'));
 
  renderHomeOverviewIfVisible();
+ syncHomeLiveOpsStrip();
  refreshQueuePopoverIfOpen();
  if (typeof syncReviewDecisionModalLang === 'function') syncReviewDecisionModalLang();
 }

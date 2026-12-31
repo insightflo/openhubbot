@@ -33,6 +33,15 @@ function execEl(tag, cls, txt) {
  if (txt !== undefined && txt !== null) node.textContent = String(txt);
  return node;
 }
+function execCellBtn(cls, ariaLabel, key, cellTag, onClick) {
+ const b = execEl('button', cls);
+ b.type = 'button';
+ if (key) b.dataset.execKey = key;
+ if (cellTag) b.dataset.execCell = cellTag;
+ if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
+ b.addEventListener('click', ev => onClick(ev.currentTarget));
+ return b;
+}
 
 function execShortDateKst(iso) {
  const ms = Date.parse(execStr(iso));
@@ -564,36 +573,48 @@ function execBuildOrgPanel(data, expanded) {
   const rowsToShow = expanded ? orgs : orgs.slice(0, 6);
   for (const org of rowsToShow) {
    const tr = document.createElement('tr');
+   const orgKey = org.id == null ? 'unassigned' : String(org.id);
    const tdName = document.createElement('td');
-   const nameBtn = execEl('button', 'exec-row-btn');
-   nameBtn.type = 'button';
-   nameBtn.dataset.execKey = 'org-row:' + (org.id == null ? 'unassigned' : org.id);
-   nameBtn.setAttribute('aria-label', org.name + ' ' + execT('조직 상세 보기', 'open org details'));
-   nameBtn.append(
-    execEl('span', 'exec-cell-title', org.name),
-    execEl('span', 'exec-cell-sub', org.lead_summary || execT('담당 리드 미지정', 'No lead assigned')),
-   );
-   nameBtn.addEventListener('click', ev => execDrill('org_detail', { org }, ev.currentTarget));
+   const nameBtn = execCellBtn('exec-row-btn', org.name + ' ' + execT('조직 상세 보기', 'open org details'), 'org-row:' + orgKey, 'org-name', trig => execDrill('org_detail', { org }, trig));
+   nameBtn.append(execEl('span', 'exec-cell-title', org.name), execEl('span', 'exec-cell-sub', org.lead_summary || execT('담당 리드 미지정', 'No lead assigned')));
    tdName.append(nameBtn);
 
-   const tdBots = execEl('td', 'exec-num', String(execNum(org.bot_count)));
+   const tdBots = document.createElement('td');
+   const botBtn = execCellBtn('exec-cell-btn exec-cell-btn--num exec-num', org.name + ' ' + execT('소속 봇 ' + execNum(org.bot_count) + '개 보기', 'open ' + execNum(org.bot_count) + ' bots'), 'org-bots:' + orgKey, 'org-bots', trig => execDrill('org_detail', { org, focusSection: 'bots' }, trig));
+   botBtn.textContent = String(execNum(org.bot_count));
+   tdBots.append(botBtn);
 
    const tdDone = document.createElement('td');
-   const done = execNum(org.window_done);
-   const planned = execNum(org.window_planned);
+   const done = execNum(org.window_done), planned = execNum(org.window_planned);
    const pct = planned > 0 ? Math.min(100, Math.round((done / planned) * 100)) : 0;
-   tdDone.append(execEl('span', 'exec-num', done + ' / ' + planned));
+   const doneFilter = done > 0 ? 'done_window' : 'all';
+   const doneBtn = execCellBtn('exec-cell-btn exec-cell-btn--block', org.name + ' ' + execT(winTag + ' 완료 ' + done + '건 / 계획 ' + planned + '건 보기', winTag + ' done ' + done + ' / plan ' + planned), 'org-done:' + orgKey, 'org-done', trig => execDrill('org_detail', { org, initialTaskFilter: doneFilter, focusSection: 'tasks' }, trig));
+   doneBtn.dataset.execFilter = doneFilter;
+   doneBtn.append(execEl('span', 'exec-num', done + ' / ' + planned));
    const prog = execEl('div', 'exec-progress');
    const fill = execEl('i', 'exec-progress-fill' + (org.status_badge === 'delayed' || org.status_badge === 'blocked' ? ' is-warn' : ''));
    fill.style.width = pct + '%';
    prog.append(fill);
-   tdDone.append(prog);
+   doneBtn.append(prog);
+   tdDone.append(doneBtn);
 
-   const tdAct = execEl('td', 'exec-num', execNum(org.in_progress) + ' / ' + execNum(org.review));
+   const tdAct = document.createElement('td');
+   const pair = execEl('div', 'exec-cell-pair');
+   const inProgBtn = execCellBtn('exec-cell-pill exec-num', org.name + ' ' + execT('진행 중 업무 ' + execNum(org.in_progress) + '건 보기', 'in-progress tasks (' + execNum(org.in_progress) + ')'), 'org-inprog:' + orgKey, 'org-in-progress', trig => execDrill('org_detail', { org, initialTaskFilter: 'in_progress', focusSection: 'tasks' }, trig));
+   inProgBtn.textContent = String(execNum(org.in_progress));
+   const sep = execEl('span', 'exec-cell-sep', '/');
+   sep.setAttribute('aria-hidden', 'true');
+   const revBtn = execCellBtn('exec-cell-pill exec-num', org.name + ' ' + execT('검토 대기 업무 ' + execNum(org.review) + '건 보기', 'review tasks (' + execNum(org.review) + ')'), 'org-review:' + orgKey, 'org-review', trig => execDrill('org_detail', { org, initialTaskFilter: 'review', focusSection: 'tasks' }, trig));
+   revBtn.textContent = String(execNum(org.review));
+   pair.append(inProgBtn, sep, revBtn);
+   tdAct.append(pair);
 
    const tdSt = document.createElement('td');
    const stInfo = execOrgStatusTag(org);
-   tdSt.append(execEl('span', 'exec-tag' + (stInfo.cls ? ' ' + stInfo.cls : ''), stInfo.text));
+   const stFilter = org.status_badge === 'delayed' ? 'overdue' : org.status_badge === 'waiting' ? 'review' : (org.status_badge === 'blocked' && execNum(org.overdue) > 0 ? 'overdue' : 'all');
+   const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), org.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' cause & action'), 'org-status:' + orgKey, 'org-status', trig => execDrill('org_detail', { org, initialTaskFilter: stFilter, focusSection: 'status' }, trig));
+   stBtn.textContent = stInfo.text;
+   tdSt.append(stBtn);
 
    tr.append(tdName, tdBots, tdDone, tdAct, tdSt);
    tbody.append(tr);
@@ -663,15 +684,8 @@ function execBuildBusinessPanel(data, expanded) {
   for (const biz of rowsToShow) {
    const tr = document.createElement('tr');
    const tdName = document.createElement('td');
-   const nameBtn = execEl('button', 'exec-row-btn');
-   nameBtn.type = 'button';
-   nameBtn.dataset.execKey = 'biz-row:' + biz.id;
-   nameBtn.setAttribute('aria-label', biz.name + ' ' + execT('사업 상세 보기', 'open business details'));
-   nameBtn.append(
-    execEl('span', 'exec-cell-title', biz.name),
-    execEl('span', 'exec-cell-sub', biz.measure_name || biz.goal || execT('목표 미입력', 'No goal text')),
-   );
-   nameBtn.addEventListener('click', ev => execDrill('business_detail', { business: biz }, ev.currentTarget));
+   const nameBtn = execCellBtn('exec-row-btn', biz.name + ' ' + execT('사업 상세 보기', 'open business details'), 'biz-row:' + biz.id, 'biz-name', trig => execDrill('business_detail', { business: biz }, trig));
+   nameBtn.append(execEl('span', 'exec-cell-title', biz.name), execEl('span', 'exec-cell-sub', biz.measure_name || biz.goal || execT('목표 미입력', 'No goal text')));
    tdName.append(nameBtn);
 
    const tdRes = document.createElement('td');
@@ -680,44 +694,52 @@ function execBuildBusinessPanel(data, expanded) {
    const valText = hasVal
     ? (execFormatNumber(biz.current_value, biz.unit_label) + (hasTarget ? ' / ' + execFormatNumber(biz.target_value, biz.unit_label) : ''))
     : (execT('미측정', 'Unmeasured') + (hasTarget ? ' / ' + execFormatNumber(biz.target_value, biz.unit_label) : ''));
-   tdRes.append(execEl('span', 'exec-num', valText));
+   const resBtn = execCellBtn('exec-cell-btn exec-cell-btn--block', biz.name + ' ' + execT('실제 결과 ' + valText + ' 측정 증빙 보기', 'result ' + valText + ' evidence'), 'biz-result:' + biz.id, 'biz-result', trig => execDrill('business_detail', { business: biz, focusSection: 'measures' }, trig));
+   resBtn.append(execEl('span', 'exec-num', valText));
    if (hasVal && hasTarget && Number(biz.target_value) > 0) {
     const prog = execEl('div', 'exec-progress');
     const fill = execEl('i', 'exec-progress-fill' + (biz.status === 'warning' ? ' is-warn' : ''));
     fill.style.width = Math.min(100, Math.max(0, Math.round((Number(biz.current_value) / Number(biz.target_value)) * 100))) + '%';
     prog.append(fill);
-    tdRes.append(prog);
+    resBtn.append(prog);
    }
    const nativeWin = biz.measure_window ? execMeasureWindowLabel(biz.measure_window) : '';
    const readStr = biz.read_at ? (execT('측정 ', 'Read ') + execShortDateKst(biz.read_at)) : (biz.unmeasured_reason || execT('측정 증빙 없음', 'No reading yet'));
-   tdRes.append(execEl('span', 'exec-cell-sub', [nativeWin, readStr].filter(Boolean).join(' · ')));
+   resBtn.append(execEl('span', 'exec-cell-sub', [nativeWin, readStr].filter(Boolean).join(' · ')));
+   tdRes.append(resBtn);
 
    const tdSteps = document.createElement('td');
    const steps = biz.task_steps || {};
-   if (steps.linked && execNum(steps.total) > 0) {
-    const sd = execNum(steps.done);
-    const st = execNum(steps.total);
-    tdSteps.append(execEl('span', 'exec-num', sd + ' / ' + st));
+   const stepsLinked = Boolean(steps.linked && execNum(steps.total) > 0);
+   const stepsAria = stepsLinked
+    ? (biz.name + ' ' + execT('연결 작업 단계 ' + execNum(steps.done) + '/' + execNum(steps.total) + ' 보기', 'linked steps ' + execNum(steps.done) + '/' + execNum(steps.total)))
+    : (biz.name + ' ' + execT('작업 단계 미연결 · 연결 보기', 'unlinked work steps'));
+   const stepsBtn = execCellBtn('exec-cell-btn exec-cell-btn--block', stepsAria, 'biz-steps:' + biz.id, 'biz-steps', trig => execDrill('business_detail', { business: biz, focusSection: 'steps' }, trig));
+   if (stepsLinked) {
+    const sd = execNum(steps.done), st = execNum(steps.total);
+    stepsBtn.append(execEl('span', 'exec-num', sd + ' / ' + st));
     const prog = execEl('div', 'exec-progress');
     const fill = execEl('i', 'exec-progress-fill is-step');
     fill.style.width = Math.min(100, Math.round((sd / st) * 100)) + '%';
     prog.append(fill);
-    tdSteps.append(prog);
+    stepsBtn.append(prog);
    } else {
-    tdSteps.append(
-     execEl('span', 'exec-num', execT('미연결', 'Unlinked')),
-     execEl('span', 'exec-cell-sub', execT('작업 연결 필요', 'Link tasks')),
-    );
+    stepsBtn.append(execEl('span', 'exec-num', execT('미연결', 'Unlinked')), execEl('span', 'exec-cell-sub', execT('작업 연결 필요', 'Link tasks')));
    }
+   tdSteps.append(stepsBtn);
 
    const tdDue = document.createElement('td');
    const dueTxt = execShortDateKst(biz.target_by || biz.review_at) || '-';
-   tdDue.append(execEl('span', 'exec-num', dueTxt));
-   if (biz.review_at) tdDue.append(execEl('span', 'exec-cell-sub', execT('차기 리뷰', 'Review')));
+   const dueBtn = execCellBtn('exec-cell-btn exec-cell-btn--block', biz.name + ' ' + execT('기한 및 평가 일정 ' + dueTxt + ' 보기', 'due & review schedule ' + dueTxt), 'biz-due:' + biz.id, 'biz-due', trig => execDrill('business_detail', { business: biz, focusSection: 'schedule' }, trig));
+   dueBtn.append(execEl('span', 'exec-num', dueTxt));
+   if (biz.review_at) dueBtn.append(execEl('span', 'exec-cell-sub', execT('차기 리뷰', 'Review')));
+   tdDue.append(dueBtn);
 
    const tdSt = document.createElement('td');
    const stInfo = execBizStatusTag(biz);
-   tdSt.append(execEl('span', 'exec-tag' + (stInfo.cls ? ' ' + stInfo.cls : ''), stInfo.text));
+   const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: 'status' }, trig));
+   stBtn.textContent = stInfo.text;
+   tdSt.append(stBtn);
 
    tr.append(tdName, tdRes, tdSteps, tdDue, tdSt);
    tbody.append(tr);
@@ -1362,6 +1384,8 @@ function renderExecDashboardV4(force, opts) {
 
  frag.append(execBuildFooter(data));
  root.replaceChildren(frag);
+ if (typeof syncHomeLiveOpsStrip === 'function') syncHomeLiveOpsStrip(data);
+ if (typeof refreshQueuePopoverIfOpen === 'function') refreshQueuePopoverIfOpen();
 
  if (focusedExecKey) {
   const safeKey = focusedExecKey.replace(/"/g, '');

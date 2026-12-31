@@ -91,6 +91,42 @@
 .exec-table td{font-size:11.5px;padding:5px 7px;border-top:1px solid var(--exec-border-sub);vertical-align:middle;color:var(--exec-ink)}
 .exec-row-btn{display:block;width:100%;padding:2px 0;border:0;background:transparent;color:inherit;text-align:left;border-radius:4px}
 .exec-row-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:2px}
+.exec-cell-btn{display:inline-flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:1px;padding:2px 4px;margin:-2px -4px;border:1px solid transparent;border-radius:5px;background:transparent;color:inherit;text-align:left;min-height:22px;min-width:0;max-width:calc(100% + 8px);overflow:hidden}
+.exec-cell-btn--block{display:flex;width:calc(100% + 8px)}
+.exec-cell-btn--num{min-width:26px;align-items:center}
+.exec-cell-btn .exec-cell-sub,.exec-cell-btn .exec-num{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.exec-cell-btn:focus-visible,.exec-cell-pill:focus-visible,.exec-tag-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
+.exec-cell-pair{display:inline-flex;align-items:center;gap:2px}
+.exec-cell-sep{color:var(--exec-muted);font-size:11px;font-weight:500}
+.exec-cell-pill{display:inline-flex;align-items:center;justify-content:center;min-width:20px;min-height:22px;padding:1px 4px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--exec-ink);font-size:11.5px;font-weight:700;font-variant-numeric:tabular-nums}
+.exec-tag-btn{cursor:pointer;min-height:22px}
+.exec-d-section.is-focused{border-color:var(--exec-teal-bd);background:var(--exec-review-bg)}
+
+/* Hide Topology-only controls on Home & non-Topology views; compact Home live strip */
+body.overview-mode #instrumentsBar .switches,body.overview-mode #instrumentsBar .dial,body.overview-mode #instrumentsBar .delivery,body.board-mode #instrumentsBar .switches,body.schedule-mode #instrumentsBar .switches{display:none!important}
+body:not(.overview-mode) #homeLiveOpsStrip{display:none!important}
+body.overview-mode #instrumentsBar{min-height:40px;padding:6px 20px;gap:8px;flex-wrap:wrap;justify-content:flex-start}
+body.overview-mode #instrumentsBar #clients{margin-left:auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--exec-muted);white-space:nowrap}
+.home-live-strip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:1 1 auto;min-width:0}
+.home-live-strip[hidden]{display:none!important}
+.home-strip-pill{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:3px 9px;border-radius:999px;border:1px solid var(--exec-border);background:var(--exec-surface);color:var(--exec-ink);font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.home-strip-pill strong{font-weight:800;font-variant-numeric:tabular-nums}
+.home-strip-pill.is-warn{border-color:var(--exec-amber-bd);background:var(--exec-amber-bg);color:var(--exec-amber-ink)}
+.home-strip-pill.is-danger{border-color:var(--exec-red-bd);background:var(--exec-red-bg);color:var(--exec-red-ink)}
+.home-strip-pill.is-teal{border-color:var(--exec-teal-bd);background:var(--exec-teal-bg);color:var(--exec-teal-ink)}
+.home-strip-pill:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
+.home-strip-sync{margin-left:auto;font-size:11px;color:var(--exec-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* Separated SSOT queue cards inside #queueBreakdownPopover */
+#queueBreakdownPopover .qp-body{max-height:min(480px,62dvh);overflow-y:auto}
+.qp-split-grid{display:grid;gap:7px}
+.qp-split-card{display:grid;gap:5px;padding:8px 10px;border-radius:7px;border:1px solid var(--exec-border-sub);background:var(--exec-surface-2)}
+.qp-split-card.is-warn{border-color:var(--exec-amber-bd)}
+.qp-split-card.is-danger{border-color:var(--exec-red-bd)}
+.qp-split-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.qp-split-title{font-size:12px;font-weight:750;color:var(--exec-ink)}
+.qp-split-meta{font-size:11px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
+.qp-split-acts{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .exec-cell-title{display:block;font-weight:700;color:var(--exec-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .exec-cell-sub{display:block;font-size:10.5px;color:var(--exec-muted);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .exec-num{font-variant-numeric:tabular-nums;font-weight:700}
@@ -223,6 +259,9 @@
  .exec-kpi-tile:hover,.exec-ops-mini:hover{border-color:var(--exec-teal-bd)}
  .exec-ops-line:hover,.exec-act-row:hover{background:var(--exec-surface-2)}
  .exec-row-btn:hover .exec-cell-title{color:var(--exec-teal-ink)}
+ .exec-cell-btn:hover,.exec-cell-pill:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2);color:var(--exec-teal-ink)}
+ .exec-tag-btn:hover{border-color:var(--exec-teal)}
+ .home-strip-pill:hover{border-color:var(--exec-teal)}
  .exec-mini-btn:hover,.exec-dec-btn:hover,.exec-room-chip:hover{border-color:var(--exec-teal-bd);color:var(--exec-ink)}
  .exec-matrix-cell:hover{border-color:var(--exec-teal)}
 }

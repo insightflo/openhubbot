@@ -71,7 +71,7 @@ import {
   type PeerSpanState,
   type TransitionOptions,
 } from "./broker/peer_activity_spans";
-import { createMessageQueuesModule } from "./broker/message_queues";
+import { createMessageQueuesModule, isSilentRoutineCompletionPayload } from "./broker/message_queues";
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
@@ -1472,7 +1472,9 @@ const hubBotOpsHost: HubBotOpsHost = {
       "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
     ).get() as { id: string } | null;
     const toId = target?.id ?? "dashboard";
-    const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
+    const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null, null, null, null, {
+      delivered: toId === "dashboard",
+    });
     // Issue #213: outbound hubbot -> human chat stays `delivered = 0` until the
     // human client acknowledges read via POST /api/messages/read, so the unread
     // divider ("여기까지 읽었습니다") renders in `direct:hubbot`. Only the message
@@ -1934,8 +1936,9 @@ function handleHubBotSendMessage(input: {
     input.reply_to_id,
     null,
     { source_room_id: sourceRoomId },
+    null,
+    { delivered: true },
   );
-  markMessageDelivered(id);
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const senderId = input.from_id;
@@ -2105,8 +2108,9 @@ function handleHubBotBotReport(input: {
         reply_to_suppressed: input.reply_to_id != null ? 1 : 0,
         source_room_id: replyRowSourceRoomId,
       },
+      null,
+      { delivered: true },
     );
-    markMessageDelivered(id);
     if (originalReplyToId !== null && findTaskByKickoffAnchorForBot(input.from_id, originalReplyToId)) {
       advanceTasksOnBotReply({
         botId: input.from_id,
@@ -2165,8 +2169,9 @@ function handleHubBotBotReport(input: {
       reply_to_suppressed: 0,
       source_room_id: replyRowSourceRoomId,
     },
+    null,
+    { delivered: true },
   );
-  markMessageDelivered(id);
   if (outreach.id) {
     db.run("UPDATE messages SET replied_at = ? WHERE id = ? AND replied_at IS NULL", [new Date().toISOString(), outreach.id]);
   }
@@ -4111,18 +4116,28 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const explicitNotify = body.notify === true;
   const incidentMarker = parseIncidentMarker(text);
   const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
-  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
-  if (questionsNote) personQuestions.noteWasShown();
+  const isSilentRoutinePost = isSilentRoutineCompletionPayload(db, body as Record<string, unknown>, text, {
+    senderId: HUBBOT_ID,
+    isInternalHubBot: true,
+  });
   // Issue #213: only outbound hubbot -> human messages stay unread until
-  // POST /api/messages/read. A non-human (bot) target has no read-ack client,
-  // so it keeps the legacy immediate-delivered behavior.
-  if (!isHumanPeerId(toId)) markMessageDelivered(id);
+  // POST /api/messages/read. Virtual targets ('dashboard'), non-human targets,
+  // and server-verified quiet changes_only/no-change routine completions are
+  // born settled atomically inside insertMessageRow so concurrent WAL readers
+  // never observe a transient delivered=0 row.
+  const bornSettled = toId === "dashboard" || !isHumanPeerId(toId) || isSilentRoutinePost;
+  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace, {
+    delivered: bornSettled,
+    silentRoutineVerified: isSilentRoutinePost,
+  });
+  if (questionsNote) personQuestions.noteWasShown();
   broadcastDashboardMessage(id);
   // P1 #1: Keep background progress lines / routine noise / queue drains silent.
   // Only dispatch push/SSE from internal HubBot posts for explicit incidents,
   // daily briefings, CEO decision prompts, or explicit notify: true.
   if (
-    !roomId.startsWith("peer:")
+    !isSilentRoutinePost
+    && !roomId.startsWith("peer:")
     && (toId === "dashboard" || isHumanPeerId(toId))
     && (incidentMarker !== null || isDailyBriefing || decisionNeeded || explicitNotify)
   ) {
@@ -4493,7 +4508,20 @@ async function processHubBotBotReport(input: {
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
-    const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", input.attachments, originRoomId || HUBBOT_ROOM_ID, null);
+    const id = insertMessageRow(
+      HUBBOT_ID,
+      recipient.id,
+      text,
+      HUBBOT_NAME,
+      "peer",
+      input.attachments,
+      originRoomId || HUBBOT_ROOM_ID,
+      null,
+      null,
+      null,
+      null,
+      { delivered: recipient.id === "dashboard" || !isHumanPeerId(recipient.id) },
+    );
     // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
     // until POST /api/messages/read.
     broadcastDashboardMessage(id);
@@ -4553,6 +4581,11 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           // reply so the Bot Inspector can render the turn's spans; a caller-supplied
           // trace is the fallback when the sidecar reports none.
           const replyTrace = optionalTraceRecord(data?.trace) ?? input.trace ?? undefined;
+          // Issue #213: hubbot -> human replies stay `delivered = 0` until the
+          // human read-ack (POST /api/messages/read) so the unread divider
+          // renders in `direct:hubbot`. Virtual targets like `'dashboard'` have
+          // no read-ack peer row, so insert them atomically with `delivered = 1`
+          // to prevent transient WAL race rows or orphan leaks.
           const replyId = insertMessageRow(
             HUBBOT_ID,
             input.senderId,
@@ -4565,10 +4598,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             null,
             null,
             replyTrace,
+            { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) },
           );
-          // Issue #213: hubbot -> human replies stay `delivered = 0` until the
-          // human read-ack (POST /api/messages/read) so the unread divider
-          // renders in `direct:hubbot`.
           broadcastDashboardMessage(replyId);
           // Telegram outbound mirror: fire-and-forget, never blocks the HubBot
           // turn. Only direct:hubbot replies are mirrored (topic/group rooms
@@ -4606,6 +4637,10 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             [],
             roomId,
             input.userMessageId,
+            null,
+            null,
+            null,
+            { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) },
           );
           broadcastDashboardMessage(guidedId);
           if (roomId === HUBBOT_ROOM_ID) {
@@ -4634,6 +4669,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
       ? hubBotRuntimeOfflineText()
       : `⚠️ 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.\n(${message.slice(0, 160)})`;
     try {
+      // Issue #213: error fallback replies also stay unread until read-ack
+      // (virtual targets settle atomically on insert).
       const replyId = insertMessageRow(
         HUBBOT_ID,
         input.senderId,
@@ -4643,8 +4680,11 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         [],
         roomId,
         input.userMessageId,
+        null,
+        null,
+        null,
+        { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) },
       );
-      // Issue #213: error fallback replies also stay unread until read-ack.
       broadcastDashboardMessage(replyId);
       if (roomId === HUBBOT_ROOM_ID) {
         void telegramModule.mirrorHubBotOutbound(fallbackText).catch(() => {
@@ -4671,7 +4711,9 @@ function seedHubBotWelcome(): { ok: true; seeded: boolean; message: { id: number
   ).get() as { id: string } | null;
   const target = human?.id ?? "dashboard";
   const text = buildHubBotWelcomeMessage(listHubBotPeers());
-  const id = insertMessageRow(HUBBOT_ID, target, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
+  const id = insertMessageRow(HUBBOT_ID, target, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null, null, null, null, {
+    delivered: target === "dashboard",
+  });
   // Issue #213: the welcome seed is an outbound hubbot -> human message, so it
   // follows the same unread-until-read-ack semantics (no test depends on it
   // being pre-delivered).
@@ -5989,7 +6031,20 @@ async function runManualHubBotInspection(
       const data = rustResult.data;
       const reply = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
       if (reply) {
-        const replyId = insertMessageRow(HUBBOT_ID, senderId, reply, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null, null, null, optionalTraceRecord(data?.trace));
+        const replyId = insertMessageRow(
+          HUBBOT_ID,
+          senderId,
+          reply,
+          HUBBOT_NAME,
+          "peer",
+          [],
+          HUBBOT_ROOM_ID,
+          null,
+          null,
+          null,
+          optionalTraceRecord(data?.trace),
+          { delivered: senderId === "dashboard" || !isHumanPeerId(senderId) },
+        );
         // Issue #213: rust fallback replies stay unread until read-ack.
         broadcastDashboardMessage(replyId);
         broadcastSnapshot();
@@ -12526,6 +12581,7 @@ function applyHumanApprovalDecision(
 
   approvalMerge.settled(id);
   const takenOver = approvalMerge.takenOver(id);
+  markApprovalRelayMessagesDelivered([approval.relay_message_id], { virtualOnly: false });
   broadcastCardMessage(approval.relay_message_id);
 
   let humanSender: PeerWithAlias | null = input.decidedById ? getPeer(input.decidedById) : null;
@@ -12648,6 +12704,9 @@ function applyHumanApprovalDecision(
     finalReplyRoomId,
     decisionReplyToId,
     decidedAt,
+    null,
+    null,
+    { delivered: isHubBotTargetId(approval.requester_id) },
   );
   notifyMessage(approval.requester_id, replyId);
   return { ok: true, status: 200, approval, message_id: replyId };
@@ -12677,6 +12736,7 @@ function withdrawHubBotCard(id: number, reason: string, bySetting: string | null
   })();
   if (!changed) return false;
   clearUnansweredForApprovals([card], at);
+  markApprovalRelayMessagesDelivered([card.relay_message_id], { virtualOnly: true });
   approvalMerge.settled(id);
   broadcastCardMessage(card.relay_message_id);
   broadcastSnapshot();
@@ -12724,6 +12784,7 @@ function closeRepeatedApproval(id: number, keptId: number): boolean {
   })();
   if (!changed) return false;
   clearUnansweredForApprovals([card], at);
+  markApprovalRelayMessagesDelivered([card.relay_message_id], { virtualOnly: true });
   broadcastCardMessage(card.relay_message_id);
   broadcastSnapshot();
   return true;
@@ -12774,6 +12835,28 @@ function cancelForbiddenResponse(): Response {
     { error: "cancel_forbidden", message: "Only the requester, its parent host, or a human operator can cancel an approval" },
     { status: 403 },
   );
+}
+
+function markApprovalRelayMessagesDelivered(
+  relayIds: Array<number | null | undefined>,
+  opts?: { virtualOnly?: boolean },
+): number {
+  const ids = [...new Set(relayIds.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0))];
+  if (!ids.length) return 0;
+  const ph = ids.map(() => "?").join(", ");
+  const targetClause = opts?.virtualOnly
+    ? "AND to_id IN ('dashboard', ?)"
+    : "AND (to_id IN ('dashboard', ?) OR to_id IN (SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human'))";
+  const rows = db.query(
+    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${ph}) ${targetClause}`,
+  ).all(...ids, HUBBOT_ID) as DeliveredTransitionRow[];
+  if (!rows.length) return 0;
+  db.run(
+    `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${ph}) ${targetClause}`,
+    [...ids, HUBBOT_ID],
+  );
+  broadcastDashboardMessagesDelivered(rows);
+  return rows.length;
 }
 
 function clearUnansweredForApprovals(
@@ -12928,6 +13011,7 @@ function handleCancelHumanApproval(id: number, body: Record<string, unknown>, re
   }
   const approval = getHumanApproval(id)!;
   const clearedUnanswered = clearUnansweredForApprovals([approval], cancelledAt);
+  markApprovalRelayMessagesDelivered([approval.relay_message_id], { virtualOnly: false });
   approvalMerge.settled(id);
   broadcastCardMessage(approval.relay_message_id);
   broadcastSnapshot();
@@ -12971,6 +13055,7 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
     return count;
   })();
   if (changed > 0) {
+    markApprovalRelayMessagesDelivered(pending.map((card) => card.relay_message_id), { virtualOnly: true });
     for (const card of pending) {
       approvalMerge.settled(card.id);
       broadcastCardMessage(card.relay_message_id);
@@ -18088,7 +18173,7 @@ const selectPeersByGitRoot = db.prepare(`
 
 const insertMessage = db.prepare(`
   INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id, unanswered_cleared_at, trace_json)
-  VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
 const insertSettledMessage = db.prepare(`
@@ -18883,16 +18968,22 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   fromKind: string, attachments: AttachmentRef[], roomId: string | null = null,
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
   provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null; person_waits?: boolean } | null = null,
-  trace?: Record<string, unknown> | null): number {
+  trace?: Record<string, unknown> | null,
+  opts?: { delivered?: boolean; silentRoutineVerified?: boolean }): number {
   ensureLazyTaskRoomForMessage(roomId);
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
+  const initialDelivered = opts?.delivered === true ? 1 : 0;
   // Every write path funnels traces through the shared sanitizer (32 KiB cap,
   // span caps, KPI allow-list) before persistence; invalid traces store NULL.
+  // Only the server itself may stamp `silent_routine_verified: true` after DB verification.
   const sanitizedTrace = trace ? sanitizeTracePayload(trace) : null;
-  const traceJson = sanitizedTrace ? JSON.stringify(sanitizedTrace) : null;
+  const persistedTrace = opts?.silentRoutineVerified === true
+    ? { ...(sanitizedTrace ?? {}), silent_routine_verified: true }
+    : sanitizedTrace;
+  const traceJson = persistedTrace ? JSON.stringify(persistedTrace) : null;
   const messageId = db.transaction(() => {
-    const inserted = insertMessage.run(fromId, toId, normalizedText, now, fromAlias, fromKind,
+    const inserted = insertMessage.run(fromId, toId, normalizedText, now, initialDelivered, fromAlias, fromKind,
       attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt, traceJson);
     const insertedMessageId = Number(inserted.lastInsertRowid);
     if (provenance) {
@@ -21610,8 +21701,16 @@ function handleSendMessage(
     if (splitRoute) roomId = splitRoute.roomId;
   }
   assertPeerRoomParticipant(roomId, body.from_id, sender);
+  const isSilentRoutineSend = !isSystemNote && Boolean(sender) && senderRole !== "human" && targetIsHuman
+    && isSilentRoutineCompletionPayload(db, rawBody, body.text, {
+      senderId: body.from_id,
+      isInternalHubBot: false,
+    });
   const id = insertMessageRow(body.from_id, target.id, body.text, sender?.alias ?? null,
-    sender ? "peer" : "system", attachments, roomId, replyToId, null, null, body.trace ?? undefined);
+    sender ? "peer" : "system", attachments, roomId, replyToId, null, null, body.trace ?? undefined, {
+      delivered: isSilentRoutineSend || target.id === HUBBOT_ID,
+      silentRoutineVerified: isSilentRoutineSend,
+    });
   if (shouldClearRecentOutreach && sender) notifyRustOutreachCleared(sender.id);
   // A bot posting into a not-yet-registered `grp:*` room registers it on the fly so
   // the new group is immediately visible in the app and web dashboard.
@@ -21670,7 +21769,7 @@ function handleSendMessage(
       || rawBody.routine_kind === "daily_briefing"
     );
     // A `[승인요청]` HubBot already fronted has rung as its card.
-    if (!frontedApproval) dispatchedAlert = dispatchBotHumanMessageAlerts({
+    if (!isSilentRoutineSend && !frontedApproval) dispatchedAlert = dispatchBotHumanMessageAlerts({
       messageId: id,
       senderId: sender.id,
       senderLabel,
@@ -22758,7 +22857,71 @@ function directRoomIdentityMeta(rawRoom: string): Record<string, unknown> {
   return { peer_registered: registered, unregistered: !registered };
 }
 
-function queryRoomMessagesResponse(req: Request, rawRoom: string, limit: number, beforeId: number | null): Response {
+/**
+ * Adapter read-ack contract:
+ * - Official receive/ack boundaries:
+ *   1. `POST /poll-messages` (`mark_delivered` defaults to `true`)
+ *   2. MCP `check_inbox` (`peek` defaults to `false`, delegates to `handlePollMessages`)
+ *   3. `POST /mark-message-delivered`
+ *   4. Explicit `POST /list-room-messages` with `mark_delivered: true` (opt-in only)
+ * - Generic history/preview reads (`GET /api/messages`, `GET /api/rooms/:id/messages`,
+ *   and default `POST /list-room-messages` without `mark_delivered: true`) are strictly
+ *   side-effect-free and NEVER mutate `messages.delivered`.
+ * - Hub-token, session-cookie, CF Access, and human callers are ALWAYS strictly read-only
+ *   even if `mark_delivered: true` is passed.
+ */
+function autoAckBotReadMessages(
+  req: Request,
+  opts: { peek?: boolean; markDelivered?: boolean },
+  messages: Array<{ id: number; to_id: string; delivered: boolean }>,
+): void {
+  if (req.method !== "POST") return;
+  if (opts.peek === true || opts.markDelivered !== true || messages.length === 0) return;
+  let botPeerId: string | null = null;
+  const caller = requestCaller(req);
+  if (caller?.kind === "peer" && (caller.role ?? "").toLowerCase() !== "human") {
+    botPeerId = caller.peerId;
+  } else if (!caller) {
+    const oauth = requestMcpOAuthAccess.get(req);
+    if (oauth?.alias?.trim()) {
+      const resolved = resolvePeer(oauth.alias.trim());
+      if (resolved && (resolved.role ?? "").toLowerCase() !== "human") {
+        botPeerId = resolved.id;
+      }
+    }
+  }
+  if (!botPeerId) return;
+  const peer = getPeer(botPeerId);
+  if (!peer || (peer.role ?? "").toLowerCase() === "human") return;
+  const targetSet = new Set(undeliveredTargetIdsForPeer(peer, botPeerId));
+  const idsToAck: number[] = [];
+  for (const msg of messages) {
+    if (!msg.delivered && targetSet.has(msg.to_id)) {
+      idsToAck.push(msg.id);
+    }
+  }
+  if (idsToAck.length === 0) return;
+  const transitioned = markMessagesDeliveredByIds(idsToAck);
+  if (transitioned.length > 0) {
+    noteMessagesPickedUp(transitioned);
+    const ackedSet = new Set(transitioned.map((row) => row.id));
+    for (const msg of messages) {
+      if (ackedSet.has(msg.id)) msg.delivered = true;
+    }
+    for (const row of transitioned) {
+      advanceTasksOnMessageDelivered(row.id);
+    }
+    broadcastSnapshot();
+  }
+}
+
+function queryRoomMessagesResponse(
+  req: Request,
+  rawRoom: string,
+  limit: number,
+  beforeId: number | null,
+  ackOpts?: { peek?: boolean; markDelivered?: boolean },
+): Response {
   const filter = buildRoomMessagesFilter(rawRoom);
   if (filter.empty) {
     return jsonResponse(req, { messages: [], has_more: false, next_before_id: null, ...directRoomIdentityMeta(rawRoom) });
@@ -22773,11 +22936,19 @@ function queryRoomMessagesResponse(req: Request, rawRoom: string, limit: number,
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
+  if (ackOpts?.markDelivered === true && ackOpts.peek !== true) {
+    autoAckBotReadMessages(req, ackOpts, messages);
+  }
   const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
   return jsonResponse(req, { messages, has_more: hasMore, next_before_id: nextBeforeId, ...directRoomIdentityMeta(rawRoom) });
 }
 
-function queryRoomMessagesForwardResponse(req: Request, rawRoom: string, limit: number, sinceId: number): Response {
+function queryRoomMessagesForwardResponse(
+  req: Request,
+  rawRoom: string,
+  limit: number,
+  sinceId: number,
+): Response {
   const filter = buildRoomMessagesFilter(rawRoom);
   const latest = db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null;
   const latestId = Number(latest?.latest_id ?? 0) || 0;
@@ -24028,6 +24199,10 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
 }
 
 function notifyMessage(peerId: string, messageId: number) {
+  if (peerId === HUBBOT_ID) {
+    // HubBot is a virtual built-in peer that never polls /poll-messages.
+    markMessageDelivered(messageId);
+  }
   const muted = isPeerMuted(peerId);
   const target = getPeer(peerId);
   if (!muted) {
@@ -27328,6 +27503,7 @@ const executiveOverview = createExecutiveOverviewModule({
       total: d.total,
       online_bot_stuck_total: d.online_bot_stuck_total,
       offline_bot_queued_total: d.offline_bot_queued_total,
+      oldest_online_stuck_at: d.oldest_online_stuck_at,
       orphan_total: d.orphan_total,
     };
   },
@@ -28570,6 +28746,10 @@ async function route(req: Request, url: URL): Promise<Response> {
             if (!Number.isSafeInteger(parsedSince) || parsedSince < 0) throw new RequestValidationError("since_id must be a non-negative integer");
             sinceId = parsedSince;
           }
+          // Strictly read-only history/preview endpoint: HTTP GET never mutates
+          // `messages.delivered`. Official delivery receipt boundaries are
+          // `POST /poll-messages`, `POST /mark-message-delivered`, MCP `check_inbox`,
+          // and explicit `POST /list-room-messages` with `mark_delivered: true`.
           const latestMessageId = Number((db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null)?.latest_id ?? 0) || 0;
           const forwardPageResult = (rows: MessageRow[]) => {
             const hasMore = rows.length > limit;
@@ -29554,7 +29734,18 @@ async function route(req: Request, url: URL): Promise<Response> {
             ? resolveMemoryTargetPeer(target.id)
             : null;
           const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text, memoryTargetPeer) : body.text;
-          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, hubBotProvenance, bodyTrace);
+          const rawApiBody = body as Record<string, unknown>;
+          const isBotToHumanApi =
+            ((singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human") || fromId === HUBBOT_ID)
+            && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard");
+          const isSilentRoutineApi = isBotToHumanApi && isSilentRoutineCompletionPayload(db, rawApiBody, body.text, {
+            senderId: fromId,
+            isInternalHubBot: false,
+          });
+          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, hubBotProvenance, bodyTrace, {
+            delivered: isSilentRoutineApi || target.id === HUBBOT_ID,
+            silentRoutineVerified: isSilentRoutineApi,
+          });
           if (shouldClearRecentOutreach && singleSenderPeer) notifyRustOutreachCleared(singleSenderPeer.id);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).
@@ -29583,17 +29774,13 @@ async function route(req: Request, url: URL): Promise<Response> {
               firstMessageId: id,
               explicitTrigger: body.create_task === true,
             });
-          } else if (
-            ((singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human") || fromId === HUBBOT_ID)
-            && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard")
-          ) {
+          } else if (isBotToHumanApi) {
             if (singleSenderPeer) {
               advanceTasksOnBotReply({ botId: singleSenderPeer.id, roomId: effectiveRoomId, replyToId: effectiveReplyToId, msgId: id, text: body.text });
             }
             const senderModeId = singleSenderPeer ? singleSenderPeer.id : HUBBOT_ID;
             const senderLabel = singleSenderPeer ? (singleSenderPeer.alias ?? singleSenderPeer.id) : HUBBOT_NAME;
             const targetRoom = effectiveRoomId || `direct:${senderModeId}`;
-            const rawApiBody = body as Record<string, unknown>;
             const proactiveApi = rawApiBody.proactive === true || rawApiBody.proactive === 1 || rawApiBody.proactive === "true";
             const isDailyBriefingApi = senderModeId === HUBBOT_ID && (
               rawApiBody.daily_briefing === true
@@ -29602,7 +29789,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             );
             // P1 #3: Single-target POST /api/messages did NOT dispatch alerts before PR-1.
             // Only emit here for explicit [장애]/[장애해소] incidents or trusted HubBot daily briefings.
-            if (parseIncidentMarker(body.text) !== null || isDailyBriefingApi) {
+            if (!isSilentRoutineApi && (parseIncidentMarker(body.text) !== null || isDailyBriefingApi)) {
               dispatchedAlertApi = dispatchBotHumanMessageAlerts({
                 messageId: id,
                 senderId: senderModeId,
@@ -29852,7 +30039,13 @@ async function route(req: Request, url: URL): Promise<Response> {
           const rawBefore = body.before_id;
           const parsedBefore = rawBefore !== null && rawBefore !== undefined && String(rawBefore).trim() !== "" ? Number(rawBefore) : null;
           const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
-          return queryRoomMessagesResponse(req, decodedRoom, limit, beforeId);
+          // Strictly read-only by default (history/preview). Only marks returned
+          // messages delivered for an authenticated non-human bot when the caller
+          // explicitly opts in with `mark_delivered: true` (and not `peek: true`).
+          return queryRoomMessagesResponse(req, decodedRoom, limit, beforeId, {
+            peek: body.peek === true,
+            markDelivered: body.mark_delivered === true,
+          });
         }
         case "/create-room":
           bindPeerIdentity(req, body, ROOM_CREATOR_KEYS);
