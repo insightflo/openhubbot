@@ -65,6 +65,7 @@ export interface CeoDecisionsDeps {
     roomId?: string | null;
   }) => { ok: boolean; message_id?: number; room_id?: string | null; error?: string };
   notifyBotDecision: (botId: string, text: string) => void;
+  cancelCard?: (approvalId: number, reason: string) => void;
   clearBriefingByKey?: (key: string) => void;
   clearLedgerMark?: (ledgerId: number, outcome: string) => void;
   onStateChanged?: () => void;
@@ -99,6 +100,8 @@ interface PersonQuestionFullRow {
   created_at: string;
   closed_at: string;
   follows: number | null;
+  source_room_id?: string | null;
+  source_message_id?: number | null;
 }
 
 interface ApprovalFullRow {
@@ -248,11 +251,18 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       decision_id TEXT NOT NULL,
       idempotency_key TEXT NOT NULL,
       action TEXT NOT NULL,
+      actor_id TEXT NOT NULL DEFAULT 'operator',
       outcome_json TEXT NOT NULL,
       created_at TEXT NOT NULL,
       PRIMARY KEY (hub_id, decision_id, idempotency_key)
     )
   `);
+  const actCols = new Set(
+    (db.query("PRAGMA table_info(ceo_decision_actions)").all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  if (!actCols.has("actor_id")) {
+    db.run("ALTER TABLE ceo_decision_actions ADD COLUMN actor_id TEXT NOT NULL DEFAULT 'operator'");
+  }
 
   function safeQueryAll<T>(sql: string, params: unknown[] = []): T[] {
     try {
@@ -389,6 +399,42 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
           target_bot_id: targetBot,
         };
       }
+    }
+
+    // 1.5 Explicit saved origin anchor on person_questions (for new records)
+    if (q.source_message_id) {
+      const win = loadMessageWindow(q.source_message_id, 2);
+      if (win) {
+        return {
+          status: "exact_message",
+          room_id: win.anchor.room_id || (q.source_room_id || null),
+          message_id: win.anchor.id,
+          sent_at: win.anchor.sent_at,
+          shared_briefing: false,
+          shared_question_ids: [q.id],
+          question_id: q.id,
+          context_messages: win.messages,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+    if (q.source_room_id && String(q.source_room_id).trim()) {
+      const sRoom = String(q.source_room_id).trim();
+      return {
+        status: "exact_room",
+        room_id: sRoom,
+        message_id: null,
+        sent_at: null,
+        shared_briefing: false,
+        shared_question_ids: [q.id],
+        question_id: q.id,
+        context_messages: loadRoomRecentMessages(sRoom, 5),
+        reason: null,
+        can_request_bot_clarification: true,
+        target_bot_id: targetBot,
+      };
     }
 
     // 2. Linked approval's exact source or relay message
@@ -731,6 +777,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       id: string;
       source_kind: DecisionSourceKind;
       source_id: string | number;
+      owner_lane: "ceo_decision" | "ops_issue";
       state: string;
       is_open: boolean;
       severity_rank: number;
@@ -772,6 +819,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         id: `approval:${ap.id}`,
         source_kind: "approval",
         source_id: ap.id,
+        owner_lane: "ceo_decision",
         state: ap.status,
         is_open: isOpen,
         severity_rank: 1,
@@ -820,9 +868,9 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         alreadyResolvedHint = `연결 승인 #${linkedApproval.id}이(가) 이미 '${linkedApproval.status}' 처리되었습니다.`;
       }
 
-      const anchorStatus: ListItem["anchor_status"] = q.shown_message_id || linkedApproval?.source_message_id || linkedApproval?.relay_message_id
+      const anchorStatus: ListItem["anchor_status"] = q.shown_message_id || q.source_message_id || linkedApproval?.source_message_id || linkedApproval?.relay_message_id
         ? "exact_message"
-        : (linkedTask?.room_id || linkedApproval?.source_room_id || q.key.startsWith("queue:org-review:case:room:")
+        : (q.source_room_id || linkedTask?.room_id || linkedApproval?.source_room_id || q.key.startsWith("queue:org-review:case:room:")
             ? "exact_room"
             : "none");
       if (anchorStatus === "none") missing.push("원본 대화 연결 근거");
@@ -837,6 +885,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         id: `question:${q.id}`,
         source_kind: "person_question",
         source_id: q.id,
+        owner_lane: "ceo_decision",
         state: q.state,
         is_open: isOpen,
         severity_rank: 2,
@@ -890,6 +939,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         id: `org_case:${oc.key}`,
         source_kind: "org_case",
         source_id: oc.key,
+        owner_lane: oc.decision ? "ceo_decision" : "ops_issue",
         state: oc.state,
         is_open: isOpen,
         severity_rank: 2,
@@ -926,6 +976,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         id: `incident:${inc.target_key}`,
         source_kind: "incident",
         source_id: inc.target_key,
+        owner_lane: "ops_issue",
         state: inc.state,
         is_open: isOpen,
         severity_rank: 3,
@@ -966,6 +1017,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         id: `task_review:${tk.id}`,
         source_kind: "task_review",
         source_id: tk.id,
+        owner_lane: "ceo_decision",
         state: tk.status,
         is_open: true,
         severity_rank: 4,
@@ -1003,6 +1055,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const statusScope: "open" | "resolved" | "expired" | "all" =
       rawStatus === "resolved" || rawStatus === "expired" || rawStatus === "all" ? rawStatus : "open";
     const kindFilter = (searchParams.get("kind") ?? "all").trim().toLowerCase();
+    const laneFilter = (searchParams.get("lane") ?? "all").trim().toLowerCase();
     const q = (searchParams.get("q") ?? "").trim().toLowerCase();
     const sortKey = (searchParams.get("sort") ?? "priority").trim().toLowerCase();
     const dedup = searchParams.get("dedup") === "1";
@@ -1011,11 +1064,14 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const rawOffset = Number(searchParams.get("offset") ?? "0");
     const offset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
 
+    const snapshotAtIso = now().toISOString();
     let allItems = collectAllDecisionItems(statusScope);
     if (statusScope === "expired") {
       allItems = allItems.filter((item) => item.is_expired);
     }
 
+    let ceoDecisionTotal = 0;
+    let opsIssueTotal = 0;
     const countsByKind: Record<string, number> = {
       approval: 0,
       person_question: 0,
@@ -1034,6 +1090,8 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       already_resolved_hint: 0,
     };
     for (const item of allItems) {
+      if (item.owner_lane === "ceo_decision") ceoDecisionTotal += 1;
+      else opsIssueTotal += 1;
       countsByKind[item.source_kind] = (countsByKind[item.source_kind] ?? 0) + 1;
       if (item.is_expired) flagsSummary.expired += 1;
       if (item.duplicate_of_id) flagsSummary.cross_duplicate += 1;
@@ -1044,6 +1102,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     }
 
     let filtered = allItems;
+    if (laneFilter === "ceo" || laneFilter === "ceo_decision") {
+      filtered = filtered.filter((item) => item.owner_lane === "ceo_decision");
+    } else if (laneFilter === "ops" || laneFilter === "ops_issue") {
+      filtered = filtered.filter((item) => item.owner_lane === "ops_issue");
+    }
     if (kindFilter && kindFilter !== "all") {
       filtered = filtered.filter((item) => item.source_kind === kindFilter);
     }
@@ -1089,9 +1152,13 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const pageItems = filtered.slice(offset, offset + limit);
     return {
       ok: true,
+      snapshot_at_iso: snapshotAtIso,
       status: statusScope,
+      lane: laneFilter || "all",
       kind: kindFilter || "all",
       total: allItems.length,
+      ceo_decision_total: ceoDecisionTotal,
+      ops_issue_total: opsIssueTotal,
       filtered_total: filtered.length,
       counts_by_kind: countsByKind,
       flags_summary: flagsSummary,
@@ -1102,7 +1169,102 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     };
   }
 
-  function getDecisionDetail(rawDecisionId: string): { status: number; body: Record<string, unknown> } {
+  function loadActionHistoryAndRebrief(canonicalId: string, cardSnapshotAt?: string | null) {
+    const rows = safeQueryAll<{
+      action: string;
+      actor_id: string;
+      outcome_json: string;
+      created_at: string;
+    }>(
+      `SELECT action, actor_id, outcome_json, created_at
+         FROM ceo_decision_actions
+        WHERE hub_id = ? AND decision_id = ?
+        ORDER BY created_at DESC LIMIT 10`,
+      [hubId, canonicalId],
+    );
+    const history = rows.map((r) => {
+      let parsed: Record<string, unknown> = {};
+      try { parsed = JSON.parse(r.outcome_json); } catch { /* ignore */ }
+      return {
+        action: r.action,
+        actor_id: r.actor_id || "operator",
+        created_at: r.created_at,
+        outcome: typeof parsed.outcome === "string" ? parsed.outcome : (typeof parsed.status === "string" ? parsed.status : r.action),
+        request_message_id: typeof parsed.request_message_id === "number" ? parsed.request_message_id : null,
+        room_id: typeof parsed.room_id === "string" ? parsed.room_id : null,
+      };
+    });
+
+    const latestRebrief = rows.find((r) => r.action === "re_brief");
+    if (!latestRebrief) {
+      return { action_history: history, re_brief_status: { status: "none" as const, is_decision_or_closure: false } };
+    }
+    let rb: Record<string, unknown> = {};
+    try { rb = JSON.parse(latestRebrief.outcome_json); } catch { /* ignore */ }
+    const reqMsgId = typeof rb.request_message_id === "number" ? rb.request_message_id : null;
+    const roomId = typeof rb.room_id === "string" ? rb.room_id : null;
+    const targetBotId = typeof rb.target_bot_id === "string" ? rb.target_bot_id : null;
+
+    // Look for an actual bot reply referencing reqMsgId or posted in roomId after reqMsgId.
+    let reply: MessageRow | null = null;
+    if (reqMsgId) {
+      reply = safeQueryGet<MessageRow>(
+        `SELECT id, room_id, from_id, from_alias, text, sent_at
+           FROM messages
+          WHERE reply_to_id = ?
+          ORDER BY id ASC LIMIT 1`,
+        [reqMsgId],
+      );
+      if (!reply && roomId && targetBotId) {
+        reply = safeQueryGet<MessageRow>(
+          `SELECT id, room_id, from_id, from_alias, text, sent_at
+             FROM messages
+            WHERE room_id = ? AND id > ? AND from_id = ?
+            ORDER BY id ASC LIMIT 1`,
+          [roomId, reqMsgId, targetBotId],
+        );
+      }
+    }
+    if (reply) {
+      const snapMs = cardSnapshotAt ? Date.parse(cardSnapshotAt) : NaN;
+      const repMs = reply.sent_at ? Date.parse(reply.sent_at) : NaN;
+      const stalePossible = Number.isFinite(snapMs) && Number.isFinite(repMs) ? repMs > snapMs : true;
+      return {
+        action_history: history,
+        re_brief_status: {
+          status: "replied" as const,
+          is_decision_or_closure: false,
+          stale_context_possible: stalePossible,
+          card_snapshot_at: cardSnapshotAt || null,
+          request_message_id: reqMsgId,
+          room_id: reply.room_id || roomId,
+          target_bot_id: targetBotId,
+          requested_at: latestRebrief.created_at,
+          reply_message_id: reply.id,
+          reply_sent_at: reply.sent_at,
+          reply_from: reply.from_alias || (reply.from_id ? deps.peerLabel(reply.from_id) : targetBotId),
+          reply_preview: String(reply.text || "").slice(0, 400),
+          notice: "재브리핑은 최신 근거 수집이며 결정·종결이 아닙니다. 기존 카드의 마감·자격·상태와 달라진 점을 확인한 뒤 직접 확정 또는 취소하세요.",
+        },
+      };
+    }
+    return {
+      action_history: history,
+      re_brief_status: {
+        status: "pending_reply" as const,
+        is_decision_or_closure: false,
+        stale_context_possible: false,
+        card_snapshot_at: cardSnapshotAt || null,
+        request_message_id: reqMsgId,
+        room_id: roomId,
+        target_bot_id: targetBotId,
+        requested_at: latestRebrief.created_at,
+        reply_message_id: null,
+      },
+    };
+  }
+
+  function getDecisionDetailRaw(rawDecisionId: string): { status: number; body: Record<string, unknown> } {
     const parsed = parseDecisionCompositeId(rawDecisionId);
     if (!parsed) {
       return { status: 400, body: { ok: false, error: "invalid_decision_id" } };
@@ -1149,10 +1311,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       const verifiedFacts: Array<{ label: string; value: string; confirmed: boolean }> = [
         { label: "출처", value: `${q.source} (${q.key})`, confirmed: true },
         { label: "요청 봇", value: q.bot_id ? `${deps.peerLabel(q.bot_id)} (${q.bot_id})` : "미확인 (요청 봇 미지정)", confirmed: Boolean(q.bot_id) },
-        { label: "생성 시각", value: q.created_at || "미확인", confirmed: Boolean(q.created_at) },
-        { label: "마감 기한", value: q.due_at ? (isExpired ? `${q.due_at} (기한 만료)` : q.due_at) : "미확인 (기한 미지정)", confirmed: Boolean(q.due_at) },
+        { label: "카드 생성 시각", value: q.created_at || "미확인", confirmed: Boolean(q.created_at) },
+        { label: "내부 결정 기한 (카드 기록)", value: q.due_at ? (isExpired ? `${q.due_at} (기한 만료)` : q.due_at) : "미확인 (기한 미지정)", confirmed: Boolean(q.due_at) },
+        { label: "외부 공고 공식 마감", value: "미확인 (원본 공고·최신 재브리핑 대조 필요 — 카드 기록과 다를 수 있음)", confirmed: false },
         { label: "브리핑 노출 횟수", value: `${q.shown_count}회${q.last_shown_at ? ` (최근 ${q.last_shown_at})` : ""}`, confirmed: true },
-        { label: "비용 · 조건 · 영향", value: "미확인 (원본 기록에 구조화된 비용·조건 정보 없음)", confirmed: false },
+        { label: "비용 · 자격 · 조건 · 영향", value: "미확인 (원본 기록에 구조화된 자격·비용·조건 정보 없음)", confirmed: false },
       ];
       if (linkedTask) {
         verifiedFacts.push({
@@ -1234,6 +1397,12 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
           },
           facts_and_impact: {
             facts: verifiedFacts,
+            card_snapshot_at: q.created_at || null,
+            deadlines: {
+              internal_decision_due_at: q.due_at || null,
+              external_notice_deadline_at: null,
+              external_deadline_verified: false,
+            },
             already_resolved_hint: alreadyResolvedHint,
             duplicate_title_items: sameTitleRows.map((r) => ({ id: `question:${r.id}`, state: r.state })),
             follows_question_id: q.follows ? `question:${q.follows}` : null,
@@ -1494,9 +1663,27 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     return { status: 404, body: { ok: false, error: "decision_not_found" } };
   }
 
+  function getDecisionDetail(rawDecisionId: string): { status: number; body: Record<string, unknown> } {
+    const res = getDecisionDetailRaw(rawDecisionId);
+    if (res.status === 200 && typeof res.body.id === "string") {
+      const what = res.body.what_and_why as { created_at?: string | null } | undefined;
+      const extra = loadActionHistoryAndRebrief(res.body.id, what?.created_at ?? null);
+      return {
+        status: 200,
+        body: {
+          ...res.body,
+          action_history: extra.action_history,
+          re_brief_status: extra.re_brief_status,
+        },
+      };
+    }
+    return res;
+  }
+
   function actOnDecision(
     rawDecisionId: string,
     body: Record<string, unknown>,
+    actorId = "operator",
   ): { status: number; body: Record<string, unknown> } {
     if (body.confirm !== true) {
       return {
@@ -1509,7 +1696,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       return { status: 400, body: { ok: false, error: "invalid_decision_id" } };
     }
     const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
-    if (!["answer", "defer", "request_clarification", "resolve_case", "resolve_incident"].includes(action)) {
+    if (!["answer", "cancel", "defer", "request_clarification", "re_brief", "resolve_case", "resolve_incident"].includes(action)) {
       return { status: 400, body: { ok: false, error: "invalid_action" } };
     }
     const canonicalId = `${parsed.kind === "person_question" ? "question" : parsed.kind}:${parsed.sourceId}`;
@@ -1535,14 +1722,90 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     const expectedRev = typeof body.expected_revision === "string" ? body.expected_revision.trim() : "";
     const nowIso = now().toISOString();
     const nowMs = now().getTime();
+    const cleanActor = String(actorId || "operator").trim().slice(0, 64) || "operator";
 
     const recordIdem = (resultBody: Record<string, unknown>) => {
-      if (!rawIdem) return;
+      const key = rawIdem || `audit:${action}:${nowMs}:${Math.random().toString(36).slice(2, 8)}`;
       db.query(
-        `INSERT OR IGNORE INTO ceo_decision_actions (hub_id, decision_id, idempotency_key, action, outcome_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(hubId, canonicalId, rawIdem, action, JSON.stringify(resultBody), nowIso);
+        `INSERT OR IGNORE INTO ceo_decision_actions (hub_id, decision_id, idempotency_key, action, actor_id, outcome_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(hubId, canonicalId, key, action, cleanActor, JSON.stringify(resultBody), nowIso);
     };
+
+    if (action === "re_brief") {
+      const detail = getDecisionDetail(rawDecisionId);
+      if (detail.status !== 200) return detail;
+      const existingRb = detail.body.re_brief_status as {
+        status?: string;
+        request_message_id?: number | null;
+        room_id?: string | null;
+        target_bot_id?: string | null;
+        requested_at?: string;
+      } | undefined;
+      if (
+        existingRb &&
+        existingRb.status === "pending_reply" &&
+        existingRb.requested_at &&
+        nowMs - Date.parse(existingRb.requested_at) < 60_000
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            duplicate: true,
+            dedup_reason: "recent_rebrief_pending",
+            id: canonicalId,
+            action: "re_brief",
+            status: "pending_reply",
+            request_message_id: existingRb.request_message_id ?? null,
+            room_id: existingRb.room_id ?? null,
+            target_bot_id: existingRb.target_bot_id ?? null,
+            requested_at: existingRb.requested_at,
+          },
+        };
+      }
+      const anchor = detail.body.source_anchor as DecisionSourceAnchor;
+      const what = detail.body.what_and_why as Record<string, unknown>;
+      const optRec = detail.body.options_and_recommendation as { options?: string[]; recommend?: string; reason?: string };
+      const targetBotId = anchor.target_bot_id || deps.hubBotId;
+      const targetRoom = anchor.room_id || (targetBotId === deps.hubBotId ? `direct:${deps.hubBotId}` : `direct:${targetBotId}`);
+      const note = typeof body.note === "string" ? body.note.trim().slice(0, 400) : "";
+      const optsText = (optRec.options && optRec.options.length > 0)
+        ? optRec.options.map((o, i) => `${i + 1}) ${o}`).join(" / ")
+        : "미정리(선택지 2~3개 제안 필요)";
+      const prompt = [
+        `[재브리핑 요청 · ${canonicalId}]`,
+        `안건: ${String(what.title || canonicalId)}`,
+        ...(what.created_at ? [`카드 기록 시각: ${String(what.created_at)}`] : []),
+        ...(what.situation ? [`현재 카드 기록 배경: ${String(what.situation).slice(0, 300)}`] : []),
+        `선택지: ${optsText}`,
+        ...(optRec.recommend ? [`기존 추천: ${optRec.recommend}${optRec.reason ? ` (${optRec.reason})` : ""}`] : []),
+        ...(what.due_at ? [`카드 내부 기한: ${String(what.due_at)}`] : []),
+        ...(note ? [`대표님 메모: ${note}`] : []),
+        "이 메시지에 바로 답장으로 (1) 최신 상태·배경 및 기존 카드 기록과 달라진 점(stale 항목) (2) 외부 공고 공식 마감과 내부 결정 기한 분리·자격 요건·현재 신청 상태 (3) 명확한 선택지·추천을 재브리핑해 주세요. (재브리핑은 결정·종결이 아니며, 새 승인/질문 카드를 중복 생성하지 말고 동일 안건 ID로 이어가세요.)",
+      ].join("\n");
+      const sent = deps.sendClarificationMessage({
+        targetBotId,
+        text: prompt,
+        roomId: targetRoom,
+      });
+      if (!sent.ok) {
+        return { status: 400, body: { ok: false, error: sent.error || "rebrief_send_failed" } };
+      }
+      const resBody = {
+        ok: true,
+        duplicate: false,
+        id: canonicalId,
+        action: "re_brief",
+        status: "pending_reply",
+        target_bot_id: targetBotId,
+        request_message_id: sent.message_id ?? null,
+        room_id: sent.room_id ?? targetRoom,
+        requested_at: nowIso,
+      };
+      recordIdem(resBody);
+      return { status: 200, body: resBody };
+    }
 
     if (action === "request_clarification") {
       const detail = getDecisionDetail(rawDecisionId);
@@ -1675,6 +1938,75 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         return { status: tx.status, body: tx.body };
       }
 
+      if (action === "cancel") {
+        const rawReason = typeof body.reason === "string" ? body.reason.trim().slice(0, 400) : "";
+        const outcome = rawReason ? `취소(불필요·철회): ${rawReason}` : "취소(불필요·철회)";
+        const tx = db.transaction(() => {
+          const row = safeQueryGet<PersonQuestionFullRow>(
+            "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+            [hubId, qid],
+          );
+          if (!row) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+          const currentRev = revisionForQuestion(row);
+          if ((expectedState && row.state !== expectedState) || (expectedRev && currentRev !== expectedRev)) {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_state_conflict", state: row.state, outcome: row.outcome, revision_token: currentRev },
+            };
+          }
+          if (row.state !== "new" && row.state !== "open") {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_already_closed", state: row.state, outcome: row.outcome, closed_at: row.closed_at, revision_token: currentRev },
+            };
+          }
+          db.query(
+            `UPDATE person_questions
+                SET state = 'settled', outcome = ?, closed_at = ?, told = 1
+              WHERE hub_id = ? AND id = ? AND state IN ('new', 'open')`,
+          ).run(outcome, nowIso, hubId, row.id);
+          db.query(
+            `UPDATE person_questions
+                SET state = 'settled', outcome = ?, closed_at = ?, told = 1
+              WHERE hub_id = ? AND follows = ? AND state IN ('new', 'open')`,
+          ).run(outcome, nowIso, hubId, row.id);
+
+          const updated = safeQueryGet<PersonQuestionFullRow>(
+            "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+            [hubId, row.id],
+          )!;
+          const resBody = {
+            ok: true,
+            duplicate: false,
+            id: canonicalId,
+            action: "cancel",
+            actor_id: cleanActor,
+            state: updated.state,
+            outcome: updated.outcome,
+            closed_at: updated.closed_at,
+            revision_token: revisionForQuestion(updated),
+          };
+          recordIdem(resBody);
+          return { status: 200, body: resBody, notifyRow: row };
+        }).immediate();
+
+        if (tx.status === 200 && tx.notifyRow) {
+          const row = tx.notifyRow;
+          if (row.own_card === 1 && row.approval_id) {
+            deps.cancelCard?.(row.approval_id, outcome);
+          }
+          deps.clearBriefingByKey?.(row.key);
+          if (row.bot_id && deps.isValidBot(row.bot_id)) {
+            deps.notifyBotDecision(
+              row.bot_id,
+              `[대표님 취소 · 질문 #${row.id}] "${row.title}"\n결과: ${outcome}\n승인이 아니므로 이 안건은 진행하지 말고 종료해 주세요.`,
+            );
+          }
+          deps.onStateChanged?.();
+        }
+        return { status: tx.status, body: tx.body };
+      }
+
       if (action === "defer") {
         const rawHours = Number(body.defer_hours ?? 24);
         const deferHours = Number.isFinite(rawHours) ? Math.min(168, Math.max(1, Math.round(rawHours))) : 24;
@@ -1723,7 +2055,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       }
     }
 
-    if (parsed.kind === "org_case" && action === "resolve_case") {
+    if (parsed.kind === "org_case" && (action === "resolve_case" || action === "cancel")) {
+      const rawReason = typeof body.reason === "string" ? body.reason.trim().slice(0, 400) : "";
+      const outcomeLabel = action === "cancel"
+        ? (rawReason ? `취소(불필요): ${rawReason}` : "취소(불필요)")
+        : (rawReason ? `정리 완료: ${rawReason}` : "정리 완료");
       const tx = db.transaction(() => {
         const oc = safeQueryGet<OrgCaseFullRow>("SELECT * FROM org_review_cases WHERE key = ?", [parsed.sourceId]);
         if (!oc) return { status: 404, body: { ok: false, error: "decision_not_found" } };
@@ -1740,8 +2076,10 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
           ok: true,
           duplicate: false,
           id: canonicalId,
-          action: "resolve_case",
+          action,
+          actor_id: cleanActor,
           state: updated.state,
+          outcome: outcomeLabel,
           fixed_at: updated.fixed_at,
           revision_token: revisionForOrgCase(updated),
         };
@@ -1752,7 +2090,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       return tx;
     }
 
-    if (parsed.kind === "incident" && action === "resolve_incident") {
+    if (parsed.kind === "incident" && (action === "resolve_incident" || action === "cancel")) {
+      const rawReason = typeof body.reason === "string" ? body.reason.trim().slice(0, 400) : "";
+      const outcomeLabel = action === "cancel"
+        ? (rawReason ? `취소(불필요): ${rawReason}` : "취소(불필요)")
+        : (rawReason ? `해소 확인: ${rawReason}` : "해소 확인");
       const tx = db.transaction(() => {
         const inc = safeQueryGet<IncidentFullRow>(
           "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents WHERE target_key = ?",
@@ -1775,8 +2117,10 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
           ok: true,
           duplicate: false,
           id: canonicalId,
-          action: "resolve_incident",
+          action,
+          actor_id: cleanActor,
           state: updated.state,
+          outcome: outcomeLabel,
           resolved_at: updated.resolved_at,
           revision_token: revisionForIncident(updated),
         };

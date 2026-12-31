@@ -178,7 +178,7 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
                 {"from_id": cls.hunter_id, "to_id": cls.human_id, "room_id": f"direct:{cls.hunter_id}", "text": f"Neo4j 크레딧 후속 대화 #{i+1}", "auto_task": False},
             )
 
-        # 2) Official approval card
+        # 2) Official approval cards (before opening direct SQLite write tx)
         st, ap = cls.req(
             "POST",
             "/api/approvals",
@@ -191,6 +191,19 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         )
         assert st == 201, ap
         cls.approval_id = ap["approval"]["id"]
+
+        st_oc, own_ap = cls.req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": cls.hunter_id,
+                "title": "취소 연동 승인 카드",
+                "summary": "질문 취소 시 함께 취소되어야 하는 own_card입니다.",
+                "options": ["승인", "거절"],
+            },
+        )
+        assert st_oc == 201, own_ap
+        cls.own_card_approval_id = own_ap["approval"]["id"]
 
         # 3) Direct SQLite synthetic person_questions & org_review_cases
         conn = sqlite3.connect(cls.db_path)
@@ -283,12 +296,25 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         )
         cls.q_answered_id = cur.lastrowid
 
-        # Q7 + org_case cross-duplicate
+        # Q7 + org_case cross-duplicate (decision=1 -> CEO lane)
         conn.execute(
             """INSERT INTO org_review_cases
                (key, area, title, state, fingerprint, next_at, looked_at, opened_at, cause, summary, done_when, bot_id, decision)
                VALUES ('request:999', 'ops', '교차 중복 테스트 케이스', 'person', 'fp1', '', '', ?, '원인 설명', '요약 설명', '완료 조건', ?, 1)""",
             (now_iso, cls.hunter_id),
+        )
+        # Ops-lane org_case (decision=0 -> ops_issue lane) & open incident (ops_issue lane)
+        conn.execute(
+            """INSERT INTO org_review_cases
+               (key, area, title, state, fingerprint, next_at, looked_at, opened_at, cause, summary, done_when, bot_id, decision)
+               VALUES ('ops:auto-bot-1', 'ops', '담당 봇 자동 처리 운영 이슈', 'problem', 'fp2', '', '', ?, '자동 복구 대상', '운영 이슈 요약', '복구 확인', ?, 0)""",
+            (now_iso, cls.hunter_id),
+        )
+        conn.execute(
+            """INSERT INTO hub_open_incidents
+               (target_key, title, state, opened_at, opened_by, updated_at)
+               VALUES ('inc:test-1', '테스트 운영 장애', 'open', ?, ?, ?)""",
+            (now_iso, cls.hunter_id, now_iso),
         )
         cur = conn.execute(
             """INSERT INTO person_questions
@@ -300,6 +326,59 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
             (cls.hunter_id, now_iso),
         )
         cls.q_cross_dup_id = cur.lastrowid
+
+        # Q8: Question with explicit source_room_id + source_message_id (no shown_message_id) for forward-looking anchor
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, source_room_id, source_message_id, created_at)
+               VALUES ('default', 'queue:src-anchor-1', 'queue', ?, NULL, 'open',
+                       '원본 메시지 앵커 저장 검증', '진행할까요?',
+                       'source_room_id와 source_message_id가 기록된 신규 질문입니다.', '원문 앵커',
+                       '["진행","중단"]', 'direct:hubbot', ?, ?)""",
+            (cls.hunter_id, cls.briefing_msg_id, now_iso),
+        )
+        cls.q_source_anchor_id = cur.lastrowid
+
+        # Q9: Dedicated question with own_card=1 linked approval for Flow A cancel test
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, approval_id, own_card, created_at)
+               VALUES ('default', 'queue:cancel-test-1', 'queue', ?, NULL, 'open',
+                       '불필요 철회 테스트 안건', '이 작업을 진행할까요?',
+                       '이미 사정이 바뀌어 취소(불필요·철회)할 안건입니다.', '원문 철회',
+                       '["진행","보류"]', ?, 1, ?)""",
+            (cls.hunter_id, cls.own_card_approval_id, now_iso),
+        )
+        cls.q_cancel_id = cur.lastrowid
+
+        # Q10: Dedicated question for Flow B re-briefing + dedup + reply + close lifecycle
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, recommend, reason, created_at)
+               VALUES ('default', 'queue:rebrief-test-1', 'queue', ?, NULL, 'open',
+                       '재브리핑 흐름 검증 안건', '최신 상황 확인 후 결정할까요?',
+                       '대화방 재브리핑 후 다시 닫는 전체 흐름 검증용입니다.', '원문 재브리핑',
+                       '["진행","중단"]', '진행', '근거 확인 필요', ?)""",
+            (cls.hunter_id, now_iso),
+        )
+        cls.q_rebrief_id = cur.lastrowid
+
+        # Q11: Dedicated question for UI Chrome Flow A cancel test
+        cur = conn.execute(
+            """INSERT INTO person_questions
+               (hub_id, key, source, bot_id, task_id, state, title, question, situation, raised,
+                options_json, created_at)
+               VALUES ('default', 'queue:ui-cancel-1', 'queue', ?, NULL, 'open',
+                       'UI 취소 버튼 테스트 안건', '필요 없는 안건인가요?',
+                       '브라우저 E2E 취소 버튼 검증용 안건입니다.', '원문 UI 취소',
+                       '["진행","중단"]', ?)""",
+            (cls.hunter_id, now_iso),
+        )
+        cls.q_ui_cancel_id = cur.lastrowid
+
         conn.commit()
         conn.close()
 
@@ -309,13 +388,32 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         before_msg_cnt = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         conn.close()
 
-        # 1) List endpoint returns exact SSOT totals, kind breakdown, and flags
+        # 1) List endpoint returns exact SSOT totals, CEO vs Ops lane separation, and flags
         st, lst = self.req("GET", "/api/executive-overview/decisions?status=open&limit=50")
         self.assertEqual(st, 200, lst)
-        self.assertEqual(lst["counts_by_kind"]["approval"], 1)
-        self.assertEqual(lst["counts_by_kind"]["person_question"], 6)
-        self.assertEqual(lst["counts_by_kind"]["org_case"], 1)
-        self.assertEqual(lst["total"], 8)
+        self.assertEqual(lst["counts_by_kind"]["approval"], 2)
+        self.assertEqual(lst["counts_by_kind"]["person_question"], 10)
+        self.assertEqual(lst["counts_by_kind"]["org_case"], 2)
+        self.assertEqual(lst["counts_by_kind"]["incident"], 1)
+        self.assertEqual(lst["total"], 15)
+        self.assertTrue(lst.get("snapshot_at_iso"))
+        # Exact CEO vs Ops lane split at identical snapshot timestamp:
+        # CEO lane = 2 approvals + 10 person_questions + 1 org_case(decision=1) = 13
+        # Ops lane = 1 org_case(decision=0) + 1 incident = 2
+        self.assertEqual(lst["ceo_decision_total"], 13)
+        self.assertEqual(lst["ops_issue_total"], 2)
+        self.assertEqual(lst["ceo_decision_total"] + lst["ops_issue_total"], lst["total"])
+
+        st_ceo, lst_ceo = self.req("GET", "/api/executive-overview/decisions?status=open&lane=ceo&limit=50")
+        self.assertEqual(st_ceo, 200)
+        self.assertEqual(lst_ceo["filtered_total"], 13)
+        self.assertTrue(all(x["owner_lane"] == "ceo_decision" for x in lst_ceo["items"]))
+
+        st_ops, lst_ops = self.req("GET", "/api/executive-overview/decisions?status=open&lane=ops&limit=50")
+        self.assertEqual(st_ops, 200)
+        self.assertEqual(lst_ops["filtered_total"], 2)
+        self.assertTrue(all(x["owner_lane"] == "ops_issue" for x in lst_ops["items"]))
+
         self.assertGreaterEqual(lst["flags_summary"]["expired"], 1)
         self.assertGreaterEqual(lst["flags_summary"]["cross_duplicate"], 1)
         self.assertGreaterEqual(lst["flags_summary"]["duplicate_title"], 2)
@@ -323,8 +421,15 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         # Collapsing duplicates reduces filtered_total cleanly without mutating raw total
         st_d, lst_d = self.req("GET", "/api/executive-overview/decisions?status=open&dedup=1&limit=50")
         self.assertEqual(st_d, 200)
-        self.assertEqual(lst_d["total"], 8)
-        self.assertEqual(lst_d["filtered_total"], 7)
+        self.assertEqual(lst_d["total"], 15)
+        self.assertEqual(lst_d["filtered_total"], 14)
+
+        # Forward-looking source_room_id + source_message_id anchor resolves exact_message
+        st_sa, d_sa = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_source_anchor_id}")
+        self.assertEqual(st_sa, 200, d_sa)
+        self.assertEqual(d_sa["source_anchor"]["status"], "exact_message")
+        self.assertEqual(d_sa["source_anchor"]["message_id"], self.briefing_msg_id)
+        self.assertEqual(d_sa["source_anchor"]["room_id"], f"direct:{self.hunter_id}")
 
         # 2) Identical-title questions are both listed and cross-flagged
         q1_row = next(i for i in lst["items"] if i["id"] == f"question:{self.q_4yfn_id}")
@@ -505,6 +610,191 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(st_race, 409, race_res)
 
+    def test_02b_flow_a_cancel_defer_and_flow_b_rebrief_dedup_lifecycle(self) -> None:
+        # --- Flow A: Cancel/Dismiss question directly from card (NOT disguised as approval) ---
+        _, before_lst = self.req("GET", "/api/executive-overview/decisions?status=open&limit=50")
+        before_total = before_lst["total"]
+        before_ceo = before_lst["ceo_decision_total"]
+        _, d_can = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_cancel_id}")
+        rev_can = d_can["fence"]["revision_token"]
+
+        # Defer first keeps state='open' and sets future next_at
+        st_def, def_res = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_cancel_id}/act",
+            {
+                "action": "defer",
+                "confirm": True,
+                "defer_hours": 12,
+                "expected_state": "open",
+                "expected_revision": rev_can,
+                "idempotency_key": "defer-cancel-q-1",
+            },
+        )
+        self.assertEqual(st_def, 200, def_res)
+        self.assertEqual(def_res["state"], "open")
+        self.assertTrue(def_res.get("next_at"))
+        rev_after_def = def_res["revision_token"]
+
+        # Now explicitly cancel/dismiss: closes as 'settled' with 취소 outcome, cancels own_card, drops KPI count
+        st_can, can_res = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_cancel_id}/act",
+            {
+                "action": "cancel",
+                "confirm": True,
+                "reason": "이미 외부에서 불필요 확정",
+                "expected_state": "open",
+                "expected_revision": rev_after_def,
+                "idempotency_key": "cancel-q-1",
+            },
+        )
+        self.assertEqual(st_can, 200, can_res)
+        self.assertEqual(can_res["state"], "settled")
+        self.assertTrue(str(can_res["outcome"]).startswith("취소(불필요·철회)"))
+        self.assertNotIn("승인", str(can_res["outcome"]))
+
+        # Verify own_card approval was cancelled too (not approved!), and audit trail persisted
+        conn = sqlite3.connect(self.db_path)
+        ap_status = conn.execute(
+            "SELECT status FROM human_approvals WHERE id = ?",
+            (self.own_card_approval_id,),
+        ).fetchone()[0]
+        other_q_state = conn.execute(
+            "SELECT state FROM person_questions WHERE id = ?",
+            (self.q_4yfn_id,),
+        ).fetchone()[0]
+        conn.close()
+        self.assertEqual(ap_status, "cancelled")
+        self.assertEqual(other_q_state, "open")
+
+        _, after_lst = self.req("GET", "/api/executive-overview/decisions?status=open&limit=50")
+        # Both question and its own_card pending approval closed -> total dropped by 2
+        self.assertEqual(after_lst["total"], before_total - 2)
+        self.assertEqual(after_lst["ceo_decision_total"], before_ceo - 2)
+
+        _, d_can_after = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_cancel_id}")
+        self.assertFalse(d_can_after["fence"]["can_decide"])
+        hist_actions = [h["action"] for h in d_can_after["action_history"]]
+        self.assertIn("cancel", hist_actions)
+        self.assertIn("defer", hist_actions)
+        self.assertTrue(all(h.get("actor_id") and h.get("created_at") for h in d_can_after["action_history"]))
+
+        # Cancel an ops-lane incident directly as well
+        st_inc, inc_res = self.req(
+            "POST",
+            "/api/executive-overview/decisions/incident:inc:test-1/act",
+            {"action": "cancel", "confirm": True, "reason": "오탐 확인", "idempotency_key": "cancel-inc-1"},
+        )
+        self.assertEqual(st_inc, 200, inc_res)
+        self.assertEqual(inc_res["state"], "resolved")
+
+        # --- Flow B: Re-brief in chat + 2-click server dedup + zero duplicate card + bot reply anchor ---
+        conn = sqlite3.connect(self.db_path)
+        msgs_before = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        pqs_before = conn.execute("SELECT COUNT(*) FROM person_questions").fetchone()[0]
+        conn.close()
+
+        # Without confirm: true -> 400
+        st_rb0, rb0 = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_rebrief_id}/act",
+            {"action": "re_brief"},
+        )
+        self.assertEqual(st_rb0, 400, rb0)
+
+        # Click 1 -> sends 1 structured [재브리핑 요청 · question:<id>] message
+        st_rb1, rb1 = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_rebrief_id}/act",
+            {"action": "re_brief", "confirm": True, "note": "최신 비용 포함 부탁", "idempotency_key": "rebrief-click-1"},
+        )
+        self.assertEqual(st_rb1, 200, rb1)
+        self.assertFalse(rb1["duplicate"])
+        self.assertEqual(rb1["status"], "pending_reply")
+        req_msg_id = rb1["request_message_id"]
+        rb_room = rb1["room_id"]
+        self.assertIsInstance(req_msg_id, int)
+        self.assertTrue(rb_room)
+
+        # Click 2 immediately with a DIFFERENT idempotency_key -> server-side 60s dedup returns SAME request_message_id!
+        st_rb2, rb2 = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_rebrief_id}/act",
+            {"action": "re_brief", "confirm": True, "note": "중복 클릭", "idempotency_key": "rebrief-click-2"},
+        )
+        self.assertEqual(st_rb2, 200, rb2)
+        self.assertTrue(rb2["duplicate"])
+        self.assertEqual(rb2.get("dedup_reason"), "recent_rebrief_pending")
+        self.assertEqual(rb2["request_message_id"], req_msg_id)
+
+        conn = sqlite3.connect(self.db_path)
+        msgs_after_rb = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        pqs_after_rb = conn.execute("SELECT COUNT(*) FROM person_questions").fetchone()[0]
+        conn.close()
+        self.assertEqual(msgs_after_rb, msgs_before + 1, "2 rapid re_brief clicks must send strictly 1 message")
+        self.assertEqual(pqs_after_rb, pqs_before, "re_brief must NEVER create duplicate person_questions")
+
+        # Detail honestly reports pending_reply until bot actually replies
+        _, d_rb_pending = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        self.assertEqual(d_rb_pending["re_brief_status"]["status"], "pending_reply")
+        self.assertEqual(d_rb_pending["re_brief_status"]["request_message_id"], req_msg_id)
+
+        # Simulate bot replying with updated facts (e.g., 18:00 card vs 17:00 actual external deadline, qualifications, not applied)
+        st_rep, rep_msg = self.req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.hunter_id,
+                "to_id": self.human_id,
+                "room_id": rb_room,
+                "reply_to_id": req_msg_id,
+                "text": "재브리핑: 공식 공고 마감은 1/3 17:00 KST(카드 18시와 불일치), 완성제품·법인등기부 자격 확인 필요, 현재 미신청 상태입니다. 1) 신청 2) 미신청.",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(st_rep, 201, rep_msg)
+
+        _, d_rb_replied = self.req("GET", f"/api/executive-overview/decisions/question:{self.q_rebrief_id}")
+        # Re-briefing NEVER decides or closes the card; exposes stale context + separated external/internal deadlines!
+        self.assertEqual(d_rb_replied["fence"]["state"], "open")
+        self.assertTrue(d_rb_replied["fence"]["can_decide"])
+        self.assertEqual(d_rb_replied["re_brief_status"]["status"], "replied")
+        self.assertFalse(d_rb_replied["re_brief_status"]["is_decision_or_closure"])
+        self.assertTrue(d_rb_replied["re_brief_status"]["stale_context_possible"])
+        self.assertEqual(d_rb_replied["re_brief_status"]["reply_message_id"], rep_msg["id"])
+        self.assertIn("17:00 KST", d_rb_replied["re_brief_status"]["reply_preview"])
+        self.assertIn("deadlines", d_rb_replied["facts_and_impact"])
+        self.assertFalse(d_rb_replied["facts_and_impact"]["deadlines"]["external_deadline_verified"])
+
+        # Lifecycle convergence: close the re-briefed question explicitly on the SAME decision ID + idempotent retry
+        st_close, close_res = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_rebrief_id}/act",
+            {
+                "action": "answer",
+                "confirm": True,
+                "selected_option": "진행",
+                "expected_revision": d_rb_replied["fence"]["revision_token"],
+                "idempotency_key": "answer-after-rebrief-1",
+            },
+        )
+        self.assertEqual(st_close, 200, close_res)
+        self.assertEqual(close_res["state"], "answered")
+        st_close_retry, close_retry = self.req(
+            "POST",
+            f"/api/executive-overview/decisions/question:{self.q_rebrief_id}/act",
+            {
+                "action": "answer",
+                "confirm": True,
+                "selected_option": "진행",
+                "expected_revision": d_rb_replied["fence"]["revision_token"],
+                "idempotency_key": "answer-after-rebrief-1",
+            },
+        )
+        self.assertEqual(st_close_retry, 200, close_retry)
+        self.assertTrue(close_retry["duplicate"])
+
     def test_03_real_chrome_full_width_decision_workspace_e2e(self) -> None:
         chrome = _find_chrome()
         if not chrome:
@@ -515,6 +805,7 @@ const base = {json.dumps(self.base)};
 const token = {json.dumps(self.hub_token)};
 const q4yfnId = "question:{self.q_4yfn_id}";
 const qSharedId = "question:{self.q_shared_a_id}";
+const qUiCancelId = "question:{self.q_ui_cancel_id}";
 const out = {{}};
 
 async function waitFor(fn, timeoutMs = 8000) {{
@@ -540,6 +831,15 @@ await waitFor(() => document.querySelector('[data-decision-id="' + q4yfnId + '"]
 out.listRows = document.querySelectorAll('.exec-dec-table tbody tr').length;
 out.listHasSituation = document.querySelector('[data-decision-id="' + q4yfnId + '"]').textContent.includes('1월 3일 18:00');
 out.detailSpaceVisible = !document.getElementById('execDetailSpace').hidden;
+out.hasCeoLaneTab = Boolean(document.querySelector('[data-dec-lane="ceo"]'));
+out.hasOpsLaneTab = Boolean(document.querySelector('[data-dec-lane="ops"]'));
+
+// Switch to Ops lane tab and verify ops-only separation, then back to All
+document.querySelector('[data-dec-lane="ops"]').click();
+await waitFor(() => window.execDecisionState.lane === 'ops' && !window.execDecisionState.listLoading);
+out.opsLaneRows = document.querySelectorAll('.exec-dec-table tbody tr').length;
+document.querySelector('[data-dec-lane="all"]').click();
+await waitFor(() => window.execDecisionState.lane === 'all' && !window.execDecisionState.listLoading && document.querySelector('[data-decision-id="' + q4yfnId + '"]'));
 
 // Open 4YFN detail (read-only)
 document.querySelector('[data-decision-id="' + q4yfnId + '"] .exec-dec-title-link').click();
@@ -549,12 +849,24 @@ out.optCount = document.querySelectorAll('.exec-dec-opt-btn').length;
 out.hasUnconfirmedFact = document.querySelector('[data-dec-section="facts_and_impact"]').textContent.includes('미확인');
 out.noAnchorText = document.querySelector('[data-dec-section="source_anchor"]').textContent;
 out.hasFakeOpenRoomBtn = out.noAnchorText.includes('원본 대화방 열기');
+out.hasRebriefBtn = Boolean(document.querySelector('[data-dec-rebrief-btn="1"]'));
+out.hasCancelBtn = Boolean(document.querySelector('[data-dec-cancel-btn="1"]'));
 
 // Open shared-briefing question detail and verify exact anchor + surrounding context
 window.openExecDecisionDetail(qSharedId);
 await waitFor(() => document.querySelector('.exec-dec-ctx-item.is-anchor'));
 out.sharedCtxCount = document.querySelectorAll('.exec-dec-ctx-item').length;
 out.sharedBadge = document.querySelector('[data-dec-section="source_anchor"]').textContent.includes('공유 브리핑');
+
+// Flow A UI: open qUiCancelId -> click Cancel/Dismiss -> confirm -> verify settled with 취소
+window.openExecDecisionDetail(qUiCancelId);
+await waitFor(() => document.querySelector('[data-dec-cancel-btn="1"]'));
+document.querySelector('[data-dec-cancel-btn="1"]').click();
+await waitFor(() => document.querySelector('[data-dec-confirm-submit="1"]'));
+document.querySelector('[data-dec-confirm-submit="1"]').click();
+await waitFor(() => window.execDecisionState.detailData && window.execDecisionState.detailData.fence.state === 'settled');
+out.uiCancelState = window.execDecisionState.detailData.fence.state;
+out.uiCancelOutcome = window.execDecisionState.detailData.fence.outcome;
 
 // Back to 4YFN -> select option -> confirm inline -> submit -> verify answered state
 window.openExecDecisionDetail(q4yfnId);
@@ -666,6 +978,13 @@ ws.onerror = (e) => { console.error("ws error", e); process.exit(4); };
             self.assertFalse(data["hasFakeOpenRoomBtn"])
             self.assertGreaterEqual(data["sharedCtxCount"], 3)
             self.assertTrue(data["sharedBadge"])
+            self.assertTrue(data["hasCeoLaneTab"])
+            self.assertTrue(data["hasOpsLaneTab"])
+            self.assertEqual(data["opsLaneRows"], 1)
+            self.assertTrue(data["hasRebriefBtn"])
+            self.assertTrue(data["hasCancelBtn"])
+            self.assertEqual(data["uiCancelState"], "settled")
+            self.assertTrue(str(data["uiCancelOutcome"]).startswith("취소"))
             self.assertEqual(data["finalState"], "answered")
             self.assertIn("신청", data["finalOutcome"])
             self.assertLessEqual(data["overflowX"], 0)

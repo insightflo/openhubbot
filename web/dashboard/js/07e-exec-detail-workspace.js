@@ -202,6 +202,7 @@ function parseExecDetailRouteHash(hashValue) {
    params: {
     mode: rawId ? 'detail' : 'list',
     id: rawId,
+    lane: qs.get('lane') || 'all',
     kind: qs.get('kind') || 'all',
     status: qs.get('status') || 'open',
     q: qs.get('q') || '',

@@ -27537,6 +27537,8 @@ const ceoDecisions = createCeoDecisionsModule({
         from_alias: fromAlias,
         from_role: "human",
         text,
+        attachments: [],
+        reply_to_id: null,
         source_room_id: roomId ?? `direct:${HUBBOT_ID}`,
       });
       return { ok: r.ok, message_id: r.message_id, room_id: r.room_id ?? `direct:${HUBBOT_ID}`, error: r.error };
@@ -27546,6 +27548,11 @@ const ceoDecisions = createCeoDecisionsModule({
     notifyMessage(targetBotId, msgId);
     broadcastSnapshot();
     return { ok: true, message_id: msgId, room_id: effectiveRoom };
+  },
+  cancelCard: (approvalId, reason) => {
+    try {
+      withdrawHubBotCard(approvalId, reason);
+    } catch { /* ignore if already decided */ }
   },
   notifyBotDecision: (botId, text) => {
     if (!botId || botId === HUBBOT_ID) return;
@@ -29019,7 +29026,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (method === "POST" && decisionActRoute) {
       if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
       const dBody = await readJsonObject(req);
-      const res = ceoDecisions.actOnDecision(decodeURIComponent(decisionActRoute[1]), dBody);
+      const caller = requestCaller(req);
+      const actorId = caller?.kind === "peer" ? caller.peerId : "operator";
+      const res = ceoDecisions.actOnDecision(decodeURIComponent(decisionActRoute[1]), dBody, actorId);
       return Response.json(res.body, { status: res.status, headers: { "Cache-Control": "no-store" } });
     }
     const decisionDetailRoute = /^\/api\/executive-overview\/decisions\/([^/]+)$/.exec(path);

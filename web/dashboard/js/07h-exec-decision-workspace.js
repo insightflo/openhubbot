@@ -8,6 +8,7 @@
 
 var execDecisionState = {
  mode: 'list', // 'list' | 'detail'
+ lane: 'all', // 'all' | 'ceo' | 'ops'
  kind: 'all',
  status: 'open',
  q: '',
@@ -42,6 +43,7 @@ function execDecBuildHash() {
   return '#detail/decisions/' + encodeURIComponent(execDecisionState.selectedId);
  }
  const qs = new URLSearchParams();
+ if (execDecisionState.lane && execDecisionState.lane !== 'all') qs.set('lane', execDecisionState.lane);
  if (execDecisionState.kind && execDecisionState.kind !== 'all') qs.set('kind', execDecisionState.kind);
  if (execDecisionState.status && execDecisionState.status !== 'open') qs.set('status', execDecisionState.status);
  if (execStr(execDecisionState.q).trim()) qs.set('q', execStr(execDecisionState.q).trim());
@@ -61,6 +63,7 @@ async function fetchExecDecisionList() {
  try {
   const qs = new URLSearchParams();
   qs.set('status', execDecisionState.status || 'open');
+  qs.set('lane', execDecisionState.lane || 'all');
   qs.set('kind', execDecisionState.kind || 'all');
   if (execStr(execDecisionState.q).trim()) qs.set('q', execStr(execDecisionState.q).trim());
   qs.set('sort', execDecisionState.sort || 'priority');
@@ -110,6 +113,7 @@ async function fetchExecDecisionDetail(decisionId) {
 function openExecDecisionList(opts, triggerEl) {
  const o = opts || {};
  execDecisionState.mode = 'list';
+ if (o.lane !== undefined) execDecisionState.lane = execStr(o.lane || 'all');
  if (o.kind !== undefined) execDecisionState.kind = execStr(o.kind || 'all');
  if (o.status !== undefined) execDecisionState.status = execStr(o.status || 'open');
  if (o.q !== undefined) execDecisionState.q = execStr(o.q || '');
@@ -161,14 +165,27 @@ async function execDecSubmitAction(decisionId, payload) {
   });
   execDecisionState.actionBusy = false;
   if (res && res.ok) {
+   if (payload.action === 're_brief') {
+    const rbMsg = res.duplicate
+     ? execT('이미 진행 중인 재브리핑 요청으로 이동합니다 (중복 전송 차단됨).', 'Opening existing pending re-brief request (duplicate prevented).')
+     : execT('담당 봇에게 대화방 재브리핑을 요청했습니다. 응답 대기 중입니다.', 'Re-briefing requested in chat (pending bot reply).');
+    execDecisionState.feedback = { kind: 'ok', text: rbMsg };
+    await fetchExecDecisionDetail(decisionId);
+    if (res.room_id && typeof execOpenRoomAtMessageSafe === 'function') {
+     execOpenRoomAtMessageSafe(res.room_id, res.request_message_id || null, null);
+    }
+    return;
+   }
    const msg = payload.action === 'request_clarification'
     ? execT('담당 봇에게 보완 요청을 전달했습니다.', 'Clarification request sent to the bot.')
-    : payload.action === 'defer'
-     ? execT('결정을 24시간 보류했습니다.', 'Decision deferred for 24 hours.')
-     : execT('결정이 공식 기록에 반영되었습니다.', 'Decision recorded in SSOT.');
+    : payload.action === 'cancel'
+     ? execT('카드를 취소(불필요·철회) 처리하여 공식 닫았습니다.', 'Card cancelled and closed in SSOT.')
+     : payload.action === 'defer'
+      ? execT('결정을 24시간 보류했습니다 (열림 유지).', 'Decision deferred for 24 hours (stays open).')
+      : execT('결정이 공식 기록에 반영되어 카드가 닫혔습니다.', 'Decision recorded and closed in SSOT.');
    execDecisionState.feedback = { kind: 'ok', text: msg };
    await fetchExecDecisionDetail(decisionId);
-   if (typeof fetchExecV4Overview === 'function') void fetchExecV4Overview(execV4State.window, { silent: true });
+   if (typeof fetchExecutiveOverviewV4 === 'function') void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
    return;
   }
   execDecisionState.feedback = { kind: 'err', text: execStr(res && res.error) || execT('처리에 실패했습니다.', 'Action failed.') };
@@ -190,6 +207,8 @@ function execDwRenderDecisionWorkspace(host) {
 function execDwRenderDecisionListView(host) {
  const d = execDecisionState.listData;
  const total = d ? execNum(d.total) : 0;
+ const ceoTotal = d ? execNum(d.ceo_decision_total) : 0;
+ const opsTotal = d ? execNum(d.ops_issue_total) : 0;
  const filteredTotal = d ? execNum(d.filtered_total) : 0;
  const counts = (d && d.counts_by_kind) || {};
  const flags = (d && d.flags_summary) || {};
@@ -197,7 +216,7 @@ function execDwRenderDecisionListView(host) {
 
  const topBar = execDwMakeTopBar({
   title: execT('대표님 결정 대기 큐', 'CEO Decision Queue'),
-  badgeText: d ? execT(total + '건', String(total)) : '…',
+  badgeText: d ? execT('대표 결정 ' + ceoTotal + ' · 운영 ' + opsTotal + ' (합계 ' + total + ')', 'CEO ' + ceoTotal + ' · Ops ' + opsTotal + ' (' + total + ')') : '…',
   badgeCls: total > 0 ? 'is-amber' : 'is-teal',
   rightNodes: [
    execBtn('exec-mini-btn', execT('새로고침', 'Refresh'), () => void fetchExecDecisionList()),
@@ -206,8 +225,27 @@ function execDwRenderDecisionListView(host) {
 
  const shell = execEl('div', 'exec-dw-shell exec-dec-ws');
 
- // Kind filter chips (exact SSOT counts!)
+ // Lane split (CEO Decisions vs Bot-Handled Ops Issues) + Kind filter chips
  const kindBar = execEl('div', 'exec-dw-toolbar exec-dec-toolbar');
+ const laneBar = execEl('div', 'exec-dec-chips');
+ for (const [lKey, lLbl, lCnt] of [
+  ['all', execT('전체 스냅샷', 'All Snapshot'), total],
+  ['ceo', execT('대표님 결정 필요', 'CEO Decisions'), ceoTotal],
+  ['ops', execT('담당 봇 · 운영 이슈', 'Bot / Ops Issues'), opsTotal],
+ ]) {
+  const lb = execEl('button', 'exec-mini-btn' + (execDecisionState.lane === lKey ? ' is-active' : ''), lLbl + ' ' + lCnt);
+  lb.type = 'button';
+  lb.dataset.decLane = lKey;
+  lb.setAttribute('aria-pressed', String(execDecisionState.lane === lKey));
+  lb.addEventListener('click', () => {
+   execDecisionState.lane = lKey;
+   execDecisionState.offset = 0;
+   if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+   void fetchExecDecisionList();
+  });
+  laneBar.append(lb);
+ }
+ kindBar.append(laneBar);
  const kinds = [
   ['all', execT('전체', 'All'), total],
   ['approval', execT('승인 대기', 'Approvals'), execNum(counts.approval)],
@@ -564,7 +602,7 @@ function execDwRenderDecisionDetailView(host) {
     actRow.append(execBtn('exec-mini-btn', execT('24시간 보류', 'Defer 24h'), () => {
      execDecOpenConfirm({
       title: execT('결정 보류 확인', 'Defer Decision'),
-      body: execT('이 질문을 24시간 뒤로 보류할까요?', 'Defer this question by 24 hours?'),
+      body: execT('이 질문을 닫지 않고 24시간 뒤 재검토하도록 보류할까요?', 'Keep open and defer review by 24 hours?'),
       confirmLabel: execT('보류하기', 'Defer'),
       decisionId: d.id,
       payload: {
@@ -578,15 +616,36 @@ function execDwRenderDecisionDetailView(host) {
      });
     }));
    }
+   const cancelBtn = execBtn('exec-mini-btn is-danger-outline', execT('취소 · 불필요(닫기)', 'Cancel / Dismiss'), () => {
+    const reasonTxt = execStr(execDecisionState.answerText).trim();
+    execDecOpenConfirm({
+     title: execT('카드 취소 · 닫기 확인', 'Cancel & Close Card'),
+     body: execT('이 안건을 승인이 아닌 취소(불필요·철회) 상태로 공식 닫고 담당 봇에 중단 통지할까요?' + (reasonTxt ? (' 사유: ' + reasonTxt) : ''), 'Cancel and close this item (NOT approved) and notify the bot?'),
+     confirmLabel: execT('취소로 닫기', 'Confirm Cancel'),
+     decisionId: d.id,
+     payload: {
+      action: 'cancel',
+      confirm: true,
+      reason: reasonTxt,
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('cancel', d.id),
+     },
+    });
+   });
+   cancelBtn.dataset.decCancelBtn = '1';
+   cancelBtn.disabled = execDecisionState.actionBusy;
+   actRow.append(cancelBtn);
    sec3.append(actRow);
   }
  } else if ((d.source_kind === 'org_case' || d.source_kind === 'incident') && fence.can_decide) {
   const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
   const lbl = d.source_kind === 'org_case' ? execT('조직 이슈 정리 완료', 'Mark Case Resolved') : execT('장애 해소 확인', 'Mark Incident Resolved');
-  sec3.append(execBtn('exec-cta-btn', lbl, () => {
+  const rowActs = execEl('div', 'exec-dw-row-acts');
+  rowActs.append(execBtn('exec-cta-btn', lbl, () => {
    execDecOpenConfirm({
     title: lbl,
-    body: execT('"' + what.title + '" 항목을 해소 상태로 변경할까요?', 'Mark "' + what.title + '" as resolved?'),
+    body: execT('"' + what.title + '" 항목을 해소 상태로 공식 닫을까요?', 'Mark "' + what.title + '" as resolved?'),
     confirmLabel: lbl,
     decisionId: d.id,
     payload: {
@@ -598,13 +657,47 @@ function execDwRenderDecisionDetailView(host) {
     },
    });
   }));
+  const cancelCaseBtn = execBtn('exec-mini-btn is-danger-outline', execT('취소 · 불필요(닫기)', 'Cancel / Dismiss'), () => {
+   execDecOpenConfirm({
+    title: execT('불필요 항목 닫기', 'Dismiss Item'),
+    body: execT('"' + what.title + '" 항목을 불필요(취소)로 닫을까요?', 'Dismiss "' + what.title + '" as unnecessary?'),
+    confirmLabel: execT('취소로 닫기', 'Confirm Cancel'),
+    decisionId: d.id,
+    payload: {
+     action: 'cancel',
+     confirm: true,
+     expected_state: fence.state,
+     expected_revision: fence.revision_token,
+     idempotency_key: execDecMakeIdemKey('cancel', d.id),
+    },
+   });
+  });
+  cancelCaseBtn.dataset.decCancelBtn = '1';
+  rowActs.append(cancelCaseBtn);
+  sec3.append(rowActs);
  }
 
- // Clarification request action (always available when info/options/anchor missing or CEO wants more)
+ // Clarification & Re-briefing actions (Flow B: explicit confirmed re-brief in chat!)
  if (fence.can_request_clarification) {
-  const clarWrap = execEl('div', 'exec-dec-clarify-row');
-  const clarBtn = execBtn('exec-mini-btn', execT('담당 봇에게 추가 자료·선택지 보완 요청', 'Request Bot Clarification'), () => {
-   const target = anchor.target_bot_id || (what.requester && what.requester.id) || 'hubbot';
+  const clarWrap = execEl('div', 'exec-dec-clarify-row exec-dw-row-acts');
+  const target = anchor.target_bot_id || (what.requester && what.requester.id) || 'hubbot';
+  const rebriefBtn = execBtn('exec-cta-btn', execT('대화방에서 재브리핑 요청 후 이동', 'Re-brief in Chat'), () => {
+   execDecOpenConfirm({
+    title: execT('대화방 재브리핑 요청 확인', 'Confirm Chat Re-briefing'),
+    body: execT('담당 봇(' + target + ')에게 안건 ID(' + d.id + ')의 최신 상태·배경·선택지·근거·추천을 다시 브리핑하도록 요청하고 해당 요청 메시지 위치로 이동할까요? (기존 카드를 복제하지 않습니다)', 'Ask bot (' + target + ') to re-brief ' + d.id + ' in chat and jump to that request message?'),
+    confirmLabel: execT('재브리핑 요청·이동', 'Request & Open Chat'),
+    decisionId: d.id,
+    payload: {
+     action: 're_brief',
+     confirm: true,
+     note: execDecisionState.clarifyNote,
+     idempotency_key: execDecMakeIdemKey('rebrief', d.id),
+    },
+   });
+  });
+  rebriefBtn.dataset.decRebriefBtn = '1';
+  rebriefBtn.disabled = execDecisionState.actionBusy;
+  const clarBtn = execBtn('exec-mini-btn', execT('추가 자료·선택지 보완만 요청', 'Request Clarification Only'), () => {
    execDecOpenConfirm({
     title: execT('추가 자료 · 선택지 보완 요청', 'Request Clarification'),
     body: execT('담당 봇(' + target + ')에게 배경·비용/조건·선택지·원본 근거 보완을 요청할까요?', 'Ask bot (' + target + ') to provide missing facts, options, and source links?'),
@@ -619,7 +712,7 @@ function execDwRenderDecisionDetailView(host) {
    });
   });
   clarBtn.disabled = execDecisionState.actionBusy;
-  clarWrap.append(clarBtn);
+  clarWrap.append(rebriefBtn, clarBtn);
   sec3.append(clarWrap);
  }
 
@@ -686,6 +779,44 @@ function execDwRenderDecisionDetailView(host) {
   sec4.append(openAnchorBtn);
  } else {
   sec4.append(execEl('div', 'exec-dec-banner is-muted', execStr(anchor.reason || execT('연결 근거 없음: 원본 대화방·메시지 링크가 기록되어 있지 않습니다.', 'No verified source room or message anchor.'))));
+ }
+
+ // Truthful Re-briefing thread status (pending vs replied)
+ const rb = d.re_brief_status || {};
+ if (rb.status === 'pending_reply') {
+  const rbBox = execEl('div', 'exec-dec-banner is-warn');
+  rbBox.dataset.decRebriefStatus = 'pending_reply';
+  rbBox.append(execEl('span', '', execT('재브리핑 요청 전달됨 · 봇 응답 대기 중 (메시지 #' + rb.request_message_id + ')', 'Re-brief requested · awaiting bot reply (Message #' + rb.request_message_id + ')')));
+  if (rb.room_id && rb.request_message_id) {
+   rbBox.append(document.createTextNode(' '), execBtn('exec-mini-btn', execT('요청 스레드 열기', 'Open Thread'), () => execOpenRoomAtMessageSafe(rb.room_id, rb.request_message_id, d.source_id)));
+  }
+  sec4.append(rbBox);
+ } else if (rb.status === 'replied') {
+  const rbBox = execEl('div', 'exec-dec-prose-box');
+  rbBox.dataset.decRebriefStatus = 'replied';
+  rbBox.append(
+   execEl('span', 'exec-dec-sub-lbl', execT('최신 재브리핑 응답 도착 (#' + rb.reply_message_id + ' · ' + execStr(rb.reply_from || '') + ')', 'Latest Re-brief Reply (#' + rb.reply_message_id + ')')),
+   execEl('div', 'exec-dec-banner is-warn', execStr(rb.notice || execT('재브리핑은 최신 근거 수집이며 결정·종결이 아닙니다. 기존 카드 기록과 달라진 마감·자격·상태를 확인한 뒤 위에서 직접 확정 또는 취소하세요.', 'Re-briefing is evidence refresh only, not closure.'))),
+   execEl('p', '', execStr(rb.reply_preview || '')),
+  );
+  if (rb.room_id && rb.reply_message_id) {
+   rbBox.append(execBtn('exec-mini-btn', execT('재브리핑 메시지로 이동', 'Jump to Re-brief'), () => execOpenRoomAtMessageSafe(rb.room_id, rb.reply_message_id, d.source_id)));
+  }
+  sec4.append(rbBox);
+ }
+
+ // Audit trail (action_history)
+ const hist = Array.isArray(d.action_history) ? d.action_history : [];
+ if (hist.length) {
+  const hDet = document.createElement('details');
+  hDet.className = 'exec-dec-details';
+  hDet.append(execEl('summary', '', execT('처리 · 감사 이력 (' + hist.length + '건)', 'Audit History (' + hist.length + ')')));
+  const hUl = execEl('ul', 'exec-dec-ctx-list');
+  for (const h of hist) {
+   hUl.append(execEl('li', 'exec-dec-ctx-item', execStr(h.action) + ' · ' + execStr(h.actor_id) + ' · ' + execStr(h.created_at) + ' · ' + execStr(h.outcome)));
+  }
+  hDet.append(hUl);
+  sec4.append(hDet);
  }
 
  shell.append(sec1, sec2, sec3, sec4);

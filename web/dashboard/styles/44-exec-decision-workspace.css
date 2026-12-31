@@ -37,7 +37,10 @@
 @media (hover: hover){
  .exec-dec-title-link:hover{color:var(--teal);text-decoration-color:var(--teal)}
  .exec-dec-opt-btn:hover{border-color:var(--teal)}
+ .exec-mini-btn.is-danger-outline:hover{border-color:#dc2626;background:rgba(220,38,38,.08)}
 }
+.exec-mini-btn.is-danger-outline{border-color:rgba(220,38,38,.45);color:#b91c1c}
+[data-theme="dark"] .exec-mini-btn.is-danger-outline{border-color:rgba(248,113,113,.5);color:#fca5a5}
 .exec-dec-opt-btn.is-selected{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,var(--surface));font-weight:600}
 .exec-dec-textarea{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font:inherit;font-size:13px;resize:vertical}
 .exec-dec-clarify-row{padding-top:4px;border-top:1px dashed var(--border)}
