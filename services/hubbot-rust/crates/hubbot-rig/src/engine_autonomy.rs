@@ -465,17 +465,29 @@ fn holds_a_secret_or_too_much(redactor: &SecretRedactor, text: &str) -> bool {
 
 /// Whether a bot may be set to work on `text` with nobody there to ask. For
 /// corrections the broker makes. `None` when no judgement came: ask again later.
+/// `asks_first`: work whose bot asks the person itself before a guarded step.
 pub(super) async fn order_is_clear(
     llm: &HubBotLlmClient,
     redactor: &SecretRedactor,
     what: &str,
     text: &str,
+    asks_first: bool,
 ) -> Option<bool> {
-    if text.trim().is_empty() || plainly_the_persons(redactor, text) {
+    let by_words = if asks_first {
+        holds_a_secret_or_too_much(redactor, text) || autonomy::guarded_unasked(text)
+    } else {
+        plainly_the_persons(redactor, text)
+    };
+    if text.trim().is_empty() || by_words {
         return Some(false);
     }
+    let prompt = if asks_first {
+        autonomy::WORK_READER_PROMPT
+    } else {
+        autonomy::READER_PROMPT
+    };
     let messages = [
-        LlmMessage::system(autonomy::READER_PROMPT),
+        LlmMessage::system(prompt),
         LlmMessage::user(autonomy::reader_facts(what, text, None, None)),
     ];
     let answer = tokio::time::timeout(
@@ -483,10 +495,15 @@ pub(super) async fn order_is_clear(
         llm.complete_single_attempt(&messages, None, None),
     );
     let response = answer.await.ok()?.ok()?;
-    Some(
-        autonomy::parse_reading(&response.text)
-            .is_some_and(|reading| autonomy::cleared(&Way::Read(String::new()), &reading)),
-    )
+    let Some(reading) = autonomy::parse_reading(&response.text) else {
+        return Some(false);
+    };
+    let clear = autonomy::cleared(&Way::Read(String::new()), &reading);
+    if !clear {
+        let why = clip_chars(&redactor.redact(reading.why()), 160);
+        tracing::info!(what = %clip_chars(&redactor.redact(what), 80), %why, "an order waits for the person");
+    }
+    Some(clear)
 }
 
 /// What HubBot finished by itself since yesterday, for the daily briefing.

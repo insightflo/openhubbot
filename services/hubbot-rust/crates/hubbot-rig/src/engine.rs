@@ -1164,6 +1164,9 @@ pub struct OrderCheckRequest {
     /// All the text the bot will start on.
     #[serde(default)]
     pub text: String,
+    /// The bot asks the person itself before each step that needs a yes.
+    #[serde(default)]
+    pub asks_first: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -7899,7 +7902,16 @@ impl HubBotEngine {
         };
         let redactor = secret_redactor_for_config(&config);
         match self.background_llm_client(Some(config)).await {
-            Ok(llm) => order_is_clear(&llm, &redactor, &request.what, &request.text).await,
+            Ok(llm) => {
+                order_is_clear(
+                    &llm,
+                    &redactor,
+                    &request.what,
+                    &request.text,
+                    request.asks_first,
+                )
+                .await
+            }
             Err(_) => None,
         }
     }

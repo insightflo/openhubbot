@@ -118,6 +118,7 @@ class RoundTests(CompanyCase):
         first = self.cycle(no=1, state="running")
         [bet] = first["bets"]
         self.assertEqual((bet["bot_id"], bet["kind"], bet["expect"]), (self.worker, "execute", 4))
+        self.assertEqual([order["asks_first"] for order in self.engine.orders], [True], "the task tells its bot to ask before what needs a yes")
         [(title, assignees, description, creator)] = self.sqlite_all("SELECT title, assignees_json, description, created_by FROM tasks WHERE id = ?", (bet["task_id"],))
         self.assertEqual((title, json.loads(assignees), creator), ("단골에게 안부 묻기", [self.worker], "hubbot"))
         self.assertIn(GOAL, description)
