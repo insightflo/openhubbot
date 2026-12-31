@@ -9,18 +9,38 @@ var execDrawersState = {
  activeDrawer: null, // 'drilldown' | 'human_unread' | 'bot_delivery' | null
  returnFocus: null,
  drilldown: {
-  kind: '', payload: null, taskFilter: 'all', unlinkedCategory: 'all', pageLimit: 100, cache: new Map(),
+  kind: '', payload: null, taskFilter: 'all', focusSection: '', unlinkedCategory: 'all', pageLimit: 100, cache: new Map(),
   tasks: { key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 100, hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: 0, inFlightKey: '', driftResets: 0 },
  },
  human: {
-  kind: 'all', roomId: '', data: null, loading: false, error: '', status: '', statusTone: '',
+  kind: 'all', roomId: '', data: null, items: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: '', status: '', statusTone: '',
   selectedIds: new Set(), pendingConfirm: null, busy: false,
  },
  bot: {
-  statusFilter: 'all', botId: '', data: null, loading: false, error: '', status: '', statusTone: '',
-  expandedBots: new Set(), pendingConfirm: null, busy: false,
+  statusFilter: 'all', botId: '', focusOrphans: false, orphanPageLimit: 15, data: null, items: [], filteredTotal: 0, hasMore: false, loading: false, loadingMore: false,
+  orphans: [], orphanTotal: 0, orphanHasMore: false, orphanLoadingMore: false, error: '', status: '', statusTone: '', pendingConfirm: null, busy: false,
  },
 };
+
+function execFormatAgeSec(sec) {
+ const s = Math.max(0, Math.floor(execNum(sec)));
+ if (s < 60) return execT(s + '초 전', s + 's ago');
+ const m = Math.floor(s / 60);
+ if (m < 60) return execT(m + '분 전', m + 'm ago');
+ const h = Math.floor(m / 60);
+ return h < 24 ? execT(h + '시간 ' + (m % 60) + '분 전', h + 'h ' + (m % 60) + 'm ago') : execT(Math.floor(h / 24) + '일 ' + (h % 24) + '시간 전', Math.floor(h / 24) + 'd ' + (h % 24) + 'h ago');
+}
+function execAppendUniqueByMsgId(target, incoming) {
+ const seen = new Set(target.map(it => Number(it.message_id)));
+ for (const it of incoming) { if (it && !seen.has(Number(it.message_id))) { seen.add(Number(it.message_id)); target.push(it); } }
+}
+function execMakeStatusBanner(id, st) {
+ if (!st.error && !st.status) return null;
+ const node = execEl('div', 'exec-drawer-status' + (st.error ? ' is-error' : (st.statusTone ? ' ' + st.statusTone : '')), st.error || st.status);
+ node.id = id;
+ node.setAttribute('role', st.error ? 'alert' : 'status');
+ return node;
+}
 
 function execBtn(cls, text, onClick, attrs) {
  const b = execEl('button', cls, text);
@@ -490,7 +510,8 @@ function openExecDrilldown(kind, payload, triggerEl) {
  const prevSeq = dd.tasks ? execNum(dd.tasks.seq) : 0;
  dd.kind = execStr(kind);
  dd.payload = payload || {};
- dd.taskFilter = dd.kind === 'kpi_tasks' ? 'open' : 'all';
+ dd.taskFilter = execStr(dd.payload.initialTaskFilter) || (dd.kind === 'kpi_tasks' ? 'open' : 'all');
+ dd.focusSection = execStr(dd.payload.focusSection);
  dd.unlinkedCategory = 'all';
  dd.cache = new Map();
  dd.tasks = {
@@ -500,6 +521,12 @@ function openExecDrilldown(kind, payload, triggerEl) {
  const drawer = execEnsureDrawerNode('execDrilldownDrawer', 'execDrilldownTitle');
  renderExecDrilldownDrawer();
  execShowDrawer('drilldown', drawer, triggerEl);
+ if (dd.focusSection) {
+  requestAnimationFrame(() => {
+   const sec = drawer.querySelector('[data-exec-section="' + dd.focusSection.replace(/"/g, '') + '"]');
+   if (sec && typeof sec.scrollIntoView === 'function') { try { sec.scrollIntoView({ block: 'nearest' }); } catch {} }
+  });
+ }
  execTriggerDrilldownTasksFetch(false);
 }
 
@@ -619,8 +646,31 @@ function renderExecDrilldownDrawer() {
   summary.append(kpiRow);
   body.append(summary);
 
+  if (dd.focusSection === 'status' || (org.status_badge && org.status_badge !== 'normal')) {
+   const stSec = execEl('section', 'exec-d-section' + (dd.focusSection === 'status' ? ' is-focused' : ''));
+   stSec.dataset.execSection = 'status';
+   const stInfo = execOrgStatusTag(org);
+   const stHead = execEl('div', 'exec-d-section-head');
+   stHead.append(execEl('h3', 'exec-d-section-title', execT('상태 원인 · 조치', 'Status Cause & Action')), execEl('span', 'exec-tag ' + stInfo.cls, stInfo.text));
+   const blkBots = Array.isArray(org.blocked_bot_ids) ? org.blocked_bot_ids : [];
+   const reasonText = org.status_badge === 'blocked'
+    ? execT('막힘/어댑터 저하 봇: ' + (blkBots.length ? blkBots.map(execPeerLabelById).join(', ') : execNum(org.blocked) + '개') + ' · 지연 ' + execNum(org.overdue) + '건', 'Blocked/degraded bots: ' + (blkBots.length ? blkBots.map(execPeerLabelById).join(', ') : String(execNum(org.blocked))))
+    : org.status_badge === 'delayed' ? execT('마감 기한을 초과한 업무가 ' + execNum(org.overdue) + '건 있습니다.', execNum(org.overdue) + ' overdue tasks in this org.')
+    : org.status_badge === 'waiting' ? execT('대표님 완료 검토 대기 업무가 ' + execNum(org.review) + '건 있습니다.', execNum(org.review) + ' tasks awaiting review.')
+    : org.status_badge === 'unassigned' ? execT('조직에 배정되지 않은 봇/업무입니다. 조직 설정에서 배정할 수 있습니다.', 'Bots/tasks not yet assigned to an org unit.')
+    : execT('현재 막힘·지연·검토 대기 없이 정상 실행 중입니다.', 'Running normally with no blockers or overdue tasks.');
+   stSec.append(stHead, execEl('p', 'exec-d-item-preview', reasonText));
+   const stActs = execEl('div', 'exec-d-item-acts');
+   if (blkBots.length) stActs.append(execBtn('exec-mini-btn', execT('봇 전달 큐 점검', 'Inspect Bot Queue'), ev => openExecBotDeliveryDrawer({ botId: blkBots[0] }, ev.currentTarget)));
+   if (org.room_id) stActs.append(execBtn('exec-mini-btn', execT('조직 대화방 열기', 'Open Org Room'), () => execOpenRoomSafe(org.room_id)));
+   stActs.append(execBtn('exec-mini-btn', execT('조직 설정 편집', 'Edit Org'), () => execOpenCompanyUnitEditor(org.id)));
+   stSec.append(stActs);
+   body.append(stSec);
+  }
+
   const botIds = Array.isArray(org.bot_ids) ? org.bot_ids : [];
-  const botSec = execEl('section', 'exec-d-section');
+  const botSec = execEl('section', 'exec-d-section' + (dd.focusSection === 'bots' ? ' is-focused' : ''));
+  botSec.dataset.execSection = 'bots';
   botSec.append(execEl('h3', 'exec-d-section-title', execT('소속 봇 (' + botIds.length + ')', 'Bots (' + botIds.length + ')')));
   if (!botIds.length) {
    botSec.append(execEl('p', 'exec-empty-msg', execT('이 조직에 배정된 봇이 없습니다.', 'No bots assigned to this org.')));
@@ -653,7 +703,7 @@ function renderExecDrilldownDrawer() {
    ['overdue', execT('지연 (' + execNum(org.overdue) + ')', 'Overdue (' + execNum(org.overdue) + ')'), execNum(org.overdue)],
    ['done_window', execT('기간 완료 (' + execNum(org.window_done) + ')', 'Done (' + execNum(org.window_done) + ')'), execNum(org.window_done)],
   ];
-  body.append(execRenderDrilldownTaskSection({
+  const taskSec = execRenderDrilldownTaskSection({
    scope: 'org',
    titlePrefix: execT('연결된 업무', 'Linked Tasks'),
    expectedCount: (orgChips.find(c => c[0] === curFilter) || orgChips[0])[2],
@@ -662,7 +712,10 @@ function renderExecDrilldownDrawer() {
     id, label, attrName: 'data-exec-task-filter', active: curFilter === id,
     onSelect: next => { dd.taskFilter = next; execTriggerDrilldownTasksFetch(false); },
    })),
-  }));
+  });
+  taskSec.dataset.execSection = 'tasks';
+  if (dd.focusSection === 'tasks') taskSec.classList.add('is-focused');
+  body.append(taskSec);
 
   foot.append(execEl('span', 'exec-d-item-meta', winLabel), execBtn('exec-cta-btn', execT('회사 조직 · 역할 편집', 'Edit Org Unit'), () => execOpenCompanyUnitEditor(org.id)));
  } else if (kind === 'kpi_orgs') {
@@ -697,7 +750,19 @@ function renderExecDrilldownDrawer() {
    sec.append(execEl('p', 'exec-empty-msg', execT('선택한 사업 정보를 찾을 수 없습니다.', 'Business unit not found.')));
    body.append(sec);
   } else {
-   const measSec = execEl('section', 'exec-d-section');
+   if (dd.focusSection === 'status' || biz.status === 'warning' || biz.status === 'unmeasured') {
+    const stSec = execEl('section', 'exec-d-section' + (dd.focusSection === 'status' ? ' is-focused' : ''));
+    stSec.dataset.execSection = 'status';
+    const stInfo = execBizStatusTag(biz);
+    const stHead = execEl('div', 'exec-d-section-head');
+    stHead.append(execEl('h3', 'exec-d-section-title', execT('상태 판정 근거 · 조치', 'Status Reason & Action')), execEl('span', 'exec-tag ' + stInfo.cls, stInfo.text));
+    stSec.append(stHead, execEl('p', 'exec-d-item-preview', execStr(biz.status_reason || biz.unmeasured_reason || execT('정상 추적 중', 'On track'))));
+    stSec.append(execBtn('exec-mini-btn', execT('사업 목표 · 지표 편집', 'Edit Business Goal'), () => execOpenCompanyUnitEditor(biz.id)));
+    body.append(stSec);
+   }
+
+   const measSec = execEl('section', 'exec-d-section' + (dd.focusSection === 'measures' ? ' is-focused' : ''));
+   measSec.dataset.execSection = 'measures';
    measSec.append(execEl('h3', 'exec-d-section-title', execT('결과 지표 (자체 측정 기간 보존)', 'Result Measures (Native Window Preserved)')));
    const measures = Array.isArray(biz.measures) && biz.measures.length ? biz.measures : [];
    if (!measures.length) {
@@ -716,6 +781,7 @@ function renderExecDrilldownDrawer() {
       top,
       execEl('p', 'exec-d-item-preview', execT('현재 ', 'Current ') + curStr + ' / ' + execT('목표 ', 'Target ') + tgtStr),
       execEl('div', 'exec-d-item-meta', [
+       m.source ? (execT('출처: ', 'Source: ') + execStr(m.source)) : '',
        m.read_at ? (execT('최근 측정: ', 'Last read: ') + execFormatTimeShort(m.read_at)) : execT('측정 기록 없음', 'No reading yet'),
        m.target_by ? (execT('목표일: ', 'Target by: ') + execStr(m.target_by)) : '',
       ].filter(Boolean).join(' · ')),
@@ -727,13 +793,36 @@ function renderExecDrilldownDrawer() {
    }
    body.append(measSec);
 
+   const schedSec = execEl('section', 'exec-d-section' + (dd.focusSection === 'schedule' ? ' is-focused' : ''));
+   schedSec.dataset.execSection = 'schedule';
+   schedSec.append(execEl('h3', 'exec-d-section-title', execT('기한 · 회차 평가 일정', 'Target & Review Schedule')));
+   const sRow = execEl('div', 'exec-kpi-mini-row');
+   sRow.append(
+    execMiniKpiBox(execT('목표 기한', 'Target By'), biz.target_by ? execStr(biz.target_by) : execT('미설정', 'Unset')),
+    execMiniKpiBox(execT('차기 평가일', 'Review At'), biz.review_at ? execFormatTimeShort(biz.review_at) : execT('미예정', 'None')),
+    execMiniKpiBox(execT('회차 상태', 'Cycle'), execStr(biz.cycle_state || 'none')),
+   );
+   schedSec.append(sRow);
+   body.append(schedSec);
+
    const stepIds = (biz.task_steps && Array.isArray(biz.task_steps.linked_task_ids)) ? biz.task_steps.linked_task_ids : [];
-   body.append(execRenderDrilldownTaskSection({
+   const stepsSec = execRenderDrilldownTaskSection({
     scope: 'business',
     titlePrefix: execT('연결된 작업 단계', 'Linked Work Steps'),
     expectedCount: stepIds.length,
     emptyText: execT('이 사업에 명시적으로 연결된 작업(business_unit_id 또는 회차 베팅)이 없습니다.', 'No tasks explicitly linked to this business yet.'),
-   }));
+   });
+   stepsSec.dataset.execSection = 'steps';
+   if (dd.focusSection === 'steps') stepsSec.classList.add('is-focused');
+   if (!stepIds.length) {
+    const linkActs = execEl('div', 'exec-d-item-acts');
+    linkActs.append(
+     execBtn('exec-cta-btn', execT('업무 현황판에서 연결', 'Link Tasks on Board'), () => { closeAllExecDrawers(false); if (typeof setBoardMode === 'function') setBoardMode(true); }),
+     execBtn('exec-mini-btn', execT('사업 설정 열기', 'Edit Business'), () => execOpenCompanyUnitEditor(biz.id)),
+    );
+    stepsSec.append(linkActs);
+   }
+   body.append(stepsSec);
   }
 
   foot.append(
@@ -977,423 +1066,337 @@ function renderExecDrilldownDrawer() {
 }
 
 // --- 2. Separated Human Unread Drawer (`#execHumanUnreadDrawer`) ---
-async function loadExecHumanUnread() {
+async function loadExecHumanUnread(append) {
  const st = execDrawersState.human;
  if (typeof api !== 'function') return;
- st.loading = true;
+ const offset = append ? st.items.length : 0;
+ if (append) st.loadingMore = true; else st.loading = true;
  st.error = '';
  renderExecHumanUnreadDrawer();
  try {
-  const qs = new URLSearchParams({ kind: st.kind || 'all', limit: '50', offset: '0' });
+  const qs = new URLSearchParams({ kind: st.kind || 'all', limit: '50', offset: String(offset) });
   if (st.roomId) qs.set('room_id', st.roomId);
   const res = await api('/api/queues/human-unread?' + qs.toString());
+  const page = Array.isArray(res && res.items) ? res.items : [];
   st.data = res;
+  if (append) execAppendUniqueByMsgId(st.items, page);
+  else st.items = page.slice();
+  st.total = execNum(res && res.total != null ? res.total : st.items.length);
+  st.hasMore = Boolean(res && res.has_more && st.items.length < st.total);
   st.error = '';
-  const present = new Set((res && Array.isArray(res.items) ? res.items : []).map(it => Number(it.message_id)));
+  const present = new Set(st.items.map(it => Number(it.message_id)));
   for (const id of [...st.selectedIds]) if (!present.has(id)) st.selectedIds.delete(id);
  } catch (err) {
   st.error = (err && err.message) ? String(err.message) : execT('사람 미확인 큐를 불러오지 못했습니다.', 'Failed to load human unread queue.');
  } finally {
-  st.loading = false;
-  renderExecHumanUnreadDrawer();
+  st.loading = false; st.loadingMore = false; renderExecHumanUnreadDrawer();
  }
 }
 
 function openExecHumanUnreadDrawer(opts, triggerEl) {
- const options = opts || {};
- Object.assign(execDrawersState.human, { kind: options.kind || 'all', roomId: options.roomId || '', selectedIds: new Set(), pendingConfirm: null, status: '', statusTone: '', error: '' });
+ const o = opts || {};
+ Object.assign(execDrawersState.human, { kind: o.kind || 'all', roomId: o.roomId || '', items: [], total: 0, hasMore: false, selectedIds: new Set(), pendingConfirm: null, status: '', statusTone: '', error: '' });
  const drawer = execEnsureDrawerNode('execHumanUnreadDrawer', 'execHumanUnreadTitle');
  renderExecHumanUnreadDrawer();
  execShowDrawer('human_unread', drawer, triggerEl);
- void loadExecHumanUnread();
+ void loadExecHumanUnread(false);
 }
 
 async function executeExecHumanAck() {
- const st = execDrawersState.human;
- const cfg = st.pendingConfirm;
+ const st = execDrawersState.human, cfg = st.pendingConfirm;
  if (!cfg || st.busy || typeof api !== 'function') return;
- st.busy = true;
- st.error = '';
- st.status = '';
- renderExecHumanUnreadDrawer();
+ st.busy = true; st.error = ''; st.status = ''; renderExecHumanUnreadDrawer();
  try {
   const body = cfg.mode === 'room_id' ? { confirm: true, room_id: cfg.roomId, scope: cfg.scope || 'info_only' } : { confirm: true, message_ids: cfg.messageIds };
   const res = await api('/api/queues/human-unread/ack', { method: 'POST', body: JSON.stringify(body) });
-  st.pendingConfirm = null;
-  st.selectedIds.clear();
-  st.status = execT(
-   '읽음 확인 완료: ' + execNum(res && res.acked_count) + '건 처리됨 (남은 사람 미확인 ' + execNum(res && res.remaining_total) + '건). 원문은 보존됩니다.',
-   'Acknowledged ' + execNum(res && res.acked_count) + ' messages (' + execNum(res && res.remaining_total) + ' remaining). Originals preserved.',
-  );
+  st.pendingConfirm = null; st.selectedIds.clear();
+  st.status = execT('읽음 확인 완료: ' + execNum(res && res.acked_count) + '건 처리됨 (남은 사람 미확인 ' + execNum(res && res.remaining_total) + '건). 원문은 보존됩니다.', 'Acknowledged ' + execNum(res && res.acked_count) + ' messages (' + execNum(res && res.remaining_total) + ' remaining). Originals preserved.');
   st.statusTone = '';
-  await loadExecHumanUnread();
+  await loadExecHumanUnread(false);
   if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4();
   if (typeof refresh === 'function') void refresh();
  } catch (err) {
   st.error = (err && err.message) ? String(err.message) : execT('읽음 확인 처리에 실패했습니다.', 'Failed to acknowledge messages.');
  } finally {
-  st.busy = false;
-  renderExecHumanUnreadDrawer();
+  st.busy = false; renderExecHumanUnreadDrawer();
  }
 }
 
 function renderExecHumanUnreadDrawer() {
  const drawer = $('execHumanUnreadDrawer');
  if (!drawer) return;
- const st = execDrawersState.human;
- const data = st.data || {};
- const serverTotal = execNum(data.server_total != null ? data.server_total : data.total);
- const actionCount = execNum(data.action_count);
- const infoCount = execNum(data.info_count);
- const byRoom = Array.isArray(data.by_room) ? data.by_room : [];
- const items = Array.isArray(data.items) ? data.items : [];
+ const st = execDrawersState.human, data = st.data || {};
+ const serverTotal = execNum(data.server_total != null ? data.server_total : data.total), actionCount = execNum(data.action_count), infoCount = execNum(data.info_count), silentCount = execNum(data.silent_routine_count);
+ const byRoom = Array.isArray(data.by_room) ? data.by_room : [], items = st.items;
 
  const { head, titleEl, subEl } = execMakeDrawerHead('execHumanUnreadTitle', 'execHumanUnreadClose', execT('사람 미확인 큐 닫기', 'Close human unread drawer'));
  titleEl.append(document.createTextNode(execT('사람 대상 미확인 큐', 'Human Unread Queue')), execEl('span', 'exec-tag' + (serverTotal > 0 ? ' is-amber' : ' is-teal'), execT('서버 전체 ' + serverTotal + '건', 'Server total ' + serverTotal)));
- subEl.textContent = execT('봇 전달 큐 및 승인과 분리 집계 · 원문 메시지는 삭제되지 않습니다.', 'Strictly separated from bot delivery & approvals · original messages are preserved.');
+ subEl.textContent = execT('봇 전달 큐·승인·무음 루틴과 분리 집계 · 원문 메시지는 삭제되지 않습니다.', 'Strictly separated from bot delivery, approvals & silent routines · originals preserved.');
 
- const toolbar = execEl('div', 'exec-drawer-toolbar');
- const kindSeg = execEl('div', 'exec-seg');
- kindSeg.setAttribute('role', 'group');
- kindSeg.setAttribute('aria-label', execT('메시지 유형 필터', 'Message kind filter'));
- for (const [k, lbl] of [['all', execT('전체 (' + serverTotal + ')', 'All (' + serverTotal + ')')], ['action', execT('확인 필요 (' + actionCount + ')', 'Action (' + actionCount + ')')], ['info', execT('단순 안내 (' + infoCount + ')', 'Info (' + infoCount + ')')]]) {
-  kindSeg.append(execBtn('exec-seg-btn', lbl, () => { st.kind = k; st.pendingConfirm = null; void loadExecHumanUnread(); }, { 'data-human-kind': k, 'aria-pressed': String(st.kind === k) }));
- }
+ const toolbar = execEl('div', 'exec-drawer-toolbar'), kindSeg = execEl('div', 'exec-seg');
+ kindSeg.setAttribute('role', 'group'); kindSeg.setAttribute('aria-label', execT('메시지 유형 필터', 'Message kind filter'));
+ const kindOpts = [['all', execT('전체 (' + serverTotal + ')', 'All (' + serverTotal + ')')], ['action', execT('확인 필요 (' + actionCount + ')', 'Action (' + actionCount + ')')], ['info', execT('단순 안내 (' + infoCount + ')', 'Info (' + infoCount + ')')]];
+ if (silentCount > 0 || st.kind === 'silent') kindOpts.push(['silent', execT('무음 루틴 (' + silentCount + ')', 'Silent (' + silentCount + ')')]);
+ for (const [k, lbl] of kindOpts) kindSeg.append(execBtn('exec-seg-btn', lbl, () => { st.kind = k; st.pendingConfirm = null; void loadExecHumanUnread(false); }, { 'data-human-kind': k, 'aria-pressed': String(st.kind === k) }));
  toolbar.append(kindSeg);
 
  let confirmBox = null;
  if (st.pendingConfirm) {
   const cfg = st.pendingConfirm;
-  confirmBox = execEl('div', 'exec-confirm-box');
-  confirmBox.id = 'execHumanAckConfirmBox';
-  confirmBox.setAttribute('role', 'region');
-  confirmBox.setAttribute('aria-label', execT('읽음 확인 최종 승인', 'Confirm read acknowledgement'));
-  const msg = cfg.mode === 'room_id'
-   ? execT('대화방 "' + cfg.roomName + '"의 ' + (cfg.scope === 'info_only' ? '단순 안내 ' : '전체 ') + cfg.count + '건을 읽음 확인 처리할까요?', 'Mark ' + cfg.count + (cfg.scope === 'info_only' ? ' info-only' : '') + ' messages in "' + cfg.roomName + '" as read?')
-   : execT('선택한 ' + cfg.count + '건을 읽음 확인 처리할까요?', 'Mark ' + cfg.count + ' selected messages as read?');
-  confirmBox.append(
-   execEl('p', 'exec-confirm-title', msg),
-   execEl('p', 'exec-confirm-note', execT('원문 메시지는 보존되며 봇 전달 큐와 승인 요청은 변경되지 않습니다.', 'Original messages stay intact; bot delivery queues and pending approvals are untouched.')),
-  );
-  const acts = execEl('div', 'exec-confirm-acts');
-  const cancelBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => { st.pendingConfirm = null; renderExecHumanUnreadDrawer(); });
+  confirmBox = execEl('div', 'exec-confirm-box'); confirmBox.id = 'execHumanAckConfirmBox'; confirmBox.setAttribute('role', 'region'); confirmBox.setAttribute('aria-label', execT('읽음 확인 최종 승인', 'Confirm read acknowledgement'));
+  const msg = cfg.mode === 'room_id' ? execT('대화방 "' + cfg.roomName + '"의 ' + (cfg.scope === 'info_only' ? '단순 안내 ' : '전체 ') + cfg.count + '건을 읽음 확인 처리할까요?', 'Mark ' + cfg.count + (cfg.scope === 'info_only' ? ' info-only' : '') + ' messages in "' + cfg.roomName + '" as read?') : execT('선택한 ' + cfg.count + '건을 읽음 확인 처리할까요?', 'Mark ' + cfg.count + ' selected messages as read?');
+  confirmBox.append(execEl('p', 'exec-confirm-title', msg), execEl('p', 'exec-confirm-note', execT('원문 메시지는 보존되며 봇 전달 큐와 승인 요청은 변경되지 않습니다.', 'Original messages stay intact; bot delivery queues and pending approvals are untouched.')));
+  const acts = execEl('div', 'exec-confirm-acts'), cancelBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => { st.pendingConfirm = null; renderExecHumanUnreadDrawer(); });
   cancelBtn.disabled = st.busy;
   const okBtn = execBtn('exec-cta-btn', st.busy ? execT('처리 중…', 'Processing…') : execT('읽음 확인 실행', 'Confirm Read Ack'), () => { void executeExecHumanAck(); }, { id: 'execHumanAckConfirmSubmit' });
-  okBtn.disabled = st.busy;
-  acts.append(cancelBtn, okBtn);
-  confirmBox.append(acts);
+  okBtn.disabled = st.busy; acts.append(cancelBtn, okBtn); confirmBox.append(acts);
  }
-
- let statusNode = null;
- if (st.error) {
-  statusNode = execEl('div', 'exec-drawer-status is-error', st.error);
-  statusNode.id = 'execHumanQueueStatus';
-  statusNode.setAttribute('role', 'alert');
- } else if (st.status) {
-  statusNode = execEl('div', 'exec-drawer-status', st.status);
-  statusNode.id = 'execHumanQueueStatus';
-  statusNode.setAttribute('role', 'status');
- }
-
+ const statusNode = execMakeStatusBanner('execHumanQueueStatus', st);
  const body = execEl('div', 'exec-drawer-body');
 
  if (byRoom.length) {
   const roomWrap = execEl('div', 'exec-room-chips');
-  roomWrap.append(execBtn('exec-room-chip', execT('전체 방', 'All rooms'), () => { st.roomId = ''; st.pendingConfirm = null; void loadExecHumanUnread(); }, { 'aria-pressed': String(!st.roomId) }));
-  for (const rm of byRoom.slice(0, 10)) {
-   roomWrap.append(execBtn('exec-room-chip', execStr(rm.room_name) + ' (' + execNum(rm.count) + ')', () => {
-    st.roomId = st.roomId === rm.room_id ? '' : rm.room_id;
-    st.pendingConfirm = null;
-    void loadExecHumanUnread();
-   }, { 'data-room-filter': execStr(rm.room_id), 'aria-pressed': String(st.roomId === rm.room_id) }));
-  }
+  roomWrap.append(execBtn('exec-room-chip', execT('전체 방', 'All rooms'), () => { st.roomId = ''; st.pendingConfirm = null; void loadExecHumanUnread(false); }, { 'aria-pressed': String(!st.roomId) }));
+  for (const rm of byRoom.slice(0, 10)) roomWrap.append(execBtn('exec-room-chip', execStr(rm.room_name) + ' (' + execNum(rm.count) + ')', () => { st.roomId = st.roomId === rm.room_id ? '' : rm.room_id; st.pendingConfirm = null; void loadExecHumanUnread(false); }, { 'data-room-filter': execStr(rm.room_id), 'aria-pressed': String(st.roomId === rm.room_id) }));
   body.append(roomWrap);
  }
-
  if (byRoom.length && !st.roomId) {
-  const rmSec = execEl('section', 'exec-d-section');
+  const rmSec = execEl('section', 'exec-d-section'), ul = execEl('ul', 'exec-d-list');
   rmSec.append(execEl('h3', 'exec-d-section-title', execT('대화방별 미확인 현황', 'Unread by Room')));
-  const ul = execEl('ul', 'exec-d-list');
   for (const rm of byRoom.slice(0, 8)) {
-   const infoOnlyCount = Math.max(0, execNum(rm.count) - execNum(rm.action_count));
-   const li = execEl('li', 'exec-d-item');
-   const main = execEl('div', 'exec-d-item-main');
-   const top = execEl('div', 'exec-d-item-top');
+   const infoOnlyCount = Math.max(0, execNum(rm.count) - execNum(rm.action_count)), li = execEl('li', 'exec-d-item'), main = execEl('div', 'exec-d-item-main'), top = execEl('div', 'exec-d-item-top');
    top.append(execEl('span', 'exec-d-item-title', execStr(rm.room_name)), execEl('span', 'exec-tag is-amber', execNum(rm.count) + execT('건', '')));
    if (execNum(rm.action_count) > 0) top.append(execEl('span', 'exec-tag is-red', execT('확인 필요 ' + execNum(rm.action_count), 'Action ' + execNum(rm.action_count))));
    main.append(top, execEl('div', 'exec-d-item-meta', execStr(rm.room_id) + ' · ' + execT('최근 ', 'Latest ') + execFormatTimeShort(rm.latest_at)));
    const acts = execEl('div', 'exec-d-item-acts');
    acts.append(execBtn('exec-mini-btn', execT('대화방 열기', 'Open Room'), () => execOpenRoomSafe(rm.room_id)));
-   if (infoOnlyCount > 0) {
-    acts.append(execBtn('exec-mini-btn', execT('안내 일괄 확인 (' + infoOnlyCount + ')', 'Ack Info (' + infoOnlyCount + ')'), () => {
-     st.pendingConfirm = { mode: 'room_id', roomId: rm.room_id, roomName: rm.room_name, scope: 'info_only', count: infoOnlyCount };
-     renderExecHumanUnreadDrawer();
-    }, { 'data-ack-room-id': execStr(rm.room_id) }));
-   }
-   li.append(main, acts);
-   ul.append(li);
+   if (infoOnlyCount > 0) acts.append(execBtn('exec-mini-btn', execT('안내 일괄 확인 (' + infoOnlyCount + ')', 'Ack Info (' + infoOnlyCount + ')'), () => { st.pendingConfirm = { mode: 'room_id', roomId: rm.room_id, roomName: rm.room_name, scope: 'info_only', count: infoOnlyCount }; renderExecHumanUnreadDrawer(); }, { 'data-ack-room-id': execStr(rm.room_id) }));
+   li.append(main, acts); ul.append(li);
   }
-  rmSec.append(ul);
-  body.append(rmSec);
+  rmSec.append(ul); body.append(rmSec);
  }
 
  const msgSec = execEl('section', 'exec-d-section');
- msgSec.append(execEl('h3', 'exec-d-section-title', execT('미확인 원문 메시지 (' + items.length + ' / 전체 ' + execNum(data.total) + ')', 'Unread Messages (' + items.length + ' / ' + execNum(data.total) + ')')));
- if (st.loading && !items.length) {
-  msgSec.append(execEl('p', 'exec-empty-msg', execT('사람 대상 미확인 메시지를 불러오는 중…', 'Loading human unread messages…')));
- } else if (!items.length) {
-  msgSec.append(execEl('p', 'exec-empty-msg', execT('해당 조건의 사람 대상 미확인 메시지가 없습니다.', 'No human unread messages match this filter.')));
- } else {
+ msgSec.append(execEl('h3', 'exec-d-section-title', execT('미확인 원문 메시지 (' + items.length + ' / 전체 ' + execNum(st.total || data.total) + ')', 'Unread Messages (' + items.length + ' / ' + execNum(st.total || data.total) + ')')));
+ if (st.loading && !items.length) msgSec.append(execEl('p', 'exec-empty-msg', execT('사람 대상 미확인 메시지를 불러오는 중…', 'Loading human unread messages…')));
+ else if (!items.length) msgSec.append(execEl('p', 'exec-empty-msg', execT('해당 조건의 사람 대상 미확인 메시지가 없습니다.', 'No human unread messages match this filter.')));
+ else {
   const ul = execEl('ul', 'exec-d-list');
   for (const it of items) {
-   const mid = Number(it.message_id);
-   const effectiveRoom = execStr(it.room_id).trim() || ('direct:' + execStr(it.from_id));
-   const li = execEl('li', 'exec-d-item');
-   const chkWrap = execEl('label', 'exec-d-check');
-   const cb = document.createElement('input');
-   cb.type = 'checkbox';
-   cb.checked = st.selectedIds.has(mid);
-   cb.dataset.msgId = String(mid);
-   cb.setAttribute('aria-label', execT('메시지 #' + mid + ' 선택', 'Select message #' + mid));
-   cb.addEventListener('change', () => {
-    if (cb.checked) st.selectedIds.add(mid);
-    else st.selectedIds.delete(mid);
-    renderExecHumanUnreadDrawer();
-   });
+   const mid = Number(it.message_id), rawRoom = execStr(it.room_id).trim(), effectiveRoom = rawRoom || ('direct:' + execStr(it.from_id));
+   const li = execEl('li', 'exec-d-item'); li.dataset.execHumanMsgId = String(mid);
+   const chkWrap = execEl('label', 'exec-d-check'), cb = document.createElement('input');
+   cb.type = 'checkbox'; cb.checked = st.selectedIds.has(mid); cb.dataset.msgId = String(mid); cb.setAttribute('aria-label', execT('메시지 #' + mid + ' 선택', 'Select message #' + mid));
+   cb.addEventListener('change', () => { if (cb.checked) st.selectedIds.add(mid); else st.selectedIds.delete(mid); renderExecHumanUnreadDrawer(); });
    chkWrap.append(cb);
-
-   const main = execEl('div', 'exec-d-item-main');
-   const top = execEl('div', 'exec-d-item-top');
-   top.append(
-    execEl('span', 'exec-tag ' + (it.requires_action ? 'is-red' : ''), it.requires_action ? execT('확인 필요', 'Action') : execT('단순 안내', 'Info')),
-    execEl('span', 'exec-d-item-title', execStr(it.from_label || it.from_id)),
-    execEl('span', 'exec-d-item-meta', execStr(it.room_name) + ' · #' + mid),
-   );
-   main.append(top, execEl('p', 'exec-d-item-preview', execStr(it.preview)), execEl('div', 'exec-d-item-meta', effectiveRoom + ' · ' + execFormatTimeShort(it.created_at)));
-
+   const main = execEl('div', 'exec-d-item-main'), top = execEl('div', 'exec-d-item-top');
+   top.append(execEl('span', 'exec-tag ' + (it.requires_action ? 'is-red' : ''), it.requires_action ? execT('확인 필요', 'Action') : (it.is_silent_routine ? execT('무음 루틴', 'Silent') : execT('단순 안내', 'Info'))), execEl('span', 'exec-d-item-title', execStr(it.from_label || it.from_id)), execEl('span', 'exec-d-item-meta', execStr(it.room_name) + ' · #' + mid));
+   const agePart = it.age_sec != null ? (' · ' + execFormatAgeSec(it.age_sec)) : '';
+   main.append(top, execEl('p', 'exec-d-item-preview', execStr(it.preview || it.body)), execEl('div', 'exec-d-item-meta', (rawRoom || execT('원본 방 없음 (1:1 폴백)', 'No room_id')) + ' · ' + execFormatTimeShort(it.sent_at || it.created_at) + agePart));
    const acts = execEl('div', 'exec-d-item-acts');
-   acts.append(execBtn('exec-mini-btn', execT('대화방 열기', 'Open Room'), () => execOpenRoomSafe(effectiveRoom)));
-   li.append(chkWrap, main, acts);
-   ul.append(li);
+   acts.append(execBtn('exec-mini-btn', execT('대화방 열기', 'Open Room'), () => execOpenRoomSafe(effectiveRoom), { 'data-open-room-id': effectiveRoom }));
+   li.append(chkWrap, main, acts); ul.append(li);
   }
   msgSec.append(ul);
+  if (st.hasMore) {
+   const rem = Math.max(0, st.total - items.length);
+   const moreBtn = execBtn('exec-mini-btn', st.loadingMore ? execT('불러오는 중…', 'Loading…') : execT('더 보기 (남은 ' + rem + '건)', 'Load more (' + rem + ' remaining)'), () => { void loadExecHumanUnread(true); }, { 'data-exec-human-load-more': '1' });
+   moreBtn.disabled = st.loadingMore; msgSec.append(moreBtn);
+  }
  }
  body.append(msgSec);
 
- const foot = execEl('footer', 'exec-drawer-foot');
- const selCount = st.selectedIds.size;
- const footActs = execEl('div', 'exec-d-item-acts');
- const ackSelBtn = execBtn('exec-cta-btn', execT('선택 항목 읽음 확인 (' + selCount + ')', 'Ack Selected (' + selCount + ')'), () => {
-  st.pendingConfirm = { mode: 'message_ids', messageIds: [...st.selectedIds], count: st.selectedIds.size };
-  renderExecHumanUnreadDrawer();
- }, { id: 'execHumanAckSelectedBtn' });
- ackSelBtn.disabled = selCount === 0 || st.busy;
- footActs.append(ackSelBtn);
+ const foot = execEl('footer', 'exec-drawer-foot'), selCount = st.selectedIds.size, footActs = execEl('div', 'exec-d-item-acts');
+ const ackSelBtn = execBtn('exec-cta-btn', execT('선택 항목 읽음 확인 (' + selCount + ')', 'Ack Selected (' + selCount + ')'), () => { st.pendingConfirm = { mode: 'message_ids', messageIds: [...st.selectedIds], count: st.selectedIds.size }; renderExecHumanUnreadDrawer(); }, { id: 'execHumanAckSelectedBtn' });
+ ackSelBtn.disabled = selCount === 0 || st.busy; footActs.append(ackSelBtn);
  foot.append(execEl('span', 'exec-d-item-meta', selCount > 0 ? execT(selCount + '건 선택됨', selCount + ' selected') : execT('항목 선택 후 읽음 확인 가능', 'Select items or use room ack')), footActs);
-
- const nodes = [head, toolbar];
- if (confirmBox) nodes.push(confirmBox);
- if (statusNode) nodes.push(statusNode);
- nodes.push(body, foot);
+ const nodes = [head, toolbar]; if (confirmBox) nodes.push(confirmBox); if (statusNode) nodes.push(statusNode); nodes.push(body, foot);
  drawer.replaceChildren(...nodes);
 }
 
 // --- 3. Separated Bot Delivery Drawer (`#execBotDeliveryDrawer`) ---
-async function loadExecBotDelivery() {
+async function loadExecBotDelivery(append) {
  const st = execDrawersState.bot;
  if (typeof api !== 'function') return;
- st.loading = true;
- st.error = '';
- renderExecBotDeliveryDrawer();
+ const offset = append ? st.items.length : 0, oLim = String(Math.max(1, Number(st.orphanPageLimit) || 15));
+ if (append) st.loadingMore = true; else st.loading = true;
+ st.error = ''; renderExecBotDeliveryDrawer();
  try {
-  const qs = new URLSearchParams({ status: st.statusFilter || 'all', limit: '50', offset: '0' });
+  const qs = new URLSearchParams({ status: st.statusFilter || 'all', limit: '50', offset: String(offset), orphan_limit: oLim, orphan_offset: '0' });
   if (st.botId) qs.set('bot_id', st.botId);
-  st.data = await api('/api/queues/bot-delivery?' + qs.toString());
+  const res = await api('/api/queues/bot-delivery?' + qs.toString());
+  const page = Array.isArray(res && res.items) ? res.items : [];
+  st.data = res;
+  if (append) execAppendUniqueByMsgId(st.items, page);
+  else {
+   st.items = page.slice();
+   st.orphans = Array.isArray(res && res.orphans) ? res.orphans.slice() : [];
+   st.orphanTotal = execNum(res && res.orphan_total);
+   st.orphanHasMore = Boolean(res && res.orphan_has_more && st.orphans.length < st.orphanTotal);
+  }
+  st.filteredTotal = execNum(res && res.filtered_total != null ? res.filtered_total : st.items.length);
+  st.hasMore = Boolean(res && res.has_more && st.items.length < st.filteredTotal);
   st.error = '';
  } catch (err) {
   st.error = (err && err.message) ? String(err.message) : execT('봇 전달 대기 큐를 불러오지 못했습니다.', 'Failed to load bot delivery queue.');
  } finally {
-  st.loading = false;
-  renderExecBotDeliveryDrawer();
+  st.loading = false; st.loadingMore = false; renderExecBotDeliveryDrawer();
+ }
+}
+
+async function loadMoreExecOrphans() {
+ const st = execDrawersState.bot;
+ if (typeof api !== 'function' || st.orphanLoadingMore || !st.orphanHasMore) return;
+ const oLim = String(Math.max(1, Number(st.orphanPageLimit) || 15));
+ st.orphanLoadingMore = true; renderExecBotDeliveryDrawer();
+ try {
+  const qs = new URLSearchParams({ status: st.statusFilter || 'all', limit: '1', offset: '0', orphan_limit: oLim, orphan_offset: String(st.orphans.length) });
+  if (st.botId) qs.set('bot_id', st.botId);
+  const res = await api('/api/queues/bot-delivery?' + qs.toString());
+  execAppendUniqueByMsgId(st.orphans, Array.isArray(res && res.orphans) ? res.orphans : []);
+  st.orphanTotal = execNum(res && res.orphan_total != null ? res.orphan_total : st.orphans.length);
+  st.orphanHasMore = Boolean(res && res.orphan_has_more && st.orphans.length < st.orphanTotal);
+ } catch (err) {
+  st.error = (err && err.message) ? String(err.message) : execT('고아 목록을 더 불러오지 못했습니다.', 'Failed to load more orphans.');
+ } finally {
+  st.orphanLoadingMore = false; renderExecBotDeliveryDrawer();
  }
 }
 
 function openExecBotDeliveryDrawer(opts, triggerEl) {
- const options = opts || {};
- Object.assign(execDrawersState.bot, { statusFilter: options.status || 'all', botId: options.botId || '', pendingConfirm: null, status: '', statusTone: '', error: '' });
+ const o = opts || {};
+ Object.assign(execDrawersState.bot, { statusFilter: o.status || 'all', botId: o.botId || '', focusOrphans: Boolean(o.focusOrphans), items: [], filteredTotal: 0, hasMore: false, orphans: [], orphanTotal: 0, orphanHasMore: false, pendingConfirm: null, status: '', statusTone: '', error: '' });
  const drawer = execEnsureDrawerNode('execBotDeliveryDrawer', 'execBotDeliveryTitle');
- renderExecBotDeliveryDrawer();
- execShowDrawer('bot_delivery', drawer, triggerEl);
- void loadExecBotDelivery();
+ renderExecBotDeliveryDrawer(); execShowDrawer('bot_delivery', drawer, triggerEl);
+ void loadExecBotDelivery(false);
 }
 
 async function executeExecBotRetry() {
- const st = execDrawersState.bot;
- const cfg = st.pendingConfirm;
+ const st = execDrawersState.bot, cfg = st.pendingConfirm;
  if (!cfg || st.busy || typeof api !== 'function') return;
- st.busy = true;
- st.error = '';
- st.status = '';
- renderExecBotDeliveryDrawer();
+ st.busy = true; st.error = ''; st.status = ''; renderExecBotDeliveryDrawer();
  try {
   const res = await api('/api/queues/bot-delivery/' + encodeURIComponent(cfg.botId) + '/retry', { method: 'POST', body: JSON.stringify({ confirm: true }) });
   st.pendingConfirm = null;
   const actLabel = res && res.action === 'nudged' ? execT('SSE 재전송 알림 전송됨', 'SSE nudge dispatched') : res && res.action === 'wake_dispatched' ? execT('Wake 신호 전송됨', 'Wake hook dispatched') : execT('오프라인 보류', 'Offline deferred');
   st.status = '[' + actLabel + '] ' + execStr((res && res.detail) || '');
   st.statusTone = res && res.action === 'offline_deferred' ? 'is-warn' : '';
-  await loadExecBotDelivery();
+  await loadExecBotDelivery(false);
   if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4();
  } catch (err) {
   st.error = (err && err.message) ? String(err.message) : execT('봇 전달 재시도에 실패했습니다.', 'Bot delivery retry failed.');
  } finally {
-  st.busy = false;
-  renderExecBotDeliveryDrawer();
+  st.busy = false; renderExecBotDeliveryDrawer();
  }
 }
 
 function renderExecBotDeliveryDrawer() {
  const drawer = $('execBotDeliveryDrawer');
  if (!drawer) return;
- const st = execDrawersState.bot;
- const data = st.data || {};
- const total = execNum(data.total);
- const stuck = execNum(data.online_bot_stuck_total);
- const offlineQ = execNum(data.offline_bot_queued_total);
- const orphanTotal = execNum(data.orphan_total);
- const byBot = Array.isArray(data.by_bot) ? data.by_bot : [];
- const items = Array.isArray(data.items) ? data.items : [];
- const orphans = Array.isArray(data.orphans) ? data.orphans : [];
+ const st = execDrawersState.bot, data = st.data || {};
+ const total = execNum(data.total), stuck = execNum(data.online_bot_stuck_total), offlineQ = execNum(data.offline_bot_queued_total), orphanTotal = execNum(st.orphanTotal || data.orphan_total);
+ const byBot = Array.isArray(data.by_bot) ? data.by_bot : [], items = st.items, orphans = st.orphans;
 
  const { head, titleEl, subEl } = execMakeDrawerHead('execBotDeliveryTitle', 'execBotDeliveryClose', execT('봇 전달 대기 큐 닫기', 'Close bot delivery drawer'));
- titleEl.append(document.createTextNode(execT('봇 전달 대기 큐', 'Bot Delivery Queue')), execEl('span', 'exec-tag' + (stuck > 0 ? ' is-red' : total > 0 ? ' is-amber' : ' is-teal'), total + execT('건', '')));
+ titleEl.append(document.createTextNode(execT('봇 전달 대기 큐', 'Bot Delivery Queue')), execEl('span', 'exec-tag' + (stuck > 0 ? ' is-red' : total > 0 ? ' is-amber' : ' is-teal'), (st.botId ? st.filteredTotal : total) + execT('건', '')));
  subEl.textContent = execT('온라인 정체 ' + stuck + '건 · 오프라인 대기 ' + offlineQ + '건 (사람 미확인·고아 항목 제외)', 'Online stuck ' + stuck + ' · Offline queued ' + offlineQ + ' (excludes humans & orphans)');
 
- const toolbar = execEl('div', 'exec-drawer-toolbar');
- const statusSeg = execEl('div', 'exec-seg');
- statusSeg.setAttribute('role', 'group');
- statusSeg.setAttribute('aria-label', execT('봇 상태 필터', 'Bot status filter'));
+ const toolbar = execEl('div', 'exec-drawer-toolbar'), statusSeg = execEl('div', 'exec-seg');
+ statusSeg.setAttribute('role', 'group'); statusSeg.setAttribute('aria-label', execT('봇 상태 필터', 'Bot status filter'));
  for (const [k, lbl] of [['all', execT('전체 (' + total + ')', 'All (' + total + ')')], ['online', execT('온라인 정체 (' + stuck + ')', 'Online Stuck (' + stuck + ')')], ['offline', execT('오프라인 대기 (' + offlineQ + ')', 'Offline (' + offlineQ + ')')]]) {
-  statusSeg.append(execBtn('exec-seg-btn', lbl, () => { st.statusFilter = k; st.pendingConfirm = null; void loadExecBotDelivery(); }, { 'data-bot-status': k, 'aria-pressed': String(st.statusFilter === k) }));
+  statusSeg.append(execBtn('exec-seg-btn', lbl, () => { st.statusFilter = k; st.pendingConfirm = null; void loadExecBotDelivery(false); }, { 'data-bot-status': k, 'aria-pressed': String(st.statusFilter === k) }));
  }
  toolbar.append(statusSeg);
- if (st.botId) {
-  toolbar.append(execBtn('exec-mini-btn', execT('봇 필터 해제: ' + execPeerLabelById(st.botId) + ' ×', 'Clear bot: ' + st.botId + ' ×'), () => { st.botId = ''; void loadExecBotDelivery(); }));
- }
+ if (st.botId) toolbar.append(execBtn('exec-mini-btn', execT('봇 필터 해제: ' + execPeerLabelById(st.botId) + ' ×', 'Clear bot: ' + st.botId + ' ×'), () => { st.botId = ''; void loadExecBotDelivery(false); }));
 
  let confirmBox = null;
  if (st.pendingConfirm) {
   const cfg = st.pendingConfirm;
-  confirmBox = execEl('div', 'exec-confirm-box');
-  confirmBox.id = 'execBotRetryConfirmBox';
-  confirmBox.setAttribute('role', 'region');
-  confirmBox.setAttribute('aria-label', execT('봇 전달 재시도 확인', 'Confirm bot delivery retry'));
-  confirmBox.append(
-   execEl('p', 'exec-confirm-title', execT('"' + cfg.botLabel + '" 봇 전달 재시도를 실행할까요? (대기 ' + cfg.count + '건)', 'Retry delivery for "' + cfg.botLabel + '" (' + cfg.count + ' pending)?')),
-   execEl('p', 'exec-confirm-note', execStr(cfg.policyNote).replace(/\u2014/g, '-') + ' · ' + execT('미전달 메시지를 삭제하거나 강제 완료(delivered=1) 처리하지 않습니다.', 'Never deletes messages or force-marks delivered=1.')),
-  );
-  const acts = execEl('div', 'exec-confirm-acts');
-  const cancelBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => { st.pendingConfirm = null; renderExecBotDeliveryDrawer(); });
+  confirmBox = execEl('div', 'exec-confirm-box'); confirmBox.id = 'execBotRetryConfirmBox'; confirmBox.setAttribute('role', 'region'); confirmBox.setAttribute('aria-label', execT('봇 전달 재시도 확인', 'Confirm bot delivery retry'));
+  confirmBox.append(execEl('p', 'exec-confirm-title', execT('"' + cfg.botLabel + '" 봇 전달 재시도를 실행할까요? (대기 ' + cfg.count + '건)', 'Retry delivery for "' + cfg.botLabel + '" (' + cfg.count + ' pending)?')), execEl('p', 'exec-confirm-note', execStr(cfg.policyNote).replace(/\u2014/g, '-') + ' · ' + execT('미전달 메시지를 삭제하거나 강제 완료(delivered=1) 처리하지 않습니다.', 'Never deletes messages or force-marks delivered=1.')));
+  const acts = execEl('div', 'exec-confirm-acts'), cancelBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => { st.pendingConfirm = null; renderExecBotDeliveryDrawer(); });
   cancelBtn.disabled = st.busy;
   const okBtn = execBtn('exec-cta-btn', st.busy ? execT('실행 중…', 'Retrying…') : execT('재전송 확인', 'Confirm Retry'), () => { void executeExecBotRetry(); }, { id: 'execBotRetryConfirmSubmit' });
-  okBtn.disabled = st.busy;
-  acts.append(cancelBtn, okBtn);
-  confirmBox.append(acts);
+  okBtn.disabled = st.busy; acts.append(cancelBtn, okBtn); confirmBox.append(acts);
  }
-
- let statusNode = null;
- if (st.error) {
-  statusNode = execEl('div', 'exec-drawer-status is-error', st.error);
-  statusNode.id = 'execBotQueueStatus';
-  statusNode.setAttribute('role', 'alert');
- } else if (st.status) {
-  statusNode = execEl('div', 'exec-drawer-status' + (st.statusTone ? ' ' + st.statusTone : ''), st.status);
-  statusNode.id = 'execBotQueueStatus';
-  statusNode.setAttribute('role', 'status');
- }
-
- const body = execEl('div', 'exec-drawer-body');
- const botSec = execEl('section', 'exec-d-section');
+ const statusNode = execMakeStatusBanner('execBotQueueStatus', st);
+ const body = execEl('div', 'exec-drawer-body'), botSec = execEl('section', 'exec-d-section');
  botSec.append(execEl('h3', 'exec-d-section-title', execT('봇별 미전달 대기 (' + byBot.length + '봇)', 'Pending by Bot (' + byBot.length + ')')));
 
- if (st.loading && !byBot.length) {
-  botSec.append(execEl('p', 'exec-empty-msg', execT('봇 전달 대기 큐를 불러오는 중…', 'Loading bot delivery queue…')));
- } else if (!byBot.length) {
-  botSec.append(execEl('p', 'exec-empty-msg', execT('대기 중인 봇 미전달 메시지가 없습니다.', 'No pending bot delivery messages.')));
- } else {
+ if (st.loading && !byBot.length) botSec.append(execEl('p', 'exec-empty-msg', execT('봇 전달 대기 큐를 불러오는 중…', 'Loading bot delivery queue…')));
+ else if (!byBot.length) botSec.append(execEl('p', 'exec-empty-msg', execT('대기 중인 봇 미전달 메시지가 없습니다.', 'No pending bot delivery messages.')));
+ else {
   const ul = execEl('ul', 'exec-d-list');
   for (const bot of byBot) {
-   const isOnline = bot.status === 'online';
-   const li = execEl('li', 'exec-d-item');
-   const main = execEl('div', 'exec-d-item-main');
-   const top = execEl('div', 'exec-d-item-top');
-   top.append(
-    execEl('span', 'exec-d-item-title', execStr(bot.bot_label || bot.bot_id)),
-    execEl('span', 'exec-tag ' + (isOnline ? 'is-teal' : ''), isOnline ? execT('온라인', 'Online') : execT('오프라인', 'Offline')),
-    execEl('span', 'exec-tag ' + (isOnline ? 'is-red' : 'is-amber'), execNum(bot.count) + execT('건 대기', ' pending')),
-   );
+   const isOnline = bot.status === 'online', li = execEl('li', 'exec-d-item'), main = execEl('div', 'exec-d-item-main'), top = execEl('div', 'exec-d-item-top');
+   top.append(execEl('span', 'exec-d-item-title', execStr(bot.bot_label || bot.bot_id)), execEl('span', 'exec-tag ' + (isOnline ? 'is-teal' : ''), isOnline ? execT('온라인', 'Online') : execT('오프라인', 'Offline')), execEl('span', 'exec-tag ' + (isOnline ? 'is-red' : 'is-amber'), execNum(bot.count) + execT('건 대기', ' pending')));
    if (bot.backend_status === 'degraded') top.append(execEl('span', 'exec-tag is-red', execT('어댑터 저하', 'Degraded')));
-   main.append(top);
    const metaParts = [execT('최초 대기: ', 'Oldest: ') + execFormatTimeShort(bot.oldest_at)];
    if (!isOnline && bot.offline_since) metaParts.push(execT('오프라인 시작: ', 'Offline since: ') + execFormatTimeShort(bot.offline_since));
-   main.append(execEl('div', 'exec-d-item-meta', metaParts.join(' · ')));
+   main.append(top, execEl('div', 'exec-d-item-meta', metaParts.join(' · ')));
    if (bot.backend_error) main.append(execEl('p', 'exec-d-item-preview', execT('오류: ', 'Error: ') + execStr(bot.backend_error)));
    main.append(execEl('div', 'exec-d-item-meta', execStr(bot.retry_policy_note).replace(/\u2014/g, '-')));
-
-   const botMsgs = items.filter(m => m && m.to_id === bot.bot_id);
-   if (st.expandedBots.has(bot.bot_id) && botMsgs.length) {
-    const subUl = execEl('ul', 'exec-d-list');
-    for (const msg of botMsgs.slice(0, 10)) {
-     const mLi = execEl('li', 'exec-d-item');
-     const mMain = execEl('div', 'exec-d-item-main');
-     mMain.append(execEl('div', 'exec-d-item-meta', '#' + msg.message_id + ' · ' + execStr(msg.from_label) + ' -> ' + execStr(msg.room_name) + ' · ' + execFormatTimeShort(msg.created_at)), execEl('p', 'exec-d-item-preview', execStr(msg.preview)));
-     mLi.append(mMain, execBtn('exec-mini-btn', execT('대화방', 'Room'), () => execOpenRoomSafe(msg.room_id || ('direct:' + bot.bot_id))));
-     subUl.append(mLi);
-    }
-    main.append(subUl);
-   }
-
    const acts = execEl('div', 'exec-d-item-acts');
-   acts.append(execBtn('exec-cta-btn', execT('재전송 시도', 'Retry Delivery'), () => {
-    st.pendingConfirm = { botId: bot.bot_id, botLabel: bot.bot_label || bot.bot_id, count: execNum(bot.count), status: bot.status, policyNote: bot.retry_policy_note || '' };
-    renderExecBotDeliveryDrawer();
-   }, { 'data-retry-bot-id': execStr(bot.bot_id) }));
-   if (botMsgs.length) {
-    acts.append(execBtn('exec-mini-btn', st.expandedBots.has(bot.bot_id) ? execT('원문 접기', 'Hide Msgs') : execT('원문 (' + botMsgs.length + ')', 'Msgs (' + botMsgs.length + ')'), () => {
-     if (st.expandedBots.has(bot.bot_id)) st.expandedBots.delete(bot.bot_id);
-     else st.expandedBots.add(bot.bot_id);
-     renderExecBotDeliveryDrawer();
-    }));
-   }
-   acts.append(execBtn('exec-mini-btn', execT('대화방 열기', 'Open Room'), () => execOpenRoomSafe('direct:' + bot.bot_id)));
-   li.append(main, acts);
-   ul.append(li);
+   acts.append(execBtn('exec-cta-btn', execT('재전송 시도', 'Retry Delivery'), () => { st.pendingConfirm = { botId: bot.bot_id, botLabel: bot.bot_label || bot.bot_id, count: execNum(bot.count), status: bot.status, policyNote: bot.retry_policy_note || '' }; renderExecBotDeliveryDrawer(); }, { 'data-retry-bot-id': execStr(bot.bot_id) }));
+   if (!st.botId) acts.append(execBtn('exec-mini-btn', execT('원문 목록 (' + execNum(bot.count) + ')', 'Messages (' + execNum(bot.count) + ')'), () => { st.botId = bot.bot_id; void loadExecBotDelivery(false); }, { 'data-bot-msgs-id': execStr(bot.bot_id) }));
+   acts.append(execBtn('exec-mini-btn', execT('봇 관리', 'Bot Manager'), () => execInspectBotSafe(bot.bot_id), { 'data-inspect-bot-id': execStr(bot.bot_id) }));
+   li.append(main, acts); ul.append(li);
   }
   botSec.append(ul);
  }
  body.append(botSec);
 
+ if (st.botId || items.length) {
+  const msgSec = execEl('section', 'exec-d-section' + (st.botId ? ' is-focused' : ''));
+  msgSec.dataset.execBotMessagesScope = st.botId || 'all';
+  msgSec.append(execEl('h3', 'exec-d-section-title', execT((st.botId ? execPeerLabelById(st.botId) + ' 미전달 메시지' : '봇 미전달 원문 메시지') + ' (' + items.length + ' / 전체 ' + st.filteredTotal + ')', (st.botId ? execPeerLabelById(st.botId) + ' Undelivered' : 'Bot Undelivered Messages') + ' (' + items.length + ' / ' + st.filteredTotal + ')')));
+  if (st.loading && !items.length) msgSec.append(execEl('p', 'exec-empty-msg', execT('미전달 원문 목록을 불러오는 중…', 'Loading undelivered messages…')));
+  else if (!items.length) msgSec.append(execEl('p', 'exec-empty-msg', execT('해당 조건의 미전달 메시지가 없습니다.', 'No undelivered messages match this filter.')));
+  else {
+   const mUl = execEl('ul', 'exec-d-list');
+   for (const msg of items) {
+    const mLi = execEl('li', 'exec-d-item'), mMain = execEl('div', 'exec-d-item-main'), origRoom = execStr(msg.room_id).trim();
+    mLi.dataset.execBotMsgId = String(msg.message_id);
+    const roomLabel = origRoom ? (execStr(msg.room_name || origRoom) + ' (' + origRoom + ')') : execT('원본 방 없음 (room_id=null)', 'No room_id');
+    const ageStr = msg.age_sec != null ? (' · ' + execFormatAgeSec(msg.age_sec)) : '', errStr = msg.error ? (' · ' + execT('오류: ', 'Err: ') + execStr(msg.error)) : '';
+    mMain.append(execEl('div', 'exec-d-item-meta', '#' + msg.message_id + ' · ' + execStr(msg.from_label || msg.from_id) + ' -> ' + execStr(msg.to_label || msg.to_id) + ' · ' + execFormatTimeShort(msg.sent_at || msg.created_at) + ageStr), execEl('div', 'exec-d-item-meta', execT('원본 방: ', 'Room: ') + roomLabel + errStr), execEl('p', 'exec-d-item-preview', execStr(msg.body || msg.preview)));
+    const mActs = execEl('div', 'exec-d-item-acts');
+    const targetRoom = origRoom || ('direct:' + msg.to_id);
+    mActs.append(execBtn('exec-mini-btn', origRoom ? execT('대화방/원문 열기', 'Open Room') : execT('1:1 대화방', 'Direct Room'), () => execOpenRoomSafe(targetRoom), { 'data-open-room-id': targetRoom }));
+    mLi.append(mMain, mActs); mUl.append(mLi);
+   }
+   msgSec.append(mUl);
+   if (st.hasMore) {
+    const rem = Math.max(0, st.filteredTotal - items.length);
+    const moreBtn = execBtn('exec-mini-btn', st.loadingMore ? execT('불러오는 중…', 'Loading…') : execT('더 보기 (남은 ' + rem + '건)', 'Load more (' + rem + ' remaining)'), () => { void loadExecBotDelivery(true); }, { 'data-exec-bot-load-more': '1' });
+    moreBtn.disabled = st.loadingMore; msgSec.append(moreBtn);
+   }
+  }
+  body.append(msgSec);
+ }
+
  if (orphanTotal > 0) {
-  const details = execEl('details', 'exec-orphan-details');
-  details.append(execEl('summary', '', execT('레거시 · 미등록 대상 미전달 (' + orphanTotal + '건 · 봇 큐 집계 제외)', 'Legacy / Orphan undelivered (' + orphanTotal + ' · excluded from bot queue)')));
-  const oUl = execEl('ul', 'exec-d-list');
-  for (const orp of orphans.slice(0, 15)) {
-   const oLi = execEl('li', 'exec-d-item');
-   const oMain = execEl('div', 'exec-d-item-main');
-   oMain.append(execEl('div', 'exec-d-item-meta', '#' + orp.message_id + ' · to=' + execStr(orp.to_id) + ' · ' + execFormatTimeShort(orp.created_at)), execEl('p', 'exec-d-item-preview', execStr(orp.preview)));
-   oLi.append(oMain);
-   oUl.append(oLi);
+  const details = execEl('details', 'exec-orphan-details'), oUl = execEl('ul', 'exec-d-list');
+  if (st.focusOrphans) details.open = true;
+  details.append(execEl('summary', '', execT('레거시 · 미등록 대상 미전달 (' + orphans.length + ' / 전체 ' + orphanTotal + '건 · 봇 큐 집계 제외)', 'Legacy / Orphan undelivered (' + orphans.length + ' / ' + orphanTotal + ' · excluded from bot queue)')));
+  for (const orp of orphans) {
+   const oLi = execEl('li', 'exec-d-item'), oMain = execEl('div', 'exec-d-item-main'), oRoom = execStr(orp.room_id).trim();
+   oLi.dataset.execOrphanMsgId = String(orp.message_id);
+   oMain.append(execEl('div', 'exec-d-item-meta', '#' + orp.message_id + ' · to=' + execStr(orp.to_id) + (oRoom ? (' · ' + oRoom) : '') + ' · ' + execFormatTimeShort(orp.sent_at || orp.created_at)), execEl('p', 'exec-d-item-preview', execStr(orp.body || orp.preview)));
+   oLi.append(oMain); oUl.append(oLi);
   }
   details.append(oUl);
+  if (st.orphanHasMore) {
+   const rem = Math.max(0, orphanTotal - orphans.length);
+   const oMore = execBtn('exec-mini-btn', st.orphanLoadingMore ? execT('불러오는 중…', 'Loading…') : execT('고아 목록 더 보기 (남은 ' + rem + '건)', 'Load more orphans (' + rem + ')'), () => { void loadMoreExecOrphans(); }, { 'data-exec-orphan-load-more': '1' });
+   oMore.disabled = st.orphanLoadingMore; details.append(oMore);
+  }
   body.append(details);
  }
 
  const foot = execEl('footer', 'exec-drawer-foot');
- foot.append(execEl('span', 'exec-d-item-meta', execT('단순 오프라인은 장애가 아니며 재연결 시 자동 전달됩니다.', 'Offline bots auto-receive queued messages on reconnect.')), execBtn('exec-mini-btn', execT('새로고침', 'Refresh'), () => { void loadExecBotDelivery(); }));
-
- const nodes = [head, toolbar];
- if (confirmBox) nodes.push(confirmBox);
- if (statusNode) nodes.push(statusNode);
- nodes.push(body, foot);
+ foot.append(execEl('span', 'exec-d-item-meta', execT('단순 오프라인은 장애가 아니며 재연결 시 자동 전달됩니다.', 'Offline bots auto-receive queued messages on reconnect.')), execBtn('exec-mini-btn', execT('새로고침', 'Refresh'), () => { void loadExecBotDelivery(false); }));
+ const nodes = [head, toolbar]; if (confirmBox) nodes.push(confirmBox); if (statusNode) nodes.push(statusNode); nodes.push(body, foot);
  drawer.replaceChildren(...nodes);
 }
 

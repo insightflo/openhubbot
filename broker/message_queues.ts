@@ -71,12 +71,19 @@ interface RawUndeliveredRow {
   room_id: string | null;
 }
 
-const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요)\]/;
+const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요|장애)\]/;
 const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
 const TASK_ROOM_CUE_RE = /(승인|확인|검토|결정)/;
+const SILENT_ROUTINE_TEXT_RE = /(\[(?:무음|silent|keepalive|heartbeat)\]|keepalive|변동\s*없음|변경\s*없음|이상\s*없음|정상\s*유지|\bno\s+changes?\b)/i;
 const ACK_CHUNK_SIZE = 100;
 const MAX_ACK_IDS = 10_000;
 const RETRY_COOLDOWN_MS = 15_000;
+
+function ageSecFromIso(iso: string, nowMs: number): number {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.max(0, Math.floor((nowMs - parsed) / 1000));
+}
 
 function previewText(raw: string, maxLen = 200): string {
   const flat = String(raw ?? "").replace(/\s+/g, " ").trim();
@@ -162,7 +169,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     return effectiveId;
   }
 
-  function loadActionClassifierSets(): { pendingApprovalMsgIds: Set<number>; openQuestionMsgIds: Set<number> } {
+  function loadActionClassifierSets(): {
+    pendingApprovalMsgIds: Set<number>;
+    openQuestionMsgIds: Set<number>;
+    quietedBriefingMsgIds: Set<number>;
+    mutedNotifySenderIds: Set<string>;
+  } {
     const pendingApprovalMsgIds = new Set<number>();
     const approvalRows = db.query(
       "SELECT source_message_id, relay_message_id FROM human_approvals WHERE status = 'pending'",
@@ -184,30 +196,66 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       /* person_questions table may not exist in isolated unit tests */
     }
 
-    return { pendingApprovalMsgIds, openQuestionMsgIds };
+    const quietedBriefingMsgIds = new Set<number>();
+    try {
+      const briefingRows = db.query(
+        "SELECT source_message_id FROM hubbot_briefing_items WHERE source_message_id IS NOT NULL",
+      ).all() as Array<{ source_message_id: number | null }>;
+      for (const row of briefingRows) {
+        if (row.source_message_id !== null) quietedBriefingMsgIds.add(Number(row.source_message_id));
+      }
+    } catch {
+      /* hubbot_briefing_items may not exist in isolated unit tests */
+    }
+
+    const mutedNotifySenderIds = new Set<string>();
+    try {
+      const mutedPeers = db.query(
+        "SELECT id FROM peers WHERE LOWER(COALESCE(notify_mode, '')) = 'off' OR (notify_mode IS NULL AND COALESCE(notify_muted, 0) = 1)",
+      ).all() as Array<{ id: string }>;
+      for (const row of mutedPeers) mutedNotifySenderIds.add(row.id);
+    } catch {
+      /* notify_mode column may not exist in minimal schemas */
+    }
+
+    return { pendingApprovalMsgIds, openQuestionMsgIds, quietedBriefingMsgIds, mutedNotifySenderIds };
   }
 
   function classifyHumanUnreadAction(
     row: RawUndeliveredRow,
-    sets: { pendingApprovalMsgIds: Set<number>; openQuestionMsgIds: Set<number> },
-  ): { requires_action: boolean; action_reason: string | null } {
+    sets: {
+      pendingApprovalMsgIds: Set<number>;
+      openQuestionMsgIds: Set<number>;
+      quietedBriefingMsgIds: Set<number>;
+      mutedNotifySenderIds: Set<string>;
+    },
+  ): { requires_action: boolean; action_reason: string | null; is_silent_routine: boolean; silent_reason: string | null } {
     if (sets.pendingApprovalMsgIds.has(row.id)) {
-      return { requires_action: true, action_reason: "pending_approval" };
+      return { requires_action: true, action_reason: "pending_approval", is_silent_routine: false, silent_reason: null };
     }
     if (sets.openQuestionMsgIds.has(row.id)) {
-      return { requires_action: true, action_reason: "question_open" };
+      return { requires_action: true, action_reason: "question_open", is_silent_routine: false, silent_reason: null };
     }
     const text = String(row.text ?? "");
     if (ACTION_TEXT_RE.test(text)) {
-      return { requires_action: true, action_reason: "approval_request" };
+      return { requires_action: true, action_reason: "approval_request", is_silent_routine: false, silent_reason: null };
     }
     if (
       TASK_ACTION_TEXT_RE.test(text)
       || (typeof row.room_id === "string" && row.room_id.startsWith("task:") && TASK_ROOM_CUE_RE.test(text))
     ) {
-      return { requires_action: true, action_reason: "task_mention" };
+      return { requires_action: true, action_reason: "task_mention", is_silent_routine: false, silent_reason: null };
     }
-    return { requires_action: false, action_reason: null };
+    if (sets.quietedBriefingMsgIds.has(row.id)) {
+      return { requires_action: false, action_reason: null, is_silent_routine: true, silent_reason: "briefing_quieted" };
+    }
+    if (sets.mutedNotifySenderIds.has(row.from_id)) {
+      return { requires_action: false, action_reason: null, is_silent_routine: true, silent_reason: "sender_notify_off" };
+    }
+    if (SILENT_ROUTINE_TEXT_RE.test(text)) {
+      return { requires_action: false, action_reason: null, is_silent_routine: true, silent_reason: "routine_no_change" };
+    }
+    return { requires_action: false, action_reason: null, is_silent_routine: false, silent_reason: null };
   }
 
   function effectiveRoomKeyForHumanMsg(row: Pick<RawUndeliveredRow, "room_id" | "from_id">): string {
@@ -215,12 +263,13 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   }
 
   function getHumanUnread(searchParams: URLSearchParams, opts?: { humanPeerId?: string | null }) {
+    const nowMs = Date.now();
     const roomFilter = (searchParams.get("room_id") ?? "").trim() || null;
     const sinceIso = parseIsoParam(searchParams.get("since"), "since", RequestValidationError);
     const untilIso = parseIsoParam(searchParams.get("until"), "until", RequestValidationError);
     const rawKind = (searchParams.get("kind") ?? "all").trim().toLowerCase() || "all";
-    if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info") {
-      throw new RequestValidationError("kind must be one of all, action, info");
+    if (rawKind !== "all" && rawKind !== "action" && rawKind !== "info" && rawKind !== "silent") {
+      throw new RequestValidationError("kind must be one of all, action, info, silent");
     }
     const limit = parseIntParam(searchParams.get("limit"), 50, 1, 200, "limit", RequestValidationError);
     const offset = parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError);
@@ -233,6 +282,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         server_total: 0,
         action_count: 0,
         info_count: 0,
+        silent_routine_count: 0,
+        actionable_total: 0,
+        limit,
+        offset,
+        has_more: false,
         human_peer_id: null,
         by_room: [],
         items: [],
@@ -269,20 +323,27 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     let actionCount = 0;
     let infoCount = 0;
+    let silentRoutineCount = 0;
     for (const entry of classified) {
       if (entry.requires_action) actionCount += 1;
       else infoCount += 1;
+      if (entry.is_silent_routine) silentRoutineCount += 1;
     }
 
     const filtered = rawKind === "all"
       ? classified
-      : classified.filter((entry) => (rawKind === "action" ? entry.requires_action : !entry.requires_action));
+      : rawKind === "action"
+        ? classified.filter((entry) => entry.requires_action)
+        : rawKind === "silent"
+          ? classified.filter((entry) => entry.is_silent_routine)
+          : classified.filter((entry) => !entry.requires_action);
 
     const byRoomMap = new Map<string, {
       room_id: string;
       room_name: string;
       count: number;
       action_count: number;
+      silent_count: number;
       oldest_at: string;
       latest_at: string;
     }>();
@@ -296,12 +357,14 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           room_name: resolveRoomName(entry.row.room_id, entry.row.from_id, roomNames, peerLabels),
           count: 1,
           action_count: entry.requires_action ? 1 : 0,
+          silent_count: entry.is_silent_routine ? 1 : 0,
           oldest_at: entry.row.sent_at,
           latest_at: entry.row.sent_at,
         });
       } else {
         existing.count += 1;
         if (entry.requires_action) existing.action_count += 1;
+        if (entry.is_silent_routine) existing.silent_count += 1;
         if (entry.row.sent_at < existing.oldest_at) existing.oldest_at = entry.row.sent_at;
         if (entry.row.sent_at > existing.latest_at) existing.latest_at = entry.row.sent_at;
       }
@@ -311,16 +374,22 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       b.latest_at.localeCompare(a.latest_at) || b.count - a.count,
     );
 
-    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason }) => ({
+    const items = filtered.slice(offset, offset + limit).map(({ row, requires_action, action_reason, is_silent_routine, silent_reason }) => ({
       message_id: row.id,
       room_id: row.room_id,
       room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
       from_id: row.from_id,
+      from_alias: row.from_alias,
       from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
       preview: previewText(row.text),
+      body: row.text,
       created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
       requires_action,
       action_reason,
+      is_silent_routine,
+      silent_reason,
     }));
 
     return {
@@ -329,6 +398,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       server_total: serverTotal,
       action_count: actionCount,
       info_count: infoCount,
+      silent_routine_count: silentRoutineCount,
+      actionable_total: Math.max(0, scoped.length - silentRoutineCount),
+      limit,
+      offset,
+      has_more: offset + items.length < filtered.length,
       human_peer_id: primaryHumanId,
       by_room,
       items,
@@ -339,11 +413,22 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     total: number;
     action_count: number;
     info_count: number;
+    silent_routine_count: number;
+    actionable_total: number;
+    oldest_action_at: string | null;
     human_peer_id: string | null;
   } {
     const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
     if (humanPeerIds.length === 0) {
-      return { total: 0, action_count: 0, info_count: 0, human_peer_id: null };
+      return {
+        total: 0,
+        action_count: 0,
+        info_count: 0,
+        silent_routine_count: 0,
+        actionable_total: 0,
+        oldest_action_at: null,
+        human_peer_id: null,
+      };
     }
     const ph = humanPeerIds.map(() => "?").join(", ");
     const rows = db.query(
@@ -353,13 +438,23 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     ).all(...humanPeerIds) as RawUndeliveredRow[];
     const sets = loadActionClassifierSets();
     let actionCount = 0;
+    let silentRoutineCount = 0;
+    let oldestActionAt: string | null = null;
     for (const row of rows) {
-      if (classifyHumanUnreadAction(row, sets).requires_action) actionCount += 1;
+      const cls = classifyHumanUnreadAction(row, sets);
+      if (cls.requires_action) {
+        actionCount += 1;
+        if (!oldestActionAt || row.sent_at < oldestActionAt) oldestActionAt = row.sent_at;
+      }
+      if (cls.is_silent_routine) silentRoutineCount += 1;
     }
     return {
       total: rows.length,
       action_count: actionCount,
       info_count: rows.length - actionCount,
+      silent_routine_count: silentRoutineCount,
+      actionable_total: Math.max(0, rows.length - silentRoutineCount),
+      oldest_action_at: oldestActionAt,
       human_peer_id: primaryHumanId,
     };
   }
@@ -374,8 +469,9 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const hasMessageIds = Object.prototype.hasOwnProperty.call(body, "message_ids") && body.message_ids !== undefined;
     const hasRoomId = Object.prototype.hasOwnProperty.call(body, "room_id") && body.room_id !== undefined;
-    if (!hasMessageIds && !hasRoomId) {
-      throw new RequestValidationError("either message_ids or room_id is required");
+    const hasSilentOnly = body.silent_only === true;
+    if (!hasMessageIds && !hasRoomId && !hasSilentOnly) {
+      throw new RequestValidationError("either message_ids, room_id, or silent_only: true is required");
     }
     if (hasMessageIds && hasRoomId) {
       throw new RequestValidationError("provide either message_ids or room_id, not both");
@@ -386,10 +482,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       return { ok: true, acked_count: 0, remaining_total: 0, human_peer_id: null };
     }
 
-    let mode: "message_ids" | "room_id";
+    let mode: "message_ids" | "room_id" | "silent_all";
     let targetIds: number[] = [];
     let roomIdArg: string | null = null;
-    let scopeArg: "info_only" | "all" = "info_only";
+    let scopeArg: "info_only" | "silent_only" | "all" = "info_only";
 
     if (hasMessageIds) {
       mode = "message_ids";
@@ -407,6 +503,19 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         dedup.add(raw);
       }
       targetIds = [...dedup];
+    } else if (hasSilentOnly && !hasRoomId) {
+      mode = "silent_all";
+      scopeArg = "silent_only";
+      const humanPh0 = humanPeerIds.map(() => "?").join(", ");
+      const candidates = db.query(
+        `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+         FROM messages
+         WHERE delivered = 0 AND to_id IN (${humanPh0})`,
+      ).all(...humanPeerIds) as RawUndeliveredRow[];
+      const sets = loadActionClassifierSets();
+      targetIds = candidates
+        .filter((row) => classifyHumanUnreadAction(row, sets).is_silent_routine)
+        .map((row) => row.id);
     } else {
       mode = "room_id";
       roomIdArg = typeof body.room_id === "string" ? body.room_id.trim() : "";
@@ -414,8 +523,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const rawScope = body.scope === undefined || body.scope === null || body.scope === ""
         ? "info_only"
         : String(body.scope).trim().toLowerCase();
-      if (rawScope !== "info_only" && rawScope !== "all") {
-        throw new RequestValidationError("scope must be 'info_only' or 'all'");
+      if (rawScope !== "info_only" && rawScope !== "silent_only" && rawScope !== "all") {
+        throw new RequestValidationError("scope must be 'info_only', 'silent_only', or 'all'");
       }
       scopeArg = rawScope;
 
@@ -442,6 +551,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const sets = loadActionClassifierSets();
         targetIds = roomMatched
           .filter((row) => !classifyHumanUnreadAction(row, sets).requires_action)
+          .map((row) => row.id);
+      } else if (scopeArg === "silent_only") {
+        const sets = loadActionClassifierSets();
+        targetIds = roomMatched
+          .filter((row) => classifyHumanUnreadAction(row, sets).is_silent_routine)
           .map((row) => row.id);
       } else {
         targetIds = roomMatched.map((row) => row.id);
@@ -510,6 +624,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
   }
 
   function getBotDelivery(searchParams?: URLSearchParams) {
+    const nowMs = Date.now();
     const botIdFilter = (searchParams?.get("bot_id") ?? "").trim() || null;
     const rawStatus = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
     if (rawStatus !== "all" && rawStatus !== "online" && rawStatus !== "offline") {
@@ -520,6 +635,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       : 50;
     const offset = searchParams
       ? parseIntParam(searchParams.get("offset"), 0, 0, 100_000, "offset", RequestValidationError)
+      : 0;
+    const orphanLimit = searchParams
+      ? parseIntParam(searchParams.get("orphan_limit"), 50, 1, 200, "orphan_limit", RequestValidationError)
+      : 50;
+    const orphanOffset = searchParams
+      ? parseIntParam(searchParams.get("orphan_offset"), 0, 0, 100_000, "orphan_offset", RequestValidationError)
       : 0;
 
     const allPeers = db.query(
@@ -558,6 +679,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     let onlineBotStuckTotal = 0;
     let offlineBotQueuedTotal = 0;
+    let oldestOnlineStuckAt: string | null = null;
 
     const byBotMap = new Map<string, {
       bot_id: string;
@@ -574,8 +696,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     for (const { row, peer } of botRows) {
       const isOnline = peer.status === "online";
-      if (isOnline) onlineBotStuckTotal += 1;
-      else offlineBotQueuedTotal += 1;
+      if (isOnline) {
+        onlineBotStuckTotal += 1;
+        if (!oldestOnlineStuckAt || row.sent_at < oldestOnlineStuckAt) oldestOnlineStuckAt = row.sent_at;
+      } else {
+        offlineBotQueuedTotal += 1;
+      }
 
       const existing = byBotMap.get(peer.id);
       if (!existing) {
@@ -584,12 +710,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const hasSse = deps.hasActiveSseSubscriber(peer);
         const canRetry = !muted && (isOnline || hasSse || hasWake);
         const retryPolicyNote = muted
-          ? "음소거 상태 — 재전송 보류"
+          ? "음소거 상태 - 재전송 보류"
           : isOnline
-            ? "온라인 상태 — SSE 재전송 알림 가능"
+            ? "온라인 상태 - SSE 재전송 알림 가능"
             : hasWake
-              ? "오프라인 — wake hook 깨우기 가능"
-              : "오프라인(wake hook 없음) — 재연결 시 자동 전달";
+              ? "오프라인 - wake hook 깨우기 가능"
+              : "오프라인(wake hook 없음) - 재연결 시 자동 전달";
         byBotMap.set(peer.id, {
           bot_id: peer.id,
           bot_label: (peer.alias ?? "").trim() || peer.id,
@@ -624,36 +750,57 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       })
       .sort((a, b) => b.count - a.count || a.oldest_at.localeCompare(b.oldest_at));
 
-    const items = filteredBotRows.slice(offset, offset + limit).map(({ row, peer }) => ({
+    const pageRows = filteredBotRows.slice(offset, offset + limit);
+    const items = pageRows.map(({ row, peer }) => ({
       message_id: row.id,
       to_id: row.to_id,
       to_label: (peer.alias ?? "").trim() || peer.id,
       from_id: row.from_id,
+      from_alias: row.from_alias,
       from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
       room_id: row.room_id,
-      room_name: resolveRoomName(row.room_id, peer.id, roomNames, peerLabels),
+      room_name: row.room_id ? resolveRoomName(row.room_id, peer.id, roomNames, peerLabels) : null,
       preview: previewText(row.text),
+      body: row.text,
       created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
+      status: peer.status,
+      error: peer.backend_error ?? null,
     }));
 
-    const orphans = orphanRows.slice(0, 100).map((row) => ({
+    const orphanSlice = orphanRows.slice(orphanOffset, orphanOffset + orphanLimit);
+    const orphans = orphanSlice.map((row) => ({
       message_id: row.id,
       to_id: row.to_id,
       from_id: row.from_id,
+      from_alias: row.from_alias,
       from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
       room_id: row.room_id,
-      room_name: resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels),
+      room_name: row.room_id ? resolveRoomName(row.room_id, row.from_id, roomNames, peerLabels) : null,
       preview: previewText(row.text),
+      body: row.text,
       created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
     }));
 
     return {
       ok: true,
       total: botRows.length,
       filtered_total: filteredBotRows.length,
+      limit,
+      offset,
+      has_more: offset + items.length < filteredBotRows.length,
+      ids: filteredBotRows.map(({ row }) => row.id),
       online_bot_stuck_total: onlineBotStuckTotal,
       offline_bot_queued_total: offlineBotQueuedTotal,
+      oldest_online_stuck_at: oldestOnlineStuckAt,
       orphan_total: orphanRows.length,
+      orphan_limit: orphanLimit,
+      orphan_offset: orphanOffset,
+      orphan_has_more: orphanOffset + orphans.length < orphanRows.length,
+      orphan_ids: orphanRows.map((row) => row.id),
       by_bot,
       items,
       orphans,
