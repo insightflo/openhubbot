@@ -389,6 +389,20 @@ interface DecisionItem {
   severity_rank: number;
   title: string;
   detail: string;
+  question?: string;
+  situation?: string;
+  raised?: string;
+  options?: string[];
+  recommend?: string;
+  reason?: string;
+  source?: string;
+  approval_id?: number | null;
+  shown_message_id?: number | null;
+  created_at?: string | null;
+  state?: string;
+  is_expired?: boolean;
+  anchor_status?: "exact_message" | "exact_room" | "none";
+  has_context_gap?: boolean;
   due_at: string | null;
   room_id: string | null;
   task_id: number | null;
@@ -871,11 +885,24 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       title: string;
       question: string;
       situation: string;
+      raised: string;
+      options_json: string;
+      recommend: string;
+      reason: string;
       due_at: string;
+      source: string;
+      key: string;
+      approval_id: number | null;
+      shown_message_id: number | null;
+      created_at: string;
+      state: string;
+      outcome: string;
     }> = [];
     try {
       openQuestions = db.query(
-        `SELECT id, bot_id, task_id, title, question, situation, due_at
+        `SELECT id, bot_id, task_id, title, question, situation, raised, options_json,
+                recommend, reason, due_at, source, key, approval_id, shown_message_id,
+                created_at, state, outcome
          FROM person_questions
          WHERE hub_id = 'default' AND state IN ('new', 'open')
          ORDER BY id ASC`,
@@ -1460,6 +1487,24 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     }
 
     for (const q of openQuestions) {
+      let opts: string[] = [];
+      try {
+        const parsedOpts = JSON.parse(q.options_json || "[]");
+        if (Array.isArray(parsedOpts)) {
+          opts = parsedOpts.map((v) => String(v ?? "").trim()).filter(Boolean);
+        }
+      } catch {
+        opts = [];
+      }
+      const dueMs = q.due_at ? Date.parse(q.due_at) : NaN;
+      const isExpired = Number.isFinite(dueMs) && dueMs < winEndMs;
+      const sit = String(q.situation || "").trim();
+      const qText = String(q.question || "").trim();
+      const summaryParts = [sit || String(q.raised || "").trim(), qText].filter((s, idx, arr) => s && arr.indexOf(s) === idx);
+      const richDetail = summaryParts.join(" · ").slice(0, 320);
+      const anchorStatus: "exact_message" | "exact_room" | "none" = q.shown_message_id
+        ? "exact_message"
+        : (q.task_id ? "exact_room" : "none");
       decisionsRaw.push({
         id: `question:${q.id}`,
         source_kind: "person_question",
@@ -1467,15 +1512,29 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         category: "blocked",
         category_label: "대표 확인 필요",
         severity_rank: 2,
-        title: q.title || q.question.slice(0, 80) || "확인 질문",
-        detail: (q.question || q.situation || "").slice(0, 240),
+        title: q.title || qText.slice(0, 80) || "확인 질문",
+        detail: richDetail,
+        question: qText,
+        situation: sit,
+        raised: String(q.raised || ""),
+        options: opts,
+        recommend: String(q.recommend || ""),
+        reason: String(q.reason || ""),
+        source: q.source || "",
+        approval_id: q.approval_id ?? null,
+        shown_message_id: q.shown_message_id ?? null,
+        created_at: q.created_at || null,
+        state: q.state || "open",
+        is_expired: isExpired,
+        anchor_status: anchorStatus,
+        has_context_gap: opts.length === 0 || (!sit && !String(q.raised || "").trim()) || anchorStatus === "none",
         due_at: q.due_at || null,
         room_id: null,
         task_id: q.task_id,
         bot_id: q.bot_id || null,
         unit_id: null,
-        action_label: "답변하기",
-        action_target: q.bot_id ? `direct:${q.bot_id}` : `direct:${deps.hubBotId}`,
+        action_label: opts.length > 0 ? "상세 · 답변" : "상세 · 보완",
+        action_target: `/api/executive-overview/decisions/question:${q.id}`,
       });
     }
 
@@ -1488,14 +1547,18 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         category_label: oc.decision ? "조직 결정 필요" : "조직 이슈",
         severity_rank: 2,
         title: oc.title || oc.key,
-        detail: (oc.summary || "").slice(0, 240),
+        detail: (oc.summary || "").slice(0, 320),
+        situation: oc.summary || "",
+        created_at: oc.opened_at || null,
+        state: oc.state || "person",
+        anchor_status: oc.key.startsWith("room:") ? "exact_room" : "none",
+        room_id: oc.key.startsWith("room:") ? oc.key.slice("room:".length) : null,
         due_at: null,
-        room_id: oc.bot_id ? `direct:${oc.bot_id}` : null,
         task_id: null,
         bot_id: oc.bot_id || null,
         unit_id: null,
-        action_label: "이슈 확인",
-        action_target: oc.bot_id ? `direct:${oc.bot_id}` : `direct:${deps.hubBotId}`,
+        action_label: "상세 확인",
+        action_target: `/api/executive-overview/decisions/org_case:${encodeURIComponent(oc.key)}`,
       });
     }
 

@@ -63,7 +63,7 @@ class DashboardModulesTest(unittest.TestCase):
     """Test 2: modular sources exist, are non-empty, and stay under 2,500 lines."""
 
     def test_module_files_exist_nonempty_and_under_line_cap(self) -> None:
-        expected_counts = {"styles": 13, "markup": 3, "js": 50}
+        expected_counts = {"styles": 14, "markup": 3, "js": 51}
         modules: list[Path] = []
         for subdir in MODULE_DIRS:
             directory = DASHBOARD_DIR / subdir
@@ -98,13 +98,13 @@ class DashboardModulesTest(unittest.TestCase):
         # 68-unified-search-inbox.js (unified search & inbox switcher tabs), and
         # 76-messenger-job-cards.js with 37-job-cards.css (job cards in chat), and
         # 75-hubbot-ask-rules.js (what HubBot no longer asks about).
-        self.assertEqual(len(modules), 66)
+        self.assertEqual(len(modules), 68)
         self.assertTrue(TEMPLATE_PATH.is_file(), "missing index.template.html")
         template_includes = re.findall(
             r"<!-- @include ([^\s]+?) -->",
             TEMPLATE_PATH.read_text(encoding="utf-8"),
         )
-        self.assertEqual(len(template_includes), 66)
+        self.assertEqual(len(template_includes), 68)
         self.assertEqual(
             sorted(template_includes),
             sorted(m.relative_to(DASHBOARD_DIR).as_posix() for m in modules),

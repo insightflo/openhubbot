@@ -1,0 +1,1805 @@
+// SSOT CEO Decision Workspace backend (Issue #500).
+//
+// Exposes read-only, full-context decision queue & detail queries plus
+// confirmation-gated, CAS/idempotency-fenced actions across all decision
+// sources (person_questions, human_approvals, org_review_cases,
+// hub_open_incidents, task_review, business_review, bot_degraded).
+//
+// Key invariants:
+//   1. Reading the queue or opening any item detail is 100% read-only (zero DB writes).
+//   2. NEVER fabricates options, recommendations, or cost/impact numbers; missing
+//      fields are surfaced explicitly so the CEO can request bot clarification.
+//   3. NEVER hardcodes latest `direct:<bot>` DM fallback when no exact anchor
+//      exists; returns exact `room_id + message_id` + surrounding messages
+//      (preserving `question_id` on shared briefings) or honest `status: "none"`.
+//   4. Approvals continue to use the official `POST /api/approvals/:id/decide`
+//      contract; `person_questions` answers/defers/clarifications write to SSOT
+//      inside an immediate transaction with `confirm: true`, revision/state CAS,
+//      and `idempotency_key` deduplication.
+
+import { createHash } from "node:crypto";
+import type { Database } from "bun:sqlite";
+
+export type DecisionSourceKind =
+  | "approval"
+  | "person_question"
+  | "org_case"
+  | "incident"
+  | "bot_degraded"
+  | "task_review"
+  | "business_review";
+
+export interface DecisionContextMessage {
+  id: number;
+  room_id: string | null;
+  from_id: string;
+  from_alias: string | null;
+  text: string;
+  sent_at: string;
+  is_anchor: boolean;
+}
+
+export interface DecisionSourceAnchor {
+  status: "exact_message" | "exact_room" | "none";
+  room_id: string | null;
+  message_id: number | null;
+  sent_at: string | null;
+  shared_briefing: boolean;
+  shared_question_ids: number[];
+  question_id: number | null;
+  context_messages: DecisionContextMessage[];
+  reason: string | null;
+  can_request_bot_clarification: boolean;
+  target_bot_id: string | null;
+}
+
+export interface CeoDecisionsDeps {
+  db: Database;
+  hubId: string;
+  hubBotId: string;
+  peerLabel: (peerId: string) => string;
+  isValidBot: (peerId: string) => boolean;
+  sendClarificationMessage: (input: {
+    targetBotId: string;
+    text: string;
+    roomId?: string | null;
+  }) => { ok: boolean; message_id?: number; room_id?: string | null; error?: string };
+  notifyBotDecision: (botId: string, text: string) => void;
+  clearBriefingByKey?: (key: string) => void;
+  clearLedgerMark?: (ledgerId: number, outcome: string) => void;
+  onStateChanged?: () => void;
+  now?: () => Date;
+}
+
+interface PersonQuestionFullRow {
+  id: number;
+  hub_id: string;
+  key: string;
+  source: string;
+  bot_id: string;
+  task_id: number | null;
+  state: string;
+  title: string;
+  question: string;
+  situation: string;
+  raised: string;
+  options_json: string;
+  recommend: string;
+  reason: string;
+  due_at: string;
+  minor: number;
+  card: number;
+  approval_id: number | null;
+  own_card: number;
+  shown_count: number;
+  last_shown_at: string;
+  shown_message_id: number | null;
+  next_at: string;
+  outcome: string;
+  created_at: string;
+  closed_at: string;
+  follows: number | null;
+}
+
+interface ApprovalFullRow {
+  id: number;
+  requester_id: string;
+  requester_alias: string | null;
+  source_room_id: string | null;
+  source_message_id: number | null;
+  relay_message_id: number | null;
+  title: string;
+  summary: string;
+  status: string;
+  options_json: string | null;
+  selected_option: string | null;
+  decision_note: string | null;
+  decided_by: string | null;
+  created_at: string;
+  decided_at: string | null;
+  revision: number;
+  replaced_by: number | null;
+}
+
+interface OrgCaseFullRow {
+  key: string;
+  area: string;
+  title: string;
+  state: string;
+  cause: string;
+  summary: string;
+  done_when: string;
+  bot_id: string;
+  message_id: number | null;
+  opened_at: string;
+  fixed_at: string | null;
+  decision: number;
+}
+
+interface IncidentFullRow {
+  target_key: string;
+  title: string;
+  state: string;
+  opened_at: string;
+  opened_by: string;
+  resolved_at: string | null;
+}
+
+interface TaskSummaryRow {
+  id: number;
+  title: string;
+  description: string | null;
+  status: string;
+  due_at: string | null;
+  room_id: string | null;
+  assignees_json: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+interface LedgerRow {
+  id: number;
+  bot_id: string;
+  topic_key: string;
+  topic: string;
+  status: string;
+  summary: string;
+  next_action: string;
+  task_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MessageRow {
+  id: number;
+  room_id: string | null;
+  from_id: string;
+  from_alias: string | null;
+  text: string;
+  sent_at: string;
+}
+
+function parseOptionsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object" && typeof (item as Record<string, unknown>).label === "string") {
+          return String((item as Record<string, unknown>).label).trim();
+        }
+        return "";
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function normalizeTitleKey(raw: string): string {
+  return String(raw || "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function hashRevision(parts: ReadonlyArray<string | number | null | undefined>): string {
+  return createHash("sha256")
+    .update(parts.map((p) => (p === null || p === undefined ? "" : String(p))).join("\u001f"), "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function parseDueMs(dueAt: string | null | undefined): number | null {
+  const s = String(dueAt || "").trim();
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function parseDecisionCompositeId(rawId: string): { kind: DecisionSourceKind; sourceId: string } | null {
+  const trimmed = String(rawId || "").trim();
+  const idx = trimmed.indexOf(":");
+  if (idx <= 0 || idx === trimmed.length - 1) return null;
+  const prefix = trimmed.slice(0, idx);
+  const sourceId = trimmed.slice(idx + 1);
+  if (prefix === "question" || prefix === "person_question") {
+    return { kind: "person_question", sourceId };
+  }
+  if (
+    prefix === "approval" ||
+    prefix === "org_case" ||
+    prefix === "incident" ||
+    prefix === "task_review" ||
+    prefix === "business_review" ||
+    prefix === "bot_degraded"
+  ) {
+    return { kind: prefix, sourceId };
+  }
+  return null;
+}
+
+export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
+  const { db, hubId } = deps;
+  const now = deps.now ?? (() => new Date());
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS ceo_decision_actions (
+      hub_id TEXT NOT NULL DEFAULT 'default',
+      decision_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      action TEXT NOT NULL,
+      outcome_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (hub_id, decision_id, idempotency_key)
+    )
+  `);
+
+  function safeQueryAll<T>(sql: string, params: unknown[] = []): T[] {
+    try {
+      return db.query(sql).all(...params) as T[];
+    } catch {
+      return [];
+    }
+  }
+
+  function safeQueryGet<T>(sql: string, params: unknown[] = []): T | null {
+    try {
+      return (db.query(sql).get(...params) as T | null) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function loadMessageWindow(anchorMessageId: number, radius = 2): {
+    anchor: MessageRow;
+    messages: DecisionContextMessage[];
+  } | null {
+    const anchor = safeQueryGet<MessageRow>(
+      "SELECT id, room_id, from_id, from_alias, text, sent_at FROM messages WHERE id = ?",
+      [anchorMessageId],
+    );
+    if (!anchor) return null;
+    const roomId = anchor.room_id;
+    let before: MessageRow[] = [];
+    let after: MessageRow[] = [];
+    if (roomId) {
+      before = safeQueryAll<MessageRow>(
+        "SELECT id, room_id, from_id, from_alias, text, sent_at FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+        [roomId, anchor.id, radius],
+      ).reverse();
+      after = safeQueryAll<MessageRow>(
+        "SELECT id, room_id, from_id, from_alias, text, sent_at FROM messages WHERE room_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+        [roomId, anchor.id, radius],
+      );
+    }
+    const combined = [...before, anchor, ...after].map((m) => ({
+      id: m.id,
+      room_id: m.room_id,
+      from_id: m.from_id,
+      from_alias: m.from_alias || (m.from_id ? deps.peerLabel(m.from_id) : null),
+      text: String(m.text || "").slice(0, 600),
+      sent_at: m.sent_at,
+      is_anchor: m.id === anchor.id,
+    }));
+    return { anchor, messages: combined };
+  }
+
+  function loadRoomRecentMessages(roomId: string, limit = 5): DecisionContextMessage[] {
+    const rows = safeQueryAll<MessageRow>(
+      "SELECT id, room_id, from_id, from_alias, text, sent_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
+      [roomId, limit],
+    ).reverse();
+    return rows.map((m) => ({
+      id: m.id,
+      room_id: m.room_id,
+      from_id: m.from_id,
+      from_alias: m.from_alias || (m.from_id ? deps.peerLabel(m.from_id) : null),
+      text: String(m.text || "").slice(0, 600),
+      sent_at: m.sent_at,
+      is_anchor: false,
+    }));
+  }
+
+  function loadLinkedTask(taskId: number | null | undefined): TaskSummaryRow | null {
+    if (!taskId) return null;
+    return safeQueryGet<TaskSummaryRow>(
+      "SELECT id, title, description, status, due_at, room_id, assignees_json, created_at, updated_at FROM tasks WHERE id = ?",
+      [taskId],
+    );
+  }
+
+  function loadLinkedApproval(approvalId: number | null | undefined): ApprovalFullRow | null {
+    if (!approvalId) return null;
+    return safeQueryGet<ApprovalFullRow>(
+      `SELECT id, requester_id, requester_alias, source_room_id, source_message_id, relay_message_id,
+              title, summary, status, options_json, selected_option, decision_note, decided_by,
+              created_at, decided_at, revision, replaced_by
+         FROM human_approvals
+        WHERE id = ?`,
+      [approvalId],
+    );
+  }
+
+  function loadLinkedLedgerForQuestion(q: PersonQuestionFullRow): LedgerRow | null {
+    if (q.source !== "ledger") return null;
+    // Key pattern: `ledger:<bot_id>:<topic_key>` (optional `\n<part>`)
+    const baseKey = String(q.key || "").split("\n")[0] || "";
+    if (!baseKey.startsWith("ledger:")) return null;
+    const rest = baseKey.slice("ledger:".length);
+    const sep = rest.indexOf(":");
+    if (sep <= 0) return null;
+    const botId = rest.slice(0, sep);
+    const topicKey = rest.slice(sep + 1);
+    return safeQueryGet<LedgerRow>(
+      `SELECT id, bot_id, topic_key, topic, status, summary, next_action, task_id, created_at, updated_at
+         FROM shared_states
+        WHERE bot_id = ? AND topic_key = ?
+        ORDER BY id DESC LIMIT 1`,
+      [botId, topicKey],
+    );
+  }
+
+  function resolvePersonQuestionAnchor(
+    q: PersonQuestionFullRow,
+    linkedTask: TaskSummaryRow | null,
+    linkedApproval: ApprovalFullRow | null,
+  ): DecisionSourceAnchor {
+    const targetBot = (q.bot_id && deps.isValidBot(q.bot_id)) ? q.bot_id : deps.hubBotId;
+
+    // 1. Exact shown_message_id (briefing or direct question message)
+    if (q.shown_message_id) {
+      const win = loadMessageWindow(q.shown_message_id, 2);
+      if (win) {
+        const sharedRows = safeQueryAll<{ id: number }>(
+          "SELECT id FROM person_questions WHERE hub_id = ? AND shown_message_id = ? ORDER BY id ASC",
+          [hubId, q.shown_message_id],
+        );
+        const sharedIds = sharedRows.map((r) => r.id);
+        return {
+          status: "exact_message",
+          room_id: win.anchor.room_id,
+          message_id: win.anchor.id,
+          sent_at: win.anchor.sent_at,
+          shared_briefing: sharedIds.length > 1,
+          shared_question_ids: sharedIds,
+          question_id: q.id,
+          context_messages: win.messages,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+
+    // 2. Linked approval's exact source or relay message
+    if (linkedApproval) {
+      const msgId = linkedApproval.source_message_id || linkedApproval.relay_message_id;
+      if (msgId) {
+        const win = loadMessageWindow(msgId, 2);
+        if (win) {
+          return {
+            status: "exact_message",
+            room_id: win.anchor.room_id || linkedApproval.source_room_id,
+            message_id: win.anchor.id,
+            sent_at: win.anchor.sent_at,
+            shared_briefing: false,
+            shared_question_ids: [q.id],
+            question_id: q.id,
+            context_messages: win.messages,
+            reason: null,
+            can_request_bot_clarification: true,
+            target_bot_id: targetBot,
+          };
+        }
+      }
+      if (linkedApproval.source_room_id) {
+        return {
+          status: "exact_room",
+          room_id: linkedApproval.source_room_id,
+          message_id: null,
+          sent_at: null,
+          shared_briefing: false,
+          shared_question_ids: [q.id],
+          question_id: q.id,
+          context_messages: loadRoomRecentMessages(linkedApproval.source_room_id, 5),
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+
+    // 3. Linked task room
+    if (linkedTask?.room_id) {
+      return {
+        status: "exact_room",
+        room_id: linkedTask.room_id,
+        message_id: null,
+        sent_at: null,
+        shared_briefing: false,
+        shared_question_ids: [q.id],
+        question_id: q.id,
+        context_messages: loadRoomRecentMessages(linkedTask.room_id, 5),
+        reason: null,
+        can_request_bot_clarification: true,
+        target_bot_id: targetBot,
+      };
+    }
+
+    // 4. Org-review case origin with exact message_id or room:<id>
+    if (q.key.startsWith("queue:org-review:case:")) {
+      const caseKey = q.key.slice("queue:org-review:case:".length);
+      const oc = safeQueryGet<OrgCaseFullRow>("SELECT * FROM org_review_cases WHERE key = ?", [caseKey]);
+      if (oc?.message_id) {
+        const win = loadMessageWindow(oc.message_id, 2);
+        if (win) {
+          return {
+            status: "exact_message",
+            room_id: win.anchor.room_id,
+            message_id: win.anchor.id,
+            sent_at: win.anchor.sent_at,
+            shared_briefing: false,
+            shared_question_ids: [q.id],
+            question_id: q.id,
+            context_messages: win.messages,
+            reason: null,
+            can_request_bot_clarification: true,
+            target_bot_id: targetBot,
+          };
+        }
+      }
+      if (caseKey.startsWith("room:")) {
+        const rid = caseKey.slice("room:".length);
+        if (rid) {
+          return {
+            status: "exact_room",
+            room_id: rid,
+            message_id: null,
+            sent_at: null,
+            shared_briefing: false,
+            shared_question_ids: [q.id],
+            question_id: q.id,
+            context_messages: loadRoomRecentMessages(rid, 5),
+            reason: null,
+            can_request_bot_clarification: true,
+            target_bot_id: targetBot,
+          };
+        }
+      }
+    }
+
+    // 5. Honest "none" — NEVER fall back to latest direct:<bot> DM!
+    return {
+      status: "none",
+      room_id: null,
+      message_id: null,
+      sent_at: null,
+      shared_briefing: false,
+      shared_question_ids: [q.id],
+      question_id: q.id,
+      context_messages: [],
+      reason: "원본 대화방·메시지 연결 근거가 없습니다. 담당 봇에게 근거와 선택지 보완을 요청할 수 있습니다.",
+      can_request_bot_clarification: true,
+      target_bot_id: targetBot,
+    };
+  }
+
+  function resolveOrgCaseAnchor(oc: OrgCaseFullRow): DecisionSourceAnchor {
+    const targetBot = (oc.bot_id && deps.isValidBot(oc.bot_id)) ? oc.bot_id : deps.hubBotId;
+    if (oc.message_id) {
+      const win = loadMessageWindow(oc.message_id, 2);
+      if (win) {
+        return {
+          status: "exact_message",
+          room_id: win.anchor.room_id,
+          message_id: win.anchor.id,
+          sent_at: win.anchor.sent_at,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: win.messages,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+    if (oc.key.startsWith("room:")) {
+      const rid = oc.key.slice("room:".length);
+      if (rid) {
+        return {
+          status: "exact_room",
+          room_id: rid,
+          message_id: null,
+          sent_at: null,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: loadRoomRecentMessages(rid, 5),
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+    if (oc.key.startsWith("task:")) {
+      const tid = Number(oc.key.slice("task:".length));
+      const tk = Number.isInteger(tid) && tid > 0 ? loadLinkedTask(tid) : null;
+      if (tk?.room_id) {
+        return {
+          status: "exact_room",
+          room_id: tk.room_id,
+          message_id: null,
+          sent_at: null,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: loadRoomRecentMessages(tk.room_id, 5),
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+    if (oc.key.startsWith("approval:")) {
+      const aid = Number(oc.key.slice("approval:".length));
+      const ap = Number.isInteger(aid) && aid > 0 ? loadLinkedApproval(aid) : null;
+      const mid = ap?.source_message_id || ap?.relay_message_id || null;
+      if (mid) {
+        const win = loadMessageWindow(mid, 2);
+        if (win) {
+          return {
+            status: "exact_message",
+            room_id: win.anchor.room_id || ap?.source_room_id || null,
+            message_id: win.anchor.id,
+            sent_at: win.anchor.sent_at,
+            shared_briefing: false,
+            shared_question_ids: [],
+            question_id: null,
+            context_messages: win.messages,
+            reason: null,
+            can_request_bot_clarification: true,
+            target_bot_id: targetBot,
+          };
+        }
+      }
+    }
+    return {
+      status: "none",
+      room_id: null,
+      message_id: null,
+      sent_at: null,
+      shared_briefing: false,
+      shared_question_ids: [],
+      question_id: null,
+      context_messages: [],
+      reason: "원본 대화방·메시지 연결 근거가 없습니다.",
+      can_request_bot_clarification: true,
+      target_bot_id: targetBot,
+    };
+  }
+
+  function resolveApprovalAnchor(ap: ApprovalFullRow): DecisionSourceAnchor {
+    const targetBot = (ap.requester_id && deps.isValidBot(ap.requester_id)) ? ap.requester_id : deps.hubBotId;
+    const mid = ap.source_message_id || ap.relay_message_id;
+    if (mid) {
+      const win = loadMessageWindow(mid, 2);
+      if (win) {
+        return {
+          status: "exact_message",
+          room_id: win.anchor.room_id || ap.source_room_id,
+          message_id: win.anchor.id,
+          sent_at: win.anchor.sent_at,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: win.messages,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: targetBot,
+        };
+      }
+    }
+    if (ap.source_room_id) {
+      return {
+        status: "exact_room",
+        room_id: ap.source_room_id,
+        message_id: null,
+        sent_at: null,
+        shared_briefing: false,
+        shared_question_ids: [],
+        question_id: null,
+        context_messages: loadRoomRecentMessages(ap.source_room_id, 5),
+        reason: null,
+        can_request_bot_clarification: true,
+        target_bot_id: targetBot,
+      };
+    }
+    return {
+      status: "none",
+      room_id: null,
+      message_id: null,
+      sent_at: null,
+      shared_briefing: false,
+      shared_question_ids: [],
+      question_id: null,
+      context_messages: [],
+      reason: "원본 대화방·메시지 연결 근거가 없습니다.",
+      can_request_bot_clarification: true,
+      target_bot_id: targetBot,
+    };
+  }
+
+  function revisionForQuestion(q: PersonQuestionFullRow): string {
+    return hashRevision([
+      "pq", q.id, q.state, q.outcome, q.closed_at, q.next_at,
+      q.approval_id, q.options_json, q.question, q.situation, q.due_at,
+    ]);
+  }
+
+  function revisionForOrgCase(oc: OrgCaseFullRow): string {
+    return hashRevision(["oc", oc.key, oc.state, oc.fixed_at, oc.summary, oc.cause]);
+  }
+
+  function revisionForIncident(inc: IncidentFullRow): string {
+    return hashRevision(["inc", inc.target_key, inc.state, inc.resolved_at, inc.title]);
+  }
+
+  function collectAllDecisionItems(statusScope: "open" | "resolved" | "expired" | "all") {
+    const nowMs = now().getTime();
+    const includeOpen = statusScope === "open" || statusScope === "expired" || statusScope === "all";
+    const includeResolved = statusScope === "resolved" || statusScope === "all";
+
+    const approvals = safeQueryAll<ApprovalFullRow>(
+      includeOpen && includeResolved
+        ? "SELECT id, requester_id, requester_alias, source_room_id, source_message_id, relay_message_id, title, summary, status, options_json, selected_option, decision_note, decided_by, created_at, decided_at, revision, replaced_by FROM human_approvals ORDER BY id DESC LIMIT 200"
+        : includeOpen
+          ? "SELECT id, requester_id, requester_alias, source_room_id, source_message_id, relay_message_id, title, summary, status, options_json, selected_option, decision_note, decided_by, created_at, decided_at, revision, replaced_by FROM human_approvals WHERE status = 'pending' ORDER BY id ASC"
+          : "SELECT id, requester_id, requester_alias, source_room_id, source_message_id, relay_message_id, title, summary, status, options_json, selected_option, decision_note, decided_by, created_at, decided_at, revision, replaced_by FROM human_approvals WHERE status != 'pending' ORDER BY id DESC LIMIT 100",
+    );
+
+    const questions = safeQueryAll<PersonQuestionFullRow>(
+      includeOpen && includeResolved
+        ? "SELECT * FROM person_questions WHERE hub_id = ? ORDER BY id ASC"
+        : includeOpen
+          ? "SELECT * FROM person_questions WHERE hub_id = ? AND state IN ('new', 'open') ORDER BY id ASC"
+          : "SELECT * FROM person_questions WHERE hub_id = ? AND state NOT IN ('new', 'open') ORDER BY id DESC LIMIT 100",
+      [hubId],
+    );
+
+    const orgCases = safeQueryAll<OrgCaseFullRow>(
+      includeOpen && includeResolved
+        ? "SELECT * FROM org_review_cases ORDER BY opened_at DESC LIMIT 200"
+        : includeOpen
+          ? "SELECT * FROM org_review_cases WHERE state IN ('problem', 'person') ORDER BY opened_at DESC"
+          : "SELECT * FROM org_review_cases WHERE state NOT IN ('problem', 'person') ORDER BY opened_at DESC LIMIT 100",
+    );
+
+    const incidents = safeQueryAll<IncidentFullRow>(
+      includeOpen && includeResolved
+        ? "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents ORDER BY opened_at DESC LIMIT 200"
+        : includeOpen
+          ? "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents WHERE state = 'open' ORDER BY opened_at DESC"
+          : "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents WHERE state != 'open' ORDER BY opened_at DESC LIMIT 100",
+    );
+
+    const taskReviews = includeOpen
+      ? safeQueryAll<TaskSummaryRow>(
+          "SELECT id, title, description, status, due_at, room_id, assignees_json, created_at, updated_at FROM tasks WHERE status = 'review' ORDER BY id DESC",
+        )
+      : [];
+
+    // Pre-index cross-table & same-title duplicates among open items
+    const openPqByKey = new Map<string, PersonQuestionFullRow>();
+    const openPqTitleIds = new Map<string, number[]>();
+    for (const q of questions) {
+      if (q.state === "new" || q.state === "open") {
+        openPqByKey.set(q.key, q);
+        const tk = normalizeTitleKey(q.title || q.question);
+        if (tk) {
+          const list = openPqTitleIds.get(tk) ?? [];
+          list.push(q.id);
+          openPqTitleIds.set(tk, list);
+        }
+      }
+    }
+    const openOcKeys = new Set(
+      orgCases.filter((oc) => oc.state === "problem" || oc.state === "person").map((oc) => oc.key),
+    );
+
+    type ListItem = {
+      id: string;
+      source_kind: DecisionSourceKind;
+      source_id: string | number;
+      state: string;
+      is_open: boolean;
+      severity_rank: number;
+      category: string;
+      category_label: string;
+      title: string;
+      question: string;
+      situation_preview: string;
+      due_at: string | null;
+      is_expired: boolean;
+      requester_id: string | null;
+      requester_label: string | null;
+      created_at: string | null;
+      options_count: number;
+      has_recommend: boolean;
+      has_context_gap: boolean;
+      missing_fields: string[];
+      duplicate_of_id: string | null;
+      duplicate_title_ids: string[];
+      already_resolved_hint: string | null;
+      linked_task_id: number | null;
+      linked_approval_id: number | null;
+      shown_message_id: number | null;
+      anchor_status: "exact_message" | "exact_room" | "none";
+      revision_token: string;
+      outcome: string | null;
+    };
+
+    const items: ListItem[] = [];
+
+    for (const ap of approvals) {
+      const opts = parseOptionsJson(ap.options_json);
+      const isOpen = ap.status === "pending";
+      const hasAnchorMsg = Boolean(ap.source_message_id || ap.relay_message_id);
+      const anchorStatus: ListItem["anchor_status"] = hasAnchorMsg
+        ? "exact_message"
+        : (ap.source_room_id ? "exact_room" : "none");
+      items.push({
+        id: `approval:${ap.id}`,
+        source_kind: "approval",
+        source_id: ap.id,
+        state: ap.status,
+        is_open: isOpen,
+        severity_rank: 1,
+        category: "approval",
+        category_label: "승인 대기",
+        title: ap.title || `승인 #${ap.id}`,
+        question: ap.title || "",
+        situation_preview: String(ap.summary || "").slice(0, 260),
+        due_at: null,
+        is_expired: false,
+        requester_id: ap.requester_id || null,
+        requester_label: ap.requester_alias || (ap.requester_id ? deps.peerLabel(ap.requester_id) : null),
+        created_at: ap.created_at || null,
+        options_count: opts.length,
+        has_recommend: false,
+        has_context_gap: !String(ap.summary || "").trim(),
+        missing_fields: !String(ap.summary || "").trim() ? ["상황 설명"] : [],
+        duplicate_of_id: ap.replaced_by ? `approval:${ap.replaced_by}` : null,
+        duplicate_title_ids: [],
+        already_resolved_hint: null,
+        linked_task_id: null,
+        linked_approval_id: ap.id,
+        shown_message_id: ap.source_message_id || ap.relay_message_id || null,
+        anchor_status: anchorStatus,
+        revision_token: hashRevision(["ap", ap.id, ap.revision, ap.status, ap.selected_option]),
+        outcome: ap.selected_option || ap.decision_note || null,
+      });
+    }
+
+    for (const q of questions) {
+      const opts = parseOptionsJson(q.options_json);
+      const dueMs = parseDueMs(q.due_at);
+      const isExpired = q.state === "expired" || Boolean(dueMs !== null && dueMs < nowMs);
+      const isOpen = q.state === "new" || q.state === "open";
+      const linkedTask = loadLinkedTask(q.task_id);
+      const linkedApproval = loadLinkedApproval(q.approval_id);
+      const hasSituation = Boolean(String(q.situation || "").trim() || String(q.raised || "").trim());
+      const missing: string[] = [];
+      if (!hasSituation) missing.push("상황 설명");
+      if (opts.length === 0) missing.push("선택지");
+
+      let alreadyResolvedHint: string | null = null;
+      if (isOpen && linkedTask && (linkedTask.status === "done" || linkedTask.status === "cancelled")) {
+        alreadyResolvedHint = `연결 업무 #${linkedTask.id}이(가) 이미 '${linkedTask.status}' 상태입니다.`;
+      } else if (isOpen && linkedApproval && linkedApproval.status !== "pending") {
+        alreadyResolvedHint = `연결 승인 #${linkedApproval.id}이(가) 이미 '${linkedApproval.status}' 처리되었습니다.`;
+      }
+
+      const anchorStatus: ListItem["anchor_status"] = q.shown_message_id || linkedApproval?.source_message_id || linkedApproval?.relay_message_id
+        ? "exact_message"
+        : (linkedTask?.room_id || linkedApproval?.source_room_id || q.key.startsWith("queue:org-review:case:room:")
+            ? "exact_room"
+            : "none");
+      if (anchorStatus === "none") missing.push("원본 대화 연결 근거");
+
+      const tk = normalizeTitleKey(q.title || q.question);
+      const sameTitles = (openPqTitleIds.get(tk) ?? []).filter((id) => id !== q.id).map((id) => `question:${id}`);
+      const dupOrgCase = q.key.startsWith("queue:org-review:case:") && openOcKeys.has(q.key.slice("queue:org-review:case:".length))
+        ? `org_case:${q.key.slice("queue:org-review:case:".length)}`
+        : null;
+
+      items.push({
+        id: `question:${q.id}`,
+        source_kind: "person_question",
+        source_id: q.id,
+        state: q.state,
+        is_open: isOpen,
+        severity_rank: 2,
+        category: "blocked",
+        category_label: "대표 확인 필요",
+        title: q.title || q.question.slice(0, 80) || `확인 질문 #${q.id}`,
+        question: q.question || "",
+        situation_preview: String(q.situation || q.raised || "").slice(0, 260),
+        due_at: q.due_at || null,
+        is_expired: isExpired,
+        requester_id: q.bot_id || null,
+        requester_label: q.bot_id ? deps.peerLabel(q.bot_id) : "허브봇",
+        created_at: q.created_at || null,
+        options_count: opts.length,
+        has_recommend: Boolean(String(q.recommend || "").trim()),
+        has_context_gap: missing.length > 0,
+        missing_fields: missing,
+        duplicate_of_id: q.follows ? `question:${q.follows}` : dupOrgCase,
+        duplicate_title_ids: sameTitles,
+        already_resolved_hint: alreadyResolvedHint,
+        linked_task_id: q.task_id,
+        linked_approval_id: q.approval_id,
+        shown_message_id: q.shown_message_id,
+        anchor_status: anchorStatus,
+        revision_token: revisionForQuestion(q),
+        outcome: q.outcome || null,
+      });
+    }
+
+    for (const oc of orgCases) {
+      const isOpen = oc.state === "problem" || oc.state === "person";
+      const pqDup = openPqByKey.get(`queue:org-review:case:${oc.key}`);
+      let alreadyResolvedHint: string | null = null;
+      if (isOpen && oc.key.startsWith("approval:")) {
+        const aid = Number(oc.key.slice("approval:".length));
+        const ap = Number.isInteger(aid) && aid > 0 ? loadLinkedApproval(aid) : null;
+        if (ap && ap.status !== "pending") {
+          alreadyResolvedHint = `연결 승인 #${ap.id}이(가) 이미 '${ap.status}' 상태입니다.`;
+        }
+      } else if (isOpen && oc.key.startsWith("task:")) {
+        const tid = Number(oc.key.slice("task:".length));
+        const tk = Number.isInteger(tid) && tid > 0 ? loadLinkedTask(tid) : null;
+        if (tk && (tk.status === "done" || tk.status === "cancelled")) {
+          alreadyResolvedHint = `연결 업무 #${tk.id}이(가) 이미 '${tk.status}' 상태입니다.`;
+        }
+      }
+      const anchorStatus: ListItem["anchor_status"] = oc.message_id
+        ? "exact_message"
+        : (oc.key.startsWith("room:") ? "exact_room" : "none");
+      items.push({
+        id: `org_case:${oc.key}`,
+        source_kind: "org_case",
+        source_id: oc.key,
+        state: oc.state,
+        is_open: isOpen,
+        severity_rank: 2,
+        category: oc.decision ? "business_impact" : "blocked",
+        category_label: oc.decision ? "조직 결정 필요" : "조직 이슈",
+        title: oc.title || oc.key,
+        question: oc.done_when || oc.cause || "",
+        situation_preview: String(oc.summary || oc.cause || "").slice(0, 260),
+        due_at: null,
+        is_expired: false,
+        requester_id: oc.bot_id || null,
+        requester_label: oc.bot_id ? deps.peerLabel(oc.bot_id) : "조직 점검",
+        created_at: oc.opened_at || null,
+        options_count: 0,
+        has_recommend: false,
+        has_context_gap: anchorStatus === "none",
+        missing_fields: anchorStatus === "none" ? ["선택지", "원본 대화 연결 근거"] : ["선택지"],
+        duplicate_of_id: pqDup ? `question:${pqDup.id}` : null,
+        duplicate_title_ids: [],
+        already_resolved_hint: alreadyResolvedHint,
+        linked_task_id: oc.key.startsWith("task:") ? (Number(oc.key.slice("task:".length)) || null) : null,
+        linked_approval_id: oc.key.startsWith("approval:") ? (Number(oc.key.slice("approval:".length)) || null) : null,
+        shown_message_id: oc.message_id,
+        anchor_status: anchorStatus,
+        revision_token: revisionForOrgCase(oc),
+        outcome: oc.fixed_at ? `해결됨 (${oc.fixed_at})` : null,
+      });
+    }
+
+    for (const inc of incidents) {
+      const isOpen = inc.state === "open";
+      const dupOcKey = `incident:${inc.target_key}`;
+      items.push({
+        id: `incident:${inc.target_key}`,
+        source_kind: "incident",
+        source_id: inc.target_key,
+        state: inc.state,
+        is_open: isOpen,
+        severity_rank: 3,
+        category: "ops_failure",
+        category_label: "운영 장애",
+        title: inc.title || inc.target_key,
+        question: "장애 해소 여부 확인 필요",
+        situation_preview: `감지 시각: ${inc.opened_at} (${inc.opened_by || "hubbot"})`,
+        due_at: null,
+        is_expired: false,
+        requester_id: inc.opened_by || null,
+        requester_label: inc.opened_by ? deps.peerLabel(inc.opened_by) : "허브봇",
+        created_at: inc.opened_at || null,
+        options_count: 0,
+        has_recommend: false,
+        has_context_gap: true,
+        missing_fields: ["선택지", "원본 대화 연결 근거"],
+        duplicate_of_id: openOcKeys.has(dupOcKey) ? `org_case:${dupOcKey}` : null,
+        duplicate_title_ids: [],
+        already_resolved_hint: null,
+        linked_task_id: null,
+        linked_approval_id: null,
+        shown_message_id: null,
+        anchor_status: "none",
+        revision_token: revisionForIncident(inc),
+        outcome: inc.resolved_at ? `해소됨 (${inc.resolved_at})` : null,
+      });
+    }
+
+    for (const tk of taskReviews) {
+      const dueMs = parseDueMs(tk.due_at);
+      let firstAssignee: string | null = null;
+      try {
+        const arr = JSON.parse(tk.assignees_json || "[]");
+        if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === "string") firstAssignee = arr[0];
+      } catch { /* ignore */ }
+      items.push({
+        id: `task_review:${tk.id}`,
+        source_kind: "task_review",
+        source_id: tk.id,
+        state: tk.status,
+        is_open: true,
+        severity_rank: 4,
+        category: "review_due",
+        category_label: "완료 검토",
+        title: tk.title,
+        question: "완료 승인 검토 필요",
+        situation_preview: String(tk.description || (tk.due_at ? `마감: ${tk.due_at}` : "완료 승인 대기 중")).slice(0, 260),
+        due_at: tk.due_at || null,
+        is_expired: Boolean(dueMs !== null && dueMs < nowMs),
+        requester_id: firstAssignee,
+        requester_label: firstAssignee ? deps.peerLabel(firstAssignee) : null,
+        created_at: tk.created_at || null,
+        options_count: 0,
+        has_recommend: false,
+        has_context_gap: false,
+        missing_fields: [],
+        duplicate_of_id: null,
+        duplicate_title_ids: [],
+        already_resolved_hint: null,
+        linked_task_id: tk.id,
+        linked_approval_id: null,
+        shown_message_id: null,
+        anchor_status: tk.room_id ? "exact_room" : "none",
+        revision_token: hashRevision(["tk", tk.id, tk.status, tk.updated_at]),
+        outcome: null,
+      });
+    }
+
+    return items;
+  }
+
+  function listDecisions(searchParams: URLSearchParams) {
+    const rawStatus = (searchParams.get("status") ?? "open").trim().toLowerCase();
+    const statusScope: "open" | "resolved" | "expired" | "all" =
+      rawStatus === "resolved" || rawStatus === "expired" || rawStatus === "all" ? rawStatus : "open";
+    const kindFilter = (searchParams.get("kind") ?? "all").trim().toLowerCase();
+    const q = (searchParams.get("q") ?? "").trim().toLowerCase();
+    const sortKey = (searchParams.get("sort") ?? "priority").trim().toLowerCase();
+    const dedup = searchParams.get("dedup") === "1";
+    const rawLimit = Number(searchParams.get("limit") ?? "25");
+    const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 25;
+    const rawOffset = Number(searchParams.get("offset") ?? "0");
+    const offset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+
+    let allItems = collectAllDecisionItems(statusScope);
+    if (statusScope === "expired") {
+      allItems = allItems.filter((item) => item.is_expired);
+    }
+
+    const countsByKind: Record<string, number> = {
+      approval: 0,
+      person_question: 0,
+      org_case: 0,
+      incident: 0,
+      task_review: 0,
+      business_review: 0,
+      bot_degraded: 0,
+    };
+    const flagsSummary = {
+      expired: 0,
+      cross_duplicate: 0,
+      duplicate_title: 0,
+      missing_options: 0,
+      missing_anchor: 0,
+      already_resolved_hint: 0,
+    };
+    for (const item of allItems) {
+      countsByKind[item.source_kind] = (countsByKind[item.source_kind] ?? 0) + 1;
+      if (item.is_expired) flagsSummary.expired += 1;
+      if (item.duplicate_of_id) flagsSummary.cross_duplicate += 1;
+      if (item.duplicate_title_ids.length > 0) flagsSummary.duplicate_title += 1;
+      if (item.source_kind === "person_question" && item.options_count === 0) flagsSummary.missing_options += 1;
+      if (item.anchor_status === "none") flagsSummary.missing_anchor += 1;
+      if (item.already_resolved_hint) flagsSummary.already_resolved_hint += 1;
+    }
+
+    let filtered = allItems;
+    if (kindFilter && kindFilter !== "all") {
+      filtered = filtered.filter((item) => item.source_kind === kindFilter);
+    }
+    if (dedup) {
+      // Hide secondary cross-duplicate org_case/incident rows when their primary person_question/org_case is present.
+      filtered = filtered.filter((item) => !(item.source_kind !== "person_question" && item.duplicate_of_id));
+    }
+    if (q) {
+      filtered = filtered.filter((item) => {
+        const hay = [
+          item.id,
+          item.title,
+          item.question,
+          item.situation_preview,
+          item.requester_label ?? "",
+          item.category_label,
+        ].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    filtered.sort((a, b) => {
+      if (sortKey === "due") {
+        if (a.due_at && b.due_at) return a.due_at.localeCompare(b.due_at);
+        if (a.due_at) return -1;
+        if (b.due_at) return 1;
+        return a.severity_rank - b.severity_rank || a.id.localeCompare(b.id);
+      }
+      if (sortKey === "newest") {
+        return String(b.created_at || "").localeCompare(String(a.created_at || "")) || a.id.localeCompare(b.id);
+      }
+      if (sortKey === "oldest") {
+        return String(a.created_at || "").localeCompare(String(b.created_at || "")) || a.id.localeCompare(b.id);
+      }
+      // Default: priority (severity_rank -> due_at -> id)
+      if (a.severity_rank !== b.severity_rank) return a.severity_rank - b.severity_rank;
+      if (a.due_at && b.due_at) return a.due_at.localeCompare(b.due_at);
+      if (a.due_at) return -1;
+      if (b.due_at) return 1;
+      return a.id.localeCompare(b.id);
+    });
+
+    const pageItems = filtered.slice(offset, offset + limit);
+    return {
+      ok: true,
+      status: statusScope,
+      kind: kindFilter || "all",
+      total: allItems.length,
+      filtered_total: filtered.length,
+      counts_by_kind: countsByKind,
+      flags_summary: flagsSummary,
+      limit,
+      offset,
+      has_more: offset + pageItems.length < filtered.length,
+      items: pageItems,
+    };
+  }
+
+  function getDecisionDetail(rawDecisionId: string): { status: number; body: Record<string, unknown> } {
+    const parsed = parseDecisionCompositeId(rawDecisionId);
+    if (!parsed) {
+      return { status: 400, body: { ok: false, error: "invalid_decision_id" } };
+    }
+    const nowMs = now().getTime();
+
+    if (parsed.kind === "person_question") {
+      const qid = Number(parsed.sourceId);
+      if (!Number.isInteger(qid) || qid <= 0) {
+        return { status: 400, body: { ok: false, error: "invalid_question_id" } };
+      }
+      const q = safeQueryGet<PersonQuestionFullRow>(
+        "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+        [hubId, qid],
+      );
+      if (!q) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+
+      const linkedTask = loadLinkedTask(q.task_id);
+      const linkedApproval = loadLinkedApproval(q.approval_id);
+      const linkedLedger = loadLinkedLedgerForQuestion(q);
+      const options = parseOptionsJson(q.options_json);
+      const dueMs = parseDueMs(q.due_at);
+      const isExpired = q.state === "expired" || Boolean(dueMs !== null && dueMs < nowMs);
+      const isOpen = q.state === "new" || q.state === "open";
+      const anchor = resolvePersonQuestionAnchor(q, linkedTask, linkedApproval);
+
+      const sameTitleRows = safeQueryAll<{ id: number; state: string }>(
+        "SELECT id, state FROM person_questions WHERE hub_id = ? AND id != ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) ORDER BY id ASC",
+        [hubId, q.id, q.title],
+      );
+
+      const missingFields: string[] = [];
+      if (!String(q.situation || "").trim() && !String(q.raised || "").trim()) missingFields.push("상황 설명");
+      if (options.length === 0) missingFields.push("선택지");
+      if (anchor.status === "none") missingFields.push("원본 대화 연결 근거");
+
+      let alreadyResolvedHint: string | null = null;
+      if (isOpen && linkedTask && (linkedTask.status === "done" || linkedTask.status === "cancelled")) {
+        alreadyResolvedHint = `연결 업무 #${linkedTask.id}이(가) 이미 '${linkedTask.status}' 상태입니다.`;
+      } else if (isOpen && linkedApproval && linkedApproval.status !== "pending") {
+        alreadyResolvedHint = `연결 승인 #${linkedApproval.id}이(가) 이미 '${linkedApproval.status}' 처리되었습니다.`;
+      }
+
+      const verifiedFacts: Array<{ label: string; value: string; confirmed: boolean }> = [
+        { label: "출처", value: `${q.source} (${q.key})`, confirmed: true },
+        { label: "요청 봇", value: q.bot_id ? `${deps.peerLabel(q.bot_id)} (${q.bot_id})` : "미확인 (요청 봇 미지정)", confirmed: Boolean(q.bot_id) },
+        { label: "생성 시각", value: q.created_at || "미확인", confirmed: Boolean(q.created_at) },
+        { label: "마감 기한", value: q.due_at ? (isExpired ? `${q.due_at} (기한 만료)` : q.due_at) : "미확인 (기한 미지정)", confirmed: Boolean(q.due_at) },
+        { label: "브리핑 노출 횟수", value: `${q.shown_count}회${q.last_shown_at ? ` (최근 ${q.last_shown_at})` : ""}`, confirmed: true },
+        { label: "비용 · 조건 · 영향", value: "미확인 (원본 기록에 구조화된 비용·조건 정보 없음)", confirmed: false },
+      ];
+      if (linkedTask) {
+        verifiedFacts.push({
+          label: "연결 업무",
+          value: `#${linkedTask.id} ${linkedTask.title} (${linkedTask.status})`,
+          confirmed: true,
+        });
+      }
+      if (linkedLedger) {
+        verifiedFacts.push({
+          label: "연결 원장",
+          value: `#${linkedLedger.id} ${linkedLedger.topic} (${linkedLedger.status})`,
+          confirmed: true,
+        });
+      }
+      if (linkedApproval) {
+        verifiedFacts.push({
+          label: "연결 공식 승인 카드",
+          value: `#${linkedApproval.id} ${linkedApproval.title} (${linkedApproval.status})`,
+          confirmed: true,
+        });
+      }
+
+      const canDecide = isOpen && !isExpired;
+      let readOnlyReason: string | null = null;
+      if (!isOpen) {
+        readOnlyReason = `이미 '${q.state}' 상태로 종료된 질문입니다.${q.outcome ? ` 결과: ${q.outcome}` : ""}`;
+      } else if (isExpired) {
+        readOnlyReason = `마감 기한(${q.due_at})이 지나 만료된 질문입니다. 필요 시 담당 봇에게 최신 상황 보완을 요청하세요.`;
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: `question:${q.id}`,
+          source_kind: "person_question",
+          source_id: q.id,
+          category_label: "대표 확인 필요",
+          what_and_why: {
+            title: q.title || q.question || `확인 질문 #${q.id}`,
+            question: q.question || "",
+            situation: q.situation || "",
+            raised: q.raised || "",
+            source: q.source,
+            source_key: q.key,
+            requester: {
+              id: q.bot_id || null,
+              label: q.bot_id ? deps.peerLabel(q.bot_id) : "허브봇",
+            },
+            created_at: q.created_at || null,
+            due_at: q.due_at || null,
+            is_expired: isExpired,
+            linked_task: linkedTask ? {
+              id: linkedTask.id,
+              title: linkedTask.title,
+              status: linkedTask.status,
+              due_at: linkedTask.due_at,
+              room_id: linkedTask.room_id,
+              description: linkedTask.description || "",
+            } : null,
+            linked_ledger: linkedLedger ? {
+              id: linkedLedger.id,
+              topic: linkedLedger.topic,
+              status: linkedLedger.status,
+              summary: linkedLedger.summary,
+              next_action: linkedLedger.next_action,
+              updated_at: linkedLedger.updated_at,
+            } : null,
+            linked_approval: linkedApproval ? {
+              id: linkedApproval.id,
+              title: linkedApproval.title,
+              status: linkedApproval.status,
+              revision: linkedApproval.revision,
+              options: parseOptionsJson(linkedApproval.options_json),
+              selected_option: linkedApproval.selected_option,
+              decision_note: linkedApproval.decision_note,
+            } : null,
+          },
+          facts_and_impact: {
+            facts: verifiedFacts,
+            already_resolved_hint: alreadyResolvedHint,
+            duplicate_title_items: sameTitleRows.map((r) => ({ id: `question:${r.id}`, state: r.state })),
+            follows_question_id: q.follows ? `question:${q.follows}` : null,
+          },
+          options_and_recommendation: {
+            options,
+            recommend: q.recommend || "",
+            reason: q.reason || "",
+            needs_clarification: options.length === 0 || (!String(q.situation || "").trim() && !String(q.raised || "").trim()),
+            missing_fields: missingFields,
+          },
+          source_anchor: anchor,
+          fence: {
+            state: q.state,
+            revision_token: revisionForQuestion(q),
+            can_decide: canDecide,
+            can_defer: isOpen,
+            can_request_clarification: true,
+            read_only_reason: readOnlyReason,
+            outcome: q.outcome || null,
+            closed_at: q.closed_at || null,
+            official_approval_endpoint: linkedApproval && linkedApproval.status === "pending"
+              ? `/api/approvals/${linkedApproval.id}/decide`
+              : null,
+          },
+        },
+      };
+    }
+
+    if (parsed.kind === "approval") {
+      const aid = Number(parsed.sourceId);
+      const ap = Number.isInteger(aid) && aid > 0 ? loadLinkedApproval(aid) : null;
+      if (!ap) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+      const options = parseOptionsJson(ap.options_json);
+      const anchor = resolveApprovalAnchor(ap);
+      const isOpen = ap.status === "pending";
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: `approval:${ap.id}`,
+          source_kind: "approval",
+          source_id: ap.id,
+          category_label: "승인 대기",
+          what_and_why: {
+            title: ap.title,
+            question: ap.title,
+            situation: ap.summary || "",
+            raised: ap.summary || "",
+            source: "approval",
+            source_key: `approval:${ap.id}`,
+            requester: {
+              id: ap.requester_id || null,
+              label: ap.requester_alias || (ap.requester_id ? deps.peerLabel(ap.requester_id) : "봇"),
+            },
+            created_at: ap.created_at || null,
+            due_at: null,
+            is_expired: false,
+            linked_task: null,
+            linked_ledger: null,
+            linked_approval: {
+              id: ap.id,
+              title: ap.title,
+              status: ap.status,
+              revision: ap.revision,
+              options,
+              selected_option: ap.selected_option,
+              decision_note: ap.decision_note,
+            },
+          },
+          facts_and_impact: {
+            facts: [
+              { label: "승인 번호", value: `#${ap.id} (revision ${ap.revision})`, confirmed: true },
+              { label: "상태", value: ap.status, confirmed: true },
+              { label: "요청자", value: ap.requester_alias || ap.requester_id || "미확인", confirmed: Boolean(ap.requester_id) },
+              { label: "생성 시각", value: ap.created_at || "미확인", confirmed: Boolean(ap.created_at) },
+              { label: "비용 · 조건 · 영향", value: "미확인 (승인 본문 요약 참조)", confirmed: false },
+            ],
+            already_resolved_hint: null,
+            duplicate_title_items: [],
+            follows_question_id: ap.replaced_by ? `approval:${ap.replaced_by}` : null,
+          },
+          options_and_recommendation: {
+            options,
+            recommend: "",
+            reason: "",
+            needs_clarification: !String(ap.summary || "").trim(),
+            missing_fields: !String(ap.summary || "").trim() ? ["상황 설명"] : [],
+          },
+          source_anchor: anchor,
+          fence: {
+            state: ap.status,
+            revision_token: hashRevision(["ap", ap.id, ap.revision, ap.status, ap.selected_option]),
+            approval_revision: ap.revision,
+            can_decide: isOpen,
+            can_defer: false,
+            can_request_clarification: true,
+            read_only_reason: isOpen ? null : `이미 '${ap.status}' 처리된 승인 카드입니다.`,
+            outcome: ap.selected_option || ap.decision_note || null,
+            closed_at: ap.decided_at || null,
+            official_approval_endpoint: `/api/approvals/${ap.id}/decide`,
+          },
+        },
+      };
+    }
+
+    if (parsed.kind === "org_case") {
+      const oc = safeQueryGet<OrgCaseFullRow>("SELECT * FROM org_review_cases WHERE key = ?", [parsed.sourceId]);
+      if (!oc) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+      const anchor = resolveOrgCaseAnchor(oc);
+      const isOpen = oc.state === "problem" || oc.state === "person";
+      const pqDup = safeQueryGet<{ id: number; state: string }>(
+        "SELECT id, state FROM person_questions WHERE hub_id = ? AND key = ? LIMIT 1",
+        [hubId, `queue:org-review:case:${oc.key}`],
+      );
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: `org_case:${oc.key}`,
+          source_kind: "org_case",
+          source_id: oc.key,
+          category_label: oc.decision ? "조직 결정 필요" : "조직 이슈",
+          what_and_why: {
+            title: oc.title || oc.key,
+            question: oc.done_when || oc.cause || "",
+            situation: oc.summary || "",
+            raised: oc.cause || "",
+            source: "org_review",
+            source_key: oc.key,
+            requester: {
+              id: oc.bot_id || null,
+              label: oc.bot_id ? deps.peerLabel(oc.bot_id) : "조직 점검",
+            },
+            created_at: oc.opened_at || null,
+            due_at: null,
+            is_expired: false,
+            linked_task: oc.key.startsWith("task:") ? loadLinkedTask(Number(oc.key.slice("task:".length)) || null) : null,
+            linked_ledger: null,
+            linked_approval: oc.key.startsWith("approval:") ? loadLinkedApproval(Number(oc.key.slice("approval:".length)) || null) : null,
+          },
+          facts_and_impact: {
+            facts: [
+              { label: "케이스 키", value: oc.key, confirmed: true },
+              { label: "영역 / 상태", value: `${oc.area} / ${oc.state}`, confirmed: true },
+              { label: "원인", value: oc.cause || "미확인", confirmed: Boolean(oc.cause) },
+              { label: "완료 기준", value: oc.done_when || "미확인", confirmed: Boolean(oc.done_when) },
+              { label: "발생 시각", value: oc.opened_at || "미확인", confirmed: Boolean(oc.opened_at) },
+              { label: "비용 · 조건 · 영향", value: "미확인 (원본 조직 점검 기록에 비용 정보 없음)", confirmed: false },
+            ],
+            already_resolved_hint: pqDup ? `동일 건이 대표 확인 질문 #${pqDup.id} (${pqDup.state})에도 등록되어 있습니다.` : null,
+            duplicate_title_items: pqDup ? [{ id: `question:${pqDup.id}`, state: pqDup.state }] : [],
+            follows_question_id: null,
+          },
+          options_and_recommendation: {
+            options: [],
+            recommend: "",
+            reason: "",
+            needs_clarification: true,
+            missing_fields: anchor.status === "none" ? ["선택지", "원본 대화 연결 근거"] : ["선택지"],
+          },
+          source_anchor: anchor,
+          fence: {
+            state: oc.state,
+            revision_token: revisionForOrgCase(oc),
+            can_decide: isOpen,
+            can_defer: false,
+            can_request_clarification: true,
+            read_only_reason: isOpen ? null : `이미 '${oc.state}' 상태로 정리된 조직 케이스입니다.`,
+            outcome: oc.fixed_at ? `정리됨 (${oc.fixed_at})` : null,
+            closed_at: oc.fixed_at || null,
+            official_approval_endpoint: null,
+          },
+        },
+      };
+    }
+
+    if (parsed.kind === "incident") {
+      const inc = safeQueryGet<IncidentFullRow>(
+        "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents WHERE target_key = ?",
+        [parsed.sourceId],
+      );
+      if (!inc) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+      const isOpen = inc.state === "open";
+      const targetBot = (inc.opened_by && deps.isValidBot(inc.opened_by)) ? inc.opened_by : deps.hubBotId;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: `incident:${inc.target_key}`,
+          source_kind: "incident",
+          source_id: inc.target_key,
+          category_label: "운영 장애",
+          what_and_why: {
+            title: inc.title || inc.target_key,
+            question: "운영 장애가 현재도 지속 중인지 확인하거나 해소 처리할 수 있습니다.",
+            situation: `감지 시각: ${inc.opened_at} · 보고: ${inc.opened_by || "hubbot"}`,
+            raised: inc.title || inc.target_key,
+            source: "incident",
+            source_key: inc.target_key,
+            requester: {
+              id: inc.opened_by || null,
+              label: inc.opened_by ? deps.peerLabel(inc.opened_by) : "허브봇",
+            },
+            created_at: inc.opened_at || null,
+            due_at: null,
+            is_expired: false,
+            linked_task: null,
+            linked_ledger: null,
+            linked_approval: null,
+          },
+          facts_and_impact: {
+            facts: [
+              { label: "대상 키", value: inc.target_key, confirmed: true },
+              { label: "상태", value: inc.state, confirmed: true },
+              { label: "감지 시각", value: inc.opened_at || "미확인", confirmed: Boolean(inc.opened_at) },
+              { label: "현재 복구 여부", value: "미확인 (최신 상태 확인 필요)", confirmed: false },
+            ],
+            already_resolved_hint: null,
+            duplicate_title_items: [],
+            follows_question_id: null,
+          },
+          options_and_recommendation: {
+            options: [],
+            recommend: "",
+            reason: "",
+            needs_clarification: true,
+            missing_fields: ["최신 복구 여부", "원본 대화 연결 근거"],
+          },
+          source_anchor: {
+            status: "none",
+            room_id: null,
+            message_id: null,
+            sent_at: null,
+            shared_briefing: false,
+            shared_question_ids: [],
+            question_id: null,
+            context_messages: [],
+            reason: "운영 장애 레코드에 원본 메시지 연결 근거가 없습니다.",
+            can_request_bot_clarification: true,
+            target_bot_id: targetBot,
+          },
+          fence: {
+            state: inc.state,
+            revision_token: revisionForIncident(inc),
+            can_decide: isOpen,
+            can_defer: false,
+            can_request_clarification: true,
+            read_only_reason: isOpen ? null : `이미 '${inc.state}' 상태인 장애입니다.`,
+            outcome: inc.resolved_at ? `해소됨 (${inc.resolved_at})` : null,
+            closed_at: inc.resolved_at || null,
+            official_approval_endpoint: null,
+          },
+        },
+      };
+    }
+
+    return { status: 404, body: { ok: false, error: "decision_not_found" } };
+  }
+
+  function actOnDecision(
+    rawDecisionId: string,
+    body: Record<string, unknown>,
+  ): { status: number; body: Record<string, unknown> } {
+    if (body.confirm !== true) {
+      return {
+        status: 400,
+        body: { ok: false, error: "confirmation_required", message: "Explicit confirm: true is required." },
+      };
+    }
+    const parsed = parseDecisionCompositeId(rawDecisionId);
+    if (!parsed) {
+      return { status: 400, body: { ok: false, error: "invalid_decision_id" } };
+    }
+    const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
+    if (!["answer", "defer", "request_clarification", "resolve_case", "resolve_incident"].includes(action)) {
+      return { status: 400, body: { ok: false, error: "invalid_action" } };
+    }
+    const canonicalId = `${parsed.kind === "person_question" ? "question" : parsed.kind}:${parsed.sourceId}`;
+    const rawIdem = typeof body.idempotency_key === "string" ? body.idempotency_key.trim() : "";
+    if (body.idempotency_key !== undefined && body.idempotency_key !== null && (!rawIdem || rawIdem.length > 128)) {
+      return { status: 400, body: { ok: false, error: "invalid_idempotency_key" } };
+    }
+    if (rawIdem) {
+      const prev = safeQueryGet<{ outcome_json: string }>(
+        "SELECT outcome_json FROM ceo_decision_actions WHERE hub_id = ? AND decision_id = ? AND idempotency_key = ?",
+        [hubId, canonicalId, rawIdem],
+      );
+      if (prev) {
+        try {
+          return { status: 200, body: { ...JSON.parse(prev.outcome_json), duplicate: true } };
+        } catch {
+          return { status: 200, body: { ok: true, duplicate: true, id: canonicalId } };
+        }
+      }
+    }
+
+    const expectedState = typeof body.expected_state === "string" ? body.expected_state.trim() : "";
+    const expectedRev = typeof body.expected_revision === "string" ? body.expected_revision.trim() : "";
+    const nowIso = now().toISOString();
+    const nowMs = now().getTime();
+
+    const recordIdem = (resultBody: Record<string, unknown>) => {
+      if (!rawIdem) return;
+      db.query(
+        `INSERT OR IGNORE INTO ceo_decision_actions (hub_id, decision_id, idempotency_key, action, outcome_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(hubId, canonicalId, rawIdem, action, JSON.stringify(resultBody), nowIso);
+    };
+
+    if (action === "request_clarification") {
+      const detail = getDecisionDetail(rawDecisionId);
+      if (detail.status !== 200) return detail;
+      const anchor = detail.body.source_anchor as DecisionSourceAnchor;
+      const what = detail.body.what_and_why as Record<string, unknown>;
+      const optRec = detail.body.options_and_recommendation as { missing_fields?: string[] };
+      const targetBotId = anchor.target_bot_id || deps.hubBotId;
+      const note = typeof body.note === "string" ? body.note.trim().slice(0, 400) : "";
+      const missingText = (optRec.missing_fields && optRec.missing_fields.length > 0)
+        ? optRec.missing_fields.join(", ")
+        : "핵심 근거·비용/조건·선택지";
+      const prompt = [
+        `[대표님 결정 보완 요청 · ${canonicalId}]`,
+        `안건: ${String(what.title || canonicalId)}`,
+        `보완 필요 항목: ${missingText}`,
+        ...(note ? [`대표님 메모: ${note}`] : []),
+        "대표님이 대화방을 뒤지지 않고 바로 결정하실 수 있도록 (1) 배경·사실 근거 (2) 비용/조건/영향 (3) 명확한 선택지 2~3개와 추천안 (4) 원본 출처 링크를 정리해 회신해 주세요.",
+      ].join("\n");
+      const sent = deps.sendClarificationMessage({
+        targetBotId,
+        text: prompt,
+        roomId: anchor.room_id,
+      });
+      if (!sent.ok) {
+        return { status: 400, body: { ok: false, error: sent.error || "clarification_send_failed" } };
+      }
+      const resBody = {
+        ok: true,
+        duplicate: false,
+        id: canonicalId,
+        action: "request_clarification",
+        target_bot_id: targetBotId,
+        message_id: sent.message_id ?? null,
+        room_id: sent.room_id ?? null,
+      };
+      recordIdem(resBody);
+      return { status: 200, body: resBody };
+    }
+
+    if (parsed.kind === "person_question") {
+      const qid = Number(parsed.sourceId);
+      if (!Number.isInteger(qid) || qid <= 0) {
+        return { status: 400, body: { ok: false, error: "invalid_question_id" } };
+      }
+
+      if (action === "answer") {
+        const selected = typeof body.selected_option === "string" ? body.selected_option.trim().slice(0, 300) : "";
+        const answerText = typeof body.answer_text === "string" ? body.answer_text.trim().slice(0, 1000) : "";
+        const outcome = [selected, answerText].filter(Boolean).join(" — ");
+        if (!outcome) {
+          return { status: 400, body: { ok: false, error: "answer_required", message: "selected_option or answer_text is required." } };
+        }
+
+        const tx = db.transaction(() => {
+          const row = safeQueryGet<PersonQuestionFullRow>(
+            "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+            [hubId, qid],
+          );
+          if (!row) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+          const currentRev = revisionForQuestion(row);
+          if (expectedState && row.state !== expectedState) {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_state_conflict", state: row.state, outcome: row.outcome, revision_token: currentRev },
+            };
+          }
+          if (expectedRev && currentRev !== expectedRev) {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_state_conflict", state: row.state, outcome: row.outcome, revision_token: currentRev },
+            };
+          }
+          if (row.state !== "new" && row.state !== "open") {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_already_closed", state: row.state, outcome: row.outcome, closed_at: row.closed_at, revision_token: currentRev },
+            };
+          }
+          const dueMs = parseDueMs(row.due_at);
+          if (dueMs !== null && dueMs < nowMs) {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_expired", state: row.state, due_at: row.due_at, revision_token: currentRev },
+            };
+          }
+
+          db.query(
+            `UPDATE person_questions
+                SET state = 'answered', outcome = ?, closed_at = ?, told = 1
+              WHERE hub_id = ? AND id = ? AND state IN ('new', 'open')`,
+          ).run(outcome, nowIso, hubId, row.id);
+
+          // Close any follower questions tied to this primary question.
+          db.query(
+            `UPDATE person_questions
+                SET state = 'answered', outcome = ?, closed_at = ?, told = 1
+              WHERE hub_id = ? AND follows = ? AND state IN ('new', 'open')`,
+          ).run(outcome, nowIso, hubId, row.id);
+
+          const updated = safeQueryGet<PersonQuestionFullRow>(
+            "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+            [hubId, row.id],
+          )!;
+          const resBody = {
+            ok: true,
+            duplicate: false,
+            id: canonicalId,
+            action: "answer",
+            state: updated.state,
+            outcome: updated.outcome,
+            closed_at: updated.closed_at,
+            revision_token: revisionForQuestion(updated),
+          };
+          recordIdem(resBody);
+          return { status: 200, body: resBody, notifyRow: row };
+        }).immediate();
+
+        if (tx.status === 200 && tx.notifyRow) {
+          const row = tx.notifyRow;
+          deps.clearBriefingByKey?.(row.key);
+          if (row.bot_id && deps.isValidBot(row.bot_id)) {
+            deps.notifyBotDecision(
+              row.bot_id,
+              `[대표님 결정 완료 · 질문 #${row.id}] "${row.title}"\n결정: ${outcome}\n이 결정에 따라 후속 조치를 진행해 주세요.`,
+            );
+          }
+          deps.onStateChanged?.();
+        }
+        return { status: tx.status, body: tx.body };
+      }
+
+      if (action === "defer") {
+        const rawHours = Number(body.defer_hours ?? 24);
+        const deferHours = Number.isFinite(rawHours) ? Math.min(168, Math.max(1, Math.round(rawHours))) : 24;
+        const nextAt = new Date(nowMs + deferHours * 3600_000).toISOString();
+
+        const tx = db.transaction(() => {
+          const row = safeQueryGet<PersonQuestionFullRow>(
+            "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+            [hubId, qid],
+          );
+          if (!row) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+          const currentRev = revisionForQuestion(row);
+          if ((expectedState && row.state !== expectedState) || (expectedRev && currentRev !== expectedRev)) {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_state_conflict", state: row.state, revision_token: currentRev },
+            };
+          }
+          if (row.state !== "new" && row.state !== "open") {
+            return {
+              status: 409,
+              body: { ok: false, error: "decision_already_closed", state: row.state, revision_token: currentRev },
+            };
+          }
+          db.query(
+            "UPDATE person_questions SET next_at = ? WHERE hub_id = ? AND id = ?",
+          ).run(nextAt, hubId, row.id);
+          const updated = safeQueryGet<PersonQuestionFullRow>(
+            "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
+            [hubId, row.id],
+          )!;
+          const resBody = {
+            ok: true,
+            duplicate: false,
+            id: canonicalId,
+            action: "defer",
+            state: updated.state,
+            next_at: updated.next_at,
+            revision_token: revisionForQuestion(updated),
+          };
+          recordIdem(resBody);
+          return { status: 200, body: resBody };
+        }).immediate();
+        if (tx.status === 200) deps.onStateChanged?.();
+        return tx;
+      }
+    }
+
+    if (parsed.kind === "org_case" && action === "resolve_case") {
+      const tx = db.transaction(() => {
+        const oc = safeQueryGet<OrgCaseFullRow>("SELECT * FROM org_review_cases WHERE key = ?", [parsed.sourceId]);
+        if (!oc) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+        const currentRev = revisionForOrgCase(oc);
+        if ((expectedState && oc.state !== expectedState) || (expectedRev && currentRev !== expectedRev)) {
+          return { status: 409, body: { ok: false, error: "decision_state_conflict", state: oc.state, revision_token: currentRev } };
+        }
+        if (oc.state !== "problem" && oc.state !== "person") {
+          return { status: 409, body: { ok: false, error: "decision_already_closed", state: oc.state, revision_token: currentRev } };
+        }
+        db.query("UPDATE org_review_cases SET state = 'resolved', fixed_at = ? WHERE key = ?").run(nowIso, oc.key);
+        const updated = safeQueryGet<OrgCaseFullRow>("SELECT * FROM org_review_cases WHERE key = ?", [oc.key])!;
+        const resBody = {
+          ok: true,
+          duplicate: false,
+          id: canonicalId,
+          action: "resolve_case",
+          state: updated.state,
+          fixed_at: updated.fixed_at,
+          revision_token: revisionForOrgCase(updated),
+        };
+        recordIdem(resBody);
+        return { status: 200, body: resBody };
+      }).immediate();
+      if (tx.status === 200) deps.onStateChanged?.();
+      return tx;
+    }
+
+    if (parsed.kind === "incident" && action === "resolve_incident") {
+      const tx = db.transaction(() => {
+        const inc = safeQueryGet<IncidentFullRow>(
+          "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents WHERE target_key = ?",
+          [parsed.sourceId],
+        );
+        if (!inc) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+        const currentRev = revisionForIncident(inc);
+        if ((expectedState && inc.state !== expectedState) || (expectedRev && currentRev !== expectedRev)) {
+          return { status: 409, body: { ok: false, error: "decision_state_conflict", state: inc.state, revision_token: currentRev } };
+        }
+        if (inc.state !== "open") {
+          return { status: 409, body: { ok: false, error: "decision_already_closed", state: inc.state, revision_token: currentRev } };
+        }
+        db.query("UPDATE hub_open_incidents SET state = 'resolved', resolved_at = ? WHERE target_key = ?").run(nowIso, inc.target_key);
+        const updated = safeQueryGet<IncidentFullRow>(
+          "SELECT target_key, title, state, opened_at, opened_by, resolved_at FROM hub_open_incidents WHERE target_key = ?",
+          [inc.target_key],
+        )!;
+        const resBody = {
+          ok: true,
+          duplicate: false,
+          id: canonicalId,
+          action: "resolve_incident",
+          state: updated.state,
+          resolved_at: updated.resolved_at,
+          revision_token: revisionForIncident(updated),
+        };
+        recordIdem(resBody);
+        return { status: 200, body: resBody };
+      }).immediate();
+      if (tx.status === 200) deps.onStateChanged?.();
+      return tx;
+    }
+
+    return {
+      status: 400,
+      body: {
+        ok: false,
+        error: "unsupported_action_for_kind",
+        message: "Use official /api/approvals/:id/decide for approval cards.",
+      },
+    };
+  }
+
+  return {
+    listDecisions,
+    getDecisionDetail,
+    actOnDecision,
+  };
+}

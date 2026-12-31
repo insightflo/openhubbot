@@ -121,6 +121,30 @@ function execOpenRoomSafe(roomId) {
  if (typeof openMessengerRoom === 'function') openMessengerRoom(clean);
 }
 
+function execOpenRoomAtMessageSafe(roomId, messageId, questionId) {
+ const clean = execStr(roomId).trim();
+ if (!clean) return;
+ closeAllExecDrawers(false);
+ if (typeof openMessengerRoom === 'function') {
+  openMessengerRoom(clean, { explicitJump: true, focusMessageId: messageId || null, focusQuestionId: questionId || null });
+ }
+ const mid = Number(messageId);
+ if (Number.isInteger(mid) && mid > 0 && typeof jumpToMessageBubble === 'function') {
+  let tries = 0;
+  const attempt = () => {
+   tries += 1;
+   try {
+    if (document.querySelector('[data-msg-id="' + mid + '"]')) {
+     jumpToMessageBubble(mid);
+     return;
+    }
+   } catch {}
+   if (tries < 12) setTimeout(attempt, 180);
+  };
+  setTimeout(attempt, 120);
+ }
+}
+
 function execOpenTaskSafe(taskId, triggerEl) {
  const tid = Number(taskId);
  if (!Number.isInteger(tid) || tid <= 0) return;
@@ -198,6 +222,10 @@ function execHandleDecisionAction(dec, triggerEl) {
   return;
  }
  if (sk === 'incident') {
+  if (dec.id && typeof openExecDecisionDetail === 'function') {
+   openExecDecisionDetail(dec.id, trig);
+   return;
+  }
   openExecDrilldown('ops_failures', { title: execT('운영 장애 상세', 'Incident Detail'), focusDecision: dec }, trig);
   return;
  }
@@ -205,6 +233,10 @@ function execHandleDecisionAction(dec, triggerEl) {
   const data = execActiveOverviewData();
   const biz = (data.businesses || []).find(b => b && Number(b.id) === Number(dec.unit_id)) || null;
   openExecDrilldown('business_detail', { business: biz, unitId: dec.unit_id }, trig);
+  return;
+ }
+ if (dec.id && typeof openExecDecisionDetail === 'function') {
+  openExecDecisionDetail(dec.id, trig);
   return;
  }
  openExecDrilldown('decision_detail', { decision: dec }, trig);

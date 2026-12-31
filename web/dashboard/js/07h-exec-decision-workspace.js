@@ -1,0 +1,701 @@
+// --- Full-Width CEO Decision Workspace (Issue #500) ---
+// Replaces the 1-line stub + blind `direct:<bot>` DM jump with a complete,
+// read-only-on-click, confirmation-gated decision workspace inside
+// `#execDetailSpace`:
+//   - List route:   #detail/decisions?kind=...&status=...&q=...&sort=...&page=...
+//   - Detail route: #detail/decisions/<decisionId>
+// DOM-only rendering, zero fabricated options, exact source anchor or honest 'none'.
+
+var execDecisionState = {
+ mode: 'list', // 'list' | 'detail'
+ kind: 'all',
+ status: 'open',
+ q: '',
+ sort: 'priority',
+ dedup: false,
+ offset: 0,
+ limit: 25,
+ listData: null,
+ listLoading: false,
+ listError: '',
+ listSeq: 0,
+ selectedId: '',
+ detailData: null,
+ detailLoading: false,
+ detailError: '',
+ detailSeq: 0,
+ selectedOption: '',
+ answerText: '',
+ clarifyNote: '',
+ pendingConfirm: null, // { title, body, confirmLabel, payload }
+ actionBusy: false,
+ feedback: null, // { kind: 'ok'|'err', text: string }
+};
+
+function execDecMakeIdemKey(prefix, decisionId) {
+ const rand = Math.random().toString(36).slice(2, 10);
+ return prefix + ':' + execStr(decisionId).slice(0, 48) + ':' + Date.now() + ':' + rand;
+}
+
+function execDecBuildHash() {
+ if (execDecisionState.mode === 'detail' && execDecisionState.selectedId) {
+  return '#detail/decisions/' + encodeURIComponent(execDecisionState.selectedId);
+ }
+ const qs = new URLSearchParams();
+ if (execDecisionState.kind && execDecisionState.kind !== 'all') qs.set('kind', execDecisionState.kind);
+ if (execDecisionState.status && execDecisionState.status !== 'open') qs.set('status', execDecisionState.status);
+ if (execStr(execDecisionState.q).trim()) qs.set('q', execStr(execDecisionState.q).trim());
+ if (execDecisionState.sort && execDecisionState.sort !== 'priority') qs.set('sort', execDecisionState.sort);
+ if (execDecisionState.dedup) qs.set('dedup', '1');
+ const page = Math.floor(execNum(execDecisionState.offset) / Math.max(1, execNum(execDecisionState.limit || 25))) + 1;
+ if (page > 1) qs.set('page', String(page));
+ const s = qs.toString();
+ return '#detail/decisions' + (s ? ('?' + s) : '');
+}
+
+async function fetchExecDecisionList() {
+ const seq = ++execDecisionState.listSeq;
+ execDecisionState.listLoading = true;
+ execDecisionState.listError = '';
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ try {
+  const qs = new URLSearchParams();
+  qs.set('status', execDecisionState.status || 'open');
+  qs.set('kind', execDecisionState.kind || 'all');
+  if (execStr(execDecisionState.q).trim()) qs.set('q', execStr(execDecisionState.q).trim());
+  qs.set('sort', execDecisionState.sort || 'priority');
+  if (execDecisionState.dedup) qs.set('dedup', '1');
+  qs.set('limit', String(execDecisionState.limit || 25));
+  qs.set('offset', String(Math.max(0, execNum(execDecisionState.offset))));
+  const res = await api('/api/executive-overview/decisions?' + qs.toString());
+  if (seq !== execDecisionState.listSeq) return;
+  execDecisionState.listData = res;
+  execDecisionState.listLoading = false;
+ } catch (err) {
+  if (seq !== execDecisionState.listSeq) return;
+  execDecisionState.listLoading = false;
+  execDecisionState.listError = execStr(err && err.message) || execT('결정 목록을 불러오지 못했습니다.', 'Failed to load decisions.');
+ }
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+}
+
+async function fetchExecDecisionDetail(decisionId) {
+ const seq = ++execDecisionState.detailSeq;
+ execDecisionState.selectedId = execStr(decisionId);
+ execDecisionState.detailLoading = true;
+ execDecisionState.detailError = '';
+ execDecisionState.feedback = null;
+ execDecisionState.selectedOption = '';
+ execDecisionState.answerText = '';
+ execDecisionState.clarifyNote = '';
+ execDecisionState.pendingConfirm = null;
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ try {
+  const res = await api('/api/executive-overview/decisions/' + encodeURIComponent(execDecisionState.selectedId));
+  if (seq !== execDecisionState.detailSeq) return;
+  execDecisionState.detailData = res;
+  execDecisionState.detailLoading = false;
+  const opts = res && res.options_and_recommendation && Array.isArray(res.options_and_recommendation.options)
+   ? res.options_and_recommendation.options : [];
+  const rec = res && res.options_and_recommendation ? execStr(res.options_and_recommendation.recommend) : '';
+  if (rec && opts.includes(rec)) execDecisionState.selectedOption = rec;
+ } catch (err) {
+  if (seq !== execDecisionState.detailSeq) return;
+  execDecisionState.detailLoading = false;
+  execDecisionState.detailError = execStr(err && err.message) || execT('결정 상세를 불러오지 못했습니다.', 'Failed to load decision detail.');
+ }
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+}
+
+function openExecDecisionList(opts, triggerEl) {
+ const o = opts || {};
+ execDecisionState.mode = 'list';
+ if (o.kind !== undefined) execDecisionState.kind = execStr(o.kind || 'all');
+ if (o.status !== undefined) execDecisionState.status = execStr(o.status || 'open');
+ if (o.q !== undefined) execDecisionState.q = execStr(o.q || '');
+ if (o.sort !== undefined) execDecisionState.sort = execStr(o.sort || 'priority');
+ if (o.dedup !== undefined) execDecisionState.dedup = Boolean(o.dedup);
+ if (o.page !== undefined) {
+  const p = Math.max(1, parseInt(String(o.page), 10) || 1);
+  execDecisionState.offset = (p - 1) * (execDecisionState.limit || 25);
+ } else if (o.resetOffset !== false) {
+  execDecisionState.offset = 0;
+ }
+ execDecisionState.feedback = null;
+ execDecisionState.pendingConfirm = null;
+ if (typeof openExecDetailWorkspace === 'function') {
+  openExecDetailWorkspace('decisions', { mode: 'list', skipFetch: true }, triggerEl, { fromHistory: Boolean(o.fromHistory) });
+ }
+ void fetchExecDecisionList();
+}
+
+function openExecDecisionDetail(decisionId, triggerEl, opts) {
+ const o = opts || {};
+ const id = execStr(decisionId).trim();
+ if (!id) { openExecDecisionList({}, triggerEl); return; }
+ execDecisionState.mode = 'detail';
+ execDecisionState.selectedId = id;
+ execDecisionState.detailData = null;
+ execDecisionState.feedback = null;
+ execDecisionState.pendingConfirm = null;
+ if (typeof openExecDetailWorkspace === 'function') {
+  openExecDetailWorkspace('decisions', { mode: 'detail', id, skipFetch: true }, triggerEl, { fromHistory: Boolean(o.fromHistory) });
+ }
+ void fetchExecDecisionDetail(id);
+}
+
+function execDecOpenConfirm(cfg) {
+ execDecisionState.pendingConfirm = cfg;
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+}
+
+async function execDecSubmitAction(decisionId, payload) {
+ if (execDecisionState.actionBusy) return;
+ execDecisionState.actionBusy = true;
+ execDecisionState.feedback = null;
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ try {
+  const res = await api('/api/executive-overview/decisions/' + encodeURIComponent(decisionId) + '/act', {
+   method: 'POST',
+   body: JSON.stringify(payload),
+  });
+  execDecisionState.actionBusy = false;
+  if (res && res.ok) {
+   const msg = payload.action === 'request_clarification'
+    ? execT('담당 봇에게 보완 요청을 전달했습니다.', 'Clarification request sent to the bot.')
+    : payload.action === 'defer'
+     ? execT('결정을 24시간 보류했습니다.', 'Decision deferred for 24 hours.')
+     : execT('결정이 공식 기록에 반영되었습니다.', 'Decision recorded in SSOT.');
+   execDecisionState.feedback = { kind: 'ok', text: msg };
+   await fetchExecDecisionDetail(decisionId);
+   if (typeof fetchExecV4Overview === 'function') void fetchExecV4Overview(execV4State.window, { silent: true });
+   return;
+  }
+  execDecisionState.feedback = { kind: 'err', text: execStr(res && res.error) || execT('처리에 실패했습니다.', 'Action failed.') };
+ } catch (err) {
+  execDecisionState.actionBusy = false;
+  execDecisionState.feedback = { kind: 'err', text: execStr(err && err.message) || execT('요청 처리 중 오류가 발생했습니다.', 'Request failed.') };
+ }
+ if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+}
+
+function execDwRenderDecisionWorkspace(host) {
+ if (execDecisionState.mode === 'detail' && execDecisionState.selectedId) {
+  execDwRenderDecisionDetailView(host);
+ } else {
+  execDwRenderDecisionListView(host);
+ }
+}
+
+function execDwRenderDecisionListView(host) {
+ const d = execDecisionState.listData;
+ const total = d ? execNum(d.total) : 0;
+ const filteredTotal = d ? execNum(d.filtered_total) : 0;
+ const counts = (d && d.counts_by_kind) || {};
+ const flags = (d && d.flags_summary) || {};
+ const items = (d && Array.isArray(d.items)) ? d.items : [];
+
+ const topBar = execDwMakeTopBar({
+  title: execT('대표님 결정 대기 큐', 'CEO Decision Queue'),
+  badgeText: d ? execT(total + '건', String(total)) : '…',
+  badgeCls: total > 0 ? 'is-amber' : 'is-teal',
+  rightNodes: [
+   execBtn('exec-mini-btn', execT('새로고침', 'Refresh'), () => void fetchExecDecisionList()),
+  ],
+ });
+
+ const shell = execEl('div', 'exec-dw-shell exec-dec-ws');
+
+ // Kind filter chips (exact SSOT counts!)
+ const kindBar = execEl('div', 'exec-dw-toolbar exec-dec-toolbar');
+ const kinds = [
+  ['all', execT('전체', 'All'), total],
+  ['approval', execT('승인 대기', 'Approvals'), execNum(counts.approval)],
+  ['person_question', execT('대표 확인', 'Questions'), execNum(counts.person_question)],
+  ['org_case', execT('조직 이슈', 'Org Cases'), execNum(counts.org_case)],
+  ['incident', execT('운영 장애', 'Incidents'), execNum(counts.incident)],
+  ['task_review', execT('완료 검토', 'Task Review'), execNum(counts.task_review)],
+ ];
+ const chips = execEl('div', 'exec-dec-chips');
+ for (const [key, label, cnt] of kinds) {
+  const b = execEl('button', 'exec-mini-btn' + (execDecisionState.kind === key ? ' is-active' : ''), label + ' ' + cnt);
+  b.type = 'button';
+  b.dataset.decKind = key;
+  b.setAttribute('aria-pressed', String(execDecisionState.kind === key));
+  b.addEventListener('click', () => {
+   execDecisionState.kind = key;
+   execDecisionState.offset = 0;
+   if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+   void fetchExecDecisionList();
+  });
+  chips.append(b);
+ }
+
+ const controls = execEl('div', 'exec-dec-controls');
+ const search = document.createElement('input');
+ search.type = 'search';
+ search.id = 'execDecisionSearchInput';
+ search.className = 'exec-dw-search';
+ search.placeholder = execT('제목·내용·요청 봇 검색…', 'Search title, context, bot…');
+ search.value = execDecisionState.q;
+ search.setAttribute('aria-label', execT('결정 항목 검색', 'Search decisions'));
+ search.addEventListener('input', () => {
+  execDecisionState.q = search.value;
+  execDecisionState.offset = 0;
+  clearTimeout(execDetailState.searchTimer);
+  execDetailState.searchTimer = setTimeout(() => {
+   if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+   void fetchExecDecisionList();
+  }, 180);
+ });
+
+ const statusRow = execEl('div', 'exec-dec-seg');
+ for (const [stKey, stLbl] of [['open', execT('대기 중', 'Open')], ['expired', execT('기한 만료', 'Expired')], ['resolved', execT('완료됨', 'Resolved')]]) {
+  const sb = execEl('button', 'exec-mini-btn' + (execDecisionState.status === stKey ? ' is-active' : ''), stLbl);
+  sb.type = 'button';
+  sb.setAttribute('aria-pressed', String(execDecisionState.status === stKey));
+  sb.addEventListener('click', () => {
+   execDecisionState.status = stKey;
+   execDecisionState.offset = 0;
+   if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+   void fetchExecDecisionList();
+  });
+  statusRow.append(sb);
+ }
+
+ const dedupBtn = execEl('button', 'exec-mini-btn' + (execDecisionState.dedup ? ' is-active' : ''), execT('교차 중복 접기', 'Collapse Duplicates') + (flags.cross_duplicate ? (' (' + flags.cross_duplicate + ')') : ''));
+ dedupBtn.type = 'button';
+ dedupBtn.setAttribute('aria-pressed', String(execDecisionState.dedup));
+ dedupBtn.addEventListener('click', () => {
+  execDecisionState.dedup = !execDecisionState.dedup;
+  execDecisionState.offset = 0;
+  if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+  void fetchExecDecisionList();
+ });
+
+ controls.append(search, statusRow, dedupBtn);
+ kindBar.append(chips, controls);
+ shell.append(kindBar);
+
+ if (d) {
+  const summaryStrip = execEl('div', 'exec-dec-summary-strip', execT(
+   '표시 ' + items.length + ' / ' + filteredTotal + '건 · 선택지 없음 ' + execNum(flags.missing_options) + ' · 원본 근거 없음 ' + execNum(flags.missing_anchor) + ' · 교차 중복 ' + execNum(flags.cross_duplicate) + ' · 기한 만료 ' + execNum(flags.expired),
+   'Showing ' + items.length + ' of ' + filteredTotal + ' · No options ' + execNum(flags.missing_options) + ' · No anchor ' + execNum(flags.missing_anchor) + ' · Duplicates ' + execNum(flags.cross_duplicate) + ' · Expired ' + execNum(flags.expired),
+  ));
+  shell.append(summaryStrip);
+ }
+
+ const card = execEl('section', 'exec-dw-card');
+ if (execDecisionState.listLoading && !d) {
+  card.append(execEl('p', 'exec-dw-card-sub', execT('결정 대기 목록을 불러오는 중입니다…', 'Loading decision queue…')));
+ } else if (execDecisionState.listError) {
+  card.append(execEl('p', 'exec-dec-err', execDecisionState.listError));
+ } else if (!items.length) {
+  card.append(execDwEmptyBox(execT('조건에 맞는 결정 항목이 없습니다.', 'No matching decisions.')));
+ } else {
+  const wrap = execEl('div', 'exec-dw-table-wrap');
+  const table = execEl('table', 'exec-dw-table exec-dec-table');
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  for (const col of [execT('유형 · 상태', 'Type / State'), execT('안건 · 상황 요약', 'Topic & Context'), execT('요청자 · 기한', 'Requester / Due'), execT('조치', 'Action')]) {
+   const th = execEl('th', '', col); th.scope = 'col'; hr.append(th);
+  }
+  thead.append(hr);
+  const tbody = document.createElement('tbody');
+  for (const item of items) {
+   const tr = document.createElement('tr');
+   tr.dataset.decisionId = item.id;
+
+   const typeCell = execEl('div', 'exec-dec-badges');
+   typeCell.append(execEl('span', 'exec-tag ' + execDecisionTagTone(item), execStr(item.category_label || item.source_kind)));
+   if (item.is_expired) typeCell.append(execEl('span', 'exec-tag is-red', execT('기한 만료', 'Expired')));
+   if (item.duplicate_of_id || (Array.isArray(item.duplicate_title_ids) && item.duplicate_title_ids.length)) {
+    typeCell.append(execEl('span', 'exec-tag is-amber', execT('중복 후보', 'Duplicate')));
+   }
+   if (item.already_resolved_hint) typeCell.append(execEl('span', 'exec-tag is-teal', execT('해결 의심', 'May be resolved')));
+
+   const bodyCell = execEl('div', 'exec-dec-body');
+   const titleBtn = execEl('button', 'exec-dec-title-link', execStr(item.title));
+   titleBtn.type = 'button';
+   titleBtn.addEventListener('click', ev => openExecDecisionDetail(item.id, ev.currentTarget));
+   bodyCell.append(titleBtn);
+   if (item.situation_preview) bodyCell.append(execEl('p', 'exec-dec-sit-preview', execStr(item.situation_preview)));
+   if (item.question && item.question !== item.title && item.question !== item.situation_preview) {
+    bodyCell.append(execEl('p', 'exec-dec-q-line', execStr(item.question)));
+   }
+   const metaRow = execEl('div', 'exec-dec-inline-flags');
+   if (item.source_kind === 'person_question') {
+    metaRow.append(execEl('span', 'exec-dec-flag' + (item.options_count > 0 ? ' is-ok' : ' is-warn'), item.options_count > 0 ? execT('선택지 ' + item.options_count + '개', item.options_count + ' options') : execT('선택지 없음(보완 필요)', 'No options')));
+   }
+   if (item.anchor_status === 'none') {
+    metaRow.append(execEl('span', 'exec-dec-flag is-muted', execT('원본 근거 없음', 'No source anchor')));
+   }
+   bodyCell.append(metaRow);
+
+   const reqParts = [execStr(item.requester_label || '-')];
+   if (item.due_at) reqParts.push(execT('마감 ', 'Due ') + (execShortDateKst(item.due_at) || item.due_at));
+   const actBtn = execBtn('exec-cta-btn', execT('상세 · 결정 →', 'Review →'), ev => openExecDecisionDetail(item.id, ev.currentTarget));
+
+   tr.append(
+    execDwCell(execT('유형', 'Type'), typeCell),
+    execDwCell(execT('안건', 'Topic'), bodyCell, 'exec-dw-col-body'),
+    execDwCell(execT('요청자/기한', 'Meta'), reqParts.join(' · ')),
+    execDwCell(execT('조치', 'Action'), actBtn, 'exec-dw-col-acts'),
+   );
+   tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  card.append(wrap);
+
+  // Pagination footer
+  const pager = execEl('div', 'exec-dec-pager');
+  const prevBtn = execBtn('exec-mini-btn', execT('← 이전', '← Prev'), () => {
+   execDecisionState.offset = Math.max(0, execDecisionState.offset - execDecisionState.limit);
+   if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+   void fetchExecDecisionList();
+  });
+  prevBtn.disabled = execDecisionState.offset <= 0;
+  const pageNum = Math.floor(execDecisionState.offset / Math.max(1, execDecisionState.limit)) + 1;
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / Math.max(1, execDecisionState.limit)));
+  const nextBtn = execBtn('exec-mini-btn', execT('다음 →', 'Next →'), () => {
+   execDecisionState.offset += execDecisionState.limit;
+   if (typeof execDwSyncHistory === 'function') execDwSyncHistory('replace');
+   void fetchExecDecisionList();
+  });
+  nextBtn.disabled = !(d && d.has_more);
+  pager.append(prevBtn, execEl('span', 'exec-dec-page-info', pageNum + ' / ' + totalPages), nextBtn);
+  card.append(pager);
+ }
+
+ shell.append(card);
+ host.replaceChildren(topBar, shell);
+}
+
+function execDwRenderDecisionDetailView(host) {
+ const d = execDecisionState.detailData;
+ const what = (d && d.what_and_why) || {};
+ const factsBlock = (d && d.facts_and_impact) || {};
+ const optBlock = (d && d.options_and_recommendation) || {};
+ const anchor = (d && d.source_anchor) || {};
+ const fence = (d && d.fence) || {};
+
+ const backListBtn = execBtn('exec-mini-btn', execT('← 전체 결정 목록', '← All Decisions'), ev => openExecDecisionList({ resetOffset: false }, ev.currentTarget));
+ const topBar = execDwMakeTopBar({
+  title: execStr(what.title || execDecisionState.selectedId || execT('결정 상세', 'Decision Detail')),
+  badgeText: execStr((d && d.category_label) || ''),
+  badgeCls: fence.can_decide ? 'is-amber' : 'is-teal',
+  rightNodes: [backListBtn],
+ });
+
+ const shell = execEl('div', 'exec-dw-shell exec-dec-detail-ws');
+ if (execDecisionState.feedback) {
+  shell.append(execEl('div', 'exec-dec-banner ' + (execDecisionState.feedback.kind === 'ok' ? 'is-ok' : 'is-err'), execDecisionState.feedback.text));
+ }
+
+ if (execDecisionState.detailLoading && !d) {
+  const loadingCard = execEl('section', 'exec-dw-card');
+  loadingCard.append(execEl('p', 'exec-dw-card-sub', execT('결정 문맥과 원본 근거를 불러오는 중입니다…', 'Loading full decision context…')));
+  shell.append(loadingCard);
+  host.replaceChildren(topBar, shell);
+  return;
+ }
+ if (execDecisionState.detailError || !d) {
+  const errCard = execEl('section', 'exec-dw-card');
+  errCard.append(execEl('p', 'exec-dec-err', execDecisionState.detailError || execT('결정 항목을 찾을 수 없습니다.', 'Decision not found.')));
+  shell.append(errCard);
+  host.replaceChildren(topBar, shell);
+  return;
+ }
+
+ // Section 1: What & Why
+ const sec1 = execEl('section', 'exec-dw-card exec-dec-sec');
+ sec1.dataset.decSection = 'what_and_why';
+ sec1.append(execEl('h3', 'exec-dec-sec-title', execT('1. 무엇을 왜 결정하나요', '1. What & Why')));
+ const metaChips = execEl('div', 'exec-dec-badges');
+ metaChips.append(execEl('span', 'exec-tag', execT('ID: ', 'ID: ') + execStr(d.id)));
+ metaChips.append(execEl('span', 'exec-tag', execT('상태: ', 'State: ') + execStr(fence.state || '-')));
+ if (what.requester && what.requester.label) metaChips.append(execEl('span', 'exec-tag', execT('요청자: ', 'Requester: ') + execStr(what.requester.label)));
+ if (what.due_at) metaChips.append(execEl('span', 'exec-tag ' + (what.is_expired ? 'is-red' : 'is-amber'), execT('마감: ', 'Due: ') + (execShortDateKst(what.due_at) || what.due_at)));
+ sec1.append(metaChips);
+ if (what.question) sec1.append(execEl('p', 'exec-dec-lead-q', execStr(what.question)));
+ if (what.situation) {
+  const sitBox = execEl('div', 'exec-dec-prose-box');
+  sitBox.append(execEl('span', 'exec-dec-sub-lbl', execT('배경 · 상황', 'Situation')), execEl('p', '', execStr(what.situation)));
+  sec1.append(sitBox);
+ }
+ if (what.raised && what.raised !== what.situation) {
+  const det = document.createElement('details');
+  det.className = 'exec-dec-details';
+  det.append(execEl('summary', '', execT('원래 제기된 기록 원문 보기', 'View original raised record')), execEl('p', 'exec-dec-raised-text', execStr(what.raised)));
+  sec1.append(det);
+ }
+ if (what.linked_task) {
+  const lt = what.linked_task;
+  const ltBox = execEl('div', 'exec-dec-link-row');
+  ltBox.append(
+   execEl('span', '', execT('연결 업무 #', 'Linked Task #') + lt.id + ': ' + execStr(lt.title) + ' (' + execStr(lt.status) + ')'),
+   execBtn('exec-mini-btn', execT('업무 상세 열기', 'Open Task'), ev => execOpenTaskSafe(lt.id, ev.currentTarget)),
+  );
+  sec1.append(ltBox);
+ }
+ if (what.linked_ledger) {
+  const ll = what.linked_ledger;
+  const llBox = execEl('div', 'exec-dec-prose-box');
+  llBox.append(execEl('span', 'exec-dec-sub-lbl', execT('연결 공용 원장 #', 'Linked Ledger #') + ll.id + ' · ' + execStr(ll.topic)), execEl('p', '', execStr(ll.summary || ll.next_action)));
+  sec1.append(llBox);
+ }
+
+ // Section 2: Facts, Cost/Terms & Impact
+ const sec2 = execEl('section', 'exec-dw-card exec-dec-sec');
+ sec2.dataset.decSection = 'facts_and_impact';
+ sec2.append(execEl('h3', 'exec-dec-sec-title', execT('2. 확인된 사실 · 비용/조건/영향', '2. Verified Facts & Impact')));
+ if (factsBlock.already_resolved_hint) {
+  sec2.append(execEl('div', 'exec-dec-banner is-warn', execStr(factsBlock.already_resolved_hint)));
+ }
+ if (Array.isArray(factsBlock.duplicate_title_items) && factsBlock.duplicate_title_items.length) {
+  const dupList = factsBlock.duplicate_title_items.map(x => x.id + ' (' + x.state + ')').join(', ');
+  sec2.append(execEl('div', 'exec-dec-banner is-warn', execT('동일 제목/연관 항목이 별도로 존재합니다: ', 'Related / same-title items exist: ') + dupList));
+ }
+ const dl = execEl('dl', 'exec-dec-facts-grid');
+ for (const f of (Array.isArray(factsBlock.facts) ? factsBlock.facts : [])) {
+  dl.append(
+   execEl('dt', '', execStr(f.label)),
+   execEl('dd', f.confirmed ? '' : 'is-unconfirmed', execStr(f.value)),
+  );
+ }
+ sec2.append(dl);
+
+ // Section 3: Options, Recommendation & Actions
+ const sec3 = execEl('section', 'exec-dw-card exec-dec-sec');
+ sec3.dataset.decSection = 'options_and_actions';
+ sec3.append(execEl('h3', 'exec-dec-sec-title', execT('3. 선택지 · 추천 및 결정 실행', '3. Options, Recommendation & Action')));
+
+ if (optBlock.recommend) {
+  const recBox = execEl('div', 'exec-dec-rec-box');
+  recBox.append(execEl('strong', '', execT('추천안: ', 'Recommended: ') + execStr(optBlock.recommend)));
+  if (optBlock.reason) recBox.append(execEl('p', '', execStr(optBlock.reason)));
+  sec3.append(recBox);
+ }
+
+ if (fence.read_only_reason) {
+  sec3.append(execEl('div', 'exec-dec-banner is-muted', execStr(fence.read_only_reason)));
+ }
+
+ const realOptions = Array.isArray(optBlock.options) ? optBlock.options : [];
+ const missingFields = Array.isArray(optBlock.missing_fields) ? optBlock.missing_fields : [];
+
+ if (d.source_kind === 'approval' || fence.official_approval_endpoint) {
+  const apObj = what.linked_approval;
+  const apNote = execEl('p', 'exec-dw-card-sub', execT('이 항목은 공식 승인 카드 흐름(/api/approvals/:id/decide)으로 처리됩니다.', 'Handled via the official approval card flow (/api/approvals/:id/decide).'));
+  sec3.append(apNote);
+  if (apObj && fence.can_decide) {
+   sec3.append(execBtn('exec-cta-btn', execT('공식 승인 카드 열기', 'Open Official Approval'), ev => {
+    if (typeof openReviewDecisionModal === 'function') {
+     openReviewDecisionModal({ kind: 'approval', approval: apObj, title: apObj.title || what.title, detail: what.situation }, ev.currentTarget);
+    }
+   }));
+  }
+ } else if (d.source_kind === 'person_question') {
+  if (realOptions.length > 0 && fence.can_decide) {
+   const optList = execEl('div', 'exec-dec-options');
+   optList.setAttribute('role', 'radiogroup');
+   optList.setAttribute('aria-label', execT('결정 선택지', 'Decision options'));
+   for (const opt of realOptions) {
+    const ob = execEl('button', 'exec-dec-opt-btn' + (execDecisionState.selectedOption === opt ? ' is-selected' : ''), opt);
+    ob.type = 'button';
+    ob.setAttribute('role', 'radio');
+    ob.setAttribute('aria-checked', String(execDecisionState.selectedOption === opt));
+    ob.addEventListener('click', () => {
+     execDecisionState.selectedOption = opt;
+     renderExecDetailWorkspace();
+    });
+    optList.append(ob);
+   }
+   sec3.append(optList);
+  } else if (realOptions.length === 0) {
+   sec3.append(execEl('div', 'exec-dec-banner is-warn', execT(
+    '원본 기록에 정리된 선택지가 없습니다' + (missingFields.length ? (' (부족 항목: ' + missingFields.join(', ') + ')') : '') + '. 가짜 선택지를 만들지 않으며, 담당 봇에게 선택지·근거 보완을 요청하거나 직접 답변하실 수 있습니다.',
+    'No structured options exist in the record. Request clarification from the bot or enter a direct answer.',
+   )));
+  }
+
+  if (fence.can_decide) {
+   const ta = document.createElement('textarea');
+   ta.className = 'exec-dec-textarea';
+   ta.rows = 2;
+   ta.placeholder = realOptions.length > 0
+    ? execT('선택 외 추가 조건이나 메모가 있으면 입력하세요 (선택)', 'Optional condition or note')
+    : execT('직접 결정 문구를 입력하세요 (또는 아래 보완 요청 버튼 사용)', 'Enter direct decision text or request clarification below');
+   ta.value = execDecisionState.answerText;
+   ta.addEventListener('input', () => { execDecisionState.answerText = ta.value; });
+   sec3.append(ta);
+
+   const actRow = execEl('div', 'exec-dw-row-acts');
+   const submitBtn = execBtn('exec-cta-btn', execT('결정 확정하기', 'Confirm Decision'), () => {
+    const sel = execStr(execDecisionState.selectedOption).trim();
+    const txt = execStr(execDecisionState.answerText).trim();
+    if (!sel && !txt) {
+     execDecisionState.feedback = { kind: 'err', text: execT('선택지를 고르거나 결정 내용을 입력해 주세요.', 'Select an option or enter a decision.') };
+     renderExecDetailWorkspace();
+     return;
+    }
+    const preview = [sel, txt].filter(Boolean).join(' — ');
+    execDecOpenConfirm({
+     title: execT('결정 반영 확인', 'Confirm Decision'),
+     body: execT('다음 결정을 공식 기록에 반영하고 담당 봇에 전달할까요? 안건: ' + what.title + ' / 결정: ' + preview, 'Record this decision and notify the bot? Topic: ' + what.title + ' / Decision: ' + preview),
+     confirmLabel: execT('확정 반영', 'Record Decision'),
+     decisionId: d.id,
+     payload: {
+      action: 'answer',
+      confirm: true,
+      selected_option: sel,
+      answer_text: txt,
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('answer', d.id),
+     },
+    });
+   });
+   submitBtn.disabled = execDecisionState.actionBusy;
+   actRow.append(submitBtn);
+
+   if (fence.can_defer) {
+    actRow.append(execBtn('exec-mini-btn', execT('24시간 보류', 'Defer 24h'), () => {
+     execDecOpenConfirm({
+      title: execT('결정 보류 확인', 'Defer Decision'),
+      body: execT('이 질문을 24시간 뒤로 보류할까요?', 'Defer this question by 24 hours?'),
+      confirmLabel: execT('보류하기', 'Defer'),
+      decisionId: d.id,
+      payload: {
+       action: 'defer',
+       confirm: true,
+       defer_hours: 24,
+       expected_state: fence.state,
+       expected_revision: fence.revision_token,
+       idempotency_key: execDecMakeIdemKey('defer', d.id),
+      },
+     });
+    }));
+   }
+   sec3.append(actRow);
+  }
+ } else if ((d.source_kind === 'org_case' || d.source_kind === 'incident') && fence.can_decide) {
+  const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
+  const lbl = d.source_kind === 'org_case' ? execT('조직 이슈 정리 완료', 'Mark Case Resolved') : execT('장애 해소 확인', 'Mark Incident Resolved');
+  sec3.append(execBtn('exec-cta-btn', lbl, () => {
+   execDecOpenConfirm({
+    title: lbl,
+    body: execT('"' + what.title + '" 항목을 해소 상태로 변경할까요?', 'Mark "' + what.title + '" as resolved?'),
+    confirmLabel: lbl,
+    decisionId: d.id,
+    payload: {
+     action: actName,
+     confirm: true,
+     expected_state: fence.state,
+     expected_revision: fence.revision_token,
+     idempotency_key: execDecMakeIdemKey(actName, d.id),
+    },
+   });
+  }));
+ }
+
+ // Clarification request action (always available when info/options/anchor missing or CEO wants more)
+ if (fence.can_request_clarification) {
+  const clarWrap = execEl('div', 'exec-dec-clarify-row');
+  const clarBtn = execBtn('exec-mini-btn', execT('담당 봇에게 추가 자료·선택지 보완 요청', 'Request Bot Clarification'), () => {
+   const target = anchor.target_bot_id || (what.requester && what.requester.id) || 'hubbot';
+   execDecOpenConfirm({
+    title: execT('추가 자료 · 선택지 보완 요청', 'Request Clarification'),
+    body: execT('담당 봇(' + target + ')에게 배경·비용/조건·선택지·원본 근거 보완을 요청할까요?', 'Ask bot (' + target + ') to provide missing facts, options, and source links?'),
+    confirmLabel: execT('보완 요청 전송', 'Send Request'),
+    decisionId: d.id,
+    payload: {
+     action: 'request_clarification',
+     confirm: true,
+     note: execDecisionState.clarifyNote,
+     idempotency_key: execDecMakeIdemKey('clarify', d.id),
+    },
+   });
+  });
+  clarBtn.disabled = execDecisionState.actionBusy;
+  clarWrap.append(clarBtn);
+  sec3.append(clarWrap);
+ }
+
+ if (execDecisionState.pendingConfirm) {
+  const pc = execDecisionState.pendingConfirm;
+  const cBox = execEl('div', 'exec-dec-confirm-box');
+  cBox.setAttribute('role', 'region');
+  cBox.setAttribute('aria-label', execStr(pc.title));
+  cBox.append(execEl('strong', '', execStr(pc.title)), execEl('p', '', execStr(pc.body)));
+  const cActs = execEl('div', 'exec-dw-row-acts');
+  const yesBtn = execBtn('exec-cta-btn', execStr(pc.confirmLabel), () => {
+   const targetId = pc.decisionId;
+   const payload = pc.payload;
+   execDecisionState.pendingConfirm = null;
+   void execDecSubmitAction(targetId, payload);
+  });
+  yesBtn.dataset.decConfirmSubmit = '1';
+  const noBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => {
+   execDecisionState.pendingConfirm = null;
+   renderExecDetailWorkspace();
+  });
+  cActs.append(yesBtn, noBtn);
+  cBox.append(cActs);
+  sec3.append(cBox);
+ }
+
+ // Section 4: Source Anchor & Surrounding Context (ZERO blind direct:<bot> jump!)
+ const sec4 = execEl('section', 'exec-dw-card exec-dec-sec');
+ sec4.dataset.decSection = 'source_anchor';
+ sec4.append(execEl('h3', 'exec-dec-sec-title', execT('4. 원본 대화 근거 & 주변 문맥', '4. Original Source Anchor & Context')));
+
+ if (anchor.status === 'exact_message' || anchor.status === 'exact_room') {
+  const anchorMeta = execEl('div', 'exec-dec-badges');
+  if (anchor.room_id) anchorMeta.append(execEl('span', 'exec-tag is-teal', execT('방: ', 'Room: ') + execStr(anchor.room_id)));
+  if (anchor.message_id) anchorMeta.append(execEl('span', 'exec-tag is-teal', execT('메시지 #', 'Message #') + anchor.message_id));
+  if (anchor.shared_briefing) {
+   anchorMeta.append(execEl('span', 'exec-tag is-amber', execT('공유 브리핑 · 질문 #', 'Shared briefing · Q#') + anchor.question_id));
+  }
+  sec4.append(anchorMeta);
+
+  const msgs = Array.isArray(anchor.context_messages) ? anchor.context_messages : [];
+  if (msgs.length) {
+   const ul = execEl('ul', 'exec-dec-ctx-list');
+   for (const m of msgs) {
+    const li = execEl('li', 'exec-dec-ctx-item' + (m.is_anchor ? ' is-anchor' : ''));
+    const head = execEl('div', 'exec-dec-ctx-head');
+    head.append(
+     execEl('strong', '', execStr(m.from_alias || m.from_id)),
+     execEl('span', '', '#' + m.id + (m.is_anchor ? execT(' · 원본 기준 메시지', ' · Anchor') : '')),
+    );
+    li.append(head, execEl('p', 'exec-dec-ctx-text', execStr(m.text)));
+    ul.append(li);
+   }
+   sec4.append(ul);
+  }
+
+  const openAnchorBtn = execBtn('exec-mini-btn', anchor.message_id ? execT('해당 메시지로 이동', 'Jump to Exact Message') : execT('연결 대화방 열기', 'Open Linked Room'), () => {
+   if (typeof execOpenRoomAtMessageSafe === 'function') {
+    execOpenRoomAtMessageSafe(anchor.room_id, anchor.message_id, anchor.question_id);
+   } else if (typeof execOpenRoomSafe === 'function' && anchor.room_id) {
+    execOpenRoomSafe(anchor.room_id);
+   }
+  });
+  sec4.append(openAnchorBtn);
+ } else {
+  sec4.append(execEl('div', 'exec-dec-banner is-muted', execStr(anchor.reason || execT('연결 근거 없음: 원본 대화방·메시지 링크가 기록되어 있지 않습니다.', 'No verified source room or message anchor.'))));
+ }
+
+ shell.append(sec1, sec2, sec3, sec4);
+ host.replaceChildren(topBar, shell);
+}
+
+if (typeof window !== 'undefined') {
+ window.execDecisionState = execDecisionState;
+ window.openExecDecisionList = openExecDecisionList;
+ window.openExecDecisionDetail = openExecDecisionDetail;
+ window.execDwRenderDecisionWorkspace = execDwRenderDecisionWorkspace;
+ window.execDecBuildHash = execDecBuildHash;
+}
