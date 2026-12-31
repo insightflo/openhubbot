@@ -65,6 +65,13 @@ const RETRY_MAX_MS = 60 * MINUTE_MS;
 /** After this many looks without an answer it is asked in the record's own words. */
 const MAX_ATTEMPTS = 4;
 const MAX_LOOKS_PER_DAY = 80;
+/** On top of them, only for what is about to be shown: did the person answer it meanwhile? */
+const MAX_SHOWING_LOOKS = 20;
+/** This many failures in a row are the model's, not the records': every look rests for a while. */
+const FAILURES_TO_REST = 3;
+/** Asked in the raiser's own words so far. It is tried again this much later, with this share of the looks. */
+const UNREAD_AGAIN_MS = HOUR_MS;
+const MAX_LOOKS_WITH_UNREAD = 40;
 /** Looks because the person wrote something, a share of the ones above. */
 const MAX_SAID_LOOKS_PER_DAY = 30;
 const SAID_LOOK = "said:";
@@ -114,6 +121,7 @@ export interface PersonQuestionRow {
   /** After a look without an answer: not read before this time. */
   retry_at: string;
   read_at: string;
+  /** Looks without an answer. `MAX_ATTEMPTS` on an open one: it stands in the raiser's own words. */
   attempts: number;
   outcome: string;
   /** When the question arose. */
@@ -584,11 +592,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   }
 
   /** One matter for HubBot to read: the record, what the person said since, and what is being asked already. */
-  function look(mark: { bot_id: string; task_id: number | null; since: string; topic: string; text: string; status?: string }, own: number[], nowMs: number, again?: PersonQuestionRow) {
+  function look(mark: { bot_id: string; task_id: number | null; since: string; topic: string; text: string; status?: string }, own: number[], nowMs: number, again?: PersonQuestionRow, without: number[] = []) {
     const topic = deps.redact(clip(mark.topic, 160));
     const text = deps.redact(clip(mark.text, 1_200));
     const found = records({ botId: mark.bot_id, taskId: mark.task_id, title: mark.topic, text: mark.text, asked: again }, Date.parse(mark.since) || 0, nowMs);
-    const others = openRows("AND state = 'open'").filter((row) => !again || row.id !== again.id).slice(-40);
+    const others = openRows("AND state = 'open'").filter((row) => row.id !== again?.id && !without.includes(row.id)).slice(-40);
     const tied = new Set(openRows("AND approval_id IS NOT NULL").map((row) => row.approval_id));
     const cards = again ? [] : (db.query("SELECT * FROM human_approvals WHERE status = 'pending' AND vault_lease_meta_json IS NULL ORDER BY id DESC LIMIT 20").all() as ApprovalRow[])
       .filter((card) => !tied.has(card.id));
@@ -665,6 +673,14 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   const looksToday = (nowMs: number, prefix = ""): number =>
     Number((db.query("SELECT COUNT(*) AS n FROM person_question_looks WHERE hub_id = ? AND at >= ? AND substr(key, 1, ?) = ?")
       .get(hubId, iso(nowMs - DAY_MS), prefix.length, prefix) as { n: number }).n);
+  /** Failed looks use up the day's share as well, so a model that is down is not asked every minute. Shortly before a briefing it rests only briefly. */
+  function isResting(nowMs: number, briefly: boolean): boolean {
+    const last = db.query("SELECT at, ok FROM person_question_looks WHERE hub_id = ? ORDER BY id DESC LIMIT 8").all(hubId) as Array<{ at: string; ok: number }>;
+    const answered = last.findIndex((look) => look.ok === 1);
+    const failed = answered < 0 ? last.length : answered;
+    const step = failed - FAILURES_TO_REST + 1;
+    return step > 0 && retryAt(briefly ? Math.min(step, 2) : step, Date.parse(last[0]!.at)) > iso(nowMs);
+  }
   const retryAt = (attempts: number, nowMs: number): string => iso(nowMs + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1)));
 
   /** The person's words settled it. The waiting bot is shown them, and judges for itself. */
@@ -691,19 +707,43 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   const isGone = (item: Item): boolean => (item.same.question !== undefined && !["new", "open"].includes(get(item.same.question)?.state ?? ""))
     || (item.same.card !== undefined && cardOf(item.same.card)?.status !== "pending");
 
-  /** One marked record of the ledger whose words nobody has read yet. */
+  const isNew = (row: PersonQuestionRow): boolean => row.state === "new";
+  /** Open in the raiser's own words, and nobody has seen it: better words may still replace them. */
+  const isUnread = (row: PersonQuestionRow): boolean => row.state === "open" && row.attempts >= MAX_ATTEMPTS && row.shown_count === 0 && row.approval_id === null
+    && !db.query("SELECT 1 FROM person_questions WHERE hub_id = ? AND follows = ?").get(hubId, row.id);
+
+  type Mark = { fingerprint: string; attempts: number; next_at: string };
+  const markOf = (key: string): Mark | null => db.query("SELECT * FROM person_question_marks WHERE hub_id = ? AND key = ?").get(hubId, key) as Mark | null;
+  const saveMark = (key: string, print: string, ledgerId: number, attempts: number, nextAt: string): void => {
+    db.run(`INSERT INTO person_question_marks (hub_id, key, fingerprint, ledger_id, attempts, next_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(hub_id, key) DO UPDATE SET fingerprint = excluded.fingerprint, ledger_id = excluded.ledger_id, attempts = excluded.attempts, next_at = excluded.next_at`,
+      [hubId, key, print, ledgerId, attempts, nextAt]);
+  };
+
+  /** Marked records whose words nobody has read yet. The ones that were given up for now come last. */
+  function unreadMarks(nowMs: number): Array<{ row: LedgerRow; key: string; print: string; mark: Mark | null; gaveUp: boolean }> {
+    return markedLedger().filter((row) => !isOver(row.status) && row.updated_at <= iso(nowMs - settings.settleMs)).map((row) => {
+      const [key, print] = [ledgerKey(row), fingerprint(row)];
+      // Looks at what it said before count for nothing: a record with new words starts afresh.
+      const known = markOf(key);
+      const mark = known?.fingerprint === print ? known : null;
+      return { row, key, print, mark, gaveUp: (mark?.attempts ?? 0) >= MAX_ATTEMPTS };
+    }).filter(({ mark }) => !mark || mark.next_at !== "")
+      .sort((a, b) => Number(a.gaveUp) - Number(b.gaveUp));
+  }
+
+  /** One look at a marked record of the ledger. */
   async function readLedger(nowMs: number): Promise<boolean> {
-    for (const row of markedLedger()) {
-      if (isOver(row.status) || row.updated_at > iso(nowMs - settings.settleMs)) continue;
-      const key = ledgerKey(row);
-      const print = fingerprint(row);
-      const mark = db.query("SELECT * FROM person_question_marks WHERE hub_id = ? AND key = ?").get(hubId, key) as { fingerprint: string; attempts: number; next_at: string } | null;
-      if (mark && (mark.next_at ? mark.next_at > iso(nowMs) : mark.fingerprint === print)) continue;
-      const own = openOf(key);
+    const mayRetry = looksToday(nowMs) < MAX_LOOKS_WITH_UNREAD;
+    for (const { row, key, print, mark, gaveUp } of unreadMarks(nowMs)) {
+      // Given up for now: once the person has seen the bot's words they stay, and a second reading would only double them.
+      if (gaveUp ? !mayRetry || mark!.next_at > iso(nowMs) || !openOf(key).every(isUnread) : mark && mark.next_at > iso(nowMs)) continue;
+      const unread = openOf(key).filter(isUnread).map((item) => item.id);
+      const own = openOf(key).filter((item) => !unread.includes(item.id));
       const seen = look({
         bot_id: row.bot_id, task_id: row.task_id, since: own[0]?.created_at ?? row.created_at, topic: row.topic, status: row.status,
         text: `${row.summary}\n다음: ${row.next_action}`,
-      }, own.map((item) => item.id), nowMs);
+      }, own.map((item) => item.id), nowMs, undefined, unread);
       const raw = await ask(seen.payload, key, nowMs);
       const attempts = raw ? 0 : (mark?.attempts ?? 0) + 1;
       const failed = !raw && attempts < MAX_ATTEMPTS;
@@ -712,12 +752,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
       for (const item of items) if (await leftToBots(row.bot_id, item)) left.add(item);
       const now = markedRow(row.id);
       // Changed while HubBot was reading: the next look sees it as it is now.
-      if (!now || fingerprint(now) !== print || items.some(isGone)) return true;
+      if (!now || fingerprint(now) !== print || items.some(isGone) || unread.some((id) => !isUnread(get(id)!))) return true;
       db.transaction(() => {
-        db.run(`INSERT INTO person_question_marks (hub_id, key, fingerprint, ledger_id, attempts, next_at) VALUES (?, ?, ?, ?, ?, ?)
-          ON CONFLICT(hub_id, key) DO UPDATE SET fingerprint = excluded.fingerprint, ledger_id = excluded.ledger_id, attempts = excluded.attempts, next_at = excluded.next_at`,
-          [hubId, key, print, row.id, failed ? attempts : 0, failed ? retryAt(attempts, nowMs) : ""]);
-        if (!failed) applyLedger(row, key, own, items, left, nowMs);
+        saveMark(key, print, row.id, Math.min(attempts, MAX_ATTEMPTS), failed ? retryAt(attempts, nowMs) : raw ? "" : iso(nowMs + UNREAD_AGAIN_MS));
+        if (raw) for (const id of unread) db.run("DELETE FROM person_questions WHERE hub_id = ? AND id = ?", [hubId, id]);
+        if (raw || (!failed && !unread.length)) applyLedger(row, key, own, items, left, nowMs, raw !== null);
       })();
       // Told once the records stand.
       for (const item of items) {
@@ -729,8 +768,17 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     return false;
   }
 
+  /** The model is down or the day's looks are used up: the briefing still asks, in the bot's own words. */
+  function openUnreadMarks(nowMs: number): void {
+    for (const { row, key, print } of unreadMarks(nowMs - HOUR_MS)) {
+      if (openOf(key).length || db.query("SELECT 1 FROM person_questions WHERE hub_id = ? AND key = ? AND follows IS NOT NULL").get(hubId, key)) continue;
+      saveMark(key, print, row.id, MAX_ATTEMPTS, iso(nowMs + UNREAD_AGAIN_MS));
+      applyLedger(row, key, [], [], new Set(), nowMs, false);
+    }
+  }
+
   /** Turns what HubBot read in a record into open questions. */
-  function applyLedger(row: LedgerRow, key: string, own: PersonQuestionRow[], items: Item[], left: Set<Item>, nowMs: number): void {
+  function applyLedger(row: LedgerRow, key: string, own: PersonQuestionRow[], items: Item[], left: Set<Item>, nowMs: number, wasRead: boolean): void {
     // What it shared with others is read anew.
     db.run("DELETE FROM person_questions WHERE hub_id = ? AND key = ? AND follows IS NOT NULL", [hubId, key]);
     const base = { source: "ledger" as const, bot_id: row.bot_id, task_id: row.task_id, state: "open" as const, read_at: iso(nowMs), created_at: row.created_at };
@@ -769,7 +817,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     }
     // Nothing usable came back. A question in the bot's own words is better than none.
     if (!kept && !ended) {
-      insert({ ...base, key: nextKey(), title: deps.redact(clip(row.topic, 120)), situation: deps.redact(clip(row.summary, 400)), question: deps.redact(clip(row.next_action || row.summary, 300)) }, nowMs);
+      insert({ ...base, key: nextKey(), title: deps.redact(clip(row.topic, 120)), situation: deps.redact(clip(row.summary, 400)), question: deps.redact(clip(row.next_action || row.summary, 300)), attempts: wasRead ? 0 : MAX_ATTEMPTS }, nowMs);
     } else if (!kept) {
       deps.clearMark(row.id, ended);
     }
@@ -783,23 +831,25 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
   }
 
   /** A question from another module that still has to be put into words. */
-  async function readNew(nowMs: number): Promise<boolean> {
-    const row = openRows("AND state = 'new' AND retry_at <= ?", iso(nowMs))[0];
+  async function readNew(nowMs: number, wanted: (item: PersonQuestionRow) => boolean): Promise<boolean> {
+    const row = openRows("AND source NOT IN ('ledger', 'approval', 'task') AND retry_at <= ?", iso(nowMs)).find(wanted);
     if (!row) return false;
-    const seen = look({ bot_id: row.bot_id, task_id: row.task_id, since: row.created_at, topic: row.title, text: row.situation }, [], nowMs);
+    const seen = look({ bot_id: row.bot_id, task_id: row.task_id, since: row.created_at, topic: row.title, text: row.raised || row.situation }, [], nowMs, undefined, [row.id]);
     const raw = await ask(seen.payload, row.key, nowMs);
     const item = raw ? parse(raw, seen, nowMs)[0] : undefined;
     const left = item ? await leftToBots(row.bot_id, item) : false;
     const fresh = get(row.id);
     // Answered while HubBot was reading: the next tick closes it with that answer.
-    if (fresh?.state !== "new" || (fresh.approval_id !== null && cardOf(fresh.approval_id)?.status !== "pending") || (item && isGone(item))) return true;
+    if (fresh?.state !== row.state || (row.state === "open" && !isUnread(fresh)) || (fresh.approval_id !== null && cardOf(fresh.approval_id)?.status !== "pending") || (item && isGone(item))) return true;
     const attempts = row.attempts + 1;
     if (!raw && attempts < MAX_ATTEMPTS) {
       save(row.id, { attempts, retry_at: retryAt(attempts, nowMs) });
       return true;
     }
     const open = { state: "open" as const, attempts: 0, retry_at: "", read_at: iso(nowMs) };
-    if (!item) {
+    if (!raw) {
+      save(row.id, { state: "open", attempts: MAX_ATTEMPTS, retry_at: iso(nowMs + UNREAD_AGAIN_MS), read_at: iso(nowMs) });
+    } else if (!item) {
       save(row.id, open);
     } else if (item.same.question !== undefined) {
       const other = get(item.same.question)!;
@@ -834,12 +884,11 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
    * Did the person answer it somewhere in the meantime? Read again before a question
    * goes out, and when they wrote something that may be about it.
    */
-  async function readAgain(nowMs: number): Promise<boolean> {
-    const briefingAt = deps.nextBriefingAt();
-    const readable = openRows("AND state = 'open' AND source NOT IN ('approval', 'task')");
-    const soon = briefingAt !== null && briefingAt - nowMs <= HOUR_MS ? new Set(turn(briefingAt).chosen.map((row) => row.id)) : new Set<number>();
+  async function readAgain(nowMs: number, soon: Set<number>, onlySoon: boolean): Promise<boolean> {
+    // What nobody could read yet is read as a new one.
+    const readable = openRows("AND state = 'open' AND source NOT IN ('approval', 'task') AND retry_at <= ?", iso(nowMs)).filter((item) => item.source === "ledger" || !isUnread(item));
     const due = readable.find((item) => soon.has(item.id) && item.read_at < iso(nowMs - FRESH_MS));
-    const row = due ?? (looksToday(nowMs, SAID_LOOK) >= MAX_SAID_LOOKS_PER_DAY ? undefined : readable.find((item) => {
+    const row = due ?? (onlySoon || looksToday(nowMs, SAID_LOOK) >= MAX_SAID_LOOKS_PER_DAY ? undefined : readable.find((item) => {
       if (item.read_at > iso(nowMs - AGAIN_GAP_MS)) return false;
       const fresh = said({ botId: item.bot_id, taskId: item.task_id, title: item.title, text: item.question || item.situation, asked: item }, Date.parse(item.read_at || item.created_at), nowMs);
       return fresh.some((entry) => entry.score >= 3 && entry.message.sent_at <= iso(nowMs - settings.settleMs));
@@ -849,7 +898,16 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     const raw = await ask(seen.payload, due ? row.key : `${SAID_LOOK}${row.key}`, nowMs);
     const fresh = get(row.id);
     if (fresh?.state !== "open") return true;
-    save(row.id, { read_at: iso(nowMs) });
+    if (isUnread(fresh)) {
+      // Whether or not this look got an answer, the record behind it still needs better words.
+      save(row.id, raw ? { read_at: iso(nowMs) } : { retry_at: retryAt(2, nowMs) });
+    } else if (!raw && fresh.attempts + 1 < MAX_ATTEMPTS) {
+      // Without an answer nothing was read: what the person wrote still waits to be seen.
+      save(row.id, { attempts: fresh.attempts + 1, retry_at: retryAt(fresh.attempts + 1, nowMs) });
+      return true;
+    } else {
+      save(row.id, { read_at: iso(nowMs), attempts: 0, retry_at: "" });
+    }
     const item = raw ? parse(raw, seen, nowMs)[0] : undefined;
     if (item?.verdict !== "settled") return true;
     close(fresh, "settled", `이미 정해짐: ${item.quote}`, nowMs, `이미 정해짐: ${item.quote}`);
@@ -879,6 +937,12 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     ready.sort((a, b) => rank(a) - rank(b) || (since(a) < since(b) ? -1 : since(a) > since(b) ? 1 : a.id - b.id));
     const chosen = ready.filter((row, index) => rank(row) === 0 || index < MAX_PER_BRIEFING);
     return { chosen, later: ready.length - chosen.length };
+  }
+
+  /** What the briefing of the next hour will ask. */
+  function aboutToShow(nowMs: number): Set<number> {
+    const briefingAt = deps.nextBriefingAt();
+    return new Set(briefingAt !== null && briefingAt - nowMs <= HOUR_MS ? turn(briefingAt).chosen.map((row) => row.id) : []);
   }
 
   /** When a question that was just shown comes back. */
@@ -922,6 +986,7 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     if (!on) return;
     preparedAt = nowMs;
     collect(nowMs);
+    openUnreadMarks(nowMs);
     expire(nowMs);
     const { chosen, later } = turn(nowMs);
     const keep = new Set(chosen.map((row) => row.id));
@@ -1018,9 +1083,13 @@ export function createPersonQuestions(deps: PersonQuestionDeps) {
     try {
       collect(nowMs);
       expire(nowMs);
-      if (deps.isReady() && looksToday(nowMs) < MAX_LOOKS_PER_DAY) {
+      const looks = looksToday(nowMs);
+      const soon = aboutToShow(nowMs);
+      if (deps.isReady() && looks < MAX_LOOKS_PER_DAY + MAX_SHOWING_LOOKS && !isResting(nowMs, soon.size > 0)) {
         // One look at a time: what goes out soon first, then what nobody has read yet.
-        await readAgain(nowMs) || await readNew(nowMs) || await readLedger(nowMs);
+        if (looks < MAX_LOOKS_PER_DAY) await readAgain(nowMs, soon, false) || await readNew(nowMs, isNew) || await readLedger(nowMs)
+          || (looks < MAX_LOOKS_WITH_UNREAD && await readNew(nowMs, isUnread));
+        else await readAgain(nowMs, soon, true) || await readNew(nowMs, (row) => soon.has(row.id) && (isNew(row) || isUnread(row)));
       }
       ringIfLate(Date.now());
       db.run("DELETE FROM person_question_looks WHERE hub_id = ? AND at < ?", [hubId, iso(nowMs - 7 * DAY_MS)]);

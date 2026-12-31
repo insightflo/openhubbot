@@ -453,11 +453,104 @@ out({ post, looks: log.looks.length, row: rows().map((row) => [row.state, row.ap
         data = self.run_js("""
 answer = () => null;
 mark("비밀 SECRET 부스", { next_action: "대표님이 부스 신청 여부를 정해야 함" });
-for (let i = 0; i < 6; i++) { await tick(); now += HOUR; }
-out({ looks: log.looks.length, rows: rows().map((row) => [row.title, row.question]) });
+q.raise({ key: "queue:hall", source: "queue", botId: "bot2", title: "강연장", summary: "빌릴지 여쭙니다" }, now);
+const seen = [];
+for (let i = 0; i < 20; i++) { await tick(); now += 30 * 60_000; if (i === 9) seen.push(...rows().map((row) => [row.title, row.question, row.state])); }
+answer = (look) => [ask(`${look.mark.topic} 신청`)];
+await tick(); now += 2 * HOUR; await tick(4);
+out({ seen, rows: rows().map((row) => [row.title, row.question, row.state]), others: log.looks.at(-1).open_questions.map((one) => one.title) });
 """)
-        self.assertEqual(data["looks"], 4)
-        self.assertEqual(data["rows"], [["비밀 *** 부스", "대표님이 부스 신청 여부를 정해야 함"]])
+        self.assertEqual(data["seen"], [["강연장", "", "open"], ["비밀 *** 부스", "대표님이 부스 신청 여부를 정해야 함", "open"]])
+        self.assertEqual(sorted(data["rows"]), [["강연장 신청", "강연장 신청할까요?", "open"], ["비밀 *** 부스 신청", "비밀 *** 부스 신청할까요?", "open"]], "better words replace the raw ones, once")
+        self.assertNotIn("비밀 *** 부스", data["others"], "a question is not compared with its own raw form")
+
+    def test_a_failed_look_before_the_briefing_is_tried_again(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("부스 신청")];
+now = START - 20 * HOUR; mark("부스"); await tick(2);
+now += HOUR; say("부스 신청은 하지 말자", "group:other"); 
+let failures = 2;
+answer = (look) => look.mode === "again" ? failures-- > 0 ? null : [{ verdict: "settled", ref: look.person_said[0].ref, quote: "하지 말자" }] : [];
+now = START - 50 * 60_000;
+for (let i = 0; i < 40; i++) { await tick(); now += 60_000; }
+now = START;
+out({ asked: brief().titles, row: rows()[0].state, looks: log.looks.length });
+""")
+        self.assertEqual(data, {"asked": [], "row": "settled", "looks": 4})
+
+    def test_a_used_up_day_still_reads_what_is_about_to_be_shown(self) -> None:
+        data = self.run_js("""
+answer = () => [ask("부스 신청")];
+now = START - 20 * HOUR; mark("부스"); await tick(2);
+for (let i = 0; i < 80; i++) db.run("INSERT INTO person_question_looks (hub_id, at, key, ok) VALUES ('default', ?, 'x', 1)", [iso(now)]);
+mark("다른 일", { created_at: iso(now + 1) });
+db.run("INSERT INTO human_approvals (requester_id, title, summary, status, selected_option, created_at, decided_at) VALUES ('bot2', '부스 신청', '부스 신청할지', 'approved', '신청', ?, ?)", [iso(now), iso(now + HOUR)]);
+answer = (look) => look.mode === "again" ? [{ verdict: "settled", ref: look.decided[0].ref, quote: "승인, 신청" }] : [ask(look.mark.topic)];
+now = START - 2 * HOUR; await tick(3);
+const before = log.looks.length;
+now = START - 30 * 60_000; await tick(3);
+now = START;
+out({ before, after: log.looks.length, asked: brief().titles, states: rows().map((row) => row.state) });
+""")
+        self.assertEqual(data, {"before": 1, "after": 2, "asked": ["[승인 #2] 다른 일"], "states": ["settled", "open"]}, "what nobody could read is asked as it stands")
+
+    def test_a_model_that_is_down_does_not_use_up_the_day(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+for (let i = 1; i <= 12; i++) mark(`일 ${i}`);
+for (let i = 0; i < 180; i++) { await tick(); now += 60_000; }
+const down = log.looks.length;
+answer = (look) => [ask(look.mark.topic)];
+now += HOUR; await tick(13);
+out({ down, worded: rows().filter((row) => row.question.endsWith("할까요?")).length });
+""")
+        self.assertLess(data["down"], 12)
+        self.assertEqual(data["worded"], 12)
+
+    def test_a_record_in_its_own_words_is_checked_before_the_briefing_and_reworded_later(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+now = START - 20 * HOUR; mark("부스");
+for (let i = 0; i < 8; i++) { await tick(); now += 30 * 60_000; }
+const raw = rows()[0].question;
+answer = (look) => look.mode === "again" ? null : [ask(look.mark.topic)];
+db.run("UPDATE person_question_marks SET next_at = ?", [iso(START + HOUR)]);
+now = START - 50 * 60_000; const before = log.looks.length;
+for (let i = 0; i < 50; i++) { await tick(); now += 60_000; }
+const again = log.looks.length - before;
+now = START + 2 * HOUR; await tick(2);
+out({ raw, again, after: rows().map((row) => [row.question, row.state]) });
+""")
+        self.assertEqual(data["raw"], "부스 결정 대기")
+        self.assertIn(data["again"], range(2, 7), "a failed look is tried again, not every minute")
+        self.assertEqual(data["after"], [["부스할까요?", "open"]])
+
+    def test_new_words_in_a_record_start_afresh(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+mark("부스");
+for (let i = 0; i < 3; i++) { await tick(); now += HOUR; }
+db.run("UPDATE shared_states SET summary = '숙소도 정해야 함', updated_at = ?", [iso(now)]);
+await tick();
+out({ rows: rows().length, mark: db.query("SELECT attempts FROM person_question_marks").get().attempts });
+""")
+        self.assertEqual(data, {"rows": 0, "mark": 1})
+
+    def test_the_briefing_asks_what_nobody_could_read(self) -> None:
+        data = self.run_js("""
+answer = () => null;
+now = START - 3 * HOUR;
+for (let i = 1; i <= 3; i++) mark(`일 ${i}`);
+await tick(5);
+now = START - 10 * 60_000; mark("방금 적힌 일");
+now = START;
+const first = brief();
+answer = (look) => [ask(look.mark.topic)];
+now += 5 * HOUR; await tick(8);
+out({ first: first.titles, open: rows().filter((row) => row.state === "open").map((row) => row.title).sort() });
+""")
+        self.assertEqual([title.split("] ")[1] for title in data["first"]], ["일 1", "일 2", "일 3"])
+        self.assertEqual(data["open"], ["방금 적힌 일", "일 1", "일 2", "일 3"], "nobody's words double a question that was shown")
 
     def test_off_means_nothing_is_touched(self) -> None:
         data = self.run_js("""

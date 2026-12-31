@@ -81,6 +81,48 @@ async fn an_everyday_yes_right_under_the_card_runs_it() {
 }
 
 #[tokio::test]
+async fn a_card_does_not_hide_the_report_made_in_the_same_turn() {
+    let llm = new_work_model(vec![
+        openai_response_tool(&[(
+            "report_results",
+            json!({"title": "성과", "headline": "방문이 늘었습니다.", "areas": [{"name": "안내"}]}),
+        )]),
+        tell_alpha("보고서의 숫자를 다시 봐 주세요"),
+    ])
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (
+                200,
+                json!({"config": {}, "rooms": [], "peers": [
+                    {"id": "human", "alias": "대표", "role": "human", "status": "online"},
+                    {"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"},
+                ]}),
+            ),
+            ("POST", "/api/hubbot/reports") => (
+                201,
+                json!({"id": 9, "title": "성과", "open_marker": "[[report:9|성과]]", "chat_text": "방문이 늘었습니다."}),
+            ),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let card = engine
+        .handle_turn(turn_request("실적 가져오고 알파한테 숫자 다시 보라고 해", config.clone()))
+        .await;
+    assert!(card.staged, "{card:?}");
+    assert!(
+        card.text.contains("방문이 늘었습니다.\n\n[[report:9|성과]]\n\n[선택지]"),
+        "{}",
+        card.text
+    );
+    engine.handle_turn(press_on(&card.text, config)).await;
+    assert_eq!(sent(&broker), ["보고서의 숫자를 다시 봐 주세요"]);
+}
+
+#[tokio::test]
 async fn a_failed_run_offers_only_what_failed_again() {
     let llm = new_work_model(vec![openai_response_tool(&[
         ("send_message_to_bot", json!({"bot_id": "알파", "text": "디스크 여유를 확인해 주세요"})),
