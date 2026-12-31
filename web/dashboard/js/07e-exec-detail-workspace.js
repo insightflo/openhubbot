@@ -41,6 +41,7 @@ function execDwBuildHash() {
    if (st.kind && st.kind !== 'all') qs.set('kind', st.kind);
    if (st.roomId) qs.set('room_id', st.roomId);
    if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+   if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
    if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
    if (st.sortDir === 'oldest') qs.set('sort', 'oldest');
    const page = Math.floor(execNum(st.offset) / Math.max(1, execNum(st.pageLimit || 50))) + 1;
@@ -59,6 +60,7 @@ function execDwBuildHash() {
     if (page > 1) qs.set('page', String(page));
    }
    if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+   if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
    if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
    if (st.sortDir === 'oldest') qs.set('sort', 'oldest');
   }
@@ -92,6 +94,7 @@ function execDwBuildHash() {
   qs.set('scope', scope);
   qs.set('window', activeWin);
   if (dd.taskFilter) qs.set('task_filter', dd.taskFilter);
+  if (dd.unconfirmedCompletedAt) qs.set('unconfirmed_completed_at', '1');
   if (dd.bucketStart) qs.set('bucket_start', dd.bucketStart);
   if (dd.bucketEnd) qs.set('bucket_end', dd.bucketEnd);
   if (dd.dateKst) qs.set('date_kst', dd.dateKst);
@@ -143,7 +146,8 @@ function parseExecDetailRouteHash(hashValue) {
   const page = Math.max(1, parseInt(qs.get('page') || '1', 10) || 1);
   const ageRaw = execStr(qs.get('age_bucket') || '').toLowerCase();
   const ageBucket = ['lt1h', '1_6h', '6_24h', '1_3d', 'gt3d'].includes(ageRaw) ? ageRaw : '';
-  return { mode: 'queues', params: { tab, botId: qs.get('bot_id') || '', roomId: qs.get('room_id') || '', ageBucket, kind, status, q: qs.get('q') || '', sort, page } };
+  const ageAsOf = execStr(qs.get('age_as_of') || '').trim();
+  return { mode: 'queues', params: { tab, botId: qs.get('bot_id') || '', roomId: qs.get('room_id') || '', ageBucket, ageAsOf, kind, status, q: qs.get('q') || '', sort, page } };
  }
  if (sub === 'org') {
   const idRaw = decodeURIComponent(segs[2] || 'unassigned');
@@ -177,6 +181,7 @@ function parseExecDetailRouteHash(hashValue) {
   const kind = scope === 'matrix_cell' ? 'matrix_cell' : scope === 'matrix_unlinked' ? 'matrix_unlinked' : 'kpi_tasks';
   const payload = {
    initialTaskFilter: qs.get('task_filter') || (kind === 'kpi_tasks' ? 'open' : 'all'),
+   unconfirmedCompletedAt: qs.get('unconfirmed_completed_at') === '1' || qs.get('unconfirmed_completed_at') === 'true',
    bucketStart: qs.get('bucket_start') || '',
    bucketEnd: qs.get('bucket_end') || '',
    dateKst: qs.get('date_kst') || '',
@@ -268,6 +273,8 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
     kind: p.kind || 'all',
     roomId: p.roomId || '',
     ageBucket: p.ageBucket || '',
+    ageAsOf: p.ageAsOf || '',
+    expectedBucketCount: p.expectedBucketCount != null ? Number(p.expectedBucketCount) : null,
     searchQuery: p.q != null ? execStr(p.q) : '',
     sortDir: p.sort === 'oldest' ? 'oldest' : 'newest',
     offset: (page - 1) * Math.max(1, Number(h.pageLimit) || 50),
@@ -281,6 +288,8 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
     statusFilter: p.status || 'all',
     botId: p.botId || '',
     ageBucket: p.ageBucket || '',
+    ageAsOf: p.ageAsOf || '',
+    expectedBucketCount: p.expectedBucketCount != null ? Number(p.expectedBucketCount) : null,
     focusOrphans: execDetailState.queueTab === 'orphan',
     searchQuery: p.q != null ? execStr(p.q) : '',
     sortDir: p.sort === 'oldest' ? 'oldest' : 'newest',
@@ -308,6 +317,7 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
   dd.bucketEnd = execStr(payload.bucketEnd);
   dd.bucketLabel = execStr(payload.bucketLabel);
   dd.dateKst = execStr(payload.dateKst);
+  dd.unconfirmedCompletedAt = Boolean(payload.unconfirmedCompletedAt);
   dd.searchQuery = p.q != null ? execStr(p.q) : '';
   dd.sortKey = p.sort || 'default';
   dd.cache = new Map();
@@ -1138,11 +1148,14 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }));
  } else if (kind === 'kpi_tasks') {
   const kt = execResolveDrilldownContext('kpi_tasks', payload, data).kpiTasks || {};
-  const hasBucket = (dd.taskFilter === 'done_window') && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const isUnconfirmed = (dd.taskFilter === 'done_window') && Boolean(dd.unconfirmedCompletedAt);
+  const hasBucket = !isUnconfirmed && (dd.taskFilter === 'done_window') && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
   const bucketLbl = dd.bucketLabel || dd.dateKst || execT('KST 버킷', 'KST bucket');
-  title = hasBucket
-   ? execT('전사 완료 업무 (' + bucketLbl + ' KST)', 'Completed Tasks (' + bucketLbl + ' KST)')
-   : execT('전사 업무 목록 (SSOT)', 'Company Tasks (SSOT)');
+  title = isUnconfirmed
+   ? execT('전사 완료 업무 (완료일 미확정)', 'Completed Tasks (Unconfirmed completed_at)')
+   : hasBucket
+    ? execT('전사 완료 업무 (' + bucketLbl + ' KST)', 'Completed Tasks (' + bucketLbl + ' KST)')
+    : execT('전사 업무 목록 (SSOT)', 'Company Tasks (SSOT)');
   const curFilter = dd.taskFilter || 'open';
   const boardFilter = ['in_progress', 'review', 'queued'].includes(curFilter) ? { status: curFilter } : {};
   rightNodes.push(execBtn('exec-mini-btn', execT('현황판에서 보기 →', 'Open Board →'), () => execJumpToBoardFromDetail(boardFilter)));
@@ -1158,12 +1171,25 @@ function execDwRenderTasksOrOverviewDetail(host) {
    id, label, attrName: 'data-exec-task-filter', active: curFilter === id,
    onSelect: next => {
     dd.taskFilter = next;
+    dd.unconfirmedCompletedAt = false;
     if (next !== 'done_window') { dd.bucketStart = ''; dd.bucketEnd = ''; dd.dateKst = ''; dd.bucketLabel = ''; }
     execDwSyncHistory('replace');
     execTriggerDrilldownTasksFetch(false);
    },
   }));
-  if (hasBucket) {
+  if (isUnconfirmed) {
+   chipModels.push({
+    id: 'clear_unconfirmed',
+    label: execT('완료일 미확정 ×', 'Unconfirmed completed_at ×'),
+    attrName: 'data-exec-clear-unconfirmed',
+    active: true,
+    onSelect: () => {
+     dd.unconfirmedCompletedAt = false;
+     execDwSyncHistory('replace');
+     execTriggerDrilldownTasksFetch(false);
+    },
+   });
+  } else if (hasBucket) {
    chipModels.push({
     id: 'clear_bucket',
     label: execT('KST 버킷: ' + bucketLbl + ' ×', 'KST bucket: ' + bucketLbl + ' ×'),
@@ -1178,9 +1204,21 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }
   shell.append(execDwRenderTasksSection({
    scope: 'kpi_tasks',
-   titlePrefix: hasBucket ? execT('버킷 완료 업무 (' + bucketLbl + ' KST)', 'Bucket Tasks (' + bucketLbl + ' KST)') : execT('업무 목록', 'Tasks'),
-   expectedCount: hasBucket ? (dd.tasks ? dd.tasks.total : 0) : (kpiChips.find(c => c[0] === curFilter) || kpiChips[0])[2],
-   emptyText: hasBucket ? execT('이 KST 버킷에 실측 완료된 업무는 0건입니다.', '0 tasks completed in this KST bucket.') : execT('해당 조건의 업무가 없습니다.', 'No tasks match this filter.'),
+   titlePrefix: isUnconfirmed
+    ? execT('완료일 미확정 업무 (completed_at 없음)', 'Unconfirmed Completion Date (completed_at NULL)')
+    : hasBucket
+     ? execT('버킷 완료 업무 (' + bucketLbl + ' KST · 실측 완료일)', 'Bucket Tasks (' + bucketLbl + ' KST · Confirmed)')
+     : execT('업무 목록', 'Tasks'),
+   expectedCount: isUnconfirmed
+    ? execNum(kt.completion_series && kt.completion_series.unconfirmed_count)
+    : hasBucket
+     ? (dd.tasks ? dd.tasks.total : 0)
+     : (kpiChips.find(c => c[0] === curFilter) || kpiChips[0])[2],
+   emptyText: isUnconfirmed
+    ? execT('완료일 미확정 업무가 없습니다.', 'No completed tasks missing completed_at.')
+    : hasBucket
+     ? execT('이 KST 버킷에 실측 완료일 기준 완료된 업무는 0건입니다.', '0 confirmed tasks completed in this KST bucket.')
+     : execT('해당 조건의 업무가 없습니다.', 'No tasks match this filter.'),
    boardFilter,
    chips: chipModels,
   }));

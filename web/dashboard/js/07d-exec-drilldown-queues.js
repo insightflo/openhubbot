@@ -11,17 +11,17 @@ var execDrawersState = {
  returnFocus: null,
  drilldown: {
   kind: '', payload: null, taskFilter: 'all', focusSection: '', unlinkedCategory: 'all', pageLimit: 100,
-  bucketStart: '', bucketEnd: '', bucketLabel: '', dateKst: '',
+  bucketStart: '', bucketEnd: '', bucketLabel: '', dateKst: '', unconfirmedCompletedAt: false,
   searchQuery: '', sortKey: 'default', cache: new Map(),
   tasks: { key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 100, hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: 0, inFlightKey: '', driftResets: 0 },
  },
  human: {
-  kind: 'all', roomId: '', ageBucket: '', searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
+  kind: 'all', roomId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   data: null, items: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: '', status: '', statusTone: '',
   selectedIds: new Set(), pendingConfirm: null, busy: false, seq: 0,
  },
  bot: {
-  statusFilter: 'all', botId: '', ageBucket: '', focusOrphans: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
+  statusFilter: 'all', botId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, focusOrphans: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   orphanPageLimit: 15, orphanOffset: 0, data: null, items: [], filteredTotal: 0, hasMore: false, loading: false, loadingMore: false,
   orphans: [], orphanTotal: 0, orphanFilteredTotal: 0, orphanHasMore: false, orphanLoadingMore: false,
   error: '', status: '', statusTone: '', pendingConfirm: null, busy: false, seq: 0,
@@ -272,24 +272,29 @@ function execBuildDrilldownTaskParams() {
   const tf = dd.taskFilter || 'open';
   const kt = ctx.kpiTasks || {};
   const fb = { open: kt.open_task_ids, in_progress: kt.in_progress_task_ids, review: kt.review_task_ids, queued: kt.queued_task_ids, overdue: kt.overdue_task_ids, done_window: kt.done_in_window_task_ids };
-  const hasBucket = tf === 'done_window' && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const isUnconfirmed = tf === 'done_window' && Boolean(dd.unconfirmedCompletedAt);
+  const hasBucket = !isUnconfirmed && tf === 'done_window' && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const unconfirmedIds = isUnconfirmed && kt.completion_series && Array.isArray(kt.completion_series.unconfirmed_task_ids)
+   ? kt.completion_series.unconfirmed_task_ids
+   : null;
   const bucketIds = hasBucket && dd.payload && Array.isArray(dd.payload.bucketTaskIds) ? dd.payload.bucketTaskIds : null;
   return {
    window: activeWin,
    scope: 'kpi_tasks',
    task_filter: tf,
+   unconfirmed_completed_at: isUnconfirmed,
    bucket_start: hasBucket ? execStr(dd.bucketStart) : '',
    bucket_end: hasBucket ? execStr(dd.bucketEnd) : '',
    date_kst: hasBucket ? execStr(dd.dateKst) : '',
    limit,
-   fallbackIds: bucketIds !== null ? bucketIds : (Array.isArray(fb[tf]) ? fb[tf] : []),
+   fallbackIds: unconfirmedIds !== null ? unconfirmedIds : (bucketIds !== null ? bucketIds : (Array.isArray(fb[tf]) ? fb[tf] : [])),
   };
  }
  return null;
 }
 
 function execDrilldownCacheKey(p) {
- return [p.window || '7d', p.scope || '', p.org_id != null ? String(p.org_id) : '', p.business_id != null ? String(p.business_id) : '', p.unlinked_category || '', p.task_filter || '', p.bucket_start || '', p.bucket_end || '', p.date_kst || '', String(p.limit || 100)].join('|');
+ return [p.window || '7d', p.scope || '', p.org_id != null ? String(p.org_id) : '', p.business_id != null ? String(p.business_id) : '', p.unlinked_category || '', p.task_filter || '', p.unconfirmed_completed_at ? 'u1' : '', p.bucket_start || '', p.bucket_end || '', p.date_kst || '', String(p.limit || 100)].join('|');
 }
 
 function execBuildDrilldownFallbackItems(ids) {
@@ -392,6 +397,7 @@ async function fetchExecDrilldownTasks(params, append, _driftResetDepth) {
   if (params.business_id != null) qs.set('business_id', String(params.business_id));
   if (params.unlinked_category) qs.set('unlinked_category', params.unlinked_category);
   if (params.task_filter) qs.set('task_filter', params.task_filter);
+  if (params.unconfirmed_completed_at) qs.set('unconfirmed_completed_at', '1');
   if (params.bucket_start) qs.set('bucket_start', params.bucket_start);
   if (params.bucket_end) qs.set('bucket_end', params.bucket_end);
   if (params.date_kst && !params.bucket_start && !params.bucket_end) qs.set('date_kst', params.date_kst);
@@ -483,6 +489,7 @@ async function loadExecHumanUnread(optsOrAppend) {
   });
   if (st.roomId) qs.set('room_id', st.roomId);
   if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+  if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
   if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
   const res = await api('/api/queues/human-unread?' + qs.toString());
   if (reqSeq !== st.seq) return;
@@ -566,6 +573,7 @@ async function loadExecBotDelivery(optsOrAppend) {
   });
   if (st.botId) qs.set('bot_id', st.botId);
   if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+  if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
   if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
   const res = await api('/api/queues/bot-delivery?' + qs.toString());
   if (reqSeq !== st.seq) return;
@@ -619,6 +627,7 @@ async function loadMoreExecOrphans(opts) {
   });
   if (st.botId) qs.set('bot_id', st.botId);
   if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+  if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
   if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
   const res = await api('/api/queues/bot-delivery?' + qs.toString());
   if (reqSeq !== st.seq) return;

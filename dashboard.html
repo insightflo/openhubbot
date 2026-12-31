@@ -5466,14 +5466,14 @@ button.queue-metric-pill:focus-visible{outline:2px solid var(--teal);outline-off
  --exec-review-bg:#f4faf8;--exec-review-bd:#d4e5e0;--exec-review-ink:#265950;
 }
 
-.home-overview-space{background:var(--exec-bg);color:var(--exec-ink);padding:10px 18px 20px;overflow-x:hidden}
-.exec-v4-root{max-width:1520px;margin:0 auto;display:grid;gap:9px;min-width:0}
+.home-overview-space{background:var(--exec-bg);color:var(--exec-ink);padding:6px 16px 14px;overflow-x:hidden}
+.exec-v4-root{max-width:1520px;margin:0 auto;display:grid;gap:7px;min-width:0}
 
 /* Header bar */
-.exec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.exec-head-left{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;min-width:0}
-.exec-title{margin:0;font-size:21px;font-weight:800;letter-spacing:-.03em;line-height:1.2;color:var(--exec-ink);text-wrap:balance}
-.exec-subtitle{font-size:12px;font-weight:500;color:var(--exec-muted);font-variant-numeric:tabular-nums}
+.exec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-height:30px}
+.exec-head-left{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;min-width:0}
+.exec-title{margin:0;font-size:17px;font-weight:800;letter-spacing:-.03em;line-height:1.2;color:var(--exec-ink);text-wrap:balance}
+.exec-subtitle{font-size:11.5px;font-weight:500;color:var(--exec-muted);font-variant-numeric:tabular-nums}
 .exec-head-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .exec-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:7px;border:1px solid var(--exec-border);background:var(--exec-surface)}
 .exec-seg-btn{padding:4px 9px;min-height:26px;font-size:11.5px;font-weight:600;border-radius:5px;border:1px solid transparent;background:transparent;color:var(--exec-soft);white-space:nowrap}
@@ -5496,20 +5496,20 @@ button.queue-metric-pill:focus-visible{outline:2px solid var(--teal);outline-off
 .exec-kpi-unit{font-size:13px;font-weight:600;color:var(--exec-soft)}
 .exec-kpi-sub{font-size:11px;color:var(--exec-muted);line-height:1.25;font-variant-numeric:tabular-nums}
 
-/* Main 3-column and bottom 3-column aligned rows */
-.exec-main-row,.exec-bottom-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-items:stretch}
+/* Main 3-column and bottom 3-column aligned rows (exact shared column track alignment) */
+.exec-main-row,.exec-bottom-row{display:grid;grid-template-columns:1.12fr 1.08fr 1fr;gap:8px;align-items:stretch}
 .exec-panel{display:flex;flex-direction:column;min-width:0;border:1px solid var(--exec-border);border-radius:8px;background:var(--exec-surface);overflow:hidden}
 .exec-panel.is-attention-focus{outline:2px solid var(--exec-teal);outline-offset:2px}
-.exec-panel-head{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:36px;padding:6px 10px;border-bottom:1px solid var(--exec-border);background:var(--exec-surface)}
-.exec-panel-title{margin:0;font-size:15px;font-weight:750;letter-spacing:-.02em;color:var(--exec-ink);display:flex;align-items:baseline;gap:5px;min-width:0}
-.exec-kicker{font-size:11px;font-weight:800;color:var(--exec-teal-ink);white-space:nowrap}
+.exec-panel-head{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:29px;padding:4px 9px;border-bottom:1px solid var(--exec-border);background:var(--exec-surface)}
+.exec-panel-title{margin:0;font-size:13px;font-weight:750;letter-spacing:-.02em;color:var(--exec-ink);display:flex;align-items:baseline;gap:5px;min-width:0}
+.exec-kicker{font-size:10.5px;font-weight:800;color:var(--exec-teal-ink);white-space:nowrap}
 .exec-head-controls{display:flex;align-items:center;gap:4px;flex-shrink:0}
-.exec-mini-btn{padding:3px 8px;min-height:24px;font-size:11px;font-weight:600;border-radius:5px;border:1px solid var(--exec-border);background:var(--exec-surface);color:var(--exec-soft);white-space:nowrap}
+.exec-mini-btn{padding:2px 7px;min-height:22px;font-size:10.5px;font-weight:600;border-radius:5px;border:1px solid var(--exec-border);background:var(--exec-surface);color:var(--exec-soft);white-space:nowrap}
 .exec-mini-btn[aria-pressed="true"]{background:var(--exec-teal-bg);border-color:var(--exec-teal-bd);color:var(--exec-teal-ink);font-weight:700}
 .exec-mini-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
-.exec-panel-hint{min-height:30px;padding:5px 10px;font-size:11px;line-height:1.3;color:var(--exec-muted);background:var(--exec-surface-2);border-bottom:1px solid var(--exec-border-sub);display:flex;align-items:center}
+.exec-panel-hint{min-height:26px;padding:4px 9px;font-size:10.5px;line-height:1.3;color:var(--exec-muted);background:var(--exec-surface-2);border-bottom:1px solid var(--exec-border-sub);display:flex;align-items:center}
 .exec-panel-body{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
-.exec-panel-foot{margin-top:auto;min-height:32px;padding:6px 10px;font-size:10.5px;line-height:1.35;color:var(--exec-muted);border-top:1px solid var(--exec-border-sub);background:var(--exec-surface)}
+.exec-panel-foot{margin-top:auto;min-height:24px;padding:4px 9px;font-size:10.5px;line-height:1.3;color:var(--exec-muted);border-top:1px solid var(--exec-border-sub);background:var(--exec-surface)}
 .exec-panel-foot.is-review{background:var(--exec-review-bg);border-top-color:var(--exec-review-bd);color:var(--exec-review-ink)}
 
 /* Tags & tables */
@@ -5896,7 +5896,7 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
 @media (prefers-reduced-motion: reduce){
  .exec-dw-back-btn{transition:none}
 }
-/* --- Executive Dashboard v4c Phase 1 Semantic Charts & Phase 2 Honest Gates --- */
+/* --- Executive Dashboard v4c Phase 1 Semantic Charts & 1440x900 Density --- */
 /* Single brand accent (--teal). WCAG AA >= 4.5:1 in both Dark and Light themes.
    Zero decorative 3D, zero glow affordances, compositor transitions <= 150ms. */
 
@@ -5941,82 +5941,90 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
  --v4c-hatch-a:#f1f5f8;--v4c-hatch-b:#dce4ec;
 }
 
-/* Row 1b: Chart ① Thin Line + Chart ② Single Donut */
-.v4c-charts-row{display:grid;grid-template-columns:1.35fr 1fr;gap:10px;align-items:stretch}
-.v4c-card{min-width:0}
-.v4c-card-title{font-size:14px}
+/* Unified Row 1: ONE Equal-Height 4-Card Top Strip (~126-134px on 1440x900) */
+.v4c-row1{display:grid;grid-template-columns:1.55fr 1.32fr 0.82fr 0.92fr;gap:8px;align-items:stretch}
+.v4c-row1-card{min-width:0}
+.v4c-row1-card.is-warn{border-color:var(--exec-amber-bd)}
+.v4c-row1-head{min-height:27px;padding:3px 9px}
+.v4c-row1-title{font-size:12px}
+.v4c-row1-meta{font-size:10.5px;color:var(--exec-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 
-/* Chart ① Thin Line Chart */
-.v4c-line-split{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 11px 10px;flex:1 1 auto;min-width:0}
-.v4c-line-summary{display:flex;flex-direction:column;gap:2px;min-width:132px;max-width:170px;flex-shrink:0}
-.v4c-big-val-btn{display:inline-flex;align-items:baseline;padding:2px 4px;margin:-2px -4px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--exec-ink);text-align:left}
+/* Row 1 Card 1: Thin Line Chart */
+.v4c-line-split{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 9px 6px;flex:1 1 auto;min-width:0}
+.v4c-line-summary{display:flex;flex-direction:column;gap:2px;min-width:118px;max-width:162px;flex-shrink:0}
+.v4c-big-val-btn{display:inline-flex;align-items:baseline;padding:1px 4px;margin:-1px -4px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--exec-ink);text-align:left}
 .v4c-big-val-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:2px}
-.v4c-big-val{font-size:24px;font-weight:800;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--exec-ink)}
-.v4c-line-sub{font-size:10.5px;line-height:1.35;color:var(--exec-soft);font-variant-numeric:tabular-nums}
-.v4c-line-note{font-size:10px;line-height:1.3;color:var(--exec-muted)}
-.v4c-line-plot{position:relative;flex:1 1 auto;min-width:0;max-width:460px;aspect-ratio:360 / 104}
+.v4c-big-val{font-size:20px;font-weight:800;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums;color:var(--exec-ink)}
+.v4c-big-val.is-muted-val{color:var(--exec-muted)}
+.v4c-line-sub{font-size:10.5px;line-height:1.25;color:var(--exec-soft);font-variant-numeric:tabular-nums}
+.v4c-line-note{font-size:10.5px;line-height:1.25;color:var(--exec-muted)}
+.v4c-unconfirmed-pill{margin-top:2px;display:inline-flex;align-items:center;padding:2px 6px;border-radius:4px;border:1px solid var(--exec-amber-bd);background:var(--exec-amber-bg);color:var(--exec-amber-ink);font-size:10.5px;font-weight:700;line-height:1.2;text-align:left;font-variant-numeric:tabular-nums}
+.v4c-unconfirmed-pill:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
+.v4c-line-plot{position:relative;flex:1 1 auto;min-width:0;max-width:340px;height:80px}
 .v4c-line-svg{display:block;width:100%;height:100%;overflow:visible}
 .v4c-axis-grid{stroke:var(--v4c-axis-grid);stroke-width:1}
 .v4c-axis-base{stroke:var(--v4c-axis-base);stroke-width:1.2}
-.v4c-axis-txt{fill:var(--exec-muted);font-size:9px;font-variant-numeric:tabular-nums}
+.v4c-axis-txt{fill:var(--exec-muted);font-size:8.8px;font-variant-numeric:tabular-nums}
 .v4c-axis-txt.is-today{fill:var(--exec-teal-ink);font-weight:700}
-.v4c-val-txt{fill:var(--exec-soft);font-size:9px;font-variant-numeric:tabular-nums}
+.v4c-val-txt{fill:var(--exec-soft);font-size:8.8px;font-variant-numeric:tabular-nums}
 .v4c-val-txt.is-em{fill:var(--exec-teal-ink);font-weight:750}
-.v4c-line-seg{stroke:var(--exec-teal);stroke-width:1.9;stroke-linecap:round}
-.v4c-line-seg.is-partial{stroke-dasharray:3.5 2.5;stroke-width:1.6}
+.v4c-line-seg{stroke:var(--exec-teal);stroke-width:1.8;stroke-linecap:round}
+.v4c-line-seg.is-partial{stroke-dasharray:3.2 2.2;stroke-width:1.5}
 .v4c-line-dot{fill:var(--exec-teal)}
-.v4c-line-dot.is-partial{fill:var(--exec-surface);stroke:var(--exec-teal);stroke-width:1.8}
+.v4c-line-dot.is-partial{fill:var(--exec-surface);stroke:var(--exec-teal);stroke-width:1.7}
 .v4c-line-pts-layer{position:absolute;inset:0;pointer-events:none}
-.v4c-line-pt-btn{position:absolute;width:22px;height:22px;padding:0;margin:0;border:1px solid transparent;border-radius:999px;background:transparent;transform:translate(-50%,-50%);pointer-events:auto;transition:transform 120ms ease-out}
+.v4c-line-pt-btn{position:absolute;width:20px;height:20px;padding:0;margin:0;border:1px solid transparent;border-radius:999px;background:transparent;transform:translate(-50%,-50%);pointer-events:auto;transition:transform 120ms ease-out}
 .v4c-line-pt-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px;background:color-mix(in srgb,var(--exec-teal) 16%,transparent)}
-@media (hover: hover){
- .v4c-line-pt-btn:hover{border-color:var(--exec-teal);background:color-mix(in srgb,var(--exec-teal) 14%,transparent)}
- .v4c-big-val-btn:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2)}
-}
 
-/* Chart ② Single Open Task Composition Donut */
-.v4c-donut-body{display:flex;align-items:center;gap:14px;padding:8px 12px 10px;flex:1 1 auto;min-width:0}
-.v4c-donut-svg-wrap{flex-shrink:0;display:flex;align-items:center;justify-content:center}
-.v4c-donut-svg{display:block;width:88px;height:88px}
-.v4c-donut-track{fill:none;stroke:var(--exec-bar-track);stroke-width:12}
-.v4c-donut-arc{fill:none;stroke-width:12;cursor:pointer;transition:opacity 120ms ease-out}
+/* Row 1 Card 2: Single Open Task Composition Donut */
+.v4c-donut-body{display:flex;align-items:center;gap:10px;padding:5px 9px 6px;flex:1 1 auto;min-width:0}
+.v4c-donut-center-btn{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;padding:0;border:1px solid transparent;border-radius:999px;background:transparent;cursor:pointer}
+.v4c-donut-center-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:2px}
+.v4c-donut-svg{display:block;width:74px;height:74px}
+.v4c-donut-track{fill:none;stroke:var(--exec-bar-track);stroke-width:10}
+.v4c-donut-arc{fill:none;stroke-width:10;cursor:pointer;transition:opacity 120ms ease-out}
 .v4c-donut-arc.is-prog{stroke:var(--v4c-seg-prog)}
 .v4c-donut-arc.is-queued{stroke:var(--v4c-seg-queued)}
 .v4c-donut-arc.is-review{stroke:var(--v4c-seg-review)}
-.v4c-donut-total{fill:var(--exec-ink);font-size:15px;font-weight:800;font-variant-numeric:tabular-nums}
-.v4c-donut-sub{fill:var(--exec-muted);font-size:9px;font-weight:600}
-.v4c-donut-legend{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}
-.v4c-donut-leg-btn{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:3px 6px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--exec-ink);font-size:11.5px;text-align:left;font-variant-numeric:tabular-nums}
+.v4c-donut-total{fill:var(--exec-ink);font-size:14px;font-weight:800;font-variant-numeric:tabular-nums}
+.v4c-donut-sub{fill:var(--exec-muted);font-size:8.5px;font-weight:600}
+.v4c-donut-legend{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1.5px}
+.v4c-donut-leg-btn{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:1.5px 5px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--exec-ink);font-size:11px;text-align:left;font-variant-numeric:tabular-nums}
 .v4c-donut-leg-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
-.v4c-donut-leg-left{display:inline-flex;align-items:center;gap:6px;min-width:0}
-.v4c-donut-leg-right{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
-.v4c-donut-pct{color:var(--exec-muted);font-size:10.5px;min-width:36px;text-align:right}
-.v4c-dot{display:inline-block;width:8px;height:8px;border-radius:999px;flex-shrink:0}
+.v4c-donut-leg-left{display:inline-flex;align-items:center;gap:5px;min-width:0}
+.v4c-donut-leg-right{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.v4c-donut-pct{color:var(--exec-muted);font-size:10.5px;min-width:34px;text-align:right}
+.v4c-dot{display:inline-block;width:7px;height:7px;border-radius:999px;flex-shrink:0}
 .v4c-dot.is-prog{background:var(--v4c-seg-prog)}
 .v4c-dot.is-queued{background:var(--v4c-seg-queued)}
 .v4c-dot.is-review{background:var(--v4c-seg-review)}
-.v4c-donut-sep{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:3px;padding-top:5px;border-top:1px dashed var(--exec-border)}
+.v4c-donut-sep{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:2px;padding-top:3px;border-top:1px dashed var(--exec-border)}
 .v4c-donut-sep-lbl{font-size:10.5px;font-weight:600;color:var(--exec-muted)}
-@media (hover: hover){
- .v4c-donut-leg-btn:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2)}
- .v4c-donut-arc:hover{opacity:.85}
-}
+
+/* Row 1 Cards 3 & 4: Stat Cards (Decisions + Bots | Observed Utilization) */
+.v4c-stat-body{display:flex;flex-direction:column;justify-content:center;gap:3px;padding:6px 10px 7px;flex:1 1 auto;min-width:0}
+.v4c-stat-sub{font-size:10.5px;line-height:1.28;color:var(--exec-soft);font-variant-numeric:tabular-nums}
+.v4c-inline-bot-btn{margin-top:2px;display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:2.5px 6px;border-radius:5px;border:1px solid var(--exec-border-sub);background:var(--exec-surface-2);color:var(--exec-ink);font-size:10.5px;font-variant-numeric:tabular-nums;text-align:left}
+.v4c-inline-bot-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
+.v4c-inline-bot-lbl{color:var(--exec-muted);font-weight:600}
+.is-teal-txt{color:var(--exec-teal-ink)}
 
 /* Shared compact legend */
-.v4c-legend{display:flex;align-items:center;flex-wrap:wrap;gap:7px;padding:5px 10px;font-size:10px;color:var(--exec-muted);border-bottom:1px solid var(--exec-border-sub);background:var(--exec-surface)}
-.v4c-lg-item{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
-.v4c-lg-note{color:var(--exec-muted);font-size:9.8px}
+.v4c-legend{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:3.5px 9px;font-size:10.5px;color:var(--exec-muted);border-bottom:1px solid var(--exec-border-sub);background:var(--exec-surface)}
+.v4c-lg-item{display:inline-flex;align-items:center;gap:3.5px;white-space:nowrap}
+.v4c-lg-note{color:var(--exec-muted);font-size:10.5px;margin-left:auto}
 .v4c-sw{display:inline-block;width:8px;height:8px;border-radius:2px;flex-shrink:0}
 .v4c-sw.is-done{background:var(--v4c-seg-done)}
 .v4c-sw.is-prog{background:var(--v4c-seg-prog)}
 .v4c-sw.is-review{background:var(--v4c-seg-review)}
 .v4c-sw.is-queued{background:var(--v4c-seg-queued)}
 
-/* Chart ③: 01 Org Absolute-Scaled Horizontal Stacked Bars */
+/* Chart ③: 01 Org Absolute-Scaled Horizontal Stacked Bars (Compact 1440x900) */
 .v4c-org-wrap{display:flex;flex-direction:column;min-width:0}
-.v4c-org-table td{padding:4px 6px}
-.v4c-org-bar-box{display:flex;flex-direction:column;gap:3px;min-width:0}
-.v4c-stack-outer{width:100%;height:10px;border-radius:3px;background:var(--exec-bar-track);display:flex;align-items:center;overflow:hidden}
+.v4c-org-table th{padding:3.5px 5px;font-size:10.5px}
+.v4c-org-table td{padding:3px 5px;font-size:11px}
+.v4c-org-bar-box{display:flex;flex-direction:column;gap:2px;min-width:0}
+.v4c-stack-outer{width:100%;height:8px;border-radius:3px;background:var(--exec-bar-track);display:flex;align-items:center;overflow:hidden}
 .v4c-stack-inner{height:100%;display:flex;border-radius:3px;overflow:hidden;min-width:4px}
 .v4c-stack-seg{display:block;height:100%;padding:0;margin:0;border:0;border-radius:0;min-width:3px;cursor:pointer;transition:opacity 120ms ease-out}
 .v4c-stack-seg:focus-visible{outline:2px solid var(--exec-ink);outline-offset:-2px}
@@ -6024,78 +6032,83 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
 .v4c-stack-seg.is-prog{background:var(--v4c-seg-prog)}
 .v4c-stack-seg.is-review{background:var(--v4c-seg-review)}
 .v4c-stack-seg.is-queued{background:var(--v4c-seg-queued)}
-.v4c-stack-empty{font-size:9.5px;color:var(--exec-muted);padding-left:4px;line-height:1}
-.v4c-org-counts{display:flex;align-items:center;flex-wrap:wrap;gap:3px;font-size:10px;font-variant-numeric:tabular-nums;color:var(--exec-soft)}
+.v4c-org-counts{display:flex;align-items:center;flex-wrap:wrap;gap:2px;font-size:10.5px;font-variant-numeric:tabular-nums;color:var(--exec-soft)}
 .v4c-org-tot{font-weight:750;color:var(--exec-ink);margin-right:2px}
-.v4c-cnt-btn{display:inline-flex;align-items:center;padding:1px 4px;min-height:18px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--exec-soft);font-size:10px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.v4c-cnt-btn{display:inline-flex;align-items:center;padding:0.5px 3.5px;min-height:17px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--exec-soft);font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .v4c-cnt-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
-.v4c-org-sum-row td{background:var(--exec-surface-2);border-top:1px solid var(--exec-border);font-size:10.5px;padding:5px 6px}
-.v4c-sum-sub{display:block;font-size:9.5px;font-weight:500;color:var(--exec-muted)}
+.v4c-org-sum-row td{background:var(--exec-surface-2);border-top:1px solid var(--exec-border);font-size:10.5px;padding:4px 5px}
+.v4c-sum-sub{display:block;font-size:10px;font-weight:500;color:var(--exec-muted)}
 .v4c-sum-nums{font-variant-numeric:tabular-nums;font-weight:700;color:var(--exec-ink)}
 .v4c-sum-warn{font-variant-numeric:tabular-nums;font-weight:700;color:var(--exec-muted)}
-@media (hover: hover){
- .v4c-cnt-btn:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2);color:var(--exec-teal-ink)}
- .v4c-stack-seg:hover{opacity:.85}
-}
 
-/* Chart ④: 02 Business Bullet Chart + >=3 readings gate */
-.v4c-biz-wrap{display:flex;flex-direction:column;min-width:0}
+/* Chart ④: 02 Business 1-Row Horizontal Bullet Grid (matching v4c.png) */
+.v4c-biz-wrap{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
 .v4c-biz-list{display:flex;flex-direction:column}
-.v4c-biz-item{display:flex;flex-direction:column;gap:4px;padding:7px 10px;border-top:1px solid var(--exec-border-sub);min-width:0}
+.v4c-biz-item{display:grid;grid-template-columns:minmax(94px,0.88fr) minmax(0,1.42fr) auto;align-items:center;gap:6px;padding:4.5px 8px;border-top:1px solid var(--exec-border-sub);min-width:0}
 .v4c-biz-item:first-child{border-top:0}
-.v4c-biz-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;min-width:0}
-.v4c-biz-name-btn{min-width:0;flex:1 1 auto}
-.v4c-biz-title-line{display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap}
-.v4c-win-badge{display:inline-flex;align-items:center;padding:0 5px;border-radius:4px;border:1px solid var(--exec-border);background:var(--exec-surface-2);color:var(--exec-soft);font-size:9.8px;font-weight:600;white-space:nowrap}
-.v4c-dir-badge{display:inline-flex;align-items:center;justify-content:center;padding:0 4px;border-radius:4px;border:1px solid var(--exec-neutral-bd);background:var(--exec-neutral-bg);color:var(--exec-neutral-ink);font-size:10px;font-weight:800;line-height:1.3}
+.v4c-biz-name-btn{min-width:0}
+.v4c-biz-title-line{display:flex;align-items:center;gap:4px;min-width:0}
+.v4c-biz-sub{font-size:10.5px;color:var(--exec-muted)}
+.v4c-dir-badge{display:inline-flex;align-items:center;justify-content:center;padding:0 3.5px;border-radius:3px;border:1px solid var(--exec-neutral-bd);background:var(--exec-neutral-bg);color:var(--exec-neutral-ink);font-size:10px;font-weight:800;line-height:1.25;flex-shrink:0}
 .v4c-dir-badge.is-down{border-color:var(--exec-teal-bd);background:var(--exec-teal-bg);color:var(--exec-teal-ink)}
-.v4c-bullet-btn{padding:3px 4px;margin:-1px -4px}
-.v4c-bullet-row{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(72px,auto);align-items:center;gap:8px;width:100%;min-width:0}
-.v4c-bullet-track-wrap{display:flex;align-items:center;min-height:18px;min-width:0}
-.v4c-bullet-track{position:relative;width:100%;height:11px;border-radius:3px;background:var(--exec-bar-track);overflow:visible}
+.v4c-bullet-btn{padding:2px 4px;margin:-2px -4px}
+.v4c-bullet-row{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(64px,auto);align-items:center;gap:5px;width:100%;min-width:0}
+.v4c-bullet-track-wrap{display:flex;align-items:center;min-height:16px;min-width:0}
+.v4c-bullet-track{position:relative;width:100%;height:10px;border-radius:3px;background:var(--exec-bar-track);overflow:visible}
 .v4c-bullet-zone-good{position:absolute;top:0;bottom:0;left:0;background:var(--v4c-bullet-good-bg);border-radius:3px 0 0 3px}
 .v4c-bullet-zone-over{position:absolute;top:0;bottom:0;background:var(--v4c-bullet-over-bg);border-radius:0 3px 3px 0}
 .v4c-bullet-fill{position:relative;z-index:1;display:block;height:100%;border-radius:3px 0 0 3px;background:var(--v4c-seg-done)}
 .v4c-bullet-fill.is-over{background:var(--v4c-seg-danger)}
 .v4c-bullet-target{position:absolute;z-index:2;top:-3px;bottom:-3px;width:2px;background:var(--v4c-bullet-target);transform:translateX(-1px)}
-.v4c-bullet-unconfirmed{font-size:10px;color:var(--exec-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.v4c-bullet-unconfirmed{font-size:10.5px;color:var(--exec-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v4c-bullet-trend{display:flex;align-items:center;justify-content:center;flex-shrink:0}
 .v4c-mini-spark{display:block;overflow:visible}
 .v4c-mini-spark-line{fill:none;stroke:var(--exec-teal);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .v4c-mini-spark-dot{fill:var(--exec-teal)}
-.v4c-reading-gate{font-size:9.8px;color:var(--exec-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
-.v4c-bullet-readout{display:flex;flex-direction:column;align-items:flex-end;text-align:right;font-variant-numeric:tabular-nums;line-height:1.25}
-.v4c-bullet-readout strong{font-size:11.5px;color:var(--exec-ink)}
+.v4c-reading-gate{font-size:10.5px;color:var(--exec-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.v4c-bullet-readout{display:flex;flex-direction:column;align-items:flex-end;text-align:right;font-variant-numeric:tabular-nums;line-height:1.2}
+.v4c-bullet-readout strong{font-size:11px;color:var(--exec-ink)}
 .v4c-bullet-readout strong.is-over-txt{color:var(--exec-red-ink)}
-.v4c-bullet-tgt-txt{font-size:9.8px;color:var(--exec-muted);white-space:nowrap}
-.v4c-biz-meta-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:10px;color:var(--exec-muted)}
-.v4c-biz-read-at{margin-left:auto;font-variant-numeric:tabular-nums}
+.v4c-bullet-tgt-txt{font-size:10px;color:var(--exec-muted);white-space:nowrap}
+.v4c-biz-side{display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex-shrink:0}
+.v4c-biz-links{display:flex;align-items:center;gap:2px}
+.v4c-fin-inline{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:4px 8px;border-top:1px solid var(--exec-border-sub);background:var(--exec-surface-2)}
+.v4c-fin-chip{display:inline-flex;align-items:center;gap:5px;padding:1.5px 4px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--exec-soft);font-size:10.5px;font-weight:600}
+.v4c-fin-chip:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
 
-/* Chart ⑤: 03 Ops 5-Bucket Queue Age Histogram */
-.v4c-hist-wrap{display:flex;flex-direction:column;gap:6px;padding:6px 9px 4px;border-top:1px solid var(--exec-border-sub)}
-.v4c-hist-banner{font-size:10px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
-.v4c-hist-group{display:flex;flex-direction:column;gap:2px}
-.v4c-hist-hd{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.5px;margin-bottom:1px}
+/* Chart ⑤: 03 Ops Compact 2-Box Mini Strip + 5-Bucket Age Histogram */
+.v4c-ops-mini-strip{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding:4px 8px;border-bottom:1px solid var(--exec-border-sub);background:var(--exec-surface-2)}
+.v4c-ops-box{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+.v4c-ops-stat-btn{display:flex;flex-direction:column;align-items:flex-start;padding:3px 6px;border-radius:5px;border:1px solid var(--exec-border-sub);background:var(--exec-surface);color:var(--exec-ink);text-align:left;min-width:0}
+.v4c-ops-stat-btn.is-warn{border-color:var(--exec-amber-bd)}
+.v4c-ops-stat-btn.is-danger{border-color:var(--exec-red-bd)}
+.v4c-ops-stat-btn:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
+.v4c-ops-stat-lbl{font-size:10.5px;color:var(--exec-muted);font-weight:600;line-height:1.15;white-space:nowrap}
+.v4c-ops-stat-val{font-size:13px;font-weight:800;line-height:1.2;font-variant-numeric:tabular-nums;color:var(--exec-ink)}
+.v4c-ops-stat-val.is-warn{color:var(--exec-amber-ink)}
+.v4c-ops-stat-val.is-danger{color:var(--exec-red-ink)}
+
+.v4c-hist-wrap{display:flex;flex-direction:column;gap:4px;padding:4px 8px 5px}
+.v4c-hist-banner{font-size:10.5px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
+.v4c-hist-group{display:flex;flex-direction:column;gap:1px}
+.v4c-hist-hd{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.5px;margin-bottom:0.5px}
 .v4c-hist-title{font-weight:700;color:var(--exec-ink)}
-.v4c-hist-meta{font-size:9.8px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
+.v4c-hist-meta{font-size:10.5px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
 .v4c-hist-meta.is-teal{color:var(--exec-teal-ink);font-weight:600}
 .v4c-hist-meta.is-amber{color:var(--exec-amber-ink);font-weight:600}
-.v4c-hist-row{display:grid;grid-template-columns:52px minmax(0,1fr) 34px;align-items:center;gap:6px;width:100%;padding:2px 3px;border:1px solid transparent;border-radius:4px;background:transparent;color:var(--exec-soft);font-size:10px;text-align:left;font-variant-numeric:tabular-nums}
+.v4c-hist-row{display:grid;grid-template-columns:48px minmax(0,1fr) 30px;align-items:center;gap:5px;width:100%;padding:1px 2px;border:1px solid transparent;border-radius:3px;background:transparent;color:var(--exec-soft);font-size:10.5px;line-height:1.15;text-align:left;font-variant-numeric:tabular-nums}
 .v4c-hist-row:focus-visible{outline:2px solid var(--exec-teal);outline-offset:1px}
 .v4c-hist-lbl{white-space:nowrap;color:var(--exec-soft)}
-.v4c-hist-bar-bg{display:block;height:8px;border-radius:2px;background:var(--exec-bar-track);overflow:hidden}
+.v4c-hist-bar-bg{display:block;height:7.5px;border-radius:2px;background:var(--exec-bar-track);overflow:hidden}
 .v4c-hist-bar{display:block;height:100%;border-radius:2px}
 .v4c-hist-bar.is-human{background:var(--v4c-hist-human)}
 .v4c-hist-bar.is-bot{background:var(--v4c-hist-bot)}
 .v4c-hist-bar.is-orphan{background:var(--v4c-hist-orphan)}
 .v4c-hist-cnt{text-align:right;color:var(--exec-soft);font-weight:600}
 .v4c-hist-cnt.is-peak{color:var(--exec-ink);font-weight:800}
-@media (hover: hover){
- .v4c-hist-row:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2);color:var(--exec-ink)}
-}
 
 /* Phase 2 Honest Gates: Activity Unit Separation + Detail KST Heatmap + Matrix 4-Step Teal */
-.v4c-act-unit-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 8px;border-radius:6px;border:1px solid var(--exec-border-sub);background:var(--exec-surface-2);font-size:10.5px;color:var(--exec-soft);font-variant-numeric:tabular-nums}
+.v4c-act-unit-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:3.5px 8px;border-radius:6px;border:1px solid var(--exec-border-sub);background:var(--exec-surface-2);font-size:10.5px;color:var(--exec-soft);font-variant-numeric:tabular-nums}
 .v4c-act-unit-item{font-weight:600}
 .v4c-act-unit-sep{font-weight:800;color:var(--exec-teal-ink)}
 .v4c-hm-grid{display:grid;grid-template-columns:44px repeat(12,minmax(0,1fr));gap:3px;align-items:center}
@@ -6106,7 +6119,7 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
 .v4c-hm-cell.is-idle{background:var(--exec-bar-idle)}
 .v4c-hm-cell.is-working_low{background:var(--v4c-hm-t2-bg);border-color:var(--v4c-hm-t2-bd)}
 .v4c-hm-cell.is-working_high{background:var(--v4c-seg-done);border-color:var(--exec-teal)}
-.v4c-hm-time-axis{display:flex;justify-content:space-between;padding-left:47px;font-size:10px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
+.v4c-hm-time-axis{display:flex;justify-content:space-between;padding-left:47px;font-size:10.5px;color:var(--exec-muted);font-variant-numeric:tabular-nums}
 
 /* Matrix single --teal 4-step heatmap (ONLY active when >=1 dual-linked cell) */
 .exec-matrix-cell.v4c-hm-t1{background:var(--v4c-hm-t1-bg);color:var(--v4c-hm-t1-ink);border-color:var(--v4c-hm-t1-bd)}
@@ -6114,17 +6127,30 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
 .exec-matrix-cell.v4c-hm-t3{background:var(--v4c-hm-t3-bg);color:var(--v4c-hm-t3-ink);border-color:var(--v4c-hm-t3-bd)}
 .exec-matrix-cell.v4c-hm-t4{background:var(--v4c-hm-t4-bg);color:var(--v4c-hm-t4-ink);border-color:var(--v4c-hm-t4-bd)}
 
+@media (hover: hover){
+ .v4c-line-pt-btn:hover{border-color:var(--exec-teal);background:color-mix(in srgb,var(--exec-teal) 14%,transparent)}
+ .v4c-big-val-btn:hover,.v4c-inline-bot-btn:hover,.v4c-ops-stat-btn:hover,.v4c-fin-chip:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2)}
+ .v4c-unconfirmed-pill:hover{border-color:var(--exec-amber-ink)}
+ .v4c-donut-leg-btn:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2)}
+ .v4c-donut-arc:hover{opacity:.85}
+ .v4c-cnt-btn:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2);color:var(--exec-teal-ink)}
+ .v4c-stack-seg:hover{opacity:.85}
+ .v4c-hist-row:hover{border-color:var(--exec-teal-bd);background:var(--exec-surface-2);color:var(--exec-ink)}
+}
+
 /* Responsive breakpoints: 768px tablet & 390px mobile (ZERO horizontal overflow) */
 @media (max-width:1120px){
- .v4c-charts-row{grid-template-columns:1fr}
+ .v4c-row1{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:640px){
- .v4c-line-split{flex-direction:column;align-items:stretch;gap:8px}
+ .v4c-row1{grid-template-columns:1fr}
+ .v4c-line-split{flex-direction:column;align-items:stretch;gap:6px}
  .v4c-line-summary{max-width:none}
  .v4c-line-plot{max-width:none;width:100%}
- .v4c-donut-body{flex-direction:column;align-items:stretch;gap:10px}
- .v4c-bullet-row{grid-template-columns:minmax(0,1fr) auto;row-gap:4px}
- .v4c-bullet-trend{grid-column:1 / -1;justify-content:flex-start}
+ .v4c-donut-body{flex-direction:column;align-items:stretch;gap:8px}
+ .v4c-biz-item{grid-template-columns:minmax(0,1fr);gap:4px}
+ .v4c-biz-side{flex-direction:row;align-items:center;justify-content:space-between}
+ .v4c-ops-mini-strip{grid-template-columns:1fr}
 }
 @media (prefers-reduced-motion: reduce){
  .v4c-line-pt-btn,.v4c-donut-arc,.v4c-stack-seg{transition:none}
@@ -18643,17 +18669,25 @@ function execBuildOrgPanel(data, expanded) {
  const head = execEl('div', 'exec-panel-head');
  const title = execEl('h2', 'exec-panel-title');
  title.id = 'execPanelOrgTitle';
- title.append(execEl('span', 'exec-kicker', execT('01 조직', '01 Org')), document.createTextNode(execT('조직별 실행력', 'Org Execution')));
- const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('조직 상세 ›', 'Org Detail ›'));
+ title.append(execEl('span', 'exec-kicker', execT('01 조직', '01 Org')), document.createTextNode(execT('조직 실행력', 'Org Execution')));
+ const orgTotal = execNum(data.kpis && data.kpis.orgs && data.kpis.orgs.total);
+ const headRight = execEl('div', 'exec-head-controls');
+ const orgCountBtn = execEl('button', 'exec-tag exec-tag-btn is-teal', execT(orgTotal + '개 조직', orgTotal + ' orgs'));
+ orgCountBtn.type = 'button';
+ orgCountBtn.id = 'execKpiOrgs';
+ orgCountBtn.dataset.execKey = 'execKpiOrgs';
+ orgCountBtn.setAttribute('aria-label', execT('조직 활동 상세 열기: ' + orgTotal + '개 조직', 'Open org details: ' + orgTotal + ' orgs'));
+ orgCountBtn.addEventListener('click', ev => execDrill('kpi_orgs', { title: execT('조직별 실행 현황', 'Organization Execution') }, ev.currentTarget));
+ const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('상세 ›', 'Detail ›'));
  detailBtn.type = 'button';
  detailBtn.dataset.execKey = 'panel-org-detail';
  detailBtn.addEventListener('click', ev => {
   if (expanded) setExecV4Focus('all');
   else execDrill('kpi_orgs', { title: execT('조직별 실행 현황', 'Organization Execution') }, ev.currentTarget);
  });
- head.append(title, detailBtn);
+ headRight.append(orgCountBtn, detailBtn);
+ head.append(title, headRight);
 
- const hint = execEl('div', 'exec-panel-hint', execT('누가 무슨 일을 맡고 있고, 어느 팀의 일이 막혀 있는가?', 'Who owns what, and which team is blocked?'));
  const body = execEl('div', 'exec-panel-body');
  const orgs = Array.isArray(data.orgs) ? data.orgs : [];
 
@@ -18671,8 +18705,8 @@ function execBuildOrgPanel(data, expanded) {
   body.append(execV4cBuildOrgStackedTable(data, expanded));
  }
 
- const foot = execEl('div', 'exec-panel-foot', execT('표시 합계 = 기간 완료 + 현재 열린 (동일 기간 완료율이 아님). 막대·건수·경고 클릭 시 본문 상세로 이동.', 'Display sum = window done + current open (not a same-period completion rate). Click any bar, count, or warning for detail.'));
- panel.append(head, hint, body, foot);
+ const foot = execEl('div', 'exec-panel-foot', execT('표시 합계 = 기간 완료 + 현재 열린 · 막대/건수 클릭 → 본문 상세', 'Display sum = done + open · click any bar or count for detail'));
+ panel.append(head, body, foot);
  return panel;
 }
 
@@ -18684,17 +18718,25 @@ function execBuildBusinessPanel(data, expanded) {
  const head = execEl('div', 'exec-panel-head');
  const title = execEl('h2', 'exec-panel-title');
  title.id = 'execPanelBusinessTitle';
- title.append(execEl('span', 'exec-kicker', execT('02 사업', '02 Biz')), document.createTextNode(execT('사업 포트폴리오 · 성과', 'Business Portfolio')));
- const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('사업 상세 ›', 'Biz Detail ›'));
+ title.append(execEl('span', 'exec-kicker', execT('02 사업', '02 Biz')), document.createTextNode(execT('사업 결과 vs 목표', 'Business vs Target')));
+ const bizTotal = execNum(data.kpis && data.kpis.businesses && data.kpis.businesses.total);
+ const headRight = execEl('div', 'exec-head-controls');
+ const bizCountBtn = execEl('button', 'exec-tag exec-tag-btn is-teal', execT(bizTotal + '개 사업', bizTotal + ' units'));
+ bizCountBtn.type = 'button';
+ bizCountBtn.id = 'execKpiBusinesses';
+ bizCountBtn.dataset.execKey = 'execKpiBusinesses';
+ bizCountBtn.setAttribute('aria-label', execT('사업 목표 상세 열기: ' + bizTotal + '개 사업', 'Open business details: ' + bizTotal + ' units'));
+ bizCountBtn.addEventListener('click', ev => execDrill('kpi_businesses', { title: execT('사업 포트폴리오 상세', 'Business Portfolio Details') }, ev.currentTarget));
+ const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('상세 ›', 'Detail ›'));
  detailBtn.type = 'button';
  detailBtn.dataset.execKey = 'panel-biz-detail';
  detailBtn.addEventListener('click', ev => {
   if (expanded) setExecV4Focus('all');
   else execDrill('kpi_businesses', { title: execT('사업 포트폴리오 상세', 'Business Portfolio Details') }, ev.currentTarget);
  });
- head.append(title, detailBtn);
+ headRight.append(bizCountBtn, detailBtn);
+ head.append(title, headRight);
 
- const hint = execEl('div', 'exec-panel-hint', execT('사업마다 성과지표와 목표가 다름. 실제 결과 ≠ 작업량.', 'Each business has its own outcome metric. Actual outcome ≠ task count.'));
  const body = execEl('div', 'exec-panel-body');
  const businesses = Array.isArray(data.businesses) ? data.businesses : [];
 
@@ -18713,22 +18755,21 @@ function execBuildBusinessPanel(data, expanded) {
  }
 
  const fin = data.financial_summary || {};
- const finBox = execEl('div', 'exec-fin-box');
- finBox.append(execEl('div', 'exec-fin-title', execT('재무·시장 지표 (사업별 등록 시)', 'Financial & Market Metrics')));
- const finBtn1 = execEl('button', 'exec-ops-line');
+ const finBar = execEl('div', 'v4c-fin-inline');
+ const finBtn1 = execEl('button', 'v4c-fin-chip');
  finBtn1.type = 'button';
- finBtn1.append(execEl('span', '', execT('매출 / 비용 / 손익', 'Revenue / Cost / PnL')), execEl('span', 'exec-tag', execT('미연결', 'Unlinked')));
+ finBtn1.append(execEl('span', '', execT('매출/비용', 'Rev/Cost')), execEl('span', 'exec-tag', execT('미연결', 'Unlinked')));
  finBtn1.addEventListener('click', ev => execDrill('kpi_businesses', { title: execT('재무·시장 지표 연결 상태', 'Financial Metrics Status'), focusUnlinked: true }, ev.currentTarget));
- const finBtn2 = execEl('button', 'exec-ops-line');
+ const finBtn2 = execEl('button', 'v4c-fin-chip');
  finBtn2.type = 'button';
  const funnelCnt = execNum(fin.customer_funnel && fin.customer_funnel.count);
- finBtn2.append(execEl('span', '', execT('고객·유입·전환', 'Customer · Funnel')), execEl('span', 'exec-tag', funnelCnt > 0 ? execT('목표별 측정 (' + funnelCnt + ')', 'By goal (' + funnelCnt + ')') : execT('목표별 측정', 'By goal')));
+ finBtn2.append(execEl('span', '', execT('고객·전환', 'Funnel')), execEl('span', 'exec-tag', funnelCnt > 0 ? execT('목표별 (' + funnelCnt + ')', 'By goal (' + funnelCnt + ')') : execT('목표별', 'By goal')));
  finBtn2.addEventListener('click', ev => execDrill('kpi_businesses', { title: execT('사업별 목표·전환 지표', 'Goal & Funnel Measures') }, ev.currentTarget));
- finBox.append(finBtn1, finBtn2);
- body.append(finBox);
+ finBar.append(finBtn1, finBtn2);
+ body.append(finBar);
 
- const foot = execEl('div', 'exec-panel-foot', execT('결과 지표의 자체 기간·출처·측정 시점을 보존하며, 방향이 다른 지표를 단일 %로 합산하지 않습니다.', 'Preserves each measure native window and reading timestamp without blending incompatible metrics.'));
- panel.append(head, hint, body, foot);
+ const foot = execEl('div', 'exec-panel-foot', execT('지표 자체 기간·방향(↑/↓) 보존 · 이력 3회+ 추이선 활성', 'Preserves native windows & ↑/↓ direction · >=3 readings sparkline'));
+ panel.append(head, body, foot);
  return panel;
 }
 
@@ -18744,151 +18785,78 @@ function execBuildOpsPanel(data, expanded) {
  const head = execEl('div', 'exec-panel-head');
  const title = execEl('h2', 'exec-panel-title');
  title.id = 'execPanelOpsTitle';
- title.append(execEl('span', 'exec-kicker', execT('03 운영', '03 Ops')), document.createTextNode(execT('시스템 · 업무 연속성', 'Operations & Continuity')));
- const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('운영 상세 ›', 'Ops Detail ›'));
+ title.append(execEl('span', 'exec-kicker', execT('03 운영', '03 Ops')), document.createTextNode(execT('대기열 · 연속성', 'Queues & Continuity')));
+ const headRight = execEl('div', 'exec-head-controls');
+ headRight.append(execEl('span', 'exec-tag is-teal', execT('스냅샷', 'Live')));
+ const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('상세 ›', 'Detail ›'));
  detailBtn.type = 'button';
  detailBtn.dataset.execKey = 'panel-ops-detail';
  detailBtn.addEventListener('click', ev => {
   if (expanded) setExecV4Focus('all');
   else execDrill('ops_detail', { title: execT('시스템 · 업무 연속성 상세', 'Operations Detail') }, ev.currentTarget);
  });
- head.append(title, detailBtn);
+ headRight.append(detailBtn);
+ head.append(title, headRight);
 
- const hint = execEl('div', 'exec-panel-hint', execT('현재 스냅샷 + 최근 24시간 운영 지표 (상단 기간과 분리).', 'Live snapshot + rolling 24h metrics (separate from top period).'));
  const body = execEl('div', 'exec-panel-body');
 
- const miniGrid = execEl('div', 'exec-ops-mini-grid');
-
- const makeMini = (cfg) => {
-  const btn = execEl('button', 'exec-ops-mini' + (cfg.boxTone ? ' ' + cfg.boxTone : ''));
-  btn.type = 'button';
-  btn.id = cfg.id;
-  btn.dataset.execKey = cfg.id;
-  btn.setAttribute('aria-label', cfg.ariaLabel);
-  btn.append(
-   execEl('span', 'exec-ops-mini-lbl', cfg.label),
-   execEl('strong', 'exec-ops-mini-val' + (cfg.valTone ? ' ' + cfg.valTone : ''), cfg.value),
-   execEl('span', 'exec-ops-mini-sub', cfg.sub),
-  );
-  btn.addEventListener('click', ev => cfg.onClick(ev.currentTarget));
-  return btn;
- };
-
+ // Compact 2-box mini summary strip (Online Working / 24h Delayed | Human Unread / Bot Delivery)
+ const miniStrip = execEl('div', 'v4c-ops-mini-strip');
  const workingNow = execNum(snap.working_now_bots);
  const delayed24h = execNum(l24.delayed_or_failed_count);
  const humanTotal = execNum(snap.human_unread_total);
- const sidebarVisible = execVisibleSidebarUnreadCount();
- const humanSub = sidebarVisible !== humanTotal
-  ? execT('사이드바 표시 ' + sidebarVisible + '건 · 서버 전체 기준', 'Sidebar ' + sidebarVisible + ' · server-wide')
-  : execT('사람 대상 미확인 · 클릭해 정리', 'Human unread · click to review');
  const botTotal = execNum(snap.bot_delivery_total);
- const botSub = execT('온라인 정체 ' + execNum(snap.bot_online_stuck_total) + ' · 사람·고아 제외', 'Online stuck ' + execNum(snap.bot_online_stuck_total) + ' · bots only');
+ const botStuck = execNum(snap.bot_online_stuck_total);
 
- miniGrid.append(
-  makeMini({
-   id: 'execOpsWorkingNow',
-   label: execT('온라인 중 실제 실행', 'Working Now'),
-   value: workingNow + execT(' 봇', ' bots'),
-   sub: execT('대기 ' + execNum(snap.waiting_now_bots) + ' · 유휴 ' + execNum(snap.idle_now_bots), 'Wait ' + execNum(snap.waiting_now_bots) + ' · Idle ' + execNum(snap.idle_now_bots)),
-   ariaLabel: execT('현재 작업 중인 봇 상세 열기', 'Open working bots detail'),
-   onClick: trigger => execDrill('kpi_bots', { title: execT('실시간 봇 실행 상태', 'Live Bot Execution') }, trigger),
-  }),
-  makeMini({
-   id: 'execOpsDelayed24h',
-   label: execT('24h 지연 / 실패', '24h Delayed / Failed'),
-   value: delayed24h + execT(' 건', ''),
-   sub: execT('일정 지연·보류·스킵 원인', 'Schedule delays & skips'),
-   boxTone: delayed24h > 0 ? 'is-danger' : '',
-   valTone: delayed24h > 0 ? 'is-danger' : '',
-   ariaLabel: execT('24시간 지연 및 실패 상세 열기', 'Open 24h delays and failures'),
-   onClick: trigger => execDrill('ops_failures', { title: execT('24시간 지연 · 실패 · 장애', '24h Delays & Failures') }, trigger),
-  }),
-  makeMini({
-   id: 'execOpsHumanUnread',
-   label: execT('사람 확인 대기', 'Human Unread'),
-   value: humanTotal + execT(' 건', ''),
-   sub: humanSub,
-   boxTone: humanTotal > 0 ? 'is-warn' : '',
-   valTone: humanTotal > 0 ? 'is-warn' : '',
-   ariaLabel: execT('사람 대상 미확인 큐 열기: ' + humanTotal + '건', 'Open human unread queue'),
-   onClick: trigger => execOpenHumanQueue({}, trigger),
-  }),
-  makeMini({
-   id: 'execOpsBotDelivery',
-   label: execT('봇 전달 대기', 'Bot Delivery Queue'),
-   value: botTotal + execT(' 건', ''),
-   sub: botSub,
-   boxTone: execNum(snap.bot_online_stuck_total) > 0 ? 'is-danger' : (botTotal > 0 ? 'is-warn' : ''),
-   valTone: execNum(snap.bot_online_stuck_total) > 0 ? 'is-danger' : (botTotal > 0 ? 'is-warn' : ''),
-   ariaLabel: execT('봇 전달 대기 큐 열기: ' + botTotal + '건', 'Open bot delivery queue'),
-   onClick: trigger => execOpenBotQueue({}, trigger),
-  }),
- );
- body.append(miniGrid);
+ const boxLive = execEl('div', 'v4c-ops-box');
+ const workBtn = execEl('button', 'v4c-ops-stat-btn');
+ workBtn.type = 'button';
+ workBtn.id = 'execOpsWorkingNow';
+ workBtn.dataset.execKey = 'execOpsWorkingNow';
+ workBtn.setAttribute('aria-label', execT('온라인 중 실제 실행 ' + workingNow + '봇 상세 열기', 'Open working bots detail'));
+ workBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('실행 중', 'Working')), execEl('strong', 'v4c-ops-stat-val', workingNow + execT('봇', '')));
+ workBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('실시간 봇 실행 상태', 'Live Bot Execution') }, ev.currentTarget));
+ const delayBtn = execEl('button', 'v4c-ops-stat-btn' + (delayed24h > 0 ? ' is-danger' : ''));
+ delayBtn.type = 'button';
+ delayBtn.id = 'execOpsDelayed24h';
+ delayBtn.dataset.execKey = 'execOpsDelayed24h';
+ delayBtn.setAttribute('aria-label', execT('24시간 지연 및 실패 ' + delayed24h + '건 상세 열기', 'Open 24h delays and failures'));
+ delayBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('24h 지연', '24h Late')), execEl('strong', 'v4c-ops-stat-val' + (delayed24h > 0 ? ' is-danger' : ''), delayed24h + execT('건', '')));
+ delayBtn.addEventListener('click', ev => execDrill('ops_failures', { title: execT('24시간 지연 · 실패 · 장애', '24h Delays & Failures') }, ev.currentTarget));
+ boxLive.append(workBtn, delayBtn);
+
+ const boxQueues = execEl('div', 'v4c-ops-box');
+ const humanBtn = execEl('button', 'v4c-ops-stat-btn' + (humanTotal > 0 ? ' is-warn' : ''));
+ humanBtn.type = 'button';
+ humanBtn.id = 'execKpiHumanUnread';
+ humanBtn.dataset.execKey = 'execKpiHumanUnread';
+ humanBtn.setAttribute('aria-label', execT('사람 대상 미확인 큐 열기: ' + humanTotal + '건', 'Open human unread queue: ' + humanTotal));
+ humanBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('사람 확인', 'Human')), execEl('strong', 'v4c-ops-stat-val' + (humanTotal > 0 ? ' is-warn' : ''), humanTotal + execT('건', '')));
+ humanBtn.addEventListener('click', ev => execOpenHumanQueue({}, ev.currentTarget));
+ const botBtn = execEl('button', 'v4c-ops-stat-btn' + (botStuck > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')));
+ botBtn.type = 'button';
+ botBtn.id = 'execOpsBotDelivery';
+ botBtn.dataset.execKey = 'execOpsBotDelivery';
+ botBtn.setAttribute('aria-label', execT('봇 전달 대기 큐 열기: ' + botTotal + '건', 'Open bot delivery queue: ' + botTotal));
+ botBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('봇 전달', 'Bot Q')), execEl('strong', 'v4c-ops-stat-val' + (botStuck > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')), botTotal + execT('건', '')));
+ botBtn.addEventListener('click', ev => execOpenBotQueue({}, ev.currentTarget));
+ boxQueues.append(humanBtn, botBtn);
+
+ miniStrip.append(boxLive, boxQueues);
+ body.append(miniStrip);
+
  if (typeof execV4cBuildOpsAgeHistogram === 'function') {
   body.append(execV4cBuildOpsAgeHistogram(data));
  }
 
- const list = execEl('div', 'exec-ops-list');
- const addLine = (lbl, rightNode, onClick, key) => {
-  const row = execEl('button', 'exec-ops-line');
-  row.type = 'button';
-  row.dataset.execKey = key;
-  row.append(execEl('span', '', lbl), rightNode);
-  row.addEventListener('click', ev => onClick(ev.currentTarget));
-  list.append(row);
- };
-
  const adapterErr = execNum(l24.adapter_error_count);
  const delRate = l24.delivery_rate_pct;
- const delRateText = delRate === null || delRate === undefined ? execT('미측정', 'N/A') : (Number(delRate).toFixed(1) + '%');
- const modeKo = snap.company_mode === 'act' ? execT('실행', 'Act') : snap.company_mode === 'record' ? execT('기록', 'Record') : execT('끔', 'Off');
- const cycles = l24.verified_cycles_7d || {};
-
- addLine(
-  execT('다음 예정 실행', 'Upcoming Schedules'),
-  execEl('span', 'exec-num', execNum(snap.next_schedules_count) + execT('건', '')),
-  trigger => execDrill('ops_schedules', { title: execT('예정 실행 · 일정', 'Upcoming Schedules') }, trigger),
-  'ops-schedules',
- );
- addLine(
-  execT('24h API · 어댑터 장애', '24h API / Adapter Errors'),
-  execEl('span', 'exec-tag' + (adapterErr > 0 ? ' is-red' : ' is-teal'), adapterErr + execT('건', '')),
-  trigger => execDrill('ops_failures', { title: execT('API · 어댑터 장애 점검', 'Adapter Errors') }, trigger),
-  'ops-adapter',
- );
- addLine(
-  execT('24h 전달률', '24h Delivery Rate'),
-  execEl('span', 'exec-num', delRateText),
-  trigger => execOpenBotQueue({}, trigger),
-  'ops-delivery-rate',
- );
- addLine(
-  execT('비용 사용량 / 예산', 'Cost Usage / Budget'),
-  execEl('span', 'exec-tag', execT('미측정', 'Unmeasured')),
-  trigger => execDrill('ops_detail', { title: execT('비용 · 토큰 예산 현황', 'Cost & Token Budget') }, trigger),
-  'ops-cost',
- );
- addLine(
-  execT('운영 모드 · 리뷰/측정 누락', 'Mode · Missing Rev/Meas'),
-  execEl('span', 'exec-num', modeKo + ' · ' + execNum(snap.missing_reviews_count) + ' / ' + execNum(snap.missing_measures_count)),
-  trigger => execDrill('kpi_businesses', { title: execT('리뷰 · 측정 누락 사업 점검', 'Missing Reviews & Measures') }, trigger),
-  'ops-mode',
- );
- addLine(
-  execT('성과 검증 완료/진행(7일)', 'Verified Cycles (7d)'),
-  execEl('span', 'exec-num', execNum(cycles.completed) + ' / ' + execNum(cycles.total)),
-  trigger => execDrill('kpi_businesses', { title: execT('7일 성과 검증 회차', '7d Verified Cycles') }, trigger),
-  'ops-cycles',
- );
-
- body.append(list);
-
- const orphanNote = execNum(snap.orphan_total) > 0
-  ? execT(' 레거시 미등록 대상 ' + execNum(snap.orphan_total) + '건 별도 분리.', ' ' + execNum(snap.orphan_total) + ' legacy orphan items separated.')
-  : '';
- const foot = execEl('div', 'exec-panel-foot', execT('관측값만 표시. 단순 오프라인 ≠ 장애. 각 항목 클릭 시 원인·원문·조치로 이동.', 'Observed values only. Offline ≠ error. Click any item to inspect & act.') + orphanNote);
- panel.append(head, hint, body, foot);
+ const delRateText = delRate === null || delRate === undefined ? execT('미측정', 'N/A') : (Number(delRate).toFixed(0) + '%');
+ const foot = execEl('div', 'exec-panel-foot', execT(
+  '예정 ' + execNum(snap.next_schedules_count) + ' · 24h 장애 ' + adapterErr + ' · 전달률 ' + delRateText + ' · 비용 미측정',
+  'Sched ' + execNum(snap.next_schedules_count) + ' · Err ' + adapterErr + ' · Deliv ' + delRateText + ' · Cost N/A',
+ ));
+ panel.append(head, body, foot);
  return panel;
 }
 
@@ -19061,7 +19029,7 @@ function execBuildDecisionsPanel(data) {
   // Always include all pending approvals + top remaining items (max 8 in card; rest in drawer)
   const approvals = decisions.filter(d => d && d.source_kind === 'approval');
   const others = decisions.filter(d => d && d.source_kind !== 'approval');
-  const visible = approvals.length >= 6 ? approvals : [...approvals, ...others.slice(0, Math.max(0, 6 - approvals.length))];
+  const visible = approvals.length >= 4 ? approvals : [...approvals, ...others.slice(0, Math.max(0, 4 - approvals.length))];
   for (const dec of visible) {
    const li = execEl('li', 'exec-dec-row ov-item');
    const tag = execEl('span', 'exec-tag ' + execDecisionTagTone(dec), execStr(dec.category_label || dec.category));
@@ -19161,7 +19129,7 @@ function execBuildActivityPanel(data, expanded) {
   );
   wrap.append(chHead);
 
-  const visibleRows = expanded ? rows : rows.slice(0, 5);
+  const visibleRows = expanded ? rows : rows.slice(0, 4);
   for (const r of visibleRows) {
    const rowBtn = execEl('button', 'exec-act-row');
    rowBtn.type = 'button';
@@ -19321,9 +19289,10 @@ function renderExecDashboardV4(force, opts) {
   frag.append(errBar);
  }
 
- frag.append(execBuildKpiStrip(data));
- if (typeof execV4cBuildChartsRow === 'function') {
-  frag.append(execV4cBuildChartsRow(data));
+ if (typeof execV4cBuildUnifiedRow1 === 'function') {
+  frag.append(execV4cBuildUnifiedRow1(data));
+ } else {
+  frag.append(execBuildKpiStrip(data));
  }
 
  if (execV4State.focus === 'all') {
@@ -19402,15 +19371,10 @@ if (document.body && document.body.classList.contains('overview-mode')) {
 // well under 1,500 lines. Uses safe DOM & SVG createElementNS only with full keyboard
 // accessibility and single brand accent (--teal).
 //
-// Phase 1 Charts:
-//   1. Chart ①: Period Task Completion Trend (Thin SVG Line Chart, KST rolling buckets)
-//   2. Chart ②: Current Open Task Composition (Single SVG Donut, mutually exclusive)
-//   3. Chart ③: 01 Org Execution (Absolute-Scaled Horizontal Stacked Bars + sum row)
-//   4. Chart ④: 02 Business Result vs Target (Bullet Chart with ↑/↓ + >=3 readings gate)
-//   5. Chart ⑤: 03 Ops Queue Age Distribution (5-Bucket Horizontal Age Histogram)
-// Phase 2 Honest Gates:
-//   - 04 Activity: wall-clock span vs summed bot-hours + KST detail heatmap (hatched unmeasured)
-//   - 05 Matrix: single --teal 4-step heatmap ONLY when >= 1 dual-linked cell exists
+// Unified 4-Card Row 1 + Compact 1440x900 1-Screen Density:
+//   Row 1: ① Line Chart (confirmed completed_at ONLY) | ② Single Donut | ③ Decisions+Bots | ④ Observed Utilization
+//   Row 2: 01 Org (Absolute-Scaled Stacked Bars) | 02 Business (1-Row Horizontal Bullets) | 03 Ops (2-Box + 5-Bucket Age Histogram)
+//   Row 3: 05 Matrix (single --teal 4-step gate) | CEO Decisions | 04 Activity (wall-clock vs bot-hours + KST detail heatmap)
 
 var EXEC_V4C_SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -19453,12 +19417,19 @@ function execV4cOrgQueuedCount(org) {
  return Math.max(0, openCnt - execNum(org.in_progress) - execNum(org.review));
 }
 
-// --- Chart ①: Period Task Completion Trend (Thin SVG Line Chart) ---
+// --- Row 1 Card 1: Period Task Completion Trend (Confirmed completed_at ONLY!) ---
 function execV4cBuildCompletionLineCard(data) {
  const tasks = (data && data.kpis && data.kpis.tasks) || {};
  const series = tasks.completion_series || {};
  const buckets = Array.isArray(series.buckets) ? series.buckets : [];
- const totalDone = execNum(tasks.done_in_window != null ? tasks.done_in_window : series.total_in_window);
+ const kpiDoneTotal = execNum(series.kpi_done_total != null ? series.kpi_done_total : (tasks.done_in_window != null ? tasks.done_in_window : series.total_in_window));
+ const verifiedTotal = series.verified_total != null
+  ? execNum(series.verified_total)
+  : (buckets.length ? buckets.reduce((s, b) => s + execNum(b.count), 0) : kpiDoneTotal);
+ const unconfirmedCount = series.unconfirmed_count != null
+  ? execNum(series.unconfirmed_count)
+  : execNum(series.fallback_updated_at_count);
+
  const winKey = execStr(data && data.window) || execV4State.window || '7d';
  const winPrefix = winKey === '24h'
   ? execT('최근 24시간', 'Rolling 24h')
@@ -19466,55 +19437,71 @@ function execV4cBuildCompletionLineCard(data) {
    ? execT('최근 30일', 'Rolling 30d')
    : execT('롤링 7일', 'Rolling 7d');
 
- const card = execEl('article', 'exec-panel v4c-card');
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
  card.id = 'execV4cCompletionChart';
  card.dataset.v4cChart = 'completion-line';
  card.setAttribute('aria-labelledby', 'execV4cCompletionTitle');
 
- const head = execEl('div', 'exec-panel-head');
- const title = execEl('h2', 'exec-panel-title v4c-card-title');
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title');
  title.id = 'execV4cCompletionTitle';
  title.append(
   execEl('span', 'exec-kicker', '①'),
   document.createTextNode(execT(winPrefix + ' 업무 완료 변화', winPrefix + ' Task Completions')),
  );
- const covPct = series.completed_at_coverage_pct != null ? Math.round(Number(series.completed_at_coverage_pct)) : 100;
- const fallbackCnt = execNum(series.fallback_updated_at_count);
- const tagTxt = fallbackCnt > 0
-  ? execT('Line · completed_at ' + covPct + '% (보조 ' + fallbackCnt + ')', 'Line · completed_at ' + covPct + '% (+' + fallbackCnt + ' fallback)')
-  : execT('Line · completed_at ' + covPct + '%', 'Line · completed_at ' + covPct + '%');
+ const tagTxt = unconfirmedCount === 0
+  ? execT('completed_at 실측 100%', 'completed_at 100%')
+  : execT('completed_at 실측', 'completed_at only');
  head.append(title, execEl('span', 'exec-tag is-teal', tagTxt));
 
  const body = execEl('div', 'v4c-line-split');
 
- // Left numeric readout + honest partial/zero explanation
+ // Left numeric readout: confirmed completed_at total + optional clickable unconfirmed pill
  const left = execEl('div', 'v4c-line-summary');
  const totalBtn = execEl('button', 'v4c-big-val-btn');
  totalBtn.type = 'button';
  totalBtn.dataset.execKey = 'v4c-done-total';
- totalBtn.setAttribute('aria-label', execT(winPrefix + ' 완료 업무 ' + totalDone + '건 전체 목록 보기', 'View all ' + totalDone + ' completed tasks'));
- totalBtn.append(execEl('strong', 'v4c-big-val', totalDone + execT('건', '')));
+ totalBtn.dataset.v4cVerifiedTotal = String(verifiedTotal);
+ totalBtn.setAttribute('aria-label', execT(winPrefix + ' 실측 완료일 기준 ' + verifiedTotal + '건 목록 보기', 'View ' + verifiedTotal + ' completed tasks'));
+ totalBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val', verifiedTotal + execT('건', '')));
  totalBtn.addEventListener('click', ev => execDrill('kpi_tasks', {
   title: execT(winPrefix + ' 완료 업무 목록', winPrefix + ' Completed Tasks'),
   initialTaskFilter: 'done_window',
  }, ev.currentTarget));
  left.append(totalBtn);
+ left.append(execEl('div', 'v4c-line-sub', execT('실측 완료일 기준 ' + verifiedTotal + '건', 'Confirmed completed_at: ' + verifiedTotal)));
 
- const lastB = buckets.length ? buckets[buckets.length - 1] : null;
- const firstB = buckets.length ? buckets[0] : null;
- const partialLabels = [];
- if (firstB && firstB.is_partial) partialLabels.push(execStr(firstB.label));
- if (lastB && lastB !== firstB && lastB.is_partial) partialLabels.push(execStr(lastB.label));
- const sub1 = execEl('div', 'v4c-line-sub', execT('점 클릭 → 해당 KST 버킷 목록', 'Click point for exact KST bucket'));
- const sub2Text = partialLabels.length
-  ? execT(
-     partialLabels.join('·') + ' 부분 구간' + (lastB && execNum(lastB.count) === 0 ? ' · 마지막 실측 0건' : ''),
-     partialLabels.join('·') + ' partial' + (lastB && execNum(lastB.count) === 0 ? ' · latest measured 0' : ''),
-    )
-  : execT('KST 기준 실측 집계', 'Measured in KST');
- const sub2 = execEl('div', 'v4c-line-sub', sub2Text);
- const sub3 = execEl('div', 'v4c-line-note', execT('실측 0 ≠ 미측정 공백', 'Measured 0 ≠ missing gap'));
- left.append(sub1, sub2, sub3);
+ if (unconfirmedCount > 0) {
+  const unconfBtn = execEl(
+   'button',
+   'v4c-unconfirmed-pill',
+   execT('완료일 미확정 ' + unconfirmedCount + '건 별도 (KPI 합계 ' + kpiDoneTotal + '건)', 'Unconfirmed ' + unconfirmedCount + ' sep (KPI ' + kpiDoneTotal + ')'),
+  );
+  unconfBtn.type = 'button';
+  unconfBtn.dataset.execKey = 'v4c-unconfirmed-done';
+  unconfBtn.dataset.v4cUnconfirmedBtn = '1';
+  unconfBtn.dataset.v4cUnconfirmedCount = String(unconfirmedCount);
+  unconfBtn.setAttribute('aria-label', execT(
+   '완료일 미확정 ' + unconfirmedCount + '건 별도 목록 열기 (KPI 합계 ' + kpiDoneTotal + '건)',
+   'Open ' + unconfirmedCount + ' tasks missing completed_at (KPI total ' + kpiDoneTotal + ')',
+  ));
+  unconfBtn.addEventListener('click', ev => execDrill('kpi_tasks', {
+   title: execT('전사 완료 업무 (완료일 미확정)', 'Completed Tasks (Unconfirmed completed_at)'),
+   initialTaskFilter: 'done_window',
+   unconfirmedCompletedAt: true,
+  }, ev.currentTarget));
+  left.append(unconfBtn);
+ } else {
+  const lastB = buckets.length ? buckets[buckets.length - 1] : null;
+  const firstB = buckets.length ? buckets[0] : null;
+  const partialLabels = [];
+  if (firstB && firstB.is_partial) partialLabels.push(execStr(firstB.label));
+  if (lastB && lastB !== firstB && lastB.is_partial) partialLabels.push(execStr(lastB.label));
+  const sub2Text = partialLabels.length
+   ? execT(partialLabels.join('·') + ' 부분일 · 실측 0≠공백', partialLabels.join('·') + ' partial · 0≠gap')
+   : execT('점 클릭→KST 목록 · 0≠공백', 'Click point · 0≠gap');
+  left.append(execEl('div', 'v4c-line-note', sub2Text));
+ }
  body.append(left);
 
  // Right crisp SVG Thin Line Chart + accessible point buttons
@@ -19522,14 +19509,14 @@ function execV4cBuildCompletionLineCard(data) {
  plotWrap.dataset.v4cLineBuckets = String(buckets.length);
 
  if (!buckets.length) {
-  plotWrap.append(execEl('p', 'exec-empty-msg', execT('조회 기간의 버킷 데이터가 없습니다.', 'No bucket data for this window.')));
+  plotWrap.append(execEl('p', 'exec-empty-msg', execT('버킷 데이터 없음', 'No buckets')));
  } else {
-  const W = 360;
-  const H = 104;
-  const padL = 32;
-  const padR = 14;
-  const padT = 16;
-  const padB = 22;
+  const W = 316;
+  const H = 80;
+  const padL = 28;
+  const padR = 12;
+  const padT = 14;
+  const padB = 18;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const counts = buckets.map(b => execNum(b.count));
@@ -19552,7 +19539,6 @@ function execV4cBuildCompletionLineCard(data) {
    focusable: 'false',
   });
 
-  // Y gridlines + ticks (unit: 건)
   for (const [val, lbl, isBase] of [
    [yMax, yMax + execT('건', ''), false],
    [yMid, String(yMid), false],
@@ -19564,13 +19550,12 @@ function execV4cBuildCompletionLineCard(data) {
     class: isBase ? 'v4c-axis-base' : 'v4c-axis-grid',
    }));
    svg.append(execV4cSvg('text', {
-    x: padL - 5, y: (gy + 3).toFixed(1),
+    x: padL - 4, y: (gy + 3).toFixed(1),
     'text-anchor': 'end',
     class: 'v4c-axis-txt',
    }, lbl));
   }
 
-  // Segments: solid for full-to-full interior, dashed when touching a partial start/end bucket
   for (let i = 0; i < pts.length - 1; i += 1) {
    const p1 = pts[i];
    const p2 = pts[i + 1];
@@ -19582,7 +19567,6 @@ function execV4cBuildCompletionLineCard(data) {
    }));
   }
 
-  // Smart X-label stride so 7d shows all, 24h/30d never overlap
   const n = pts.length;
   const xStride = n <= 9 ? 1 : n <= 16 ? 2 : n <= 26 ? 4 : 5;
   const showValLabels = n <= 10;
@@ -19590,7 +19574,7 @@ function execV4cBuildCompletionLineCard(data) {
   for (const p of pts) {
    const isPeak = rawMax > 0 && p.count === rawMax;
    const isPartial = Boolean(p.b.is_partial);
-   const r = isPeak ? 3.8 : 3.2;
+   const r = isPeak ? 3.4 : 2.9;
    svg.append(execV4cSvg('circle', {
     cx: p.x.toFixed(1),
     cy: p.y.toFixed(1),
@@ -19601,7 +19585,7 @@ function execV4cBuildCompletionLineCard(data) {
    if (showValLabels || isPeak || p.idx === n - 1) {
     svg.append(execV4cSvg('text', {
      x: p.x.toFixed(1),
-     y: Math.max(9, p.y - 6).toFixed(1),
+     y: Math.max(8, p.y - 5).toFixed(1),
      'text-anchor': 'middle',
      class: (isPeak || p.idx === n - 1) ? 'v4c-val-txt is-em' : 'v4c-val-txt',
     }, String(p.count)));
@@ -19611,7 +19595,7 @@ function execV4cBuildCompletionLineCard(data) {
    if (showX) {
     svg.append(execV4cSvg('text', {
      x: p.x.toFixed(1),
-     y: String(H - 6),
+     y: String(H - 4),
      'text-anchor': 'middle',
      class: p.idx === n - 1 ? 'v4c-axis-txt is-today' : 'v4c-axis-txt',
     }, execStr(p.b.label)));
@@ -19620,7 +19604,6 @@ function execV4cBuildCompletionLineCard(data) {
 
   plotWrap.append(svg);
 
-  // Interactive keyboard-accessible button targets positioned over every data point
   const ptsLayer = execEl('div', 'v4c-line-pts-layer');
   for (const p of pts) {
    const b = p.b;
@@ -19634,14 +19617,15 @@ function execV4cBuildCompletionLineCard(data) {
    btn.dataset.v4cPartial = b.is_partial ? 'true' : 'false';
    btn.dataset.v4cMeasured = b.measured === false ? 'false' : 'true';
    const lblDesc = execStr(b.short_label || b.label || b.key);
+   const zeroNote = p.count === 0 ? execT(' (실측 0건, 미측정 아님)', ' (measured 0, not missing)') : '';
    btn.setAttribute('aria-label', execT(
-    lblDesc + ' KST 완료 ' + p.count + '건' + (b.is_partial ? ' (부분 구간)' : '') + ' · 실측 · 클릭하여 목록 열기',
-    lblDesc + ' KST completed ' + p.count + (b.is_partial ? ' (partial)' : '') + ' · measured · open tasks',
+    lblDesc + ' KST 실측 완료일 ' + p.count + '건' + (b.is_partial ? ' · 부분 구간*' : '') + zeroNote + ' · 클릭하여 목록 열기',
+    lblDesc + ' KST confirmed completed_at ' + p.count + (b.is_partial ? ' · partial*' : '') + zeroNote + ' · open tasks',
    ));
-   btn.title = lblDesc + ' KST: ' + p.count + execT('건', '');
+   btn.title = lblDesc + ' KST · ' + execT('실측 완료일 ' + p.count + '건', 'confirmed ' + p.count) + (b.is_partial ? ' (*)' : '');
    btn.addEventListener('click', ev => {
     execDrill('kpi_tasks', {
-     title: execT('업무 완료 (' + lblDesc + ' KST)', 'Completed Tasks (' + lblDesc + ' KST)'),
+     title: execT('업무 완료 (' + lblDesc + ' KST · 실측)', 'Completed Tasks (' + lblDesc + ' KST)'),
      initialTaskFilter: 'done_window',
      bucketStart: execStr(b.range_start_iso),
      bucketEnd: execStr(b.range_end_iso),
@@ -19660,7 +19644,7 @@ function execV4cBuildCompletionLineCard(data) {
  return card;
 }
 
-// --- Chart ②: Current Open Task Composition (SINGLE SVG Donut on entire dashboard!) ---
+// --- Row 1 Card 2: Current Open Task Composition (SINGLE SVG Donut on entire dashboard!) ---
 function execV4cBuildOpenDonutCard(data) {
  const tasks = (data && data.kpis && data.kpis.tasks) || {};
  const inProg = execNum(tasks.in_progress);
@@ -19669,26 +19653,26 @@ function execV4cBuildOpenDonutCard(data) {
  const openTotal = inProg + queued + review;
  const overdue = execNum(tasks.overdue);
 
- const card = execEl('article', 'exec-panel v4c-card');
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
  card.id = 'execV4cOpenDonutChart';
  card.dataset.v4cChart = 'open-donut';
  card.setAttribute('aria-labelledby', 'execV4cDonutTitle');
 
- const head = execEl('div', 'exec-panel-head');
- const title = execEl('h2', 'exec-panel-title v4c-card-title');
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title');
  title.id = 'execV4cDonutTitle';
  title.append(
   execEl('span', 'exec-kicker', '②'),
-  document.createTextNode(execT('현재 열린 업무 구성비 (단일 도넛)', 'Open Task Mix (Single Donut)')),
+  document.createTextNode(execT('현재 열린 업무 구성비', 'Open Task Mix')),
  );
- head.append(title, execEl('span', 'exec-tag is-teal', execT('Donut · 배타 합계 ' + openTotal, 'Donut · Total ' + openTotal)));
+ head.append(title, execEl('span', 'exec-tag is-teal', execT('단일 도넛 · ' + openTotal, 'Donut · ' + openTotal)));
 
  const body = execEl('div', 'v4c-donut-body');
 
- // Single flat SVG donut (ONLY donut on the entire dashboard)
- const r = 32;
- const cx = 44;
- const cy = 44;
+ // Single flat SVG donut (ONLY donut on the entire dashboard), wrapped in #execKpiTasks button
+ const r = 27;
+ const cx = 37;
+ const cy = 37;
  const circ = 2 * Math.PI * r;
  const slices = [
   { key: 'in_progress', label: execT('진행 중', 'In progress'), count: inProg, cls: 'is-prog' },
@@ -19696,17 +19680,26 @@ function execV4cBuildOpenDonutCard(data) {
   { key: 'review', label: execT('검토 대기', 'Review'), count: review, cls: 'is-review' },
  ];
 
- const svgWrap = execEl('div', 'v4c-donut-svg-wrap');
+ const donutTrigger = execEl('button', 'v4c-donut-center-btn');
+ donutTrigger.type = 'button';
+ donutTrigger.id = 'execKpiTasks';
+ donutTrigger.dataset.execKey = 'execKpiTasks';
+ donutTrigger.setAttribute('aria-label', execT(
+  '현재 열린 업무 ' + openTotal + '건 전체 목록 열기: 진행 중 ' + inProg + '건, 대기 ' + queued + '건, 검토 대기 ' + review + '건',
+  'Open all ' + openTotal + ' open tasks',
+ ));
+ donutTrigger.addEventListener('click', ev => execDrill('kpi_tasks', {
+  title: execT('업무 현황 상세', 'Task Breakdown'),
+  initialTaskFilter: 'open',
+ }, ev.currentTarget));
+
  const svg = execV4cSvg('svg', {
   class: 'v4c-donut-svg',
-  width: '88',
-  height: '88',
-  viewBox: '0 0 88 88',
-  role: 'img',
-  'aria-label': execT(
-   '현재 열린 업무 ' + openTotal + '건 구성: 진행 중 ' + inProg + '건, 대기 ' + queued + '건, 검토 대기 ' + review + '건',
-   openTotal + ' open tasks: ' + inProg + ' in progress, ' + queued + ' queued, ' + review + ' review',
-  ),
+  width: '74',
+  height: '74',
+  viewBox: '0 0 74 74',
+  'aria-hidden': 'true',
+  focusable: 'false',
  });
  svg.dataset.v4cDonutSvg = '1';
 
@@ -19730,22 +19723,23 @@ function execV4cBuildOpenDonutCard(data) {
     'stroke-dashoffset': (-accLen).toFixed(2),
    });
    arc.dataset.v4cDonutArc = s.key;
-   arc.addEventListener('click', () => {
+   arc.addEventListener('click', ev => {
+    ev.stopPropagation();
     execDrill('kpi_tasks', {
      title: execT('열린 업무 · ' + s.label, 'Open Tasks · ' + s.label),
      initialTaskFilter: s.key,
-    }, svgWrap);
+    }, donutTrigger);
    });
    ringGroup.append(arc);
    accLen += segLen;
   }
  }
  svg.append(ringGroup);
- svg.append(execV4cSvg('text', { x: String(cx), y: '42', 'text-anchor': 'middle', class: 'v4c-donut-total' }, String(openTotal)));
- svg.append(execV4cSvg('text', { x: String(cx), y: '54', 'text-anchor': 'middle', class: 'v4c-donut-sub' }, execT('열린 업무', 'Open')));
- svgWrap.append(svg);
+ svg.append(execV4cSvg('text', { x: String(cx), y: '36', 'text-anchor': 'middle', class: 'v4c-donut-total' }, String(openTotal)));
+ svg.append(execV4cSvg('text', { x: String(cx), y: '47', 'text-anchor': 'middle', class: 'v4c-donut-sub' }, execT('열린 업무', 'Open')));
+ donutTrigger.append(svg);
 
- // Adjacent interactive legend + strictly separate overlapping Overdue pill
+ // Adjacent interactive 3-row legend + strictly separate overlapping Overdue pill
  const legend = execEl('div', 'v4c-donut-legend');
  for (const s of slices) {
   const pct = openTotal > 0 ? ((s.count / openTotal) * 100).toFixed(1) : '0.0';
@@ -19775,16 +19769,15 @@ function execV4cBuildOpenDonutCard(data) {
   legend.append(rowBtn);
  }
 
- // Overlapping overdue kept STRICTLY outside the 100% mutually exclusive donut!
  const sepRow = execEl('div', 'v4c-donut-sep');
  sepRow.dataset.v4cOverdueSeparate = '1';
- sepRow.append(execEl('span', 'v4c-donut-sep-lbl', execT('중첩 지연 (열린 업무 내)', 'Overlapping overdue')));
+ sepRow.append(execEl('span', 'v4c-donut-sep-lbl', execT('중첩 지연', 'Overdue')));
  const overBtn = execEl('button', 'exec-tag exec-tag-btn ' + (overdue > 0 ? 'is-red' : ''));
  overBtn.type = 'button';
  overBtn.dataset.execKey = 'v4c-donut:overdue';
  overBtn.dataset.v4cDonutOverdue = String(overdue);
  overBtn.textContent = overdue > 0
-  ? execT('지연 ' + overdue + '건 별도', 'Overdue ' + overdue + ' sep')
+  ? execT('중첩 지연 ' + overdue + '건 별도', 'Overdue ' + overdue + ' sep')
   : execT('지연 0건', 'Overdue 0');
  overBtn.setAttribute('aria-label', execT('중첩 지연 업무 ' + overdue + '건 별도 목록 열기', 'Open ' + overdue + ' overdue tasks'));
  overBtn.addEventListener('click', ev => {
@@ -19796,16 +19789,112 @@ function execV4cBuildOpenDonutCard(data) {
  sepRow.append(overBtn);
  legend.append(sepRow);
 
- body.append(svgWrap, legend);
+ body.append(donutTrigger, legend);
  card.append(head, body);
  return card;
 }
 
-function execV4cBuildChartsRow(data) {
- const row = execEl('section', 'v4c-charts-row');
- row.id = 'execV4cChartsRow';
- row.setAttribute('aria-label', execT('업무 완료 추이 및 열린 업무 구성', 'Task completion trend and open composition'));
- row.append(execV4cBuildCompletionLineCard(data), execV4cBuildOpenDonutCard(data));
+// --- Row 1 Card 3: Human Decisions Pending + Concise Live Bot Status ---
+function execV4cBuildDecisionsCard(data) {
+ const k = (data && data.kpis) || {};
+ const decs = k.ceo_decisions || {};
+ const bots = k.bots || {};
+ const decTotal = execNum(decs.total);
+ const apprPending = execNum(decs.approvals_pending);
+ const otherDec = Math.max(0, decTotal - apprPending);
+ const botOnline = execNum(bots.online);
+ const botTotal = execNum(bots.total);
+ const botWorking = execNum(bots.working_now);
+
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card' + (decTotal > 0 ? ' is-warn' : ''));
+ card.id = 'execV4cDecisionsCard';
+ card.dataset.v4cChart = 'decisions-kpi';
+
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('사람 결정 대기', 'Human Decisions'));
+ head.append(title, execEl('span', 'v4c-row1-meta', execT('현재 스냅샷', 'Snapshot')));
+
+ const body = execEl('div', 'v4c-stat-body');
+ const decBtn = execEl('button', 'v4c-big-val-btn');
+ decBtn.type = 'button';
+ decBtn.id = 'execKpiDecisions';
+ decBtn.dataset.execKey = 'execKpiDecisions';
+ decBtn.setAttribute('aria-label', execT('사람 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending decisions'));
+ decBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (decTotal > 0 ? ' is-warn' : ''), decTotal + execT('건', '')));
+ decBtn.addEventListener('click', ev => execDrill('kpi_decisions', { title: execT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, ev.currentTarget));
+
+ const decSub = execEl('div', 'v4c-stat-sub', execT(
+  '승인 ' + apprPending + ' · 확인/장애 ' + otherDec,
+  'Approvals ' + apprPending + ' · Other ' + otherDec,
+ ));
+
+ const botBtn = execEl('button', 'v4c-inline-bot-btn');
+ botBtn.type = 'button';
+ botBtn.id = 'execKpiBots';
+ botBtn.dataset.execKey = 'execKpiBots';
+ botBtn.setAttribute('aria-label', execT('봇 실행 상태 상세 열기: 온라인 ' + botOnline + ' / 전체 ' + botTotal, 'Open bot status details'));
+ botBtn.append(
+  execEl('span', 'v4c-inline-bot-lbl', execT('봇 온라인', 'Bots online')),
+  execEl('strong', 'exec-num' + (botOnline > 0 ? ' is-teal-txt' : ''), botOnline + ' / ' + botTotal + (botWorking > 0 ? execT(' (실행 ' + botWorking + ')', ' (' + botWorking + ' work)') : '')),
+ );
+ botBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 실행 상태 · 활동 시간', 'Bot Execution & Activity') }, ev.currentTarget));
+
+ body.append(decBtn, decSub, botBtn);
+ card.append(head, body);
+ return card;
+}
+
+// --- Row 1 Card 4: Observed Utilization (Wall-Clock vs Bot-Hours Honest Gate) ---
+function execV4cBuildUtilizationCard(data) {
+ const act = (data && data.activity_time) || {};
+ const winKey = execStr(data && data.window) || execV4State.window || '7d';
+ const winTag = winKey === '24h' ? '24h' : winKey === '30d' ? execT('30일', '30d') : execT('7일', '7d');
+ const measured = Boolean(act.has_history && act.utilization_pct !== null && act.utilization_pct !== undefined);
+ const valStr = measured ? (Math.round(Number(act.utilization_pct)) + '%') : execT('미측정', 'Unmeasured');
+ const covPct = execNum(act.coverage_pct);
+ const wallH = execNum(act.wall_clock_observed_hours);
+ const obsBotH = execNum(act.observed_bot_hours);
+ const denomBotH = execNum(act.denominator_bot_hours);
+ const botCnt = execNum(act.bot_count || (Array.isArray(act.by_bot) ? act.by_bot.length : (data && data.kpis && data.kpis.bots ? data.kpis.bots.total : 0)));
+
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
+ card.id = 'execV4cUtilizationCard';
+ card.dataset.v4cChart = 'utilization-kpi';
+
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('관측 가동률 (' + winTag + ')', 'Observed Util (' + winTag + ')'));
+ head.append(title, execEl('span', 'v4c-row1-meta', execT('관측률 ' + covPct + '%', 'Cov ' + covPct + '%')));
+
+ const body = execEl('div', 'v4c-stat-body');
+ const utilBtn = execEl('button', 'v4c-big-val-btn');
+ utilBtn.type = 'button';
+ utilBtn.id = 'execKpiUtilization';
+ utilBtn.dataset.execKey = 'execKpiUtilization';
+ utilBtn.setAttribute('aria-label', execT('관측 가동률 ' + valStr + ' · 활동 시간 상세 열기', 'Observed utilization ' + valStr + ' · open activity detail'));
+ utilBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (measured ? ' is-teal' : ' is-muted-val'), valStr));
+ utilBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 활동 시간 · 관측 가동률', 'Bot Activity & Utilization') }, ev.currentTarget));
+
+ const wallSub = execEl('div', 'v4c-stat-sub', execT('벽시계 수집 ' + wallH + 'h (' + botCnt + '봇)', 'Wall-clock ' + wallH + 'h (' + botCnt + ' bots)'));
+ const botHSub = execEl('div', 'v4c-stat-sub', execT('합산 ' + obsBotH + ' / ' + denomBotH + ' 봇·시간', 'Sum ' + obsBotH + ' / ' + denomBotH + ' bot-hrs'));
+
+ body.append(utilBtn, wallSub, botHSub);
+ card.append(head, body);
+ return card;
+}
+
+// --- Unified Row 1: ONE Equal-Height 4-Card Strip (replaces legacy 6-KPI + separate Charts row) ---
+function execV4cBuildUnifiedRow1(data) {
+ const row = execEl('section', 'v4c-row1');
+ row.id = 'execKpiStrip';
+ row.dataset.v4cRow1 = 'unified-4card';
+ row.setAttribute('role', 'region');
+ row.setAttribute('aria-label', execT('전사 핵심 지표 및 추이', 'Executive KPIs & Trends'));
+ row.append(
+  execV4cBuildCompletionLineCard(data),
+  execV4cBuildOpenDonutCard(data),
+  execV4cBuildDecisionsCard(data),
+  execV4cBuildUtilizationCard(data),
+ );
  return row;
 }
 
@@ -19818,7 +19907,6 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  const wrap = execEl('div', 'v4c-org-wrap');
  wrap.dataset.v4cChart = 'org-stacked-bars';
 
- // Legend clarifying absolute scaling & overlapping warning separation
  const legend = execEl('div', 'v4c-legend');
  for (const [cls, lbl] of [
   ['is-done', execT('완료(' + winTag + ')', 'Done(' + winTag + ')')],
@@ -19832,7 +19920,7 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   item.append(sw, document.createTextNode(lbl));
   legend.append(item);
  }
- legend.append(execEl('span', 'v4c-lg-note', execT('최대 조직(' + maxDisplayTotal + ') 비례 · 지연/막힘 중첩 분리', 'Scaled to max org (' + maxDisplayTotal + ') · warnings separate')));
+ legend.append(execEl('span', 'v4c-lg-note', execT('최대(' + maxDisplayTotal + ') 비례', 'Max(' + maxDisplayTotal + ') scale')));
  wrap.append(legend);
 
  const scroll = execEl('div', 'exec-table-scroll');
@@ -19840,10 +19928,10 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  const thead = document.createElement('thead');
  const hr = document.createElement('tr');
  for (const [lbl, w, align] of [
-  [execT('조직', 'Org'), '24%', ''],
-  [execT('봇', 'Bots'), '10%', 'center'],
-  [execT('규모 비례 분포 + 건수', 'Volume-Scaled Mix & Counts'), '46%', ''],
-  [execT('중첩 경고', 'Warnings'), '20%', 'right'],
+  [execT('조직', 'Org'), '23%', ''],
+  [execT('봇', 'Bots'), '9%', 'center'],
+  [execT('규모 비례 분포 + 건수', 'Volume-Scaled Mix'), '50%', ''],
+  [execT('경고', 'Warn'), '18%', 'right'],
  ]) {
   const th = execEl('th', '', lbl);
   th.style.width = w;
@@ -19853,7 +19941,7 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  thead.append(hr);
 
  const tbody = document.createElement('tbody');
- const rowsToShow = expanded ? orgs : orgs.slice(0, 7);
+ const rowsToShow = expanded ? orgs : orgs.slice(0, 6);
  for (const org of rowsToShow) {
   const tr = document.createElement('tr');
   const orgKey = org.id == null ? 'unassigned' : String(org.id);
@@ -19864,20 +19952,17 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   const displayTotal = execV4cOrgDisplayTotal(org);
   const scalePct = maxDisplayTotal > 0 ? Math.min(100, (displayTotal / maxDisplayTotal) * 100) : 0;
 
-  // Col 1: Org name
   const tdName = document.createElement('td');
   const nameBtn = execCellBtn('exec-row-btn', org.name + ' ' + execT('조직 상세 보기', 'open org details'), 'org-row:' + orgKey, 'org-name', trig => execDrill('org_detail', { org }, trig));
-  nameBtn.append(execEl('span', 'exec-cell-title', org.name), execEl('span', 'exec-cell-sub', org.lead_summary || execT('담당 리드 미지정', 'No lead')));
+  nameBtn.append(execEl('span', 'exec-cell-title', org.name));
   tdName.append(nameBtn);
 
-  // Col 2: Bot count
   const tdBots = document.createElement('td');
   tdBots.style.textAlign = 'center';
   const botBtn = execCellBtn('exec-cell-btn exec-cell-btn--num exec-num', org.name + ' ' + execT('소속 봇 ' + execNum(org.bot_count) + '개 보기', 'open ' + execNum(org.bot_count) + ' bots'), 'org-bots:' + orgKey, 'org-bots', trig => execDrill('org_detail', { org, focusSection: 'bots' }, trig));
   botBtn.textContent = String(execNum(org.bot_count));
   tdBots.append(botBtn);
 
-  // Col 3: Absolute-scaled stacked bar + exact clickable counts
   const tdBar = document.createElement('td');
   const barBox = execEl('div', 'v4c-org-bar-box');
   const track = execEl('div', 'v4c-stack-outer');
@@ -19907,9 +19992,7 @@ function execV4cBuildOrgStackedTable(data, expanded) {
    }
    track.append(inner);
   }
-  // Empty 0-task org leaves the 10px proportional track cleanly empty (exact `총 0` shown right below).
 
-  // Clickable count breakdown preserving PR #495 data-exec-cell contracts
   const countsRow = execEl('div', 'v4c-org-counts');
   countsRow.append(execEl('strong', 'v4c-org-tot', execT('총 ' + displayTotal, 'Tot ' + displayTotal)));
 
@@ -19931,7 +20014,6 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   barBox.append(track, countsRow);
   tdBar.append(barBox);
 
-  // Col 4: Separate overlapping warning pill
   const tdSt = document.createElement('td');
   tdSt.style.textAlign = 'right';
   const stInfo = execOrgStatusTag(org);
@@ -19944,7 +20026,6 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   tbody.append(tr);
  }
 
- // Explicit honest summary footer row: 기간 완료 + 현재 열린 (표시 합계)
  const sumDone = orgs.reduce((s, o) => s + execNum(o.window_done), 0);
  const sumInProg = orgs.reduce((s, o) => s + execNum(o.in_progress), 0);
  const sumRev = orgs.reduce((s, o) => s + execNum(o.review), 0);
@@ -19977,11 +20058,11 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  return wrap;
 }
 
-// --- Chart ④: 02 Business Result vs Target (Bullet Chart + ↑/↓ + >=3 readings gate) ---
+// --- Chart ④: 02 Business Result vs Target (Compact 1-Row Horizontal Bullet Grid) ---
 function execV4cBuildMiniSparkline(readings) {
- const W = 54;
- const H = 18;
- const pad = 2.5;
+ const W = 46;
+ const H = 16;
+ const pad = 2;
  const vals = readings.map(r => Number(r.value)).filter(Number.isFinite);
  if (vals.length < 3) return null;
  const minV = Math.min(...vals);
@@ -20009,7 +20090,7 @@ function execV4cBuildMiniSparkline(readings) {
  svg.append(execV4cSvg('circle', {
   cx: last[0].toFixed(1),
   cy: last[1].toFixed(1),
-  r: '2.2',
+  r: '2',
   class: 'v4c-mini-spark-dot',
  }));
  return svg;
@@ -20028,8 +20109,8 @@ function execV4cBuildBusinessBullets(data, expanded) {
  legend.append(
   swActual,
   execEl('span', 'v4c-lg-item', execT('| 확정 목표선', '| Confirmed target')),
-  execEl('span', 'v4c-lg-item', execT('↓ 감소 목표(좌측 양호)', '↓ Lower better')),
-  execEl('span', 'v4c-lg-note', execT('이력 3회+ 추이선', 'Line gate >=3')),
+  execEl('span', 'v4c-lg-item', execT('↓ 감소 목표', '↓ Lower better')),
+  execEl('span', 'v4c-lg-note', execT('3회+ 추이선', '>=3 spark')),
  );
  wrap.append(legend);
 
@@ -20056,28 +20137,22 @@ function execV4cBuildBusinessBullets(data, expanded) {
   const item = execEl('div', 'v4c-biz-item');
   item.dataset.v4cBizId = String(biz.id);
 
-  // Row header: business name + measure + native window + direction + status badge
-  const topRow = execEl('div', 'v4c-biz-top');
+  // Col 1: Business name + measure + native window + ↑/↓
   const nameBtn = execCellBtn('exec-row-btn v4c-biz-name-btn', biz.name + ' ' + execT('사업 상세 보기', 'open business details'), 'biz-row:' + biz.id, 'biz-name', trig => execDrill('business_detail', { business: biz }, trig));
   const titleLine = execEl('span', 'v4c-biz-title-line');
   titleLine.append(execEl('span', 'exec-cell-title', biz.name));
-  if (nativeWinLabel) titleLine.append(execEl('span', 'v4c-win-badge', nativeWinLabel));
   const dirBadge = execEl('span', 'v4c-dir-badge' + (better === 'down' ? ' is-down' : ''), dirArrow);
   dirBadge.dataset.v4cBetter = better;
   dirBadge.setAttribute('aria-label', better === 'down' ? execT('낮을수록 양호', 'Lower is better') : execT('높을수록 양호', 'Higher is better'));
   titleLine.append(dirBadge);
-  nameBtn.append(titleLine, execEl('span', 'exec-cell-sub', biz.measure_name || biz.goal || execT('목표 미입력', 'No goal')));
+  const measSub = [biz.measure_name || biz.goal || execT('목표 미입력', 'No goal'), nativeWinLabel ? ('(' + nativeWinLabel + ')') : ''].filter(Boolean).join(' ');
+  nameBtn.append(titleLine, execEl('span', 'exec-cell-sub v4c-biz-sub', measSub));
 
-  const stInfo = execBizStatusTag(biz);
-  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: 'status' }, trig));
-  stBtn.textContent = stInfo.text;
-  topRow.append(nameBtn, stBtn);
-
-  // Middle Bullet Chart button (clicks -> #detail/business/:id?section=measures)
+  // Col 2: Bullet track + >=3 sparkline gate + readout
   const curStr = hasVal ? execFormatNumber(curVal, unitLabel) : execT('미측정', 'Unmeasured');
   const tgtStr = targetConfirmed
-   ? ((better === 'down' ? '≤ ' : execT('목표 ', 'Target ')) + execFormatNumber(tgtVal, unitLabel) + ' ' + dirArrow)
-   : execT('목표 미확정', 'Target unconfirmed');
+   ? ((better === 'down' ? '≤ ' : execT('목표 ', 'Tgt ')) + execFormatNumber(tgtVal, unitLabel) + ' ' + dirArrow)
+   : execT('목표 미확정', 'Unconfirmed');
   const resBtn = execCellBtn(
    'exec-cell-btn exec-cell-btn--block v4c-bullet-btn',
    biz.name + ' ' + execT('실적 ' + curStr + ' / ' + tgtStr + ' · 측정 상세 보기', 'actual ' + curStr + ' / ' + tgtStr),
@@ -20113,18 +20188,17 @@ function execV4cBuildBusinessBullets(data, expanded) {
    track.append(fill, tgtLine);
    trackWrap.append(track);
   } else {
-   const unconf = execEl('span', 'v4c-bullet-unconfirmed', execT('확정 목표 없음 · 목표선 생략', 'No confirmed target · line omitted'));
+   const unconf = execEl('span', 'v4c-bullet-unconfirmed', execT('목표 미확정·생략', 'Target omitted'));
    unconf.dataset.v4cTargetOmitted = '1';
    trackWrap.append(unconf);
   }
 
-  // Phase 2 conditional mini-line gate: ONLY render sparkline when reading_count >= 3!
   const trendBox = execEl('div', 'v4c-bullet-trend');
   const spark = readingCount >= 3 ? execV4cBuildMiniSparkline(recentReadings) : null;
   if (spark) {
    trendBox.append(spark);
   } else {
-   const gateLbl = execEl('span', 'v4c-reading-gate', execT('이력 ' + readingCount + '회', readingCount + ' reads'));
+   const gateLbl = execEl('span', 'v4c-reading-gate', execT(readingCount + '회', readingCount + 'x'));
    gateLbl.dataset.v4cSparkline = 'gated';
    trendBox.append(gateLbl);
   }
@@ -20138,8 +20212,13 @@ function execV4cBuildBusinessBullets(data, expanded) {
   bulletRow.append(trackWrap, trendBox, numBox);
   resBtn.append(bulletRow);
 
-  // Bottom compact meta row preserving biz-steps and biz-due cell buttons
-  const metaRow = execEl('div', 'v4c-biz-meta-row');
+  // Col 3: Compact status + inline steps/due buttons (preserves all cell contracts!)
+  const sideCol = execEl('div', 'v4c-biz-side');
+  const stInfo = execBizStatusTag(biz);
+  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: 'status' }, trig));
+  stBtn.textContent = stInfo.text;
+
+  const linksRow = execEl('div', 'v4c-biz-links');
   const steps = biz.task_steps || {};
   const stepsLinked = Boolean(steps.linked && execNum(steps.total) > 0);
   const stepsBtn = execCellBtn(
@@ -20150,8 +20229,8 @@ function execV4cBuildBusinessBullets(data, expanded) {
    trig => execDrill('business_detail', { business: biz, focusSection: 'steps' }, trig),
   );
   stepsBtn.textContent = stepsLinked
-   ? execT('작업 ' + execNum(steps.done) + '/' + execNum(steps.total), 'Steps ' + execNum(steps.done) + '/' + execNum(steps.total))
-   : execT('작업 미연결', 'Unlinked');
+   ? (execNum(steps.done) + '/' + execNum(steps.total))
+   : execT('미연결', '0');
 
   const dueTxt = execShortDateKst(biz.target_by || biz.review_at) || '-';
   const dueBtn = execCellBtn(
@@ -20161,12 +20240,11 @@ function execV4cBuildBusinessBullets(data, expanded) {
    'biz-due',
    trig => execDrill('business_detail', { business: biz, focusSection: 'schedule' }, trig),
   );
-  dueBtn.textContent = execT('기한 ' + dueTxt, 'Due ' + dueTxt);
+  dueBtn.textContent = dueTxt;
+  linksRow.append(stepsBtn, dueBtn);
+  sideCol.append(stBtn, linksRow);
 
-  const readStr = biz.read_at ? (execT('측정 ', 'Read ') + execShortDateKst(biz.read_at)) : execT('측정 없음', 'No reading');
-  metaRow.append(stepsBtn, dueBtn, execEl('span', 'v4c-biz-read-at', readStr));
-
-  item.append(topRow, resBtn, metaRow);
+  item.append(nameBtn, resBtn, sideCol);
   list.append(item);
  }
 
@@ -20174,10 +20252,11 @@ function execV4cBuildBusinessBullets(data, expanded) {
  return wrap;
 }
 
-// --- Chart ⑤: 03 Ops 5-Bucket Queue Age Histogram ---
+// --- Chart ⑤: 03 Ops 5-Bucket Queue Age Histogram (with snapshot age_as_of boundary) ---
 function execV4cBuildOpsAgeHistogram(data) {
  const ops = (data && data.operations) || {};
  const hist = ops.queue_age_histogram || null;
+ const asOfIso = execStr((hist && (hist.as_of_iso || hist.snapshot_at)) || (data && data.snapshot_at) || '');
  const defaultDefs = [
   { key: 'lt1h', label: '<1시간' },
   { key: '1_6h', label: '1-6시간' },
@@ -20199,10 +20278,11 @@ function execV4cBuildOpsAgeHistogram(data) {
 
  const wrap = execEl('div', 'v4c-hist-wrap');
  wrap.dataset.v4cChart = 'ops-age-histogram';
+ wrap.dataset.v4cAsOf = asOfIso;
  wrap.append(
   execEl('div', 'v4c-hist-banner', execT(
-   '현재 미전달 ' + totalUndeliv + '건 실제 age(sent_at) 스냅샷 · 막대 클릭 → 큐 상세',
-   totalUndeliv + ' undelivered live age(sent_at) · click bar for queue detail',
+   '미전달 ' + totalUndeliv + '건 경과시간(sent_at) · 클릭 → 큐 상세',
+   totalUndeliv + ' undelivered age(sent_at) · click for queue detail',
   )),
  );
 
@@ -20220,7 +20300,7 @@ function execV4cBuildOpsAgeHistogram(data) {
   const maxCnt = Math.max(1, ...buckets.map(b => execNum(b.count)));
   const rows = cfg.compactZero && cfg.total > 0
    ? buckets.filter(b => execNum(b.count) > 0)
-   : buckets;
+   : (cfg.compactZero && cfg.total === 0 ? buckets.slice(-2) : buckets);
 
   for (const b of rows) {
    const cnt = execNum(b.count);
@@ -20249,9 +20329,10 @@ function execV4cBuildOpsAgeHistogram(data) {
     execEl('span', 'v4c-hist-cnt' + (cnt === maxCnt && cnt > 0 ? ' is-peak' : ''), String(cnt)),
    );
    rowBtn.addEventListener('click', ev => {
-    if (cfg.tab === 'human') execOpenHumanQueue({ ageBucket: b.key }, ev.currentTarget);
-    else if (cfg.tab === 'orphan') execOpenBotQueue({ focusOrphans: true, ageBucket: b.key }, ev.currentTarget);
-    else execOpenBotQueue({ ageBucket: b.key }, ev.currentTarget);
+    const qOpts = { ageBucket: b.key, ageAsOf: asOfIso, expectedBucketCount: cnt };
+    if (cfg.tab === 'human') execOpenHumanQueue(qOpts, ev.currentTarget);
+    else if (cfg.tab === 'orphan') execOpenBotQueue({ ...qOpts, focusOrphans: true }, ev.currentTarget);
+    else execOpenBotQueue(qOpts, ev.currentTarget);
    });
    grp.append(rowBtn);
   }
@@ -20263,7 +20344,7 @@ function execV4cBuildOpsAgeHistogram(data) {
    tab: 'human',
    title: execT('사람 미확인', 'Human Unread'),
    total: execNum(human.total),
-   meta: execT('사람 대상 delivered=0', 'Human delivered=0'),
+   meta: execT('사람 delivered=0', 'Human delivered=0'),
    barCls: 'is-human',
    buckets: human.buckets,
    compactZero: false,
@@ -20272,7 +20353,7 @@ function execV4cBuildOpsAgeHistogram(data) {
    tab: 'bot',
    title: execT('봇 전달대기', 'Bot Delivery'),
    total: execNum(bot.total),
-   meta: execT('온라인 ' + execNum(bot.online_count) + ' · 오프라인 ' + execNum(bot.offline_count), 'Online ' + execNum(bot.online_count) + ' · Offline ' + execNum(bot.offline_count)),
+   meta: execT('온라인 ' + execNum(bot.online_count) + ' · 오프 ' + execNum(bot.offline_count), 'On ' + execNum(bot.online_count) + ' · Off ' + execNum(bot.offline_count)),
    metaCls: 'is-teal',
    barCls: 'is-bot',
    buckets: bot.buckets,
@@ -20280,9 +20361,9 @@ function execV4cBuildOpsAgeHistogram(data) {
   }),
   renderGroup({
    tab: 'orphan',
-   title: execT('고아/종결 릴레이', 'Orphan / Legacy'),
+   title: execT('고아/종결', 'Orphan'),
    total: execNum(orphan.total),
-   meta: execNum(orphan.total) > 0 ? execT('미등록 대상 분리', 'Unregistered target') : execT('0건 정상', '0 clean'),
+   meta: execNum(orphan.total) > 0 ? execT('미등록 분리', 'Legacy') : execT('0건', '0'),
    metaCls: execNum(orphan.total) > 0 ? 'is-amber' : '',
    barCls: 'is-orphan',
    buckets: orphan.buckets,
@@ -20358,7 +20439,7 @@ function execV4cMatrixHeatmapTone(count, maxCount) {
 }
 
 if (typeof window !== 'undefined') {
- window.execV4cBuildChartsRow = execV4cBuildChartsRow;
+ window.execV4cBuildUnifiedRow1 = execV4cBuildUnifiedRow1;
  window.execV4cBuildOrgStackedTable = execV4cBuildOrgStackedTable;
  window.execV4cBuildBusinessBullets = execV4cBuildBusinessBullets;
  window.execV4cBuildOpsAgeHistogram = execV4cBuildOpsAgeHistogram;
@@ -20380,17 +20461,17 @@ var execDrawersState = {
  returnFocus: null,
  drilldown: {
   kind: '', payload: null, taskFilter: 'all', focusSection: '', unlinkedCategory: 'all', pageLimit: 100,
-  bucketStart: '', bucketEnd: '', bucketLabel: '', dateKst: '',
+  bucketStart: '', bucketEnd: '', bucketLabel: '', dateKst: '', unconfirmedCompletedAt: false,
   searchQuery: '', sortKey: 'default', cache: new Map(),
   tasks: { key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 100, hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: 0, inFlightKey: '', driftResets: 0 },
  },
  human: {
-  kind: 'all', roomId: '', ageBucket: '', searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
+  kind: 'all', roomId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   data: null, items: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: '', status: '', statusTone: '',
   selectedIds: new Set(), pendingConfirm: null, busy: false, seq: 0,
  },
  bot: {
-  statusFilter: 'all', botId: '', ageBucket: '', focusOrphans: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
+  statusFilter: 'all', botId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, focusOrphans: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   orphanPageLimit: 15, orphanOffset: 0, data: null, items: [], filteredTotal: 0, hasMore: false, loading: false, loadingMore: false,
   orphans: [], orphanTotal: 0, orphanFilteredTotal: 0, orphanHasMore: false, orphanLoadingMore: false,
   error: '', status: '', statusTone: '', pendingConfirm: null, busy: false, seq: 0,
@@ -20641,24 +20722,29 @@ function execBuildDrilldownTaskParams() {
   const tf = dd.taskFilter || 'open';
   const kt = ctx.kpiTasks || {};
   const fb = { open: kt.open_task_ids, in_progress: kt.in_progress_task_ids, review: kt.review_task_ids, queued: kt.queued_task_ids, overdue: kt.overdue_task_ids, done_window: kt.done_in_window_task_ids };
-  const hasBucket = tf === 'done_window' && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const isUnconfirmed = tf === 'done_window' && Boolean(dd.unconfirmedCompletedAt);
+  const hasBucket = !isUnconfirmed && tf === 'done_window' && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const unconfirmedIds = isUnconfirmed && kt.completion_series && Array.isArray(kt.completion_series.unconfirmed_task_ids)
+   ? kt.completion_series.unconfirmed_task_ids
+   : null;
   const bucketIds = hasBucket && dd.payload && Array.isArray(dd.payload.bucketTaskIds) ? dd.payload.bucketTaskIds : null;
   return {
    window: activeWin,
    scope: 'kpi_tasks',
    task_filter: tf,
+   unconfirmed_completed_at: isUnconfirmed,
    bucket_start: hasBucket ? execStr(dd.bucketStart) : '',
    bucket_end: hasBucket ? execStr(dd.bucketEnd) : '',
    date_kst: hasBucket ? execStr(dd.dateKst) : '',
    limit,
-   fallbackIds: bucketIds !== null ? bucketIds : (Array.isArray(fb[tf]) ? fb[tf] : []),
+   fallbackIds: unconfirmedIds !== null ? unconfirmedIds : (bucketIds !== null ? bucketIds : (Array.isArray(fb[tf]) ? fb[tf] : [])),
   };
  }
  return null;
 }
 
 function execDrilldownCacheKey(p) {
- return [p.window || '7d', p.scope || '', p.org_id != null ? String(p.org_id) : '', p.business_id != null ? String(p.business_id) : '', p.unlinked_category || '', p.task_filter || '', p.bucket_start || '', p.bucket_end || '', p.date_kst || '', String(p.limit || 100)].join('|');
+ return [p.window || '7d', p.scope || '', p.org_id != null ? String(p.org_id) : '', p.business_id != null ? String(p.business_id) : '', p.unlinked_category || '', p.task_filter || '', p.unconfirmed_completed_at ? 'u1' : '', p.bucket_start || '', p.bucket_end || '', p.date_kst || '', String(p.limit || 100)].join('|');
 }
 
 function execBuildDrilldownFallbackItems(ids) {
@@ -20761,6 +20847,7 @@ async function fetchExecDrilldownTasks(params, append, _driftResetDepth) {
   if (params.business_id != null) qs.set('business_id', String(params.business_id));
   if (params.unlinked_category) qs.set('unlinked_category', params.unlinked_category);
   if (params.task_filter) qs.set('task_filter', params.task_filter);
+  if (params.unconfirmed_completed_at) qs.set('unconfirmed_completed_at', '1');
   if (params.bucket_start) qs.set('bucket_start', params.bucket_start);
   if (params.bucket_end) qs.set('bucket_end', params.bucket_end);
   if (params.date_kst && !params.bucket_start && !params.bucket_end) qs.set('date_kst', params.date_kst);
@@ -20852,6 +20939,7 @@ async function loadExecHumanUnread(optsOrAppend) {
   });
   if (st.roomId) qs.set('room_id', st.roomId);
   if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+  if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
   if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
   const res = await api('/api/queues/human-unread?' + qs.toString());
   if (reqSeq !== st.seq) return;
@@ -20935,6 +21023,7 @@ async function loadExecBotDelivery(optsOrAppend) {
   });
   if (st.botId) qs.set('bot_id', st.botId);
   if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+  if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
   if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
   const res = await api('/api/queues/bot-delivery?' + qs.toString());
   if (reqSeq !== st.seq) return;
@@ -20988,6 +21077,7 @@ async function loadMoreExecOrphans(opts) {
   });
   if (st.botId) qs.set('bot_id', st.botId);
   if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+  if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
   if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
   const res = await api('/api/queues/bot-delivery?' + qs.toString());
   if (reqSeq !== st.seq) return;
@@ -21124,6 +21214,7 @@ function execDwBuildHash() {
    if (st.kind && st.kind !== 'all') qs.set('kind', st.kind);
    if (st.roomId) qs.set('room_id', st.roomId);
    if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+   if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
    if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
    if (st.sortDir === 'oldest') qs.set('sort', 'oldest');
    const page = Math.floor(execNum(st.offset) / Math.max(1, execNum(st.pageLimit || 50))) + 1;
@@ -21142,6 +21233,7 @@ function execDwBuildHash() {
     if (page > 1) qs.set('page', String(page));
    }
    if (st.ageBucket) qs.set('age_bucket', st.ageBucket);
+   if (st.ageBucket && st.ageAsOf) qs.set('age_as_of', st.ageAsOf);
    if (execStr(st.searchQuery).trim()) qs.set('q', execStr(st.searchQuery).trim());
    if (st.sortDir === 'oldest') qs.set('sort', 'oldest');
   }
@@ -21175,6 +21267,7 @@ function execDwBuildHash() {
   qs.set('scope', scope);
   qs.set('window', activeWin);
   if (dd.taskFilter) qs.set('task_filter', dd.taskFilter);
+  if (dd.unconfirmedCompletedAt) qs.set('unconfirmed_completed_at', '1');
   if (dd.bucketStart) qs.set('bucket_start', dd.bucketStart);
   if (dd.bucketEnd) qs.set('bucket_end', dd.bucketEnd);
   if (dd.dateKst) qs.set('date_kst', dd.dateKst);
@@ -21226,7 +21319,8 @@ function parseExecDetailRouteHash(hashValue) {
   const page = Math.max(1, parseInt(qs.get('page') || '1', 10) || 1);
   const ageRaw = execStr(qs.get('age_bucket') || '').toLowerCase();
   const ageBucket = ['lt1h', '1_6h', '6_24h', '1_3d', 'gt3d'].includes(ageRaw) ? ageRaw : '';
-  return { mode: 'queues', params: { tab, botId: qs.get('bot_id') || '', roomId: qs.get('room_id') || '', ageBucket, kind, status, q: qs.get('q') || '', sort, page } };
+  const ageAsOf = execStr(qs.get('age_as_of') || '').trim();
+  return { mode: 'queues', params: { tab, botId: qs.get('bot_id') || '', roomId: qs.get('room_id') || '', ageBucket, ageAsOf, kind, status, q: qs.get('q') || '', sort, page } };
  }
  if (sub === 'org') {
   const idRaw = decodeURIComponent(segs[2] || 'unassigned');
@@ -21260,6 +21354,7 @@ function parseExecDetailRouteHash(hashValue) {
   const kind = scope === 'matrix_cell' ? 'matrix_cell' : scope === 'matrix_unlinked' ? 'matrix_unlinked' : 'kpi_tasks';
   const payload = {
    initialTaskFilter: qs.get('task_filter') || (kind === 'kpi_tasks' ? 'open' : 'all'),
+   unconfirmedCompletedAt: qs.get('unconfirmed_completed_at') === '1' || qs.get('unconfirmed_completed_at') === 'true',
    bucketStart: qs.get('bucket_start') || '',
    bucketEnd: qs.get('bucket_end') || '',
    dateKst: qs.get('date_kst') || '',
@@ -21351,6 +21446,8 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
     kind: p.kind || 'all',
     roomId: p.roomId || '',
     ageBucket: p.ageBucket || '',
+    ageAsOf: p.ageAsOf || '',
+    expectedBucketCount: p.expectedBucketCount != null ? Number(p.expectedBucketCount) : null,
     searchQuery: p.q != null ? execStr(p.q) : '',
     sortDir: p.sort === 'oldest' ? 'oldest' : 'newest',
     offset: (page - 1) * Math.max(1, Number(h.pageLimit) || 50),
@@ -21364,6 +21461,8 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
     statusFilter: p.status || 'all',
     botId: p.botId || '',
     ageBucket: p.ageBucket || '',
+    ageAsOf: p.ageAsOf || '',
+    expectedBucketCount: p.expectedBucketCount != null ? Number(p.expectedBucketCount) : null,
     focusOrphans: execDetailState.queueTab === 'orphan',
     searchQuery: p.q != null ? execStr(p.q) : '',
     sortDir: p.sort === 'oldest' ? 'oldest' : 'newest',
@@ -21391,6 +21490,7 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
   dd.bucketEnd = execStr(payload.bucketEnd);
   dd.bucketLabel = execStr(payload.bucketLabel);
   dd.dateKst = execStr(payload.dateKst);
+  dd.unconfirmedCompletedAt = Boolean(payload.unconfirmedCompletedAt);
   dd.searchQuery = p.q != null ? execStr(p.q) : '';
   dd.sortKey = p.sort || 'default';
   dd.cache = new Map();
@@ -22221,11 +22321,14 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }));
  } else if (kind === 'kpi_tasks') {
   const kt = execResolveDrilldownContext('kpi_tasks', payload, data).kpiTasks || {};
-  const hasBucket = (dd.taskFilter === 'done_window') && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const isUnconfirmed = (dd.taskFilter === 'done_window') && Boolean(dd.unconfirmedCompletedAt);
+  const hasBucket = !isUnconfirmed && (dd.taskFilter === 'done_window') && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
   const bucketLbl = dd.bucketLabel || dd.dateKst || execT('KST 버킷', 'KST bucket');
-  title = hasBucket
-   ? execT('전사 완료 업무 (' + bucketLbl + ' KST)', 'Completed Tasks (' + bucketLbl + ' KST)')
-   : execT('전사 업무 목록 (SSOT)', 'Company Tasks (SSOT)');
+  title = isUnconfirmed
+   ? execT('전사 완료 업무 (완료일 미확정)', 'Completed Tasks (Unconfirmed completed_at)')
+   : hasBucket
+    ? execT('전사 완료 업무 (' + bucketLbl + ' KST)', 'Completed Tasks (' + bucketLbl + ' KST)')
+    : execT('전사 업무 목록 (SSOT)', 'Company Tasks (SSOT)');
   const curFilter = dd.taskFilter || 'open';
   const boardFilter = ['in_progress', 'review', 'queued'].includes(curFilter) ? { status: curFilter } : {};
   rightNodes.push(execBtn('exec-mini-btn', execT('현황판에서 보기 →', 'Open Board →'), () => execJumpToBoardFromDetail(boardFilter)));
@@ -22241,12 +22344,25 @@ function execDwRenderTasksOrOverviewDetail(host) {
    id, label, attrName: 'data-exec-task-filter', active: curFilter === id,
    onSelect: next => {
     dd.taskFilter = next;
+    dd.unconfirmedCompletedAt = false;
     if (next !== 'done_window') { dd.bucketStart = ''; dd.bucketEnd = ''; dd.dateKst = ''; dd.bucketLabel = ''; }
     execDwSyncHistory('replace');
     execTriggerDrilldownTasksFetch(false);
    },
   }));
-  if (hasBucket) {
+  if (isUnconfirmed) {
+   chipModels.push({
+    id: 'clear_unconfirmed',
+    label: execT('완료일 미확정 ×', 'Unconfirmed completed_at ×'),
+    attrName: 'data-exec-clear-unconfirmed',
+    active: true,
+    onSelect: () => {
+     dd.unconfirmedCompletedAt = false;
+     execDwSyncHistory('replace');
+     execTriggerDrilldownTasksFetch(false);
+    },
+   });
+  } else if (hasBucket) {
    chipModels.push({
     id: 'clear_bucket',
     label: execT('KST 버킷: ' + bucketLbl + ' ×', 'KST bucket: ' + bucketLbl + ' ×'),
@@ -22261,9 +22377,21 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }
   shell.append(execDwRenderTasksSection({
    scope: 'kpi_tasks',
-   titlePrefix: hasBucket ? execT('버킷 완료 업무 (' + bucketLbl + ' KST)', 'Bucket Tasks (' + bucketLbl + ' KST)') : execT('업무 목록', 'Tasks'),
-   expectedCount: hasBucket ? (dd.tasks ? dd.tasks.total : 0) : (kpiChips.find(c => c[0] === curFilter) || kpiChips[0])[2],
-   emptyText: hasBucket ? execT('이 KST 버킷에 실측 완료된 업무는 0건입니다.', '0 tasks completed in this KST bucket.') : execT('해당 조건의 업무가 없습니다.', 'No tasks match this filter.'),
+   titlePrefix: isUnconfirmed
+    ? execT('완료일 미확정 업무 (completed_at 없음)', 'Unconfirmed Completion Date (completed_at NULL)')
+    : hasBucket
+     ? execT('버킷 완료 업무 (' + bucketLbl + ' KST · 실측 완료일)', 'Bucket Tasks (' + bucketLbl + ' KST · Confirmed)')
+     : execT('업무 목록', 'Tasks'),
+   expectedCount: isUnconfirmed
+    ? execNum(kt.completion_series && kt.completion_series.unconfirmed_count)
+    : hasBucket
+     ? (dd.tasks ? dd.tasks.total : 0)
+     : (kpiChips.find(c => c[0] === curFilter) || kpiChips[0])[2],
+   emptyText: isUnconfirmed
+    ? execT('완료일 미확정 업무가 없습니다.', 'No completed tasks missing completed_at.')
+    : hasBucket
+     ? execT('이 KST 버킷에 실측 완료일 기준 완료된 업무는 0건입니다.', '0 confirmed tasks completed in this KST bucket.')
+     : execT('해당 조건의 업무가 없습니다.', 'No tasks match this filter.'),
    boardFilter,
    chips: chipModels,
   }));
@@ -22501,6 +22629,18 @@ if (typeof window !== 'undefined') {
 // Companion module to 07e-exec-detail-workspace.js rendering Human Unread,
 // Bot Delivery, and Legacy Orphan full-width tables + server pagination.
 
+function execDwFormatKstHms(iso) {
+ const ms = Date.parse(execStr(iso));
+ if (!Number.isFinite(ms)) return '';
+ try {
+  return new Intl.DateTimeFormat('en-GB', {
+   timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  }).format(new Date(ms)) + ' KST';
+ } catch {
+  return '';
+ }
+}
+
 // --- 1. Full-Width Queue Detail Renderer (`#detail/queues`) ---
 function execDwRenderQueueDetail(host) {
  const tab = execDetailState.queueTab || 'bot';
@@ -22562,6 +22702,32 @@ function execDwRenderQueueDetail(host) {
   : execMakeStatusBanner('execBotQueueStatus', bSt);
  if (statusBanner) shell.append(statusBanner);
 
+ // Honest live-change notice when actual delivered=0 count changed since the clicked histogram snapshot
+ const liveDeltaCheck = (() => {
+  const st = tab === 'human' ? hSt : bSt;
+  if (!st.ageBucket || st.expectedBucketCount == null || st.loading || !st.data) return null;
+  if (tab === 'human' && (st.kind !== 'all' || st.roomId || execStr(st.searchQuery).trim())) return null;
+  if (tab === 'bot' && (st.statusFilter !== 'all' || st.botId || execStr(st.searchQuery).trim())) return null;
+  if (tab === 'orphan' && execStr(st.searchQuery).trim()) return null;
+  const actual = tab === 'human'
+   ? execNum(st.total)
+   : tab === 'bot'
+    ? execNum(st.filteredTotal)
+    : execNum(st.orphanFilteredTotal != null ? st.orphanFilteredTotal : st.orphanTotal);
+  const expected = execNum(st.expectedBucketCount);
+  if (actual === expected) return null;
+  return { expected, actual };
+ })();
+ if (liveDeltaCheck) {
+  const notice = execEl('div', 'exec-dw-status is-warn', execT(
+   '스냅샷 기준 ' + liveDeltaCheck.expected + '건 → 현재 미전달 ' + liveDeltaCheck.actual + '건 (실제 수신·확인 반영)',
+   'Snapshot ' + liveDeltaCheck.expected + ' → live undelivered ' + liveDeltaCheck.actual + ' (live delivery/ack reflected)',
+  ));
+  notice.dataset.execLiveDeltaNotice = '1';
+  notice.setAttribute('role', 'status');
+  shell.append(notice);
+ }
+
  // Shared search + filter + sort bar
  const curSt = tab === 'human' ? hSt : bSt;
  const controls = execEl('div', 'exec-dw-controls');
@@ -22611,8 +22777,14 @@ function execDwRenderQueueDetail(host) {
   }
   if (hSt.ageBucket) {
    const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(hSt.ageBucket) : hSt.ageBucket;
-   chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+   const refTime = hSt.ageAsOf ? execDwFormatKstHms(hSt.ageAsOf) : '';
+   const chipTxt = refTime
+    ? execT('경과: ' + aLbl + ' (' + refTime + ' 기준) ×', 'Age: ' + aLbl + ' (as of ' + refTime + ') ×')
+    : execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×');
+   chipRow.append(execBtn('exec-dw-chip is-active', chipTxt, () => {
     hSt.ageBucket = '';
+    hSt.ageAsOf = '';
+    hSt.expectedBucketCount = null;
     execDwSyncHistory('replace');
     void loadExecHumanUnread({ offset: 0 });
    }, { 'data-clear-age-bucket': hSt.ageBucket }));
@@ -22641,16 +22813,28 @@ function execDwRenderQueueDetail(host) {
   }
   if (bSt.ageBucket) {
    const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(bSt.ageBucket) : bSt.ageBucket;
-   chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+   const refTime = bSt.ageAsOf ? execDwFormatKstHms(bSt.ageAsOf) : '';
+   const chipTxt = refTime
+    ? execT('경과: ' + aLbl + ' (' + refTime + ' 기준) ×', 'Age: ' + aLbl + ' (as of ' + refTime + ') ×')
+    : execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×');
+   chipRow.append(execBtn('exec-dw-chip is-active', chipTxt, () => {
     bSt.ageBucket = '';
+    bSt.ageAsOf = '';
+    bSt.expectedBucketCount = null;
     execDwSyncHistory('replace');
     void loadExecBotDelivery({ offset: 0, orphanOffset: bSt.orphanOffset });
    }, { 'data-clear-age-bucket': bSt.ageBucket }));
   }
  } else if (bSt.ageBucket) {
   const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(bSt.ageBucket) : bSt.ageBucket;
-  chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+  const refTime = bSt.ageAsOf ? execDwFormatKstHms(bSt.ageAsOf) : '';
+  const chipTxt = refTime
+   ? execT('경과: ' + aLbl + ' (' + refTime + ' 기준) ×', 'Age: ' + aLbl + ' (as of ' + refTime + ') ×')
+   : execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×');
+  chipRow.append(execBtn('exec-dw-chip is-active', chipTxt, () => {
    bSt.ageBucket = '';
+   bSt.ageAsOf = '';
+   bSt.expectedBucketCount = null;
    execDwSyncHistory('replace');
    void loadExecBotDelivery({ offset: bSt.offset, orphanOffset: 0 });
   }, { 'data-clear-age-bucket': bSt.ageBucket }));

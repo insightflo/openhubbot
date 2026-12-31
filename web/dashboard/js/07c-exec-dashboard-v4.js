@@ -529,17 +529,25 @@ function execBuildOrgPanel(data, expanded) {
  const head = execEl('div', 'exec-panel-head');
  const title = execEl('h2', 'exec-panel-title');
  title.id = 'execPanelOrgTitle';
- title.append(execEl('span', 'exec-kicker', execT('01 조직', '01 Org')), document.createTextNode(execT('조직별 실행력', 'Org Execution')));
- const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('조직 상세 ›', 'Org Detail ›'));
+ title.append(execEl('span', 'exec-kicker', execT('01 조직', '01 Org')), document.createTextNode(execT('조직 실행력', 'Org Execution')));
+ const orgTotal = execNum(data.kpis && data.kpis.orgs && data.kpis.orgs.total);
+ const headRight = execEl('div', 'exec-head-controls');
+ const orgCountBtn = execEl('button', 'exec-tag exec-tag-btn is-teal', execT(orgTotal + '개 조직', orgTotal + ' orgs'));
+ orgCountBtn.type = 'button';
+ orgCountBtn.id = 'execKpiOrgs';
+ orgCountBtn.dataset.execKey = 'execKpiOrgs';
+ orgCountBtn.setAttribute('aria-label', execT('조직 활동 상세 열기: ' + orgTotal + '개 조직', 'Open org details: ' + orgTotal + ' orgs'));
+ orgCountBtn.addEventListener('click', ev => execDrill('kpi_orgs', { title: execT('조직별 실행 현황', 'Organization Execution') }, ev.currentTarget));
+ const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('상세 ›', 'Detail ›'));
  detailBtn.type = 'button';
  detailBtn.dataset.execKey = 'panel-org-detail';
  detailBtn.addEventListener('click', ev => {
   if (expanded) setExecV4Focus('all');
   else execDrill('kpi_orgs', { title: execT('조직별 실행 현황', 'Organization Execution') }, ev.currentTarget);
  });
- head.append(title, detailBtn);
+ headRight.append(orgCountBtn, detailBtn);
+ head.append(title, headRight);
 
- const hint = execEl('div', 'exec-panel-hint', execT('누가 무슨 일을 맡고 있고, 어느 팀의 일이 막혀 있는가?', 'Who owns what, and which team is blocked?'));
  const body = execEl('div', 'exec-panel-body');
  const orgs = Array.isArray(data.orgs) ? data.orgs : [];
 
@@ -557,8 +565,8 @@ function execBuildOrgPanel(data, expanded) {
   body.append(execV4cBuildOrgStackedTable(data, expanded));
  }
 
- const foot = execEl('div', 'exec-panel-foot', execT('표시 합계 = 기간 완료 + 현재 열린 (동일 기간 완료율이 아님). 막대·건수·경고 클릭 시 본문 상세로 이동.', 'Display sum = window done + current open (not a same-period completion rate). Click any bar, count, or warning for detail.'));
- panel.append(head, hint, body, foot);
+ const foot = execEl('div', 'exec-panel-foot', execT('표시 합계 = 기간 완료 + 현재 열린 · 막대/건수 클릭 → 본문 상세', 'Display sum = done + open · click any bar or count for detail'));
+ panel.append(head, body, foot);
  return panel;
 }
 
@@ -570,17 +578,25 @@ function execBuildBusinessPanel(data, expanded) {
  const head = execEl('div', 'exec-panel-head');
  const title = execEl('h2', 'exec-panel-title');
  title.id = 'execPanelBusinessTitle';
- title.append(execEl('span', 'exec-kicker', execT('02 사업', '02 Biz')), document.createTextNode(execT('사업 포트폴리오 · 성과', 'Business Portfolio')));
- const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('사업 상세 ›', 'Biz Detail ›'));
+ title.append(execEl('span', 'exec-kicker', execT('02 사업', '02 Biz')), document.createTextNode(execT('사업 결과 vs 목표', 'Business vs Target')));
+ const bizTotal = execNum(data.kpis && data.kpis.businesses && data.kpis.businesses.total);
+ const headRight = execEl('div', 'exec-head-controls');
+ const bizCountBtn = execEl('button', 'exec-tag exec-tag-btn is-teal', execT(bizTotal + '개 사업', bizTotal + ' units'));
+ bizCountBtn.type = 'button';
+ bizCountBtn.id = 'execKpiBusinesses';
+ bizCountBtn.dataset.execKey = 'execKpiBusinesses';
+ bizCountBtn.setAttribute('aria-label', execT('사업 목표 상세 열기: ' + bizTotal + '개 사업', 'Open business details: ' + bizTotal + ' units'));
+ bizCountBtn.addEventListener('click', ev => execDrill('kpi_businesses', { title: execT('사업 포트폴리오 상세', 'Business Portfolio Details') }, ev.currentTarget));
+ const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('상세 ›', 'Detail ›'));
  detailBtn.type = 'button';
  detailBtn.dataset.execKey = 'panel-biz-detail';
  detailBtn.addEventListener('click', ev => {
   if (expanded) setExecV4Focus('all');
   else execDrill('kpi_businesses', { title: execT('사업 포트폴리오 상세', 'Business Portfolio Details') }, ev.currentTarget);
  });
- head.append(title, detailBtn);
+ headRight.append(bizCountBtn, detailBtn);
+ head.append(title, headRight);
 
- const hint = execEl('div', 'exec-panel-hint', execT('사업마다 성과지표와 목표가 다름. 실제 결과 ≠ 작업량.', 'Each business has its own outcome metric. Actual outcome ≠ task count.'));
  const body = execEl('div', 'exec-panel-body');
  const businesses = Array.isArray(data.businesses) ? data.businesses : [];
 
@@ -599,22 +615,21 @@ function execBuildBusinessPanel(data, expanded) {
  }
 
  const fin = data.financial_summary || {};
- const finBox = execEl('div', 'exec-fin-box');
- finBox.append(execEl('div', 'exec-fin-title', execT('재무·시장 지표 (사업별 등록 시)', 'Financial & Market Metrics')));
- const finBtn1 = execEl('button', 'exec-ops-line');
+ const finBar = execEl('div', 'v4c-fin-inline');
+ const finBtn1 = execEl('button', 'v4c-fin-chip');
  finBtn1.type = 'button';
- finBtn1.append(execEl('span', '', execT('매출 / 비용 / 손익', 'Revenue / Cost / PnL')), execEl('span', 'exec-tag', execT('미연결', 'Unlinked')));
+ finBtn1.append(execEl('span', '', execT('매출/비용', 'Rev/Cost')), execEl('span', 'exec-tag', execT('미연결', 'Unlinked')));
  finBtn1.addEventListener('click', ev => execDrill('kpi_businesses', { title: execT('재무·시장 지표 연결 상태', 'Financial Metrics Status'), focusUnlinked: true }, ev.currentTarget));
- const finBtn2 = execEl('button', 'exec-ops-line');
+ const finBtn2 = execEl('button', 'v4c-fin-chip');
  finBtn2.type = 'button';
  const funnelCnt = execNum(fin.customer_funnel && fin.customer_funnel.count);
- finBtn2.append(execEl('span', '', execT('고객·유입·전환', 'Customer · Funnel')), execEl('span', 'exec-tag', funnelCnt > 0 ? execT('목표별 측정 (' + funnelCnt + ')', 'By goal (' + funnelCnt + ')') : execT('목표별 측정', 'By goal')));
+ finBtn2.append(execEl('span', '', execT('고객·전환', 'Funnel')), execEl('span', 'exec-tag', funnelCnt > 0 ? execT('목표별 (' + funnelCnt + ')', 'By goal (' + funnelCnt + ')') : execT('목표별', 'By goal')));
  finBtn2.addEventListener('click', ev => execDrill('kpi_businesses', { title: execT('사업별 목표·전환 지표', 'Goal & Funnel Measures') }, ev.currentTarget));
- finBox.append(finBtn1, finBtn2);
- body.append(finBox);
+ finBar.append(finBtn1, finBtn2);
+ body.append(finBar);
 
- const foot = execEl('div', 'exec-panel-foot', execT('결과 지표의 자체 기간·출처·측정 시점을 보존하며, 방향이 다른 지표를 단일 %로 합산하지 않습니다.', 'Preserves each measure native window and reading timestamp without blending incompatible metrics.'));
- panel.append(head, hint, body, foot);
+ const foot = execEl('div', 'exec-panel-foot', execT('지표 자체 기간·방향(↑/↓) 보존 · 이력 3회+ 추이선 활성', 'Preserves native windows & ↑/↓ direction · >=3 readings sparkline'));
+ panel.append(head, body, foot);
  return panel;
 }
 
@@ -630,151 +645,78 @@ function execBuildOpsPanel(data, expanded) {
  const head = execEl('div', 'exec-panel-head');
  const title = execEl('h2', 'exec-panel-title');
  title.id = 'execPanelOpsTitle';
- title.append(execEl('span', 'exec-kicker', execT('03 운영', '03 Ops')), document.createTextNode(execT('시스템 · 업무 연속성', 'Operations & Continuity')));
- const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('운영 상세 ›', 'Ops Detail ›'));
+ title.append(execEl('span', 'exec-kicker', execT('03 운영', '03 Ops')), document.createTextNode(execT('대기열 · 연속성', 'Queues & Continuity')));
+ const headRight = execEl('div', 'exec-head-controls');
+ headRight.append(execEl('span', 'exec-tag is-teal', execT('스냅샷', 'Live')));
+ const detailBtn = execEl('button', 'exec-mini-btn', expanded ? execT('전사로 돌아가기', 'Back to All') : execT('상세 ›', 'Detail ›'));
  detailBtn.type = 'button';
  detailBtn.dataset.execKey = 'panel-ops-detail';
  detailBtn.addEventListener('click', ev => {
   if (expanded) setExecV4Focus('all');
   else execDrill('ops_detail', { title: execT('시스템 · 업무 연속성 상세', 'Operations Detail') }, ev.currentTarget);
  });
- head.append(title, detailBtn);
+ headRight.append(detailBtn);
+ head.append(title, headRight);
 
- const hint = execEl('div', 'exec-panel-hint', execT('현재 스냅샷 + 최근 24시간 운영 지표 (상단 기간과 분리).', 'Live snapshot + rolling 24h metrics (separate from top period).'));
  const body = execEl('div', 'exec-panel-body');
 
- const miniGrid = execEl('div', 'exec-ops-mini-grid');
-
- const makeMini = (cfg) => {
-  const btn = execEl('button', 'exec-ops-mini' + (cfg.boxTone ? ' ' + cfg.boxTone : ''));
-  btn.type = 'button';
-  btn.id = cfg.id;
-  btn.dataset.execKey = cfg.id;
-  btn.setAttribute('aria-label', cfg.ariaLabel);
-  btn.append(
-   execEl('span', 'exec-ops-mini-lbl', cfg.label),
-   execEl('strong', 'exec-ops-mini-val' + (cfg.valTone ? ' ' + cfg.valTone : ''), cfg.value),
-   execEl('span', 'exec-ops-mini-sub', cfg.sub),
-  );
-  btn.addEventListener('click', ev => cfg.onClick(ev.currentTarget));
-  return btn;
- };
-
+ // Compact 2-box mini summary strip (Online Working / 24h Delayed | Human Unread / Bot Delivery)
+ const miniStrip = execEl('div', 'v4c-ops-mini-strip');
  const workingNow = execNum(snap.working_now_bots);
  const delayed24h = execNum(l24.delayed_or_failed_count);
  const humanTotal = execNum(snap.human_unread_total);
- const sidebarVisible = execVisibleSidebarUnreadCount();
- const humanSub = sidebarVisible !== humanTotal
-  ? execT('사이드바 표시 ' + sidebarVisible + '건 · 서버 전체 기준', 'Sidebar ' + sidebarVisible + ' · server-wide')
-  : execT('사람 대상 미확인 · 클릭해 정리', 'Human unread · click to review');
  const botTotal = execNum(snap.bot_delivery_total);
- const botSub = execT('온라인 정체 ' + execNum(snap.bot_online_stuck_total) + ' · 사람·고아 제외', 'Online stuck ' + execNum(snap.bot_online_stuck_total) + ' · bots only');
+ const botStuck = execNum(snap.bot_online_stuck_total);
 
- miniGrid.append(
-  makeMini({
-   id: 'execOpsWorkingNow',
-   label: execT('온라인 중 실제 실행', 'Working Now'),
-   value: workingNow + execT(' 봇', ' bots'),
-   sub: execT('대기 ' + execNum(snap.waiting_now_bots) + ' · 유휴 ' + execNum(snap.idle_now_bots), 'Wait ' + execNum(snap.waiting_now_bots) + ' · Idle ' + execNum(snap.idle_now_bots)),
-   ariaLabel: execT('현재 작업 중인 봇 상세 열기', 'Open working bots detail'),
-   onClick: trigger => execDrill('kpi_bots', { title: execT('실시간 봇 실행 상태', 'Live Bot Execution') }, trigger),
-  }),
-  makeMini({
-   id: 'execOpsDelayed24h',
-   label: execT('24h 지연 / 실패', '24h Delayed / Failed'),
-   value: delayed24h + execT(' 건', ''),
-   sub: execT('일정 지연·보류·스킵 원인', 'Schedule delays & skips'),
-   boxTone: delayed24h > 0 ? 'is-danger' : '',
-   valTone: delayed24h > 0 ? 'is-danger' : '',
-   ariaLabel: execT('24시간 지연 및 실패 상세 열기', 'Open 24h delays and failures'),
-   onClick: trigger => execDrill('ops_failures', { title: execT('24시간 지연 · 실패 · 장애', '24h Delays & Failures') }, trigger),
-  }),
-  makeMini({
-   id: 'execOpsHumanUnread',
-   label: execT('사람 확인 대기', 'Human Unread'),
-   value: humanTotal + execT(' 건', ''),
-   sub: humanSub,
-   boxTone: humanTotal > 0 ? 'is-warn' : '',
-   valTone: humanTotal > 0 ? 'is-warn' : '',
-   ariaLabel: execT('사람 대상 미확인 큐 열기: ' + humanTotal + '건', 'Open human unread queue'),
-   onClick: trigger => execOpenHumanQueue({}, trigger),
-  }),
-  makeMini({
-   id: 'execOpsBotDelivery',
-   label: execT('봇 전달 대기', 'Bot Delivery Queue'),
-   value: botTotal + execT(' 건', ''),
-   sub: botSub,
-   boxTone: execNum(snap.bot_online_stuck_total) > 0 ? 'is-danger' : (botTotal > 0 ? 'is-warn' : ''),
-   valTone: execNum(snap.bot_online_stuck_total) > 0 ? 'is-danger' : (botTotal > 0 ? 'is-warn' : ''),
-   ariaLabel: execT('봇 전달 대기 큐 열기: ' + botTotal + '건', 'Open bot delivery queue'),
-   onClick: trigger => execOpenBotQueue({}, trigger),
-  }),
- );
- body.append(miniGrid);
+ const boxLive = execEl('div', 'v4c-ops-box');
+ const workBtn = execEl('button', 'v4c-ops-stat-btn');
+ workBtn.type = 'button';
+ workBtn.id = 'execOpsWorkingNow';
+ workBtn.dataset.execKey = 'execOpsWorkingNow';
+ workBtn.setAttribute('aria-label', execT('온라인 중 실제 실행 ' + workingNow + '봇 상세 열기', 'Open working bots detail'));
+ workBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('실행 중', 'Working')), execEl('strong', 'v4c-ops-stat-val', workingNow + execT('봇', '')));
+ workBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('실시간 봇 실행 상태', 'Live Bot Execution') }, ev.currentTarget));
+ const delayBtn = execEl('button', 'v4c-ops-stat-btn' + (delayed24h > 0 ? ' is-danger' : ''));
+ delayBtn.type = 'button';
+ delayBtn.id = 'execOpsDelayed24h';
+ delayBtn.dataset.execKey = 'execOpsDelayed24h';
+ delayBtn.setAttribute('aria-label', execT('24시간 지연 및 실패 ' + delayed24h + '건 상세 열기', 'Open 24h delays and failures'));
+ delayBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('24h 지연', '24h Late')), execEl('strong', 'v4c-ops-stat-val' + (delayed24h > 0 ? ' is-danger' : ''), delayed24h + execT('건', '')));
+ delayBtn.addEventListener('click', ev => execDrill('ops_failures', { title: execT('24시간 지연 · 실패 · 장애', '24h Delays & Failures') }, ev.currentTarget));
+ boxLive.append(workBtn, delayBtn);
+
+ const boxQueues = execEl('div', 'v4c-ops-box');
+ const humanBtn = execEl('button', 'v4c-ops-stat-btn' + (humanTotal > 0 ? ' is-warn' : ''));
+ humanBtn.type = 'button';
+ humanBtn.id = 'execKpiHumanUnread';
+ humanBtn.dataset.execKey = 'execKpiHumanUnread';
+ humanBtn.setAttribute('aria-label', execT('사람 대상 미확인 큐 열기: ' + humanTotal + '건', 'Open human unread queue: ' + humanTotal));
+ humanBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('사람 확인', 'Human')), execEl('strong', 'v4c-ops-stat-val' + (humanTotal > 0 ? ' is-warn' : ''), humanTotal + execT('건', '')));
+ humanBtn.addEventListener('click', ev => execOpenHumanQueue({}, ev.currentTarget));
+ const botBtn = execEl('button', 'v4c-ops-stat-btn' + (botStuck > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')));
+ botBtn.type = 'button';
+ botBtn.id = 'execOpsBotDelivery';
+ botBtn.dataset.execKey = 'execOpsBotDelivery';
+ botBtn.setAttribute('aria-label', execT('봇 전달 대기 큐 열기: ' + botTotal + '건', 'Open bot delivery queue: ' + botTotal));
+ botBtn.append(execEl('span', 'v4c-ops-stat-lbl', execT('봇 전달', 'Bot Q')), execEl('strong', 'v4c-ops-stat-val' + (botStuck > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')), botTotal + execT('건', '')));
+ botBtn.addEventListener('click', ev => execOpenBotQueue({}, ev.currentTarget));
+ boxQueues.append(humanBtn, botBtn);
+
+ miniStrip.append(boxLive, boxQueues);
+ body.append(miniStrip);
+
  if (typeof execV4cBuildOpsAgeHistogram === 'function') {
   body.append(execV4cBuildOpsAgeHistogram(data));
  }
 
- const list = execEl('div', 'exec-ops-list');
- const addLine = (lbl, rightNode, onClick, key) => {
-  const row = execEl('button', 'exec-ops-line');
-  row.type = 'button';
-  row.dataset.execKey = key;
-  row.append(execEl('span', '', lbl), rightNode);
-  row.addEventListener('click', ev => onClick(ev.currentTarget));
-  list.append(row);
- };
-
  const adapterErr = execNum(l24.adapter_error_count);
  const delRate = l24.delivery_rate_pct;
- const delRateText = delRate === null || delRate === undefined ? execT('미측정', 'N/A') : (Number(delRate).toFixed(1) + '%');
- const modeKo = snap.company_mode === 'act' ? execT('실행', 'Act') : snap.company_mode === 'record' ? execT('기록', 'Record') : execT('끔', 'Off');
- const cycles = l24.verified_cycles_7d || {};
-
- addLine(
-  execT('다음 예정 실행', 'Upcoming Schedules'),
-  execEl('span', 'exec-num', execNum(snap.next_schedules_count) + execT('건', '')),
-  trigger => execDrill('ops_schedules', { title: execT('예정 실행 · 일정', 'Upcoming Schedules') }, trigger),
-  'ops-schedules',
- );
- addLine(
-  execT('24h API · 어댑터 장애', '24h API / Adapter Errors'),
-  execEl('span', 'exec-tag' + (adapterErr > 0 ? ' is-red' : ' is-teal'), adapterErr + execT('건', '')),
-  trigger => execDrill('ops_failures', { title: execT('API · 어댑터 장애 점검', 'Adapter Errors') }, trigger),
-  'ops-adapter',
- );
- addLine(
-  execT('24h 전달률', '24h Delivery Rate'),
-  execEl('span', 'exec-num', delRateText),
-  trigger => execOpenBotQueue({}, trigger),
-  'ops-delivery-rate',
- );
- addLine(
-  execT('비용 사용량 / 예산', 'Cost Usage / Budget'),
-  execEl('span', 'exec-tag', execT('미측정', 'Unmeasured')),
-  trigger => execDrill('ops_detail', { title: execT('비용 · 토큰 예산 현황', 'Cost & Token Budget') }, trigger),
-  'ops-cost',
- );
- addLine(
-  execT('운영 모드 · 리뷰/측정 누락', 'Mode · Missing Rev/Meas'),
-  execEl('span', 'exec-num', modeKo + ' · ' + execNum(snap.missing_reviews_count) + ' / ' + execNum(snap.missing_measures_count)),
-  trigger => execDrill('kpi_businesses', { title: execT('리뷰 · 측정 누락 사업 점검', 'Missing Reviews & Measures') }, trigger),
-  'ops-mode',
- );
- addLine(
-  execT('성과 검증 완료/진행(7일)', 'Verified Cycles (7d)'),
-  execEl('span', 'exec-num', execNum(cycles.completed) + ' / ' + execNum(cycles.total)),
-  trigger => execDrill('kpi_businesses', { title: execT('7일 성과 검증 회차', '7d Verified Cycles') }, trigger),
-  'ops-cycles',
- );
-
- body.append(list);
-
- const orphanNote = execNum(snap.orphan_total) > 0
-  ? execT(' 레거시 미등록 대상 ' + execNum(snap.orphan_total) + '건 별도 분리.', ' ' + execNum(snap.orphan_total) + ' legacy orphan items separated.')
-  : '';
- const foot = execEl('div', 'exec-panel-foot', execT('관측값만 표시. 단순 오프라인 ≠ 장애. 각 항목 클릭 시 원인·원문·조치로 이동.', 'Observed values only. Offline ≠ error. Click any item to inspect & act.') + orphanNote);
- panel.append(head, hint, body, foot);
+ const delRateText = delRate === null || delRate === undefined ? execT('미측정', 'N/A') : (Number(delRate).toFixed(0) + '%');
+ const foot = execEl('div', 'exec-panel-foot', execT(
+  '예정 ' + execNum(snap.next_schedules_count) + ' · 24h 장애 ' + adapterErr + ' · 전달률 ' + delRateText + ' · 비용 미측정',
+  'Sched ' + execNum(snap.next_schedules_count) + ' · Err ' + adapterErr + ' · Deliv ' + delRateText + ' · Cost N/A',
+ ));
+ panel.append(head, body, foot);
  return panel;
 }
 
@@ -947,7 +889,7 @@ function execBuildDecisionsPanel(data) {
   // Always include all pending approvals + top remaining items (max 8 in card; rest in drawer)
   const approvals = decisions.filter(d => d && d.source_kind === 'approval');
   const others = decisions.filter(d => d && d.source_kind !== 'approval');
-  const visible = approvals.length >= 6 ? approvals : [...approvals, ...others.slice(0, Math.max(0, 6 - approvals.length))];
+  const visible = approvals.length >= 4 ? approvals : [...approvals, ...others.slice(0, Math.max(0, 4 - approvals.length))];
   for (const dec of visible) {
    const li = execEl('li', 'exec-dec-row ov-item');
    const tag = execEl('span', 'exec-tag ' + execDecisionTagTone(dec), execStr(dec.category_label || dec.category));
@@ -1047,7 +989,7 @@ function execBuildActivityPanel(data, expanded) {
   );
   wrap.append(chHead);
 
-  const visibleRows = expanded ? rows : rows.slice(0, 5);
+  const visibleRows = expanded ? rows : rows.slice(0, 4);
   for (const r of visibleRows) {
    const rowBtn = execEl('button', 'exec-act-row');
    rowBtn.type = 'button';
@@ -1207,9 +1149,10 @@ function renderExecDashboardV4(force, opts) {
   frag.append(errBar);
  }
 
- frag.append(execBuildKpiStrip(data));
- if (typeof execV4cBuildChartsRow === 'function') {
-  frag.append(execV4cBuildChartsRow(data));
+ if (typeof execV4cBuildUnifiedRow1 === 'function') {
+  frag.append(execV4cBuildUnifiedRow1(data));
+ } else {
+  frag.append(execBuildKpiStrip(data));
  }
 
  if (execV4State.focus === 'all') {

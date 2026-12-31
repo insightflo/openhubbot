@@ -307,43 +307,53 @@ function buildCompletionSeries(
     }
   }
 
-  let completedAtCount = 0;
-  let fallbackUpdatedAtCount = 0;
+  let verifiedTotal = 0;
+  const unconfirmedTaskIds: number[] = [];
 
   for (const task of doneWindowTasks) {
-    if (task.hasCompletedAt) completedAtCount += 1;
-    else fallbackUpdatedAtCount += 1;
-    const tsMs = task.effectiveCompletedAt ? Date.parse(task.effectiveCompletedAt) : NaN;
-    if (!Number.isFinite(tsMs) || rawBuckets.length === 0) continue;
-    let placed = false;
+    if (!task.hasCompletedAt || !task.completed_at) {
+      unconfirmedTaskIds.push(task.id);
+      continue;
+    }
+    const tsMs = Date.parse(task.completed_at);
+    if (!Number.isFinite(tsMs)) {
+      unconfirmedTaskIds.push(task.id);
+      continue;
+    }
+    if (rawBuckets.length === 0) continue;
+    // Place strictly inside matching [start, end) (or [start, end] for final bucket).
+    // NEVER clamp out-of-range timestamps into bucket 0 or the final bucket.
     for (let i = 0; i < rawBuckets.length; i += 1) {
       const b = rawBuckets[i]!;
       const isLast = i === rawBuckets.length - 1;
       if (tsMs >= b._startMs && (isLast ? tsMs <= b._endMs : tsMs < b._endMs)) {
         b.count += 1;
         b.task_ids.push(task.id);
-        if (!task.hasCompletedAt) b.has_completed_at = false;
-        placed = true;
+        verifiedTotal += 1;
         break;
       }
     }
-    if (!placed) {
-      const fallbackBucket = tsMs < rawBuckets[0]!._startMs ? rawBuckets[0]! : rawBuckets[rawBuckets.length - 1]!;
-      fallbackBucket.count += 1;
-      fallbackBucket.task_ids.push(task.id);
-      if (!task.hasCompletedAt) fallbackBucket.has_completed_at = false;
-    }
   }
 
-  const totalInWindow = doneWindowTasks.length;
+  unconfirmedTaskIds.sort((a, b) => a - b);
+  for (const b of rawBuckets) {
+    b.task_ids.sort((a, b) => a - b);
+  }
+
+  const kpiDoneTotal = doneWindowTasks.length;
+  const unconfirmedCount = unconfirmedTaskIds.length;
   return {
     granularity: windowKey === "24h" ? ("hour_kst" as const) : ("day_kst" as const),
     time_zone: "Asia/Seoul",
-    total_in_window: totalInWindow,
-    completed_at_count: completedAtCount,
-    fallback_updated_at_count: fallbackUpdatedAtCount,
-    completed_at_coverage_pct: totalInWindow > 0 ? round1((completedAtCount / totalInWindow) * 100) : 100,
-    has_completed_at: fallbackUpdatedAtCount === 0,
+    kpi_done_total: kpiDoneTotal,
+    total_in_window: kpiDoneTotal,
+    verified_total: verifiedTotal,
+    completed_at_count: verifiedTotal,
+    unconfirmed_count: unconfirmedCount,
+    unconfirmed_task_ids: unconfirmedTaskIds,
+    fallback_updated_at_count: unconfirmedCount,
+    completed_at_coverage_pct: kpiDoneTotal > 0 ? round1((verifiedTotal / kpiDoneTotal) * 100) : 100,
+    has_completed_at: unconfirmedCount === 0,
     buckets: rawBuckets.map(({ _startMs: _s, _endMs: _e, ...rest }) => rest),
   };
 }
@@ -588,11 +598,15 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const parsedTasks: ClassifiedTask[] = allTasks.map((t) => {
       const assignees = parseAssignees(t.assignees_json);
       const isOverdue = t.status !== "done" && Boolean(t.due_at && Date.parse(t.due_at) < winEndMs);
-      const hasCompletedAt = Boolean(t.completed_at);
-      const effectiveCompletedAt = t.status === "done" ? (t.completed_at || t.updated_at || null) : null;
+      const completedMs = t.completed_at ? Date.parse(t.completed_at) : NaN;
+      const hasCompletedAt = Number.isFinite(completedMs);
+      const effectiveCompletedAt = t.status === "done" ? (hasCompletedAt ? t.completed_at : (t.updated_at || null)) : null;
+      const effectiveMs = effectiveCompletedAt ? Date.parse(effectiveCompletedAt) : NaN;
       const isDoneInWindow =
         t.status === "done" &&
-        Boolean(effectiveCompletedAt && effectiveCompletedAt >= rangeStartIso && effectiveCompletedAt <= rangeEndIso);
+        Number.isFinite(effectiveMs) &&
+        effectiveMs >= winStartMs &&
+        effectiveMs <= winEndMs;
 
       const displayOrg = resolveOrgLink(t.org_unit_id, assignees, displayOrgIdSet, botToDisplayOrgIds);
       const matrixOrg = resolveOrgLink(t.org_unit_id, assignees, explicitOrgIdSet, botToExplicitOrgIds);
@@ -1355,6 +1369,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
 
       return {
         snapshot_at: snapshotAtIso,
+        as_of_iso: snapshotAtIso,
         total_undelivered: hTotal + bTotal + oTotal,
         bucket_defs: QUEUE_AGE_BUCKETS.map((b) => ({ key: b.key, label: b.label })),
         human: {
@@ -1747,6 +1762,8 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const rawBucketStart = (searchParams.get("bucket_start") ?? "").trim();
     const rawBucketEnd = (searchParams.get("bucket_end") ?? "").trim();
     const rawDateKst = (searchParams.get("date_kst") ?? "").trim();
+    const rawUnconfirmed = (searchParams.get("unconfirmed_completed_at") ?? "").trim().toLowerCase();
+    const unconfirmedOnly = rawUnconfirmed === "1" || rawUnconfirmed === "true";
     let bucketStartMs: number | null = null;
     let bucketEndMs: number | null = null;
     if (rawDateKst) {
@@ -1855,13 +1872,16 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       matchedTasks = cls.kpiTaskBuckets[taskFilter] ?? [];
     }
 
-    if (bucketStartMs !== null || bucketEndMs !== null) {
+    if (unconfirmedOnly) {
+      matchedTasks = matchedTasks.filter((t) => !t.hasCompletedAt);
+    } else if (bucketStartMs !== null || bucketEndMs !== null) {
       const effStart = bucketStartMs !== null ? Math.max(cls.winStartMs, bucketStartMs) : cls.winStartMs;
       const effEnd = bucketEndMs !== null ? Math.min(cls.winEndMs, bucketEndMs) : cls.winEndMs;
       const inclusiveEnd = effEnd >= cls.winEndMs || effEnd === effStart;
       matchedTasks = matchedTasks.filter((t) => {
-        const tsIso = t.effectiveCompletedAt || t.completed_at || t.updated_at;
-        const tsMs = tsIso ? Date.parse(tsIso) : NaN;
+        // Bucket drilldown strictly requires confirmed completed_at (ZERO updated_at fallback rows).
+        if (!t.hasCompletedAt || !t.completed_at) return false;
+        const tsMs = Date.parse(t.completed_at);
         if (!Number.isFinite(tsMs)) return false;
         return tsMs >= effStart && (inclusiveEnd ? tsMs <= effEnd : tsMs < effEnd);
       });
@@ -1909,6 +1929,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       bucket_start: bucketStartMs !== null ? new Date(bucketStartMs).toISOString() : null,
       bucket_end: bucketEndMs !== null ? new Date(bucketEndMs).toISOString() : null,
       date_kst: rawDateKst || null,
+      unconfirmed_completed_at: unconfirmedOnly,
       total: matchedTasks.length,
       offset,
       limit,

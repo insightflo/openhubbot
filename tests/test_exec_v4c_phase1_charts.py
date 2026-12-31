@@ -115,10 +115,14 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
                     (m_down, val, _iso(now_utc - timedelta(days=2 - idx)), f"ref-dn-{idx}", now_s),
                 )
 
-            # Done tasks across KST days: 2 days ago (2 tasks, 1 with completed_at=NULL fallback), 4 days ago (1 task)
+            # Done tasks across KST days:
+            # - 2 confirmed completed_at tasks (D-2 and D-4)
+            # - 1 completed_at IS NULL (updated_at fallback lands on D-2!)
+            # - 1 out-of-range completed_at task (10 days ago -> MUST NOT be clamped into bucket 0 or last bucket!)
             # Leave 1 day ago with 0 tasks so we verify real measured 0!
             d2_kst = (now_kst - timedelta(days=2)).replace(hour=14, minute=0, second=0, microsecond=0)
             d4_kst = (now_kst - timedelta(days=4)).replace(hour=11, minute=30, second=0, microsecond=0)
+            d10_kst = (now_kst - timedelta(days=10)).replace(hour=10, minute=0, second=0, microsecond=0)
             d1_kst_key = (now_kst - timedelta(days=1)).strftime("%Y-%m-%d")
             d2_kst_key = d2_kst.strftime("%Y-%m-%d")
             d4_kst_key = d4_kst.strftime("%Y-%m-%d")
@@ -137,6 +141,11 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
                 "INSERT INTO tasks (title, description, status, priority, assignees_json, created_by, org_unit_id, created_at, updated_at, completed_at) "
                 "VALUES ('D-4 완료', '', 'done', 'medium', ?, 'hubbot', ?, ?, ?, ?)",
                 (json.dumps([bot_on]), org_dev, _iso(d4_kst - timedelta(hours=2)), _iso(d4_kst), _iso(d4_kst)),
+            ).lastrowid)
+            t_out_of_range = int(conn.execute(
+                "INSERT INTO tasks (title, description, status, priority, assignees_json, created_by, org_unit_id, created_at, updated_at, completed_at) "
+                "VALUES ('D-10 범위 밖 완료', '', 'done', 'low', ?, 'hubbot', ?, ?, ?, ?)",
+                (json.dumps([bot_on]), org_dev, _iso(d10_kst - timedelta(hours=2)), _iso(d10_kst), _iso(d10_kst)),
             ).lastrowid)
 
             # Open tasks: 1 in_progress (overdue), 1 review, 2 queued
@@ -189,7 +198,7 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
         finally:
             conn.close()
 
-        # 1. Verify 7d completion_series SSOT
+        # 1. Verify 7d completion_series SSOT (confirmed completed_at ONLY in buckets; unconfirmed separated; zero clamping!)
         st, ov = self.h.req("GET", "/api/executive-overview?window=7d")
         self.assertEqual(st, 200, ov)
         cs = ov["kpis"]["tasks"]["completion_series"]
@@ -197,20 +206,35 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
         self.assertEqual(cs["time_zone"], "Asia/Seoul")
         self.assertGreaterEqual(len(cs["buckets"]), 7)
         self.assertLessEqual(len(cs["buckets"]), 8)
-        self.assertEqual(sum(b["count"] for b in cs["buckets"]), ov["kpis"]["tasks"]["done_in_window"])
+        # Existing KPI SSOT unchanged (done_in_window == 3 includes 2 confirmed + 1 unconfirmed)
         self.assertEqual(ov["kpis"]["tasks"]["done_in_window"], 3)
-        self.assertEqual(cs["completed_at_count"], 2)
-        self.assertEqual(cs["fallback_updated_at_count"], 1)
+        self.assertEqual(cs["kpi_done_total"], 3)
+        # Line buckets contain ONLY confirmed completed_at (2 tasks, NOT 3!)
+        self.assertEqual(cs["verified_total"], 2)
+        self.assertEqual(sum(b["count"] for b in cs["buckets"]), 2)
+        self.assertEqual(cs["unconfirmed_count"], 1)
+        self.assertEqual(cs["unconfirmed_task_ids"], [t_d2_fb])
+        self.assertEqual(cs["verified_total"] + cs["unconfirmed_count"], cs["kpi_done_total"])
         self.assertFalse(cs["has_completed_at"])
+        # Out-of-range completed_at task MUST NOT be clamped into bucket 0 or last bucket!
+        all_bucket_task_ids = [tid for b in cs["buckets"] for tid in b["task_ids"]]
+        self.assertNotIn(t_out_of_range, all_bucket_task_ids)
+        self.assertNotIn(t_d2_fb, all_bucket_task_ids)
+        # Partial KST day markers: first and/or last rolling 7d bucket is partial when not exact KST midnight
+        if len(cs["buckets"]) == 8:
+            self.assertTrue(cs["buckets"][0]["is_partial"])
+            self.assertTrue(cs["buckets"][-1]["is_partial"])
 
         b_by_key = {b["key"]: b for b in cs["buckets"]}
         self.assertIn(d1_kst_key, b_by_key)
         self.assertEqual(b_by_key[d1_kst_key]["count"], 0)
         self.assertTrue(b_by_key[d1_kst_key]["measured"])
-        self.assertEqual(sorted(b_by_key[d2_kst_key]["task_ids"]), sorted([t_d2_a, t_d2_fb]))
+        # D-2 bucket MUST have ONLY the 1 confirmed completed_at task (t_d2_a), NEVER t_d2_fb!
+        self.assertEqual(b_by_key[d2_kst_key]["count"], 1)
+        self.assertEqual(b_by_key[d2_kst_key]["task_ids"], [t_d2_a])
         self.assertEqual(b_by_key[d4_kst_key]["task_ids"], [t_d4])
 
-        # Verify bucket_start/bucket_end & date_kst drilldown parity
+        # Verify bucket_start/bucket_end & date_kst drilldown return ONLY confirmed completed_at (ZERO updated_at fallback!)
         b2 = b_by_key[d2_kst_key]
         st, d2_res = self.h.req(
             "GET",
@@ -218,7 +242,16 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
             f"&bucket_start={b2['range_start_iso']}&bucket_end={b2['range_end_iso']}",
         )
         self.assertEqual(st, 200, d2_res)
-        self.assertEqual(sorted(d2_res["task_ids"]), sorted([t_d2_a, t_d2_fb]))
+        self.assertEqual(d2_res["task_ids"], [t_d2_a])
+
+        # Verify unconfirmed_completed_at=1 returns ONLY the 1 unconfirmed task ID!
+        st, unc_res = self.h.req(
+            "GET",
+            "/api/executive-overview/tasks?window=7d&scope=kpi_tasks&task_filter=done_window&unconfirmed_completed_at=1",
+        )
+        self.assertEqual(st, 200, unc_res)
+        self.assertTrue(unc_res["unconfirmed_completed_at"])
+        self.assertEqual(unc_res["task_ids"], [t_d2_fb])
 
         st, d1_res = self.h.req(
             "GET",
@@ -228,11 +261,15 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
         self.assertEqual(d1_res["total"], 0)
         self.assertEqual(d1_res["task_ids"], [])
 
-        # Verify 24h & 30d completion_series buckets
+        # Verify 24h hourly KST boundary & partial-hour markers + 30d buckets
         st, ov24 = self.h.req("GET", "/api/executive-overview?window=24h")
         self.assertEqual(st, 200, ov24)
-        self.assertEqual(ov24["kpis"]["tasks"]["completion_series"]["granularity"], "hour_kst")
-        self.assertGreaterEqual(len(ov24["kpis"]["tasks"]["completion_series"]["buckets"]), 24)
+        cs24 = ov24["kpis"]["tasks"]["completion_series"]
+        self.assertEqual(cs24["granularity"], "hour_kst")
+        self.assertGreaterEqual(len(cs24["buckets"]), 24)
+        if len(cs24["buckets"]) == 25:
+            self.assertTrue(cs24["buckets"][0]["is_partial"])
+            self.assertTrue(cs24["buckets"][-1]["is_partial"])
         st, ov30 = self.h.req("GET", "/api/executive-overview?window=30d")
         self.assertEqual(st, 200, ov30)
         self.assertGreaterEqual(len(ov30["kpis"]["tasks"]["completion_series"]["buckets"]), 30)
@@ -275,9 +312,104 @@ class ExecV4cPhase1BackendTests(unittest.TestCase):
             expected_orphans = [msg_ids["orphan"][bkey]] if bkey in msg_ids["orphan"] else []
             self.assertEqual([it["message_id"] for it in b_filt["orphans"]], expected_orphans)
 
-        # Invalid age_bucket returns HTTP 400
+        # Invalid age_bucket or age_as_of returns HTTP 400
         st, bad = self.h.req("GET", "/api/queues/human-unread?age_bucket=bogus")
         self.assertEqual(st, 400, bad)
+        st, bad_asof = self.h.req("GET", "/api/queues/human-unread?age_bucket=lt1h&age_as_of=not-a-timestamp")
+        self.assertEqual(st, 400, bad_asof)
+        st, bad_bot_asof = self.h.req("GET", "/api/queues/bot-delivery?age_bucket=lt1h&age_as_of=bad-iso")
+        self.assertEqual(st, 400, bad_bot_asof)
+
+    def test_v4c_queue_age_as_of_clock_boundary_pagination_and_live_ack(self) -> None:
+        """Verify 1h (3598s -> >3600s) and 24h (86398s -> >86400s) age_as_of snapshot stability,
+        disjoint multi-page pagination, and live delivered=0 honesty after real ack."""
+        st, human = self.h.req("POST", "/api/peers", {"alias": "대표경계", "role": "human", "summary": "CEO"})
+        self.assertEqual(st, 201, human)
+        human_id = str(human["id"])
+
+        st, bot = self.h.req("POST", "/register", {
+            "pid": 63199, "cwd": "/tmp", "git_root": None, "tty": None,
+            "summary": "Clock Boundary Bot", "logical_name": "경계봇",
+        })
+        self.assertEqual(st, 200, bot)
+        bot_id = str(bot["id"])
+
+        now_utc = datetime.now(timezone.utc)
+        conn = sqlite3.connect(self.h.db_path, timeout=5)
+        try:
+            # 1h boundary messages: 3598s ago (will cross 3600s after 2.5s!) + 100s ago (for 2-page pagination)
+            m_1h_edge = int(conn.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id) "
+                "VALUES (?, ?, '1시간 경계 메시지', ?, 0, '경계봇', 'peer', 'grp:edge')",
+                (bot_id, human_id, _iso(now_utc - timedelta(seconds=3598))),
+            ).lastrowid)
+            m_1h_fresh = int(conn.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id) "
+                "VALUES (?, ?, '1시간 내 최신 메시지', ?, 0, '경계봇', 'peer', 'grp:edge')",
+                (bot_id, human_id, _iso(now_utc - timedelta(seconds=100))),
+            ).lastrowid)
+            # 24h boundary bot message: 86398s ago (will cross 86400s after 2.5s!)
+            m_24h_edge = int(conn.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id) "
+                "VALUES (?, ?, '24시간 경계 봇 메시지', ?, 0, '대표경계', 'peer', 'grp:edge')",
+                (human_id, bot_id, _iso(now_utc - timedelta(seconds=86398))),
+            ).lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Fetch overview immediately while 3598s < 3600s and 86398s < 86400s
+        st, ov = self.h.req("GET", "/api/executive-overview?window=7d")
+        self.assertEqual(st, 200, ov)
+        hist = ov["operations"]["queue_age_histogram"]
+        as_of_iso = hist["as_of_iso"]
+        self.assertTrue(as_of_iso)
+        h_buckets = {b["key"]: b["count"] for b in hist["human"]["buckets"]}
+        b_buckets = {b["key"]: b["count"] for b in hist["bot"]["buckets"]}
+        self.assertEqual(h_buckets["lt1h"], 2)
+        self.assertEqual(b_buckets["6_24h"], 1)
+
+        # Wait 2.5s so live clock crosses BOTH 3600s (1h) AND 86400s (24h)!
+        time.sleep(2.5)
+
+        # Without age_as_of: live clock shifted the edge messages into 1_6h and 1_3d
+        st, h_live = self.h.req("GET", "/api/queues/human-unread?age_bucket=lt1h")
+        self.assertEqual(st, 200, h_live)
+        self.assertEqual([it["message_id"] for it in h_live["items"]], [m_1h_fresh])
+        st, b_live = self.h.req("GET", "/api/queues/bot-delivery?age_bucket=6_24h")
+        self.assertEqual(st, 200, b_live)
+        self.assertEqual([it["message_id"] for it in b_live["items"]], [])
+
+        # WITH age_as_of pinned to overview snapshot: ZERO clock-boundary drift!
+        st, h_pinned = self.h.req("GET", f"/api/queues/human-unread?age_bucket=lt1h&age_as_of={as_of_iso}")
+        self.assertEqual(st, 200, h_pinned)
+        self.assertEqual(h_pinned["age_as_of_iso"], as_of_iso)
+        self.assertEqual(sorted(it["message_id"] for it in h_pinned["items"]), sorted([m_1h_edge, m_1h_fresh]))
+
+        st, b_pinned = self.h.req("GET", f"/api/queues/bot-delivery?age_bucket=6_24h&age_as_of={as_of_iso}")
+        self.assertEqual(st, 200, b_pinned)
+        self.assertEqual(b_pinned["age_as_of_iso"], as_of_iso)
+        self.assertEqual([it["message_id"] for it in b_pinned["items"]], [m_24h_edge])
+
+        # Multi-page pagination with pinned age_as_of returns consistent disjoint pages (zero drops/duplicates)
+        st, p1 = self.h.req("GET", f"/api/queues/human-unread?age_bucket=lt1h&age_as_of={as_of_iso}&limit=1&offset=0")
+        self.assertEqual(st, 200, p1)
+        st, p2 = self.h.req("GET", f"/api/queues/human-unread?age_bucket=lt1h&age_as_of={as_of_iso}&limit=1&offset=1")
+        self.assertEqual(st, 200, p2)
+        p1_ids = [it["message_id"] for it in p1["items"]]
+        p2_ids = [it["message_id"] for it in p2["items"]]
+        self.assertEqual(len(p1_ids), 1)
+        self.assertEqual(len(p2_ids), 1)
+        self.assertEqual(set(p1_ids) & set(p2_ids), set())
+        self.assertEqual(sorted(p1_ids + p2_ids), sorted([m_1h_edge, m_1h_fresh]))
+
+        # Live delivery state honesty: actually acking m_1h_edge removes it immediately even with age_as_of!
+        st, ack_res = self.h.req("POST", "/api/queues/human-unread/ack", {"confirm": True, "message_ids": [m_1h_edge]})
+        self.assertEqual(st, 200, ack_res)
+        self.assertEqual(ack_res["acked_count"], 1)
+        st, h_after_ack = self.h.req("GET", f"/api/queues/human-unread?age_bucket=lt1h&age_as_of={as_of_iso}")
+        self.assertEqual(st, 200, h_after_ack)
+        self.assertEqual([it["message_id"] for it in h_after_ack["items"]], [m_1h_fresh])
 
 
 class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
@@ -448,13 +580,19 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         d2_key = d2_kst.strftime("%Y-%m-%d")
 
         d2_ids: list[int] = []
-        for idx in range(4):
+        for idx in range(3):
             tid = self._sqlite_insert(
                 "INSERT INTO tasks (title, description, status, priority, assignees_json, created_by, org_unit_id, business_unit_id, created_at, updated_at, completed_at) "
                 "VALUES (?, '', 'done', 'medium', ?, 'hubbot', ?, ?, ?, ?, ?)",
                 (f"v4c D-2 완료 #{idx + 1}", json.dumps([bot_dev]), org_dev, biz_ops, _iso(d2_kst - timedelta(hours=2)), _iso(d2_kst), _iso(d2_kst + timedelta(minutes=idx * 5))),
             )
             d2_ids.append(tid)
+        # 1 completed_at IS NULL task whose updated_at lands on D-2 -> MUST NOT appear in D-2 bucket, ONLY in unconfirmed pill!
+        unconfirmed_id = self._sqlite_insert(
+            "INSERT INTO tasks (title, description, status, priority, assignees_json, created_by, org_unit_id, business_unit_id, created_at, updated_at, completed_at) "
+            "VALUES ('v4c 완료일 미확정 업무', '', 'done', 'medium', ?, 'hubbot', ?, ?, ?, ?, NULL)",
+            (json.dumps([bot_dev]), org_dev, biz_ops, _iso(d2_kst - timedelta(hours=1)), _iso(d2_kst + timedelta(minutes=25))),
+        )
         for idx in range(2):
             self._sqlite_exec(
                 "INSERT INTO tasks (title, description, status, priority, assignees_json, created_by, org_unit_id, business_unit_id, created_at, updated_at, completed_at) "
@@ -559,6 +697,7 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
             "d1_key": d1_key,
             "d2_key": d2_key,
             "d2_ids": d2_ids,
+            "unconfirmed_id": unconfirmed_id,
             "human_1_3d_ids": human_1_3d_ids,
             "bot_1_6h_ids": bot_1_6h_ids,
             "orphan_gt3d_ids": orphan_gt3d_ids,
@@ -578,7 +717,7 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         self._wait_js_cls(
             "document.readyState === 'complete'"
             " && document.body && document.body.classList.contains('overview-mode')"
-            " && !!document.getElementById('execV4cChartsRow')"
+            " && !!document.querySelector('#execKpiStrip[data-v4c-row1=\"unified-4card\"]')"
             " && !!window.execV4State && !!window.execV4State.data && !window.execV4State.data._fallback"
         )
         self.theme(theme_mode)
@@ -626,8 +765,21 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
             }));
             const matrixCells = [...document.querySelectorAll('#execPanelMatrix .exec-matrix-cell')].map(e => e.dataset.v4cHmTone || '');
             const actUnitTxt = document.querySelector('#execPanelActivity [data-v4c-unit-sep]')?.textContent || '';
+            const row1Cards = [...document.querySelectorAll('#execKpiStrip .v4c-row1-card')].map(e => {
+                const r = e.getBoundingClientRect();
+                return {t: Math.round(r.top), b: Math.round(r.bottom), h: Math.round(r.height)};
+            });
+            const legacyKpiTiles = document.querySelectorAll('.exec-kpi-tile').length;
+            const opsPanelR = document.getElementById('execPanelOps').getBoundingClientRect();
+            const opsHistR = document.querySelector('#execPanelOps [data-v4c-chart="ops-age-histogram"]').getBoundingClientRect();
+            const bottomTops = ['#execPanelMatrix', '#ovCardDecisions', '#execPanelActivity'].map(
+                s => Math.round(document.querySelector(s).getBoundingClientRect().top)
+            );
+            const unconfirmedBtnTxt = document.querySelector('#execV4cCompletionChart [data-v4c-unconfirmed-btn]')?.textContent || '';
             return {
                 doneInWin: d.kpis.tasks.done_in_window,
+                verifiedTotal: d.kpis.tasks.completion_series.verified_total,
+                unconfirmedCount: d.kpis.tasks.completion_series.unconfirmed_count,
                 openTotal: d.kpis.tasks.open,
                 donutCount: donutSvgs.length,
                 donutSlices,
@@ -640,11 +792,30 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
                 histGroups,
                 matrixCells,
                 actUnitTxt,
+                row1Cards,
+                legacyKpiTiles,
+                opsClipped: opsHistR.bottom > opsPanelR.bottom + 2,
+                bottomTops,
+                unconfirmedBtnTxt,
             };
         })())"""))
 
-        # Chart ① assertions
-        self.assertEqual(sum(p["c"] for p in audit["linePts"]), audit["doneInWin"])
+        # Unified 4-Card Row 1 + 1440x900 1-Screen Density Assertions
+        self.assertEqual(audit["legacyKpiTiles"], 0, "Duplicate 6-KPI row MUST NOT exist above Row 1!")
+        self.assertEqual(len(audit["row1Cards"]), 4, "Unified Row 1 must contain exactly 4 equal-height cards!")
+        for card_r in audit["row1Cards"][1:]:
+            self.assertAlmostEqual(card_r["t"], audit["row1Cards"][0]["t"], delta=2)
+            self.assertAlmostEqual(card_r["b"], audit["row1Cards"][0]["b"], delta=2)
+        self.assertFalse(audit["opsClipped"], "03 Ops age histogram MUST NOT be clipped!")
+        for bt in audit["bottomTops"]:
+            self.assertLess(bt, 820, f"Bottom row (04 Activity / 05 Matrix / Decisions) must start inside 1440x900 (y < 820), got {audit['bottomTops']}")
+
+        # Chart ① assertions (confirmed completed_at ONLY in line; unconfirmed pill separate!)
+        self.assertEqual(sum(p["c"] for p in audit["linePts"]), audit["verifiedTotal"])
+        self.assertEqual(audit["verifiedTotal"], 6)
+        self.assertEqual(audit["unconfirmedCount"], 1)
+        self.assertEqual(audit["doneInWin"], 7)
+        self.assertIn("완료일 미확정 1건 별도", audit["unconfirmedBtnTxt"])
         self.assertGreaterEqual(len(audit["linePts"]), 7)
         pt_d1 = next(p for p in audit["linePts"] if p["k"] == ctx["d1_key"])
         self.assertEqual(pt_d1["c"], 0)
@@ -725,7 +896,7 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         self.viewport(1440, 900, mobile=False)
         self.theme("light")
 
-        # 3a. Chart ① click D-2 bucket -> opens full-width #detail/tasks with EXACT D-2 task IDs!
+        # 3a. Chart ① click D-2 bucket -> opens full-width #detail/tasks with ONLY confirmed D-2 task IDs (ZERO fallback!)
         self.js(f"document.querySelector('#execV4cCompletionChart button[data-v4c-bucket-key=\"{ctx['d2_key']}\"]').click()")
         self._wait_js_cls(
             "!document.getElementById('execDetailSpace').hidden"
@@ -733,9 +904,23 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         )
         d2_dom_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
         self.assertEqual(sorted(d2_dom_ids), sorted(ctx["d2_ids"]))
+        self.assertNotIn(ctx["unconfirmed_id"], d2_dom_ids)
         self.assertGreaterEqual(float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width")), 1440 * 0.85)
         self.assertIsNotNone(self.js("document.querySelector('#execDetailSpace [data-exec-clear-bucket]')"))
         self.shot("v4c-click-drilldown-1440x900.png")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
+
+        # 3a-2. Chart ① click "완료일 미확정 1건 별도" -> opens full-width #detail/tasks with ONLY unconfirmed task ID + removable chip!
+        self.js("document.querySelector('#execV4cCompletionChart button[data-v4c-unconfirmed-btn]').click()")
+        self._wait_js_cls(
+            "!document.getElementById('execDetailSpace').hidden"
+            " && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"kpi_tasks\"]')?.dataset.execTasksLoaded === 'true'"
+        )
+        unc_dom_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
+        self.assertEqual(unc_dom_ids, [ctx["unconfirmed_id"]])
+        self.assertIsNotNone(self.js("document.querySelector('#execDetailSpace [data-exec-clear-unconfirmed]')"))
+        self.assertIn("unconfirmed_completed_at=1", str(self.js("location.hash")))
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
@@ -769,12 +954,14 @@ class ExecV4cPhase1ChromeTests(live.BoardTopicColorLiveChromeTests):
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
-        # 3e. Chart ⑤ click Histogram bars (human 1-3d, bot 1-6h, orphan 3d+) -> opens full-width #detail/queues with age_bucket filter!
+        # 3e. Chart ⑤ click Histogram bars (human 1-3d, bot 1-6h, orphan 3d+) -> opens full-width #detail/queues with age_bucket + age_as_of filter!
         self.js("document.querySelector('#execPanelOps button[data-v4c-queue-tab=\"human\"][data-v4c-age-bucket=\"1_3d\"]').click()")
         self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id]').length === 3")
         h_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-human-msg-id]')].map(e => Number(e.dataset.execHumanMsgId)))"))
         self.assertEqual(sorted(h_ids), sorted(ctx["human_1_3d_ids"]))
         self.assertIn("age_bucket=1_3d", str(self.js("location.hash")))
+        self.assertIn("age_as_of=", str(self.js("location.hash")))
+        self.assertIn("KST 기준", str(self.js("document.querySelector('#execDetailSpace [data-clear-age-bucket]')?.textContent || ''")))
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 

@@ -3,15 +3,10 @@
 // well under 1,500 lines. Uses safe DOM & SVG createElementNS only with full keyboard
 // accessibility and single brand accent (--teal).
 //
-// Phase 1 Charts:
-//   1. Chart ①: Period Task Completion Trend (Thin SVG Line Chart, KST rolling buckets)
-//   2. Chart ②: Current Open Task Composition (Single SVG Donut, mutually exclusive)
-//   3. Chart ③: 01 Org Execution (Absolute-Scaled Horizontal Stacked Bars + sum row)
-//   4. Chart ④: 02 Business Result vs Target (Bullet Chart with ↑/↓ + >=3 readings gate)
-//   5. Chart ⑤: 03 Ops Queue Age Distribution (5-Bucket Horizontal Age Histogram)
-// Phase 2 Honest Gates:
-//   - 04 Activity: wall-clock span vs summed bot-hours + KST detail heatmap (hatched unmeasured)
-//   - 05 Matrix: single --teal 4-step heatmap ONLY when >= 1 dual-linked cell exists
+// Unified 4-Card Row 1 + Compact 1440x900 1-Screen Density:
+//   Row 1: ① Line Chart (confirmed completed_at ONLY) | ② Single Donut | ③ Decisions+Bots | ④ Observed Utilization
+//   Row 2: 01 Org (Absolute-Scaled Stacked Bars) | 02 Business (1-Row Horizontal Bullets) | 03 Ops (2-Box + 5-Bucket Age Histogram)
+//   Row 3: 05 Matrix (single --teal 4-step gate) | CEO Decisions | 04 Activity (wall-clock vs bot-hours + KST detail heatmap)
 
 var EXEC_V4C_SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -54,12 +49,19 @@ function execV4cOrgQueuedCount(org) {
  return Math.max(0, openCnt - execNum(org.in_progress) - execNum(org.review));
 }
 
-// --- Chart ①: Period Task Completion Trend (Thin SVG Line Chart) ---
+// --- Row 1 Card 1: Period Task Completion Trend (Confirmed completed_at ONLY!) ---
 function execV4cBuildCompletionLineCard(data) {
  const tasks = (data && data.kpis && data.kpis.tasks) || {};
  const series = tasks.completion_series || {};
  const buckets = Array.isArray(series.buckets) ? series.buckets : [];
- const totalDone = execNum(tasks.done_in_window != null ? tasks.done_in_window : series.total_in_window);
+ const kpiDoneTotal = execNum(series.kpi_done_total != null ? series.kpi_done_total : (tasks.done_in_window != null ? tasks.done_in_window : series.total_in_window));
+ const verifiedTotal = series.verified_total != null
+  ? execNum(series.verified_total)
+  : (buckets.length ? buckets.reduce((s, b) => s + execNum(b.count), 0) : kpiDoneTotal);
+ const unconfirmedCount = series.unconfirmed_count != null
+  ? execNum(series.unconfirmed_count)
+  : execNum(series.fallback_updated_at_count);
+
  const winKey = execStr(data && data.window) || execV4State.window || '7d';
  const winPrefix = winKey === '24h'
   ? execT('최근 24시간', 'Rolling 24h')
@@ -67,55 +69,71 @@ function execV4cBuildCompletionLineCard(data) {
    ? execT('최근 30일', 'Rolling 30d')
    : execT('롤링 7일', 'Rolling 7d');
 
- const card = execEl('article', 'exec-panel v4c-card');
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
  card.id = 'execV4cCompletionChart';
  card.dataset.v4cChart = 'completion-line';
  card.setAttribute('aria-labelledby', 'execV4cCompletionTitle');
 
- const head = execEl('div', 'exec-panel-head');
- const title = execEl('h2', 'exec-panel-title v4c-card-title');
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title');
  title.id = 'execV4cCompletionTitle';
  title.append(
   execEl('span', 'exec-kicker', '①'),
   document.createTextNode(execT(winPrefix + ' 업무 완료 변화', winPrefix + ' Task Completions')),
  );
- const covPct = series.completed_at_coverage_pct != null ? Math.round(Number(series.completed_at_coverage_pct)) : 100;
- const fallbackCnt = execNum(series.fallback_updated_at_count);
- const tagTxt = fallbackCnt > 0
-  ? execT('Line · completed_at ' + covPct + '% (보조 ' + fallbackCnt + ')', 'Line · completed_at ' + covPct + '% (+' + fallbackCnt + ' fallback)')
-  : execT('Line · completed_at ' + covPct + '%', 'Line · completed_at ' + covPct + '%');
+ const tagTxt = unconfirmedCount === 0
+  ? execT('completed_at 실측 100%', 'completed_at 100%')
+  : execT('completed_at 실측', 'completed_at only');
  head.append(title, execEl('span', 'exec-tag is-teal', tagTxt));
 
  const body = execEl('div', 'v4c-line-split');
 
- // Left numeric readout + honest partial/zero explanation
+ // Left numeric readout: confirmed completed_at total + optional clickable unconfirmed pill
  const left = execEl('div', 'v4c-line-summary');
  const totalBtn = execEl('button', 'v4c-big-val-btn');
  totalBtn.type = 'button';
  totalBtn.dataset.execKey = 'v4c-done-total';
- totalBtn.setAttribute('aria-label', execT(winPrefix + ' 완료 업무 ' + totalDone + '건 전체 목록 보기', 'View all ' + totalDone + ' completed tasks'));
- totalBtn.append(execEl('strong', 'v4c-big-val', totalDone + execT('건', '')));
+ totalBtn.dataset.v4cVerifiedTotal = String(verifiedTotal);
+ totalBtn.setAttribute('aria-label', execT(winPrefix + ' 실측 완료일 기준 ' + verifiedTotal + '건 목록 보기', 'View ' + verifiedTotal + ' completed tasks'));
+ totalBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val', verifiedTotal + execT('건', '')));
  totalBtn.addEventListener('click', ev => execDrill('kpi_tasks', {
   title: execT(winPrefix + ' 완료 업무 목록', winPrefix + ' Completed Tasks'),
   initialTaskFilter: 'done_window',
  }, ev.currentTarget));
  left.append(totalBtn);
+ left.append(execEl('div', 'v4c-line-sub', execT('실측 완료일 기준 ' + verifiedTotal + '건', 'Confirmed completed_at: ' + verifiedTotal)));
 
- const lastB = buckets.length ? buckets[buckets.length - 1] : null;
- const firstB = buckets.length ? buckets[0] : null;
- const partialLabels = [];
- if (firstB && firstB.is_partial) partialLabels.push(execStr(firstB.label));
- if (lastB && lastB !== firstB && lastB.is_partial) partialLabels.push(execStr(lastB.label));
- const sub1 = execEl('div', 'v4c-line-sub', execT('점 클릭 → 해당 KST 버킷 목록', 'Click point for exact KST bucket'));
- const sub2Text = partialLabels.length
-  ? execT(
-     partialLabels.join('·') + ' 부분 구간' + (lastB && execNum(lastB.count) === 0 ? ' · 마지막 실측 0건' : ''),
-     partialLabels.join('·') + ' partial' + (lastB && execNum(lastB.count) === 0 ? ' · latest measured 0' : ''),
-    )
-  : execT('KST 기준 실측 집계', 'Measured in KST');
- const sub2 = execEl('div', 'v4c-line-sub', sub2Text);
- const sub3 = execEl('div', 'v4c-line-note', execT('실측 0 ≠ 미측정 공백', 'Measured 0 ≠ missing gap'));
- left.append(sub1, sub2, sub3);
+ if (unconfirmedCount > 0) {
+  const unconfBtn = execEl(
+   'button',
+   'v4c-unconfirmed-pill',
+   execT('완료일 미확정 ' + unconfirmedCount + '건 별도 (KPI 합계 ' + kpiDoneTotal + '건)', 'Unconfirmed ' + unconfirmedCount + ' sep (KPI ' + kpiDoneTotal + ')'),
+  );
+  unconfBtn.type = 'button';
+  unconfBtn.dataset.execKey = 'v4c-unconfirmed-done';
+  unconfBtn.dataset.v4cUnconfirmedBtn = '1';
+  unconfBtn.dataset.v4cUnconfirmedCount = String(unconfirmedCount);
+  unconfBtn.setAttribute('aria-label', execT(
+   '완료일 미확정 ' + unconfirmedCount + '건 별도 목록 열기 (KPI 합계 ' + kpiDoneTotal + '건)',
+   'Open ' + unconfirmedCount + ' tasks missing completed_at (KPI total ' + kpiDoneTotal + ')',
+  ));
+  unconfBtn.addEventListener('click', ev => execDrill('kpi_tasks', {
+   title: execT('전사 완료 업무 (완료일 미확정)', 'Completed Tasks (Unconfirmed completed_at)'),
+   initialTaskFilter: 'done_window',
+   unconfirmedCompletedAt: true,
+  }, ev.currentTarget));
+  left.append(unconfBtn);
+ } else {
+  const lastB = buckets.length ? buckets[buckets.length - 1] : null;
+  const firstB = buckets.length ? buckets[0] : null;
+  const partialLabels = [];
+  if (firstB && firstB.is_partial) partialLabels.push(execStr(firstB.label));
+  if (lastB && lastB !== firstB && lastB.is_partial) partialLabels.push(execStr(lastB.label));
+  const sub2Text = partialLabels.length
+   ? execT(partialLabels.join('·') + ' 부분일 · 실측 0≠공백', partialLabels.join('·') + ' partial · 0≠gap')
+   : execT('점 클릭→KST 목록 · 0≠공백', 'Click point · 0≠gap');
+  left.append(execEl('div', 'v4c-line-note', sub2Text));
+ }
  body.append(left);
 
  // Right crisp SVG Thin Line Chart + accessible point buttons
@@ -123,14 +141,14 @@ function execV4cBuildCompletionLineCard(data) {
  plotWrap.dataset.v4cLineBuckets = String(buckets.length);
 
  if (!buckets.length) {
-  plotWrap.append(execEl('p', 'exec-empty-msg', execT('조회 기간의 버킷 데이터가 없습니다.', 'No bucket data for this window.')));
+  plotWrap.append(execEl('p', 'exec-empty-msg', execT('버킷 데이터 없음', 'No buckets')));
  } else {
-  const W = 360;
-  const H = 104;
-  const padL = 32;
-  const padR = 14;
-  const padT = 16;
-  const padB = 22;
+  const W = 316;
+  const H = 80;
+  const padL = 28;
+  const padR = 12;
+  const padT = 14;
+  const padB = 18;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const counts = buckets.map(b => execNum(b.count));
@@ -153,7 +171,6 @@ function execV4cBuildCompletionLineCard(data) {
    focusable: 'false',
   });
 
-  // Y gridlines + ticks (unit: 건)
   for (const [val, lbl, isBase] of [
    [yMax, yMax + execT('건', ''), false],
    [yMid, String(yMid), false],
@@ -165,13 +182,12 @@ function execV4cBuildCompletionLineCard(data) {
     class: isBase ? 'v4c-axis-base' : 'v4c-axis-grid',
    }));
    svg.append(execV4cSvg('text', {
-    x: padL - 5, y: (gy + 3).toFixed(1),
+    x: padL - 4, y: (gy + 3).toFixed(1),
     'text-anchor': 'end',
     class: 'v4c-axis-txt',
    }, lbl));
   }
 
-  // Segments: solid for full-to-full interior, dashed when touching a partial start/end bucket
   for (let i = 0; i < pts.length - 1; i += 1) {
    const p1 = pts[i];
    const p2 = pts[i + 1];
@@ -183,7 +199,6 @@ function execV4cBuildCompletionLineCard(data) {
    }));
   }
 
-  // Smart X-label stride so 7d shows all, 24h/30d never overlap
   const n = pts.length;
   const xStride = n <= 9 ? 1 : n <= 16 ? 2 : n <= 26 ? 4 : 5;
   const showValLabels = n <= 10;
@@ -191,7 +206,7 @@ function execV4cBuildCompletionLineCard(data) {
   for (const p of pts) {
    const isPeak = rawMax > 0 && p.count === rawMax;
    const isPartial = Boolean(p.b.is_partial);
-   const r = isPeak ? 3.8 : 3.2;
+   const r = isPeak ? 3.4 : 2.9;
    svg.append(execV4cSvg('circle', {
     cx: p.x.toFixed(1),
     cy: p.y.toFixed(1),
@@ -202,7 +217,7 @@ function execV4cBuildCompletionLineCard(data) {
    if (showValLabels || isPeak || p.idx === n - 1) {
     svg.append(execV4cSvg('text', {
      x: p.x.toFixed(1),
-     y: Math.max(9, p.y - 6).toFixed(1),
+     y: Math.max(8, p.y - 5).toFixed(1),
      'text-anchor': 'middle',
      class: (isPeak || p.idx === n - 1) ? 'v4c-val-txt is-em' : 'v4c-val-txt',
     }, String(p.count)));
@@ -212,7 +227,7 @@ function execV4cBuildCompletionLineCard(data) {
    if (showX) {
     svg.append(execV4cSvg('text', {
      x: p.x.toFixed(1),
-     y: String(H - 6),
+     y: String(H - 4),
      'text-anchor': 'middle',
      class: p.idx === n - 1 ? 'v4c-axis-txt is-today' : 'v4c-axis-txt',
     }, execStr(p.b.label)));
@@ -221,7 +236,6 @@ function execV4cBuildCompletionLineCard(data) {
 
   plotWrap.append(svg);
 
-  // Interactive keyboard-accessible button targets positioned over every data point
   const ptsLayer = execEl('div', 'v4c-line-pts-layer');
   for (const p of pts) {
    const b = p.b;
@@ -235,14 +249,15 @@ function execV4cBuildCompletionLineCard(data) {
    btn.dataset.v4cPartial = b.is_partial ? 'true' : 'false';
    btn.dataset.v4cMeasured = b.measured === false ? 'false' : 'true';
    const lblDesc = execStr(b.short_label || b.label || b.key);
+   const zeroNote = p.count === 0 ? execT(' (실측 0건, 미측정 아님)', ' (measured 0, not missing)') : '';
    btn.setAttribute('aria-label', execT(
-    lblDesc + ' KST 완료 ' + p.count + '건' + (b.is_partial ? ' (부분 구간)' : '') + ' · 실측 · 클릭하여 목록 열기',
-    lblDesc + ' KST completed ' + p.count + (b.is_partial ? ' (partial)' : '') + ' · measured · open tasks',
+    lblDesc + ' KST 실측 완료일 ' + p.count + '건' + (b.is_partial ? ' · 부분 구간*' : '') + zeroNote + ' · 클릭하여 목록 열기',
+    lblDesc + ' KST confirmed completed_at ' + p.count + (b.is_partial ? ' · partial*' : '') + zeroNote + ' · open tasks',
    ));
-   btn.title = lblDesc + ' KST: ' + p.count + execT('건', '');
+   btn.title = lblDesc + ' KST · ' + execT('실측 완료일 ' + p.count + '건', 'confirmed ' + p.count) + (b.is_partial ? ' (*)' : '');
    btn.addEventListener('click', ev => {
     execDrill('kpi_tasks', {
-     title: execT('업무 완료 (' + lblDesc + ' KST)', 'Completed Tasks (' + lblDesc + ' KST)'),
+     title: execT('업무 완료 (' + lblDesc + ' KST · 실측)', 'Completed Tasks (' + lblDesc + ' KST)'),
      initialTaskFilter: 'done_window',
      bucketStart: execStr(b.range_start_iso),
      bucketEnd: execStr(b.range_end_iso),
@@ -261,7 +276,7 @@ function execV4cBuildCompletionLineCard(data) {
  return card;
 }
 
-// --- Chart ②: Current Open Task Composition (SINGLE SVG Donut on entire dashboard!) ---
+// --- Row 1 Card 2: Current Open Task Composition (SINGLE SVG Donut on entire dashboard!) ---
 function execV4cBuildOpenDonutCard(data) {
  const tasks = (data && data.kpis && data.kpis.tasks) || {};
  const inProg = execNum(tasks.in_progress);
@@ -270,26 +285,26 @@ function execV4cBuildOpenDonutCard(data) {
  const openTotal = inProg + queued + review;
  const overdue = execNum(tasks.overdue);
 
- const card = execEl('article', 'exec-panel v4c-card');
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
  card.id = 'execV4cOpenDonutChart';
  card.dataset.v4cChart = 'open-donut';
  card.setAttribute('aria-labelledby', 'execV4cDonutTitle');
 
- const head = execEl('div', 'exec-panel-head');
- const title = execEl('h2', 'exec-panel-title v4c-card-title');
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title');
  title.id = 'execV4cDonutTitle';
  title.append(
   execEl('span', 'exec-kicker', '②'),
-  document.createTextNode(execT('현재 열린 업무 구성비 (단일 도넛)', 'Open Task Mix (Single Donut)')),
+  document.createTextNode(execT('현재 열린 업무 구성비', 'Open Task Mix')),
  );
- head.append(title, execEl('span', 'exec-tag is-teal', execT('Donut · 배타 합계 ' + openTotal, 'Donut · Total ' + openTotal)));
+ head.append(title, execEl('span', 'exec-tag is-teal', execT('단일 도넛 · ' + openTotal, 'Donut · ' + openTotal)));
 
  const body = execEl('div', 'v4c-donut-body');
 
- // Single flat SVG donut (ONLY donut on the entire dashboard)
- const r = 32;
- const cx = 44;
- const cy = 44;
+ // Single flat SVG donut (ONLY donut on the entire dashboard), wrapped in #execKpiTasks button
+ const r = 27;
+ const cx = 37;
+ const cy = 37;
  const circ = 2 * Math.PI * r;
  const slices = [
   { key: 'in_progress', label: execT('진행 중', 'In progress'), count: inProg, cls: 'is-prog' },
@@ -297,17 +312,26 @@ function execV4cBuildOpenDonutCard(data) {
   { key: 'review', label: execT('검토 대기', 'Review'), count: review, cls: 'is-review' },
  ];
 
- const svgWrap = execEl('div', 'v4c-donut-svg-wrap');
+ const donutTrigger = execEl('button', 'v4c-donut-center-btn');
+ donutTrigger.type = 'button';
+ donutTrigger.id = 'execKpiTasks';
+ donutTrigger.dataset.execKey = 'execKpiTasks';
+ donutTrigger.setAttribute('aria-label', execT(
+  '현재 열린 업무 ' + openTotal + '건 전체 목록 열기: 진행 중 ' + inProg + '건, 대기 ' + queued + '건, 검토 대기 ' + review + '건',
+  'Open all ' + openTotal + ' open tasks',
+ ));
+ donutTrigger.addEventListener('click', ev => execDrill('kpi_tasks', {
+  title: execT('업무 현황 상세', 'Task Breakdown'),
+  initialTaskFilter: 'open',
+ }, ev.currentTarget));
+
  const svg = execV4cSvg('svg', {
   class: 'v4c-donut-svg',
-  width: '88',
-  height: '88',
-  viewBox: '0 0 88 88',
-  role: 'img',
-  'aria-label': execT(
-   '현재 열린 업무 ' + openTotal + '건 구성: 진행 중 ' + inProg + '건, 대기 ' + queued + '건, 검토 대기 ' + review + '건',
-   openTotal + ' open tasks: ' + inProg + ' in progress, ' + queued + ' queued, ' + review + ' review',
-  ),
+  width: '74',
+  height: '74',
+  viewBox: '0 0 74 74',
+  'aria-hidden': 'true',
+  focusable: 'false',
  });
  svg.dataset.v4cDonutSvg = '1';
 
@@ -331,22 +355,23 @@ function execV4cBuildOpenDonutCard(data) {
     'stroke-dashoffset': (-accLen).toFixed(2),
    });
    arc.dataset.v4cDonutArc = s.key;
-   arc.addEventListener('click', () => {
+   arc.addEventListener('click', ev => {
+    ev.stopPropagation();
     execDrill('kpi_tasks', {
      title: execT('열린 업무 · ' + s.label, 'Open Tasks · ' + s.label),
      initialTaskFilter: s.key,
-    }, svgWrap);
+    }, donutTrigger);
    });
    ringGroup.append(arc);
    accLen += segLen;
   }
  }
  svg.append(ringGroup);
- svg.append(execV4cSvg('text', { x: String(cx), y: '42', 'text-anchor': 'middle', class: 'v4c-donut-total' }, String(openTotal)));
- svg.append(execV4cSvg('text', { x: String(cx), y: '54', 'text-anchor': 'middle', class: 'v4c-donut-sub' }, execT('열린 업무', 'Open')));
- svgWrap.append(svg);
+ svg.append(execV4cSvg('text', { x: String(cx), y: '36', 'text-anchor': 'middle', class: 'v4c-donut-total' }, String(openTotal)));
+ svg.append(execV4cSvg('text', { x: String(cx), y: '47', 'text-anchor': 'middle', class: 'v4c-donut-sub' }, execT('열린 업무', 'Open')));
+ donutTrigger.append(svg);
 
- // Adjacent interactive legend + strictly separate overlapping Overdue pill
+ // Adjacent interactive 3-row legend + strictly separate overlapping Overdue pill
  const legend = execEl('div', 'v4c-donut-legend');
  for (const s of slices) {
   const pct = openTotal > 0 ? ((s.count / openTotal) * 100).toFixed(1) : '0.0';
@@ -376,16 +401,15 @@ function execV4cBuildOpenDonutCard(data) {
   legend.append(rowBtn);
  }
 
- // Overlapping overdue kept STRICTLY outside the 100% mutually exclusive donut!
  const sepRow = execEl('div', 'v4c-donut-sep');
  sepRow.dataset.v4cOverdueSeparate = '1';
- sepRow.append(execEl('span', 'v4c-donut-sep-lbl', execT('중첩 지연 (열린 업무 내)', 'Overlapping overdue')));
+ sepRow.append(execEl('span', 'v4c-donut-sep-lbl', execT('중첩 지연', 'Overdue')));
  const overBtn = execEl('button', 'exec-tag exec-tag-btn ' + (overdue > 0 ? 'is-red' : ''));
  overBtn.type = 'button';
  overBtn.dataset.execKey = 'v4c-donut:overdue';
  overBtn.dataset.v4cDonutOverdue = String(overdue);
  overBtn.textContent = overdue > 0
-  ? execT('지연 ' + overdue + '건 별도', 'Overdue ' + overdue + ' sep')
+  ? execT('중첩 지연 ' + overdue + '건 별도', 'Overdue ' + overdue + ' sep')
   : execT('지연 0건', 'Overdue 0');
  overBtn.setAttribute('aria-label', execT('중첩 지연 업무 ' + overdue + '건 별도 목록 열기', 'Open ' + overdue + ' overdue tasks'));
  overBtn.addEventListener('click', ev => {
@@ -397,16 +421,112 @@ function execV4cBuildOpenDonutCard(data) {
  sepRow.append(overBtn);
  legend.append(sepRow);
 
- body.append(svgWrap, legend);
+ body.append(donutTrigger, legend);
  card.append(head, body);
  return card;
 }
 
-function execV4cBuildChartsRow(data) {
- const row = execEl('section', 'v4c-charts-row');
- row.id = 'execV4cChartsRow';
- row.setAttribute('aria-label', execT('업무 완료 추이 및 열린 업무 구성', 'Task completion trend and open composition'));
- row.append(execV4cBuildCompletionLineCard(data), execV4cBuildOpenDonutCard(data));
+// --- Row 1 Card 3: Human Decisions Pending + Concise Live Bot Status ---
+function execV4cBuildDecisionsCard(data) {
+ const k = (data && data.kpis) || {};
+ const decs = k.ceo_decisions || {};
+ const bots = k.bots || {};
+ const decTotal = execNum(decs.total);
+ const apprPending = execNum(decs.approvals_pending);
+ const otherDec = Math.max(0, decTotal - apprPending);
+ const botOnline = execNum(bots.online);
+ const botTotal = execNum(bots.total);
+ const botWorking = execNum(bots.working_now);
+
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card' + (decTotal > 0 ? ' is-warn' : ''));
+ card.id = 'execV4cDecisionsCard';
+ card.dataset.v4cChart = 'decisions-kpi';
+
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('사람 결정 대기', 'Human Decisions'));
+ head.append(title, execEl('span', 'v4c-row1-meta', execT('현재 스냅샷', 'Snapshot')));
+
+ const body = execEl('div', 'v4c-stat-body');
+ const decBtn = execEl('button', 'v4c-big-val-btn');
+ decBtn.type = 'button';
+ decBtn.id = 'execKpiDecisions';
+ decBtn.dataset.execKey = 'execKpiDecisions';
+ decBtn.setAttribute('aria-label', execT('사람 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending decisions'));
+ decBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (decTotal > 0 ? ' is-warn' : ''), decTotal + execT('건', '')));
+ decBtn.addEventListener('click', ev => execDrill('kpi_decisions', { title: execT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, ev.currentTarget));
+
+ const decSub = execEl('div', 'v4c-stat-sub', execT(
+  '승인 ' + apprPending + ' · 확인/장애 ' + otherDec,
+  'Approvals ' + apprPending + ' · Other ' + otherDec,
+ ));
+
+ const botBtn = execEl('button', 'v4c-inline-bot-btn');
+ botBtn.type = 'button';
+ botBtn.id = 'execKpiBots';
+ botBtn.dataset.execKey = 'execKpiBots';
+ botBtn.setAttribute('aria-label', execT('봇 실행 상태 상세 열기: 온라인 ' + botOnline + ' / 전체 ' + botTotal, 'Open bot status details'));
+ botBtn.append(
+  execEl('span', 'v4c-inline-bot-lbl', execT('봇 온라인', 'Bots online')),
+  execEl('strong', 'exec-num' + (botOnline > 0 ? ' is-teal-txt' : ''), botOnline + ' / ' + botTotal + (botWorking > 0 ? execT(' (실행 ' + botWorking + ')', ' (' + botWorking + ' work)') : '')),
+ );
+ botBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 실행 상태 · 활동 시간', 'Bot Execution & Activity') }, ev.currentTarget));
+
+ body.append(decBtn, decSub, botBtn);
+ card.append(head, body);
+ return card;
+}
+
+// --- Row 1 Card 4: Observed Utilization (Wall-Clock vs Bot-Hours Honest Gate) ---
+function execV4cBuildUtilizationCard(data) {
+ const act = (data && data.activity_time) || {};
+ const winKey = execStr(data && data.window) || execV4State.window || '7d';
+ const winTag = winKey === '24h' ? '24h' : winKey === '30d' ? execT('30일', '30d') : execT('7일', '7d');
+ const measured = Boolean(act.has_history && act.utilization_pct !== null && act.utilization_pct !== undefined);
+ const valStr = measured ? (Math.round(Number(act.utilization_pct)) + '%') : execT('미측정', 'Unmeasured');
+ const covPct = execNum(act.coverage_pct);
+ const wallH = execNum(act.wall_clock_observed_hours);
+ const obsBotH = execNum(act.observed_bot_hours);
+ const denomBotH = execNum(act.denominator_bot_hours);
+ const botCnt = execNum(act.bot_count || (Array.isArray(act.by_bot) ? act.by_bot.length : (data && data.kpis && data.kpis.bots ? data.kpis.bots.total : 0)));
+
+ const card = execEl('article', 'exec-panel v4c-row1-card v4c-card');
+ card.id = 'execV4cUtilizationCard';
+ card.dataset.v4cChart = 'utilization-kpi';
+
+ const head = execEl('div', 'exec-panel-head v4c-row1-head');
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('관측 가동률 (' + winTag + ')', 'Observed Util (' + winTag + ')'));
+ head.append(title, execEl('span', 'v4c-row1-meta', execT('관측률 ' + covPct + '%', 'Cov ' + covPct + '%')));
+
+ const body = execEl('div', 'v4c-stat-body');
+ const utilBtn = execEl('button', 'v4c-big-val-btn');
+ utilBtn.type = 'button';
+ utilBtn.id = 'execKpiUtilization';
+ utilBtn.dataset.execKey = 'execKpiUtilization';
+ utilBtn.setAttribute('aria-label', execT('관측 가동률 ' + valStr + ' · 활동 시간 상세 열기', 'Observed utilization ' + valStr + ' · open activity detail'));
+ utilBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (measured ? ' is-teal' : ' is-muted-val'), valStr));
+ utilBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 활동 시간 · 관측 가동률', 'Bot Activity & Utilization') }, ev.currentTarget));
+
+ const wallSub = execEl('div', 'v4c-stat-sub', execT('벽시계 수집 ' + wallH + 'h (' + botCnt + '봇)', 'Wall-clock ' + wallH + 'h (' + botCnt + ' bots)'));
+ const botHSub = execEl('div', 'v4c-stat-sub', execT('합산 ' + obsBotH + ' / ' + denomBotH + ' 봇·시간', 'Sum ' + obsBotH + ' / ' + denomBotH + ' bot-hrs'));
+
+ body.append(utilBtn, wallSub, botHSub);
+ card.append(head, body);
+ return card;
+}
+
+// --- Unified Row 1: ONE Equal-Height 4-Card Strip (replaces legacy 6-KPI + separate Charts row) ---
+function execV4cBuildUnifiedRow1(data) {
+ const row = execEl('section', 'v4c-row1');
+ row.id = 'execKpiStrip';
+ row.dataset.v4cRow1 = 'unified-4card';
+ row.setAttribute('role', 'region');
+ row.setAttribute('aria-label', execT('전사 핵심 지표 및 추이', 'Executive KPIs & Trends'));
+ row.append(
+  execV4cBuildCompletionLineCard(data),
+  execV4cBuildOpenDonutCard(data),
+  execV4cBuildDecisionsCard(data),
+  execV4cBuildUtilizationCard(data),
+ );
  return row;
 }
 
@@ -419,7 +539,6 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  const wrap = execEl('div', 'v4c-org-wrap');
  wrap.dataset.v4cChart = 'org-stacked-bars';
 
- // Legend clarifying absolute scaling & overlapping warning separation
  const legend = execEl('div', 'v4c-legend');
  for (const [cls, lbl] of [
   ['is-done', execT('완료(' + winTag + ')', 'Done(' + winTag + ')')],
@@ -433,7 +552,7 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   item.append(sw, document.createTextNode(lbl));
   legend.append(item);
  }
- legend.append(execEl('span', 'v4c-lg-note', execT('최대 조직(' + maxDisplayTotal + ') 비례 · 지연/막힘 중첩 분리', 'Scaled to max org (' + maxDisplayTotal + ') · warnings separate')));
+ legend.append(execEl('span', 'v4c-lg-note', execT('최대(' + maxDisplayTotal + ') 비례', 'Max(' + maxDisplayTotal + ') scale')));
  wrap.append(legend);
 
  const scroll = execEl('div', 'exec-table-scroll');
@@ -441,10 +560,10 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  const thead = document.createElement('thead');
  const hr = document.createElement('tr');
  for (const [lbl, w, align] of [
-  [execT('조직', 'Org'), '24%', ''],
-  [execT('봇', 'Bots'), '10%', 'center'],
-  [execT('규모 비례 분포 + 건수', 'Volume-Scaled Mix & Counts'), '46%', ''],
-  [execT('중첩 경고', 'Warnings'), '20%', 'right'],
+  [execT('조직', 'Org'), '23%', ''],
+  [execT('봇', 'Bots'), '9%', 'center'],
+  [execT('규모 비례 분포 + 건수', 'Volume-Scaled Mix'), '50%', ''],
+  [execT('경고', 'Warn'), '18%', 'right'],
  ]) {
   const th = execEl('th', '', lbl);
   th.style.width = w;
@@ -454,7 +573,7 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  thead.append(hr);
 
  const tbody = document.createElement('tbody');
- const rowsToShow = expanded ? orgs : orgs.slice(0, 7);
+ const rowsToShow = expanded ? orgs : orgs.slice(0, 6);
  for (const org of rowsToShow) {
   const tr = document.createElement('tr');
   const orgKey = org.id == null ? 'unassigned' : String(org.id);
@@ -465,20 +584,17 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   const displayTotal = execV4cOrgDisplayTotal(org);
   const scalePct = maxDisplayTotal > 0 ? Math.min(100, (displayTotal / maxDisplayTotal) * 100) : 0;
 
-  // Col 1: Org name
   const tdName = document.createElement('td');
   const nameBtn = execCellBtn('exec-row-btn', org.name + ' ' + execT('조직 상세 보기', 'open org details'), 'org-row:' + orgKey, 'org-name', trig => execDrill('org_detail', { org }, trig));
-  nameBtn.append(execEl('span', 'exec-cell-title', org.name), execEl('span', 'exec-cell-sub', org.lead_summary || execT('담당 리드 미지정', 'No lead')));
+  nameBtn.append(execEl('span', 'exec-cell-title', org.name));
   tdName.append(nameBtn);
 
-  // Col 2: Bot count
   const tdBots = document.createElement('td');
   tdBots.style.textAlign = 'center';
   const botBtn = execCellBtn('exec-cell-btn exec-cell-btn--num exec-num', org.name + ' ' + execT('소속 봇 ' + execNum(org.bot_count) + '개 보기', 'open ' + execNum(org.bot_count) + ' bots'), 'org-bots:' + orgKey, 'org-bots', trig => execDrill('org_detail', { org, focusSection: 'bots' }, trig));
   botBtn.textContent = String(execNum(org.bot_count));
   tdBots.append(botBtn);
 
-  // Col 3: Absolute-scaled stacked bar + exact clickable counts
   const tdBar = document.createElement('td');
   const barBox = execEl('div', 'v4c-org-bar-box');
   const track = execEl('div', 'v4c-stack-outer');
@@ -508,9 +624,7 @@ function execV4cBuildOrgStackedTable(data, expanded) {
    }
    track.append(inner);
   }
-  // Empty 0-task org leaves the 10px proportional track cleanly empty (exact `총 0` shown right below).
 
-  // Clickable count breakdown preserving PR #495 data-exec-cell contracts
   const countsRow = execEl('div', 'v4c-org-counts');
   countsRow.append(execEl('strong', 'v4c-org-tot', execT('총 ' + displayTotal, 'Tot ' + displayTotal)));
 
@@ -532,7 +646,6 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   barBox.append(track, countsRow);
   tdBar.append(barBox);
 
-  // Col 4: Separate overlapping warning pill
   const tdSt = document.createElement('td');
   tdSt.style.textAlign = 'right';
   const stInfo = execOrgStatusTag(org);
@@ -545,7 +658,6 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   tbody.append(tr);
  }
 
- // Explicit honest summary footer row: 기간 완료 + 현재 열린 (표시 합계)
  const sumDone = orgs.reduce((s, o) => s + execNum(o.window_done), 0);
  const sumInProg = orgs.reduce((s, o) => s + execNum(o.in_progress), 0);
  const sumRev = orgs.reduce((s, o) => s + execNum(o.review), 0);
@@ -578,11 +690,11 @@ function execV4cBuildOrgStackedTable(data, expanded) {
  return wrap;
 }
 
-// --- Chart ④: 02 Business Result vs Target (Bullet Chart + ↑/↓ + >=3 readings gate) ---
+// --- Chart ④: 02 Business Result vs Target (Compact 1-Row Horizontal Bullet Grid) ---
 function execV4cBuildMiniSparkline(readings) {
- const W = 54;
- const H = 18;
- const pad = 2.5;
+ const W = 46;
+ const H = 16;
+ const pad = 2;
  const vals = readings.map(r => Number(r.value)).filter(Number.isFinite);
  if (vals.length < 3) return null;
  const minV = Math.min(...vals);
@@ -610,7 +722,7 @@ function execV4cBuildMiniSparkline(readings) {
  svg.append(execV4cSvg('circle', {
   cx: last[0].toFixed(1),
   cy: last[1].toFixed(1),
-  r: '2.2',
+  r: '2',
   class: 'v4c-mini-spark-dot',
  }));
  return svg;
@@ -629,8 +741,8 @@ function execV4cBuildBusinessBullets(data, expanded) {
  legend.append(
   swActual,
   execEl('span', 'v4c-lg-item', execT('| 확정 목표선', '| Confirmed target')),
-  execEl('span', 'v4c-lg-item', execT('↓ 감소 목표(좌측 양호)', '↓ Lower better')),
-  execEl('span', 'v4c-lg-note', execT('이력 3회+ 추이선', 'Line gate >=3')),
+  execEl('span', 'v4c-lg-item', execT('↓ 감소 목표', '↓ Lower better')),
+  execEl('span', 'v4c-lg-note', execT('3회+ 추이선', '>=3 spark')),
  );
  wrap.append(legend);
 
@@ -657,28 +769,22 @@ function execV4cBuildBusinessBullets(data, expanded) {
   const item = execEl('div', 'v4c-biz-item');
   item.dataset.v4cBizId = String(biz.id);
 
-  // Row header: business name + measure + native window + direction + status badge
-  const topRow = execEl('div', 'v4c-biz-top');
+  // Col 1: Business name + measure + native window + ↑/↓
   const nameBtn = execCellBtn('exec-row-btn v4c-biz-name-btn', biz.name + ' ' + execT('사업 상세 보기', 'open business details'), 'biz-row:' + biz.id, 'biz-name', trig => execDrill('business_detail', { business: biz }, trig));
   const titleLine = execEl('span', 'v4c-biz-title-line');
   titleLine.append(execEl('span', 'exec-cell-title', biz.name));
-  if (nativeWinLabel) titleLine.append(execEl('span', 'v4c-win-badge', nativeWinLabel));
   const dirBadge = execEl('span', 'v4c-dir-badge' + (better === 'down' ? ' is-down' : ''), dirArrow);
   dirBadge.dataset.v4cBetter = better;
   dirBadge.setAttribute('aria-label', better === 'down' ? execT('낮을수록 양호', 'Lower is better') : execT('높을수록 양호', 'Higher is better'));
   titleLine.append(dirBadge);
-  nameBtn.append(titleLine, execEl('span', 'exec-cell-sub', biz.measure_name || biz.goal || execT('목표 미입력', 'No goal')));
+  const measSub = [biz.measure_name || biz.goal || execT('목표 미입력', 'No goal'), nativeWinLabel ? ('(' + nativeWinLabel + ')') : ''].filter(Boolean).join(' ');
+  nameBtn.append(titleLine, execEl('span', 'exec-cell-sub v4c-biz-sub', measSub));
 
-  const stInfo = execBizStatusTag(biz);
-  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: 'status' }, trig));
-  stBtn.textContent = stInfo.text;
-  topRow.append(nameBtn, stBtn);
-
-  // Middle Bullet Chart button (clicks -> #detail/business/:id?section=measures)
+  // Col 2: Bullet track + >=3 sparkline gate + readout
   const curStr = hasVal ? execFormatNumber(curVal, unitLabel) : execT('미측정', 'Unmeasured');
   const tgtStr = targetConfirmed
-   ? ((better === 'down' ? '≤ ' : execT('목표 ', 'Target ')) + execFormatNumber(tgtVal, unitLabel) + ' ' + dirArrow)
-   : execT('목표 미확정', 'Target unconfirmed');
+   ? ((better === 'down' ? '≤ ' : execT('목표 ', 'Tgt ')) + execFormatNumber(tgtVal, unitLabel) + ' ' + dirArrow)
+   : execT('목표 미확정', 'Unconfirmed');
   const resBtn = execCellBtn(
    'exec-cell-btn exec-cell-btn--block v4c-bullet-btn',
    biz.name + ' ' + execT('실적 ' + curStr + ' / ' + tgtStr + ' · 측정 상세 보기', 'actual ' + curStr + ' / ' + tgtStr),
@@ -714,18 +820,17 @@ function execV4cBuildBusinessBullets(data, expanded) {
    track.append(fill, tgtLine);
    trackWrap.append(track);
   } else {
-   const unconf = execEl('span', 'v4c-bullet-unconfirmed', execT('확정 목표 없음 · 목표선 생략', 'No confirmed target · line omitted'));
+   const unconf = execEl('span', 'v4c-bullet-unconfirmed', execT('목표 미확정·생략', 'Target omitted'));
    unconf.dataset.v4cTargetOmitted = '1';
    trackWrap.append(unconf);
   }
 
-  // Phase 2 conditional mini-line gate: ONLY render sparkline when reading_count >= 3!
   const trendBox = execEl('div', 'v4c-bullet-trend');
   const spark = readingCount >= 3 ? execV4cBuildMiniSparkline(recentReadings) : null;
   if (spark) {
    trendBox.append(spark);
   } else {
-   const gateLbl = execEl('span', 'v4c-reading-gate', execT('이력 ' + readingCount + '회', readingCount + ' reads'));
+   const gateLbl = execEl('span', 'v4c-reading-gate', execT(readingCount + '회', readingCount + 'x'));
    gateLbl.dataset.v4cSparkline = 'gated';
    trendBox.append(gateLbl);
   }
@@ -739,8 +844,13 @@ function execV4cBuildBusinessBullets(data, expanded) {
   bulletRow.append(trackWrap, trendBox, numBox);
   resBtn.append(bulletRow);
 
-  // Bottom compact meta row preserving biz-steps and biz-due cell buttons
-  const metaRow = execEl('div', 'v4c-biz-meta-row');
+  // Col 3: Compact status + inline steps/due buttons (preserves all cell contracts!)
+  const sideCol = execEl('div', 'v4c-biz-side');
+  const stInfo = execBizStatusTag(biz);
+  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: 'status' }, trig));
+  stBtn.textContent = stInfo.text;
+
+  const linksRow = execEl('div', 'v4c-biz-links');
   const steps = biz.task_steps || {};
   const stepsLinked = Boolean(steps.linked && execNum(steps.total) > 0);
   const stepsBtn = execCellBtn(
@@ -751,8 +861,8 @@ function execV4cBuildBusinessBullets(data, expanded) {
    trig => execDrill('business_detail', { business: biz, focusSection: 'steps' }, trig),
   );
   stepsBtn.textContent = stepsLinked
-   ? execT('작업 ' + execNum(steps.done) + '/' + execNum(steps.total), 'Steps ' + execNum(steps.done) + '/' + execNum(steps.total))
-   : execT('작업 미연결', 'Unlinked');
+   ? (execNum(steps.done) + '/' + execNum(steps.total))
+   : execT('미연결', '0');
 
   const dueTxt = execShortDateKst(biz.target_by || biz.review_at) || '-';
   const dueBtn = execCellBtn(
@@ -762,12 +872,11 @@ function execV4cBuildBusinessBullets(data, expanded) {
    'biz-due',
    trig => execDrill('business_detail', { business: biz, focusSection: 'schedule' }, trig),
   );
-  dueBtn.textContent = execT('기한 ' + dueTxt, 'Due ' + dueTxt);
+  dueBtn.textContent = dueTxt;
+  linksRow.append(stepsBtn, dueBtn);
+  sideCol.append(stBtn, linksRow);
 
-  const readStr = biz.read_at ? (execT('측정 ', 'Read ') + execShortDateKst(biz.read_at)) : execT('측정 없음', 'No reading');
-  metaRow.append(stepsBtn, dueBtn, execEl('span', 'v4c-biz-read-at', readStr));
-
-  item.append(topRow, resBtn, metaRow);
+  item.append(nameBtn, resBtn, sideCol);
   list.append(item);
  }
 
@@ -775,10 +884,11 @@ function execV4cBuildBusinessBullets(data, expanded) {
  return wrap;
 }
 
-// --- Chart ⑤: 03 Ops 5-Bucket Queue Age Histogram ---
+// --- Chart ⑤: 03 Ops 5-Bucket Queue Age Histogram (with snapshot age_as_of boundary) ---
 function execV4cBuildOpsAgeHistogram(data) {
  const ops = (data && data.operations) || {};
  const hist = ops.queue_age_histogram || null;
+ const asOfIso = execStr((hist && (hist.as_of_iso || hist.snapshot_at)) || (data && data.snapshot_at) || '');
  const defaultDefs = [
   { key: 'lt1h', label: '<1시간' },
   { key: '1_6h', label: '1-6시간' },
@@ -800,10 +910,11 @@ function execV4cBuildOpsAgeHistogram(data) {
 
  const wrap = execEl('div', 'v4c-hist-wrap');
  wrap.dataset.v4cChart = 'ops-age-histogram';
+ wrap.dataset.v4cAsOf = asOfIso;
  wrap.append(
   execEl('div', 'v4c-hist-banner', execT(
-   '현재 미전달 ' + totalUndeliv + '건 실제 age(sent_at) 스냅샷 · 막대 클릭 → 큐 상세',
-   totalUndeliv + ' undelivered live age(sent_at) · click bar for queue detail',
+   '미전달 ' + totalUndeliv + '건 경과시간(sent_at) · 클릭 → 큐 상세',
+   totalUndeliv + ' undelivered age(sent_at) · click for queue detail',
   )),
  );
 
@@ -821,7 +932,7 @@ function execV4cBuildOpsAgeHistogram(data) {
   const maxCnt = Math.max(1, ...buckets.map(b => execNum(b.count)));
   const rows = cfg.compactZero && cfg.total > 0
    ? buckets.filter(b => execNum(b.count) > 0)
-   : buckets;
+   : (cfg.compactZero && cfg.total === 0 ? buckets.slice(-2) : buckets);
 
   for (const b of rows) {
    const cnt = execNum(b.count);
@@ -850,9 +961,10 @@ function execV4cBuildOpsAgeHistogram(data) {
     execEl('span', 'v4c-hist-cnt' + (cnt === maxCnt && cnt > 0 ? ' is-peak' : ''), String(cnt)),
    );
    rowBtn.addEventListener('click', ev => {
-    if (cfg.tab === 'human') execOpenHumanQueue({ ageBucket: b.key }, ev.currentTarget);
-    else if (cfg.tab === 'orphan') execOpenBotQueue({ focusOrphans: true, ageBucket: b.key }, ev.currentTarget);
-    else execOpenBotQueue({ ageBucket: b.key }, ev.currentTarget);
+    const qOpts = { ageBucket: b.key, ageAsOf: asOfIso, expectedBucketCount: cnt };
+    if (cfg.tab === 'human') execOpenHumanQueue(qOpts, ev.currentTarget);
+    else if (cfg.tab === 'orphan') execOpenBotQueue({ ...qOpts, focusOrphans: true }, ev.currentTarget);
+    else execOpenBotQueue(qOpts, ev.currentTarget);
    });
    grp.append(rowBtn);
   }
@@ -864,7 +976,7 @@ function execV4cBuildOpsAgeHistogram(data) {
    tab: 'human',
    title: execT('사람 미확인', 'Human Unread'),
    total: execNum(human.total),
-   meta: execT('사람 대상 delivered=0', 'Human delivered=0'),
+   meta: execT('사람 delivered=0', 'Human delivered=0'),
    barCls: 'is-human',
    buckets: human.buckets,
    compactZero: false,
@@ -873,7 +985,7 @@ function execV4cBuildOpsAgeHistogram(data) {
    tab: 'bot',
    title: execT('봇 전달대기', 'Bot Delivery'),
    total: execNum(bot.total),
-   meta: execT('온라인 ' + execNum(bot.online_count) + ' · 오프라인 ' + execNum(bot.offline_count), 'Online ' + execNum(bot.online_count) + ' · Offline ' + execNum(bot.offline_count)),
+   meta: execT('온라인 ' + execNum(bot.online_count) + ' · 오프 ' + execNum(bot.offline_count), 'On ' + execNum(bot.online_count) + ' · Off ' + execNum(bot.offline_count)),
    metaCls: 'is-teal',
    barCls: 'is-bot',
    buckets: bot.buckets,
@@ -881,9 +993,9 @@ function execV4cBuildOpsAgeHistogram(data) {
   }),
   renderGroup({
    tab: 'orphan',
-   title: execT('고아/종결 릴레이', 'Orphan / Legacy'),
+   title: execT('고아/종결', 'Orphan'),
    total: execNum(orphan.total),
-   meta: execNum(orphan.total) > 0 ? execT('미등록 대상 분리', 'Unregistered target') : execT('0건 정상', '0 clean'),
+   meta: execNum(orphan.total) > 0 ? execT('미등록 분리', 'Legacy') : execT('0건', '0'),
    metaCls: execNum(orphan.total) > 0 ? 'is-amber' : '',
    barCls: 'is-orphan',
    buckets: orphan.buckets,
@@ -959,7 +1071,7 @@ function execV4cMatrixHeatmapTone(count, maxCount) {
 }
 
 if (typeof window !== 'undefined') {
- window.execV4cBuildChartsRow = execV4cBuildChartsRow;
+ window.execV4cBuildUnifiedRow1 = execV4cBuildUnifiedRow1;
  window.execV4cBuildOrgStackedTable = execV4cBuildOrgStackedTable;
  window.execV4cBuildBusinessBullets = execV4cBuildBusinessBullets;
  window.execV4cBuildOpsAgeHistogram = execV4cBuildOpsAgeHistogram;

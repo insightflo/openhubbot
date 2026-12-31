@@ -2,6 +2,18 @@
 // Companion module to 07e-exec-detail-workspace.js rendering Human Unread,
 // Bot Delivery, and Legacy Orphan full-width tables + server pagination.
 
+function execDwFormatKstHms(iso) {
+ const ms = Date.parse(execStr(iso));
+ if (!Number.isFinite(ms)) return '';
+ try {
+  return new Intl.DateTimeFormat('en-GB', {
+   timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  }).format(new Date(ms)) + ' KST';
+ } catch {
+  return '';
+ }
+}
+
 // --- 1. Full-Width Queue Detail Renderer (`#detail/queues`) ---
 function execDwRenderQueueDetail(host) {
  const tab = execDetailState.queueTab || 'bot';
@@ -63,6 +75,32 @@ function execDwRenderQueueDetail(host) {
   : execMakeStatusBanner('execBotQueueStatus', bSt);
  if (statusBanner) shell.append(statusBanner);
 
+ // Honest live-change notice when actual delivered=0 count changed since the clicked histogram snapshot
+ const liveDeltaCheck = (() => {
+  const st = tab === 'human' ? hSt : bSt;
+  if (!st.ageBucket || st.expectedBucketCount == null || st.loading || !st.data) return null;
+  if (tab === 'human' && (st.kind !== 'all' || st.roomId || execStr(st.searchQuery).trim())) return null;
+  if (tab === 'bot' && (st.statusFilter !== 'all' || st.botId || execStr(st.searchQuery).trim())) return null;
+  if (tab === 'orphan' && execStr(st.searchQuery).trim()) return null;
+  const actual = tab === 'human'
+   ? execNum(st.total)
+   : tab === 'bot'
+    ? execNum(st.filteredTotal)
+    : execNum(st.orphanFilteredTotal != null ? st.orphanFilteredTotal : st.orphanTotal);
+  const expected = execNum(st.expectedBucketCount);
+  if (actual === expected) return null;
+  return { expected, actual };
+ })();
+ if (liveDeltaCheck) {
+  const notice = execEl('div', 'exec-dw-status is-warn', execT(
+   '스냅샷 기준 ' + liveDeltaCheck.expected + '건 → 현재 미전달 ' + liveDeltaCheck.actual + '건 (실제 수신·확인 반영)',
+   'Snapshot ' + liveDeltaCheck.expected + ' → live undelivered ' + liveDeltaCheck.actual + ' (live delivery/ack reflected)',
+  ));
+  notice.dataset.execLiveDeltaNotice = '1';
+  notice.setAttribute('role', 'status');
+  shell.append(notice);
+ }
+
  // Shared search + filter + sort bar
  const curSt = tab === 'human' ? hSt : bSt;
  const controls = execEl('div', 'exec-dw-controls');
@@ -112,8 +150,14 @@ function execDwRenderQueueDetail(host) {
   }
   if (hSt.ageBucket) {
    const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(hSt.ageBucket) : hSt.ageBucket;
-   chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+   const refTime = hSt.ageAsOf ? execDwFormatKstHms(hSt.ageAsOf) : '';
+   const chipTxt = refTime
+    ? execT('경과: ' + aLbl + ' (' + refTime + ' 기준) ×', 'Age: ' + aLbl + ' (as of ' + refTime + ') ×')
+    : execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×');
+   chipRow.append(execBtn('exec-dw-chip is-active', chipTxt, () => {
     hSt.ageBucket = '';
+    hSt.ageAsOf = '';
+    hSt.expectedBucketCount = null;
     execDwSyncHistory('replace');
     void loadExecHumanUnread({ offset: 0 });
    }, { 'data-clear-age-bucket': hSt.ageBucket }));
@@ -142,16 +186,28 @@ function execDwRenderQueueDetail(host) {
   }
   if (bSt.ageBucket) {
    const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(bSt.ageBucket) : bSt.ageBucket;
-   chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+   const refTime = bSt.ageAsOf ? execDwFormatKstHms(bSt.ageAsOf) : '';
+   const chipTxt = refTime
+    ? execT('경과: ' + aLbl + ' (' + refTime + ' 기준) ×', 'Age: ' + aLbl + ' (as of ' + refTime + ') ×')
+    : execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×');
+   chipRow.append(execBtn('exec-dw-chip is-active', chipTxt, () => {
     bSt.ageBucket = '';
+    bSt.ageAsOf = '';
+    bSt.expectedBucketCount = null;
     execDwSyncHistory('replace');
     void loadExecBotDelivery({ offset: 0, orphanOffset: bSt.orphanOffset });
    }, { 'data-clear-age-bucket': bSt.ageBucket }));
   }
  } else if (bSt.ageBucket) {
   const aLbl = typeof execV4cAgeBucketLabel === 'function' ? execV4cAgeBucketLabel(bSt.ageBucket) : bSt.ageBucket;
-  chipRow.append(execBtn('exec-dw-chip is-active', execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×'), () => {
+  const refTime = bSt.ageAsOf ? execDwFormatKstHms(bSt.ageAsOf) : '';
+  const chipTxt = refTime
+   ? execT('경과: ' + aLbl + ' (' + refTime + ' 기준) ×', 'Age: ' + aLbl + ' (as of ' + refTime + ') ×')
+   : execT('경과: ' + aLbl + ' ×', 'Age: ' + aLbl + ' ×');
+  chipRow.append(execBtn('exec-dw-chip is-active', chipTxt, () => {
    bSt.ageBucket = '';
+   bSt.ageAsOf = '';
+   bSt.expectedBucketCount = null;
    execDwSyncHistory('replace');
    void loadExecBotDelivery({ offset: bSt.offset, orphanOffset: 0 });
   }, { 'data-clear-age-bucket': bSt.ageBucket }));

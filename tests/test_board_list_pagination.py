@@ -767,18 +767,18 @@ class BoardListPaginationStaticContractTests(unittest.TestCase):
         cls.onboarding_js = ONBOARDING_JS_PATH.read_text(encoding="utf-8")
 
     def test_module_counts_line_caps_and_trailing_newlines(self) -> None:
-        expected_counts = {"styles": 12, "markup": 3, "js": 49}
+        expected_counts = {"styles": 13, "markup": 3, "js": 50}
         modules: list[Path] = []
         for subdir, expected in expected_counts.items():
             category = sorted(p for p in (DASHBOARD_DIR / subdir).iterdir() if p.is_file())
             self.assertEqual(len(category), expected, f"unexpected {subdir} module count")
             modules.extend(category)
-        self.assertEqual(len(modules), 64)
+        self.assertEqual(len(modules), 66)
         template_includes = re.findall(
             r"<!-- @include ([^\s]+?) -->",
             (DASHBOARD_DIR / "index.template.html").read_text(encoding="utf-8"),
         )
-        self.assertEqual(len(template_includes), 64)
+        self.assertEqual(len(template_includes), 66)
         self.assertEqual(
             sorted(template_includes),
             sorted(m.relative_to(DASHBOARD_DIR).as_posix() for m in modules),
