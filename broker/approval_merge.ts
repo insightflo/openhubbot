@@ -32,7 +32,7 @@ const OPEN_LOOKBACK_MS = 14 * DAY_MS;
 const ANSWERED_LOOKBACK_MS = DAY_MS;
 const MAX_OTHERS = 8;
 /** Of what was answered already, only the likeliest: every one more makes the comparison slower. */
-const MAX_ANSWERED = 4;
+const MAX_ANSWERED = 3;
 /** So many open requests are looked through for those worth comparing. */
 const MAX_OPEN = 100;
 const TITLE_MAX = 300;

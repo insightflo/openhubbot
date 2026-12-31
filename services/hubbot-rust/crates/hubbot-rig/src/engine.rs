@@ -23,7 +23,9 @@ use crate::config::{
     progress_heartbeat_interval_ms_from_env, progress_heartbeat_max_count_from_env,
     text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
 };
-use crate::config::{HubBotConfig, is_opencode_free_model, report_coalesce_ms_from_env};
+use crate::config::{
+    HubBotConfig, ReasoningEffort, is_opencode_free_model, report_coalesce_ms_from_env,
+};
 use crate::decision::{self, DecisionFactPlan};
 use crate::deferred_queue::{DeferredReportQueue, is_urgent_report_bypass};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
@@ -7590,8 +7592,10 @@ impl HubBotEngine {
         if !new.is_object() || others.is_empty() {
             return SameRequestsResponse::failed("nothing to compare");
         }
+        // A person may be looking at the card meanwhile, and the prompt leads
+        // through the parts by itself.
         let llm = match self.background_llm_client(config).await {
-            Ok(client) => client,
+            Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
             Err(error) => return SameRequestsResponse::failed(error),
         };
         let started = Instant::now();
