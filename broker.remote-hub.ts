@@ -26911,7 +26911,7 @@ const approvalMerge: ApprovalMerge = createApprovalMerge({
       new: asked,
       others,
       config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: waiting ? hubBotRustTimeoutMs(45_000) : hubBotRustRoutineTimeoutMs() });
+    }, { timeoutMs: waiting ? Math.min(hubBotRustTimeoutMs(45_000), 45_000) : hubBotRustRoutineTimeoutMs() });
     if (!result.ok || result.status < 200 || result.status >= 300 || result.data?.ok !== true || !Array.isArray(result.data.same)) return null;
     return result.data.same.map(Number).filter(Number.isInteger);
   },
@@ -29038,6 +29038,8 @@ async function route(req: Request, url: URL): Promise<Response> {
           bindPeerIdentity(req, body, ["requester_id"]);
           const answered = await alreadyAnsweredForHubBot(body);
           if (answered) return answered;
+          // HubBot gave up waiting: it would never hear of this card and make another one.
+          if (req.signal.aborted) return Response.json({ error: "request_aborted" }, { status: 499 });
           const result = handleCreateHumanApproval(body);
           return Response.json({ ok: true, approval: result.approval }, { status: 201 });
         }

@@ -136,6 +136,11 @@ pub struct DecideApprovalRequest {
 
 const DEFAULT_BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 const ROUTINE_RUN_BROKER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Before the hub makes a card it may look, for up to 45 seconds, whether the
+/// person answered that question already. Giving up earlier would leave a card
+/// that HubBot knows nothing of: what it promises to run on approval is lost,
+/// and HubBot asks the same thing again.
+const DECISION_CARD_BROKER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Defect reports are strictly fail-quiet telemetry: even a slow or wedged
 /// broker must never be allowed to hold (or delay) a user turn behind this
 /// call, so it carries its own short request timeout.
@@ -1612,7 +1617,13 @@ impl BrokerClient {
         &self,
         request: &CreateDecisionCardRequest,
     ) -> Result<Value, BrokerError> {
-        self.post_serialized("/api/approvals", request).await
+        let body = self.body_value(request)?;
+        self.send_json(
+            self.request(Method::POST, "/api/approvals")
+                .json(&body)
+                .timeout(DECISION_CARD_BROKER_TIMEOUT),
+        )
+        .await
     }
 
     /// Record a structured approval decision from the typed wire payload.
@@ -3713,6 +3724,12 @@ mod tests {
             client.list_routines().await,
             Err(BrokerError::Transport(_))
         ));
+
+        // Making a decision card waits for the hub's look at earlier answers.
+        client
+            .create_decision_card(&CreateDecisionCardRequest::default())
+            .await
+            .expect("a slow answer still counts");
 
         // run_routine_now overrides the client default timeout, sends {"async": true},
         // and accepts both 202 queued and 200 legacy synchronous responses.
