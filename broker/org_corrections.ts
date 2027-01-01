@@ -314,13 +314,12 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
   }
 
   /** Nobody calls a bot again for a step whose wake-ups are used up. Once it speaks, it gets a full count of them. */
-  function wakeAgain(row: CorrectionRow, slotId: number, nowMs: number): void {
+  function wakeAgainSlot(slotId: number, nowMs: number): boolean {
     const slot = getSlot(slotId);
-    if (!slot || !deps.mayAct()) return;
+    if (!slot || !deps.mayAct()) return false;
     // The wake-up only looks a day back.
     const at = Date.parse(slot.scheduled_at) > nowMs - WAKE_REACH_MS ? slot.scheduled_at : iso(nowMs);
-    if (!deps.setSlot(slotId, { status: "pending", scheduled_at: at, note: "담당이 다시 연결되어 허브봇이 놓친 일정을 다시 깨움" })) return;
-    db.run("UPDATE org_corrections SET before_json = ? WHERE id = ?", [JSON.stringify({ ...beforeOf(row), woken_again: iso(nowMs) }), row.id]);
+    return deps.setSlot(slotId, { status: "pending", scheduled_at: at, note: "담당이 다시 연결되어 허브봇이 놓친 일정을 다시 깨움" });
   }
 
   /** Looks at every correction that is due. Costs no LLM call. Returns those that are settled now. */
@@ -328,13 +327,26 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
     const settled: CorrectionRow[] = [];
     for (const row of db.query("SELECT * FROM org_corrections WHERE state = 'watching' AND check_at <= ? ORDER BY id LIMIT 40").all(iso(nowMs)) as CorrectionRow[]) {
       const found = look(row, nowMs);
+      let state = found.state;
+      let outcome = found.outcome;
+      let again = found.again;
+      let beforeJson = row.before_json;
+      if (found.wake) {
+        if (wakeAgainSlot(found.wake, nowMs)) {
+          beforeJson = JSON.stringify({ ...beforeOf(row), woken_again: iso(nowMs) });
+        } else {
+          // Keep watching without claiming a wake-up when autonomy is off or the slot update failed.
+          state = "watching";
+          outcome = "다시 연결됐으나 놓친 일정을 아직 깨우지 못함";
+          again = nowMs + HOUR_MS;
+        }
+      }
       const next: CorrectionRow = {
-        ...row, state: found.state, outcome: found.outcome, by_person: found.byPerson ? 1 : 0, checked_at: iso(nowMs),
-        check_at: found.state === "watching" ? iso(found.again ?? nowMs + HOUR_MS) : row.check_at,
+        ...row, before_json: beforeJson, state, outcome, by_person: found.byPerson ? 1 : 0, checked_at: iso(nowMs),
+        check_at: state === "watching" ? iso(again ?? nowMs + HOUR_MS) : row.check_at,
       };
-      db.run("UPDATE org_corrections SET state = ?, outcome = ?, by_person = ?, checked_at = ?, check_at = ? WHERE id = ?",
-        [next.state, next.outcome, next.by_person, next.checked_at, next.check_at, row.id]);
-      if (found.wake) wakeAgain(row, found.wake, nowMs);
+      db.run("UPDATE org_corrections SET before_json = ?, state = ?, outcome = ?, by_person = ?, checked_at = ?, check_at = ? WHERE id = ?",
+        [next.before_json, next.state, next.outcome, next.by_person, next.checked_at, next.check_at, row.id]);
       if (next.state !== "watching") settled.push(next);
     }
     return settled;

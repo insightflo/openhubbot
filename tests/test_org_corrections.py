@@ -7,8 +7,12 @@ Bot names here are arbitrary: corrections must work on any hub.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import time
+import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from tests.test_hubbot_ops import _wait_for
@@ -413,6 +417,59 @@ class OrgCorrectionTests(OrgReviewCase):
         self.sqlite_exec("UPDATE org_corrections SET before_json = json_set(before_json, '$.woken_again', ?), check_at = ?", (ago(hours=4), ago(minutes=1)))
         self.assertIn("그대로임", self.correction("failed")["outcome"])
 
+    def test_wake_again_updates_slot_before_outcome_and_does_not_claim_wake_when_autonomy_off(self) -> None:
+        task_id, due = self.slept_through(hours=30)
+        self.engine.answer = lambda case: fix(case, "reconnect")
+        self.begin()
+        self.correction("watching", act="reconnect")
+        # Turn autonomy off before the bot replies: wakeAgainSlot cannot act, so outcome must not falsely claim wake-up.
+        status, payload = self.put_config({"action_autonomy": "ask_each"})
+        self.assertEqual(status, 200, payload)
+        original_slot = self.wakes(due)
+        self.say(self.worker, "hubbot", "다시 연결되었습니다", ago(minutes=0))
+        self.later(1)
+        checked = _wait_for(
+            lambda: next(
+                (
+                    row
+                    for row in self.sqlite_all(
+                        "SELECT state, outcome, before_json, checked_at FROM org_corrections WHERE act = 'reconnect' AND checked_at != '' ORDER BY id DESC LIMIT 1"
+                    )
+                ),
+                None,
+            ),
+            description="check while autonomy is off",
+        )
+        self.assertEqual(checked[0], "watching")
+        self.assertNotIn("다시 깨움", checked[1])
+        self.assertIn("깨우지 못함", checked[1])
+        self.assertNotIn("woken_again", json.loads(checked[2]))
+        self.assertEqual(self.wakes(due), original_slot)
+
+        # Re-enable autonomy and re-check: the moment "다시 깨움" is visible, slot and before_json.woken_again must already be updated.
+        self.allow_alone()
+        self.later(1)
+        outcome, before_json, wakeup_count, skip_reason, scheduled_at = _wait_for(
+            lambda: next(
+                iter(
+                    self.sqlite_all(
+                        """SELECT c.outcome, c.before_json, s.wakeup_count, s.last_wakeup_skip_reason, s.scheduled_at
+                           FROM org_corrections c
+                           JOIN bot_schedules s ON s.id = c.slot_id
+                           WHERE c.act = 'reconnect' AND c.outcome LIKE '%다시 깨움%'
+                           ORDER BY c.id DESC LIMIT 1"""
+                    )
+                ),
+                None,
+            ),
+            description="atomic wake-up snapshot",
+        )
+        self.assertIn("다시 깨움", outcome)
+        self.assertTrue(json.loads(before_json).get("woken_again"))
+        self.assertGreater(scheduled_at, ago(hours=1))
+        self.assertLess(wakeup_count, 3)
+        self.assertNotEqual(skip_reason, "max_wakeups_reached")
+
     def test_a_step_that_was_answered_was_not_slept_through(self) -> None:
         said = self.say(self.worker, "hubbot", "확인했습니다", ago(hours=1))
         self.slept_through(reply=said)
@@ -481,4 +538,103 @@ class OrgCorrectionTests(OrgReviewCase):
         self.assertEqual(status, 200, payload)
         found = json.dumps(payload, ensure_ascii=False)
         self.assertIn("끝난 업무 정리", found)
+
+
+class OrgCorrectionWakeOrderUnitTests(unittest.TestCase):
+    def test_check_runs_set_slot_before_writing_wake_outcome_and_handles_set_slot_failure(self) -> None:
+        bun = shutil.which("bun")
+        self.assertIsNotNone(bun, "bun is required to run broker unit assertions")
+        module_path = (Path(__file__).resolve().parents[1] / "broker" / "org_corrections.ts").as_posix()
+        script = f"""
+import {{ Database }} from "bun:sqlite";
+import {{ createOrgCorrections, ensureOrgCorrectionsSchema }} from {json.dumps(module_path)};
+
+function setup(nowMs) {{
+  const db = new Database(":memory:");
+  ensureOrgCorrectionsSchema(db);
+  db.run("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, status TEXT, assignees_json TEXT, auto_created INTEGER, status_changed_by TEXT)");
+  db.run("CREATE TABLE bot_schedules (id INTEGER PRIMARY KEY, bot_id TEXT, status TEXT, scheduled_at TEXT, updated_at TEXT, updated_by TEXT, last_wakeup_reply_message_id INTEGER)");
+  db.run("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT, sent_at TEXT, from_kind TEXT)");
+  db.run("CREATE TABLE shared_states (bot_id TEXT, updated_at TEXT)");
+  db.run("CREATE TABLE activity_events (object_key TEXT, actor_id TEXT, created_at TEXT)");
+  const oldIso = new Date(nowMs - 30 * 3600_000).toISOString();
+  const atIso = new Date(nowMs - 3600_000).toISOString();
+  const spokeIso = new Date(nowMs - 10_000).toISOString();
+  const dueIso = new Date(nowMs - 60_000).toISOString();
+  db.run("INSERT INTO tasks VALUES (1, '배치', 'in_progress', '[\\"w1\\"]', 1, NULL)");
+  db.run("INSERT INTO bot_schedules VALUES (10, 'w1', 'pending', ?, ?, 'hubbot', NULL)", [oldIso, oldIso]);
+  db.run("INSERT INTO messages (from_id, sent_at, from_kind) VALUES ('w1', ?, 'bot')", [spokeIso]);
+  db.run("INSERT INTO org_corrections (case_key, act, task_id, slot_id, bot_id, title, before_json, quote, reason, at, state, check_at) VALUES ('task:1', 'reconnect', 1, 10, 'w1', '배치', '{{}}', 'q', 'r', ?, 'watching', ?)", [atIso, dueIso]);
+  return {{ db, oldIso }};
+}}
+
+const nowMs = Date.parse("2027-01-01T18:00:00.000Z");
+
+// 1. Success path: inside setSlot, org_corrections MUST NOT yet say "다시 깨움" or have woken_again.
+{{
+  const {{ db, oldIso }} = setup(nowMs);
+  let observedDuringSetSlot = null;
+  let setSlotPatch = null;
+  const oc = createOrgCorrections({{
+    db,
+    mayAct: () => true,
+    listBots: () => [],
+    isHuman: () => false,
+    peerLabel: (id) => id,
+    closeTask: () => false,
+    setSlot: (slotId, patch) => {{
+      setSlotPatch = {{ slotId, patch }};
+      observedDuringSetSlot = db.query("SELECT outcome, before_json FROM org_corrections WHERE id = 1").get();
+      db.run("UPDATE bot_schedules SET scheduled_at = ? WHERE id = ?", [patch.scheduled_at, slotId]);
+      return true;
+    }},
+    bookSlot: () => null,
+    moveTask: () => false,
+    reconnect: () => true,
+    sendToBot: () => null,
+    hubBotId: "hubbot",
+  }});
+  oc.check(nowMs);
+  const after = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+  const slotAfter = db.query("SELECT scheduled_at FROM bot_schedules WHERE id = 10").get();
+  if (!setSlotPatch || setSlotPatch.slotId !== 10) throw new Error("setSlot was not called");
+  if (observedDuringSetSlot.outcome.includes("다시 깨움")) throw new Error("outcome was written before setSlot!");
+  if (JSON.parse(observedDuringSetSlot.before_json).woken_again) throw new Error("woken_again was written before setSlot!");
+  if (after.state !== "watching" || !after.outcome.includes("다시 깨움")) throw new Error("expected wake outcome after setSlot");
+  if (JSON.parse(after.before_json).woken_again !== new Date(nowMs).toISOString()) throw new Error("expected woken_again after setSlot");
+  if (!(slotAfter.scheduled_at > oldIso)) throw new Error("expected scheduled_at moved forward");
+}}
+
+// 2. Failure path: setSlot returns false -> MUST NOT falsely record "다시 깨움" or woken_again.
+{{
+  const {{ db, oldIso }} = setup(nowMs);
+  const oc = createOrgCorrections({{
+    db,
+    mayAct: () => true,
+    listBots: () => [],
+    isHuman: () => false,
+    peerLabel: (id) => id,
+    closeTask: () => false,
+    setSlot: () => false,
+    bookSlot: () => null,
+    moveTask: () => false,
+    reconnect: () => true,
+    sendToBot: () => null,
+    hubBotId: "hubbot",
+  }});
+  oc.check(nowMs);
+  const after = db.query("SELECT state, outcome, before_json, check_at FROM org_corrections WHERE id = 1").get();
+  const slotAfter = db.query("SELECT scheduled_at FROM bot_schedules WHERE id = 10").get();
+  if (after.state !== "watching") throw new Error("expected state=watching on setSlot failure");
+  if (after.outcome.includes("다시 깨움")) throw new Error("falsely recorded wake outcome on setSlot failure!");
+  if (JSON.parse(after.before_json).woken_again) throw new Error("falsely recorded woken_again on setSlot failure!");
+  if (slotAfter.scheduled_at !== oldIso) throw new Error("slot should stay unchanged on failure");
+  if (!(after.check_at > new Date(nowMs).toISOString())) throw new Error("expected check_at scheduled for retry");
+}}
+
+console.log("OK");
+"""
+        done = subprocess.run([bun, "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, 0, f"stdout={done.stdout}\nstderr={done.stderr}")
+        self.assertEqual(done.stdout.strip(), "OK")
 
