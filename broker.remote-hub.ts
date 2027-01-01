@@ -24,6 +24,7 @@ import {
 } from "node:crypto";
 import { RequestValidationError, fetchOgPreview, inspectLinkSafety } from "./broker/link_preview";
 import { WebFetchError, fetchWebPage } from "./broker/web_fetch";
+import { WebObserveError, observeWebPage } from "./broker/web_browser_adapter";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
 import {
   DEFAULT_NOTIFY_MODE,
@@ -5773,6 +5774,20 @@ async function handleHubBotRoute(req: Request, url: URL, path: string, method: s
         { status: error.status },
       );
     }
+    if (error instanceof WebObserveError) {
+      return Response.json(
+        {
+          ok: false,
+          error: error.code,
+          message: error.message,
+          ...(error.cancelUnconfirmed ? { cancel_unconfirmed: true } : {}),
+          ...(typeof error.quarantinedSlots === "number" && error.quarantinedSlots > 0
+            ? { quarantined_slots: error.quarantinedSlots }
+            : {}),
+        },
+        { status: error.status, headers: { "Cache-Control": "no-store" } },
+      );
+    }
     throw error;
   }
 }
@@ -5905,6 +5920,65 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       getRuntimeSecrets: () => hubBotRustSecretValues(),
       redactFn: redactSecrets,
     });
+    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  }
+  if (method === "POST" && sub === "/internal/web-observe") {
+    if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
+    if (HUB_TOKEN && (requestAuthSources.get(req) !== "bearer" || requestCaller(req)?.kind !== "hub")) {
+      return Response.json(
+        { ok: false, error: "unauthorized" },
+        { status: 401, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const rawIp = brokerServer?.requestIP(req)?.address ?? "";
+    const normIp = rawIp.startsWith("::ffff:") ? rawIp.slice(7) : rawIp;
+    if ((normIp && !isLoopbackHost(normIp)) || req.headers.get("cf-connecting-ip")) {
+      return Response.json(
+        { ok: false, error: "loopback_required", message: "internal web-observe requires loopback" },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const body = await readJsonObject(req);
+    const result = await observeWebPage(
+      body,
+      {
+        getRuntimeSecrets: () => hubBotRustSecretValues(),
+        redactFn: redactSecrets,
+        auditLog: (ev) => {
+          const isDefaultPort =
+            (ev.scheme === "http:" && ev.port === 80) ||
+            (ev.scheme === "https:" && ev.port === 443);
+          const portSuffix = ev.port && !isDefaultPort ? `:${ev.port}` : "";
+          const originLabel = ev.host ? `${ev.scheme}//${ev.host}${portSuffix}` : "unknown";
+          insertActivityEvent({
+            kind: "web_observe",
+            objectKey: `hubbot:web_observe:${ev.job_id}`,
+            actorId: ev.owner_actor_id,
+            summary: `웹 관측(${ev.mode}): ${originLabel} [path:${ev.path_hash}] (${ev.ok ? "ok" : ev.error ?? "error"})`,
+            payload: {
+              job_id: ev.job_id,
+              owner_actor_id: ev.owner_actor_id,
+              scheme: ev.scheme,
+              host: ev.host,
+              port: ev.port,
+              path_hash: ev.path_hash,
+              mode: ev.mode,
+              status: ev.status,
+              ok: ev.ok,
+              ...(ev.error ? { error: ev.error } : {}),
+              ...(ev.cancel_unconfirmed ? { cancel_unconfirmed: true } : {}),
+              ...(typeof ev.quarantined_slots === "number" && ev.quarantined_slots > 0
+                ? { quarantined_slots: ev.quarantined_slots }
+                : {}),
+              duration_ms: ev.duration_ms,
+              session_id: ev.session_id,
+              engine: ev.engine,
+            },
+          });
+        },
+      },
+      req.signal,
+    );
     return Response.json(result, { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "POST" && sub === "/internal/post") {
@@ -29632,6 +29706,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
+    (method === "POST" && path === "/hubbot/internal/web-observe") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/share-files") ||
     (method === "POST" && path === "/hubbot/internal/confirm-cards") ||

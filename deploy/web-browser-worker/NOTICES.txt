@@ -1,0 +1,21 @@
+Third-Party Notices for Isolated Web Browser Worker Blueprint
+=============================================================
+
+1. blood-browser
+   Repository: https://github.com/context-dot-dev/blood-browser
+   Version:    v0.1.14 (commit f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa)
+   Artifact:   blood-browser-linux-arm64.gz (13,749,960 bytes)
+   SHA-256:    f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d
+   License:    MIT License
+
+   Note: The upstream `blood-browser` distribution embeds third-party
+   components governed by their respective licenses. When building or
+   redistributing container images containing the `blood-browser` binary,
+   retain the upstream `LICENSE` and embedded third-party `NOTICES` files
+   alongside `/usr/share/doc/blood-browser/NOTICES.txt`.
+
+2. Security Disclaimer
+   Pinning a release version and SHA-256 checksum verifies artifact integrity
+   only. `blood-browser` v0.1.14 is pre-alpha software with zero external
+   security audit and an unaudited custom TLS stack; it MUST remain strictly
+   isolated from host networks, host filesystems, and all credentials.

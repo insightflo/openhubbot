@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 /// Current wall-clock context reported by the broker for the signed-in user.
 ///
@@ -340,6 +341,82 @@ pub struct WebFetchResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebFetchOutcome {
     Ok(WebFetchResult),
+    Rejected { code: String, message: String },
+}
+
+/// Known broker-side isolated web-observe rejection codes. Every one of these
+/// is an expected policy/feature/runtime outcome (never a public GitHub defect
+/// issue), so the client maps them to [`WebObserveOutcome::Rejected`] instead
+/// of [`BrokerError`].
+pub const WEB_OBSERVE_ERROR_CODES: [&str; 11] = [
+    "web_browser_disabled",
+    "invalid_url",
+    "private_address_blocked",
+    "origin_not_allowed",
+    "url_contains_secret_or_pii",
+    "mode_not_allowed",
+    "worker_timeout",
+    "worker_unavailable",
+    "worker_busy",
+    "response_too_large",
+    "cancelled",
+];
+
+/// One sanitized hyperlink returned by `web_observe` (`mode = "extract_links"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebObserveLink {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub href: String,
+}
+
+/// One successful `POST /api/hubbot/internal/web-observe` payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebObserveResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub owner_actor_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub final_url: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub observed_at: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub untrusted_fence: String,
+    #[serde(default)]
+    pub boundary_note: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub links: Vec<WebObserveLink>,
+    #[serde(default)]
+    pub screenshot_base64: String,
+    #[serde(default)]
+    pub screenshot_bytes: usize,
+    #[serde(default)]
+    pub total_chars: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Result of one broker isolated web observation: either bounded untrusted
+/// observation data or a known, non-defect rejection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebObserveOutcome {
+    Ok(Box<WebObserveResult>),
     Rejected { code: String, message: String },
 }
 
@@ -1323,6 +1400,145 @@ impl BrokerClient {
         let result: WebFetchResult = serde_json::from_value(value)
             .map_err(|_| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
         Ok(WebFetchOutcome::Ok(result))
+    }
+
+    /// Observe one public web page through the broker's isolated web-observe
+    /// adapter (`POST /api/hubbot/internal/web-observe`).
+    ///
+    /// Actively cancels the in-flight HTTP request when `cancellation` fires
+    /// via `tokio::select!`, returning a non-defect [`WebObserveOutcome::Rejected`]
+    /// with `code = "cancelled"` so cancelled turns abort worker work cleanly.
+    pub async fn web_observe(
+        &self,
+        url: &str,
+        mode: &str,
+        max_chars: Option<usize>,
+        timeout_ms: Option<u64>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<WebObserveOutcome, BrokerError> {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(WebObserveOutcome::Rejected {
+                code: "cancelled".to_owned(),
+                message: "요청이 취소되어 웹 관측을 중단했습니다.".to_owned(),
+            });
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("url".to_owned(), Value::String(url.to_owned()));
+        body.insert("mode".to_owned(), Value::String(mode.to_owned()));
+        if let Some(max_chars) = max_chars {
+            body.insert(
+                "max_chars".to_owned(),
+                Value::Number(serde_json::Number::from(max_chars)),
+            );
+        }
+        if let Some(timeout_ms) = timeout_ms {
+            body.insert(
+                "timeout_ms".to_owned(),
+                Value::Number(serde_json::Number::from(timeout_ms)),
+            );
+        }
+
+        let send_fut = self
+            .request(Method::POST, "/api/hubbot/internal/web-observe")
+            .timeout(Duration::from_secs(28))
+            .json(&Value::Object(body))
+            .send();
+
+        let response = match cancellation {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return Ok(WebObserveOutcome::Rejected {
+                            code: "cancelled".to_owned(),
+                            message: "요청이 취소되어 웹 관측을 중단했습니다.".to_owned(),
+                        });
+                    }
+                    res = send_fut => res
+                        .map_err(|error| {
+                            BrokerError::Transport(sanitize_web_observe_message(
+                                &error.to_string(),
+                                url,
+                                &self.redactor,
+                            ))
+                        })?,
+                }
+            }
+            None => send_fut.await.map_err(|error| {
+                BrokerError::Transport(sanitize_web_observe_message(
+                    &error.to_string(),
+                    url,
+                    &self.redactor,
+                ))
+            })?,
+        };
+
+        let status = response.status().as_u16();
+        let bytes = match cancellation {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return Ok(WebObserveOutcome::Rejected {
+                            code: "cancelled".to_owned(),
+                            message: "요청이 취소되어 웹 관측을 중단했습니다.".to_owned(),
+                        });
+                    }
+                    res = response.bytes() => res
+                        .map_err(|error| {
+                            BrokerError::Transport(sanitize_web_observe_message(
+                                &error.to_string(),
+                                url,
+                                &self.redactor,
+                            ))
+                        })?,
+                }
+            }
+            None => response.bytes().await.map_err(|error| {
+                BrokerError::Transport(sanitize_web_observe_message(
+                    &error.to_string(),
+                    url,
+                    &self.redactor,
+                ))
+            })?,
+        };
+
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        if let Some(value) = parsed.as_ref() {
+            let ok_false = value.get("ok").and_then(Value::as_bool) == Some(false);
+            if ok_false && let Some(code) = value.get("error").and_then(Value::as_str) {
+                if WEB_OBSERVE_ERROR_CODES.contains(&code) {
+                    let message = value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    return Ok(WebObserveOutcome::Rejected {
+                        code: code.to_owned(),
+                        message: sanitize_web_observe_message(message, url, &self.redactor),
+                    });
+                }
+                if !(200..300).contains(&status) {
+                    return Err(BrokerError::Status {
+                        status,
+                        body: "web_observe_rejected".to_owned(),
+                    });
+                }
+                return Err(BrokerError::Decode(
+                    "web_observe_unknown_error_code".to_owned(),
+                ));
+            }
+        }
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "web_observe_request_failed".to_owned(),
+            });
+        }
+        let value = parsed
+            .ok_or_else(|| BrokerError::Decode("web_observe_response_malformed".to_owned()))?;
+        let result: WebObserveResult = serde_json::from_value(value)
+            .map_err(|_| BrokerError::Decode("web_observe_response_malformed".to_owned()))?;
+        Ok(WebObserveOutcome::Ok(Box::new(result)))
     }
 
     /// List chat rooms, optionally filtering by room kind and search text.
@@ -2400,6 +2616,33 @@ fn sanitize_web_fetch_message(
         redacted.replace(trimmed_url, "[URL]")
     };
     without_url.trim().to_owned()
+}
+
+/// Sanitize `web_observe` error messages so neither the full URL nor any raw
+/// path segments (e.g. `/invite/SECRET`) or query strings (`?token=SECRET`)
+/// can ever appear in returned error strings or logs.
+fn sanitize_web_observe_message(
+    message: &str,
+    request_url: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    let mut cleaned = sanitize_web_fetch_message(message, request_url, redactor);
+    if let Ok(parsed) = reqwest::Url::parse(request_url.trim()) {
+        let path = parsed.path();
+        if let Some(query) = parsed.query()
+            && !query.is_empty()
+        {
+            if !path.is_empty() && path != "/" {
+                cleaned = cleaned.replace(&format!("{path}?{query}"), "[PATH]");
+            }
+            cleaned = cleaned.replace(&format!("?{query}"), "[QUERY]");
+            cleaned = cleaned.replace(query, "[QUERY]");
+        }
+        if !path.is_empty() && path != "/" {
+            cleaned = cleaned.replace(path, "[PATH]");
+        }
+    }
+    cleaned.trim().to_owned()
 }
 
 fn validate_loopback_base_url(raw: &str) -> Result<(), BrokerError> {

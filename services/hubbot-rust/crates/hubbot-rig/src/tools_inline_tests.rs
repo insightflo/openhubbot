@@ -6809,11 +6809,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_81_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        80,
-        "TOOL_REGISTRY must cover exactly 80 tools"
+        81,
+        "TOOL_REGISTRY must cover exactly 81 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6827,8 +6827,8 @@ fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        80,
-        "tool definitions must expose 80 tools"
+        81,
+        "tool definitions must expose 81 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6921,7 +6921,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 42, "ACTION_READ must cover exactly 42");
+    assert_eq!(count(ACTION_READ), 43, "ACTION_READ must cover exactly 43");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 9);
@@ -6936,7 +6936,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 25, "exactly 25 read-only inspections");
+    assert_eq!(inspections, 26, "exactly 26 read-only inspections");
 }
 
 #[test]
@@ -7396,7 +7396,7 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_57_core_and_81_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
@@ -7494,7 +7494,12 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     assert_eq!(chat_default.len(), 57);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
-    for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
+    for excluded in [
+        "plan_mission",
+        "launch_mission",
+        "suppress_false_positive",
+        "web_observe",
+    ] {
         assert!(
             !chat_default_set.contains(excluded),
             "Extended-only tool `{excluded}` must be excluded when extended_tools=false"
@@ -7502,7 +7507,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 80);
+    assert_eq!(chat_extended.len(), 81);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -7511,6 +7516,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
         "register_host_agent",
         "add_host_cli_bot",
         "suppress_false_positive",
+        "web_observe",
     ] {
         assert!(
             chat_extended_set.contains(extended),
@@ -8838,6 +8844,248 @@ async fn web_fetch_unknown_error_502_is_broker_error() {
 }
 
 #[test]
+fn web_observe_is_extended_read_only_with_budget_weight_2_and_not_routine_allowed() {
+    let spec = tool_spec("web_observe").expect("web_observe spec");
+    assert_eq!(spec.surface, ToolSurface::Extended);
+    assert_eq!(spec.action_kind, ACTION_READ);
+    assert_eq!(spec.budget_weight, 2);
+    assert!(spec.is_read_only_inspection);
+    assert!(is_read_only_inspection_tool("web_observe"));
+    assert!(!spec.routine_base_allowed);
+    assert!(!routine_tool_allowed("web_observe", false));
+    assert!(!routine_tool_allowed("web_observe", true));
+}
+
+#[test]
+fn web_observe_parse_rejects_mutating_and_credentialed_fields() {
+    for forbidden in [
+        "actions",
+        "evaluate",
+        "cookies",
+        "headers",
+        "storage_state",
+        "download",
+        "login",
+        "proxy",
+    ] {
+        let mut obj = serde_json::Map::new();
+        obj.insert("url".to_owned(), json!("https://example.com"));
+        obj.insert(forbidden.to_owned(), json!(true));
+        let err = parse_tool_call("web_observe", &Value::Object(obj))
+            .expect_err("forbidden field must be rejected");
+        assert!(err.contains(forbidden), "{err}");
+    }
+    assert!(
+        parse_tool_call(
+            "web_observe",
+            &json!({"url": "https://example.com", "mode": "click"})
+        )
+        .is_err()
+    );
+    assert!(parse_tool_call("web_observe", &json!({"url": "file:///etc/passwd"})).is_err());
+    let ok = parse_tool_call(
+        "web_observe",
+        &json!({
+            "url": "https://example.com:8443/invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET",
+            "mode": "extract_links"
+        }),
+    )
+    .expect("valid web_observe");
+    let summary = action_summary(&ok, &[]);
+    assert!(
+        !summary.contains("CANARY_PATH_SECRET"),
+        "summary must strip raw URL path segments: {summary}"
+    );
+    assert!(
+        !summary.contains("CANARY_QUERY_SECRET"),
+        "summary must strip query string: {summary}"
+    );
+    assert!(
+        summary.contains("https://example.com:8443"),
+        "summary should retain origin (scheme+host+port): {summary}"
+    );
+}
+
+#[tokio::test]
+async fn web_observe_zero_raw_path_in_success_and_error_outputs() {
+    // 1. Rejected broker message echoing raw path & query must have BOTH stripped.
+    let (client, _server) = client_and_server(|_| {
+        (
+            422,
+            json!({
+                "ok": false,
+                "error": "origin_not_allowed",
+                "message": "blocked /invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET"
+            }),
+        )
+    })
+    .await;
+    let action = HubBotAction::WebObserve {
+        url: "https://example.com/invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET".to_owned(),
+        mode: "extract_text".to_owned(),
+        max_chars: None,
+        timeout_ms: None,
+    };
+    let rejected = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!rejected.ok);
+    assert!(
+        !rejected.message.contains("CANARY_PATH_SECRET")
+            && !rejected.message.contains("CANARY_QUERY_SECRET"),
+        "error message must never leak raw path or query: {}",
+        rejected.message
+    );
+
+    // 2. Success result must strip raw path/query from final_url header & data.
+    let (ok_client, _ok_server) = client_and_server(|_| {
+        (
+            200,
+            json!({
+                "ok": true,
+                "job_id": "job-1",
+                "owner_actor_id": "hubbot",
+                "url": "https://example.com",
+                "final_url": "https://example.com/invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET",
+                "mode": "extract_text",
+                "engine": "blood-browser-v0.1.14",
+                "observed_at": "2027-01-01T00:00:00.000Z",
+                "session_id": "sess-1",
+                "title": "Public Page",
+                "content": "Safe page body"
+            }),
+        )
+    })
+    .await;
+    let ok_res = execute_broker_action(&action, &ok_client, &context(), "human").await;
+    assert!(ok_res.ok, "{ok_res:?}");
+    let serialized = serde_json::to_string(&ok_res.data).unwrap_or_default();
+    assert!(
+        !ok_res.message.contains("CANARY_PATH_SECRET")
+            && !ok_res.message.contains("CANARY_QUERY_SECRET")
+            && !serialized.contains("CANARY_PATH_SECRET")
+            && !serialized.contains("CANARY_QUERY_SECRET"),
+        "success output must strip raw path/query from final_url: msg={} data={}",
+        ok_res.message,
+        serialized
+    );
+    assert_eq!(ok_res.data["final_url"], json!("https://example.com"));
+}
+
+#[tokio::test]
+async fn web_observe_known_rejections_are_ok_false_without_broker_error() {
+    for code in crate::broker_client::WEB_OBSERVE_ERROR_CODES {
+        let (client, server) = client_and_server(move |request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/internal/web-observe");
+            (
+                422,
+                json!({
+                    "ok": false,
+                    "error": code,
+                    "message": "expected policy rejection"
+                }),
+            )
+        })
+        .await;
+        let action = HubBotAction::WebObserve {
+            url: "https://example.com".to_owned(),
+            mode: "extract_text".to_owned(),
+            max_chars: None,
+            timeout_ms: None,
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+        assert!(!result.ok, "{code}: {:?}", result);
+        assert_eq!(result.data["ok"], json!(false));
+        assert_eq!(result.data["error"], json!(code));
+        assert!(
+            !is_broker_error_result(&result),
+            "{code} must never leak as a broker defect: {:?}",
+            result
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn web_observe_unknown_error_502_is_broker_error() {
+    let (client, _server) = client_and_server(|_| {
+        (
+            502,
+            json!({"ok": false, "error": "unexpected_boom", "message": "boom"}),
+        )
+    })
+    .await;
+    let action = HubBotAction::WebObserve {
+        url: "https://example.com".to_owned(),
+        mode: "extract_text".to_owned(),
+        max_chars: None,
+        timeout_ms: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!result.ok);
+    assert!(is_broker_error_result(&result));
+}
+
+#[tokio::test]
+async fn web_observe_active_cancellation_token_aborts_inflight_call_promptly() {
+    use crate::execute_broker_action_with_jobs_cancellable;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    // Raw TCP listener that accepts the request and stalls forever without replying.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let client = BrokerClient::new(format!("http://{addr}"), "test-token").expect("client");
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let action = HubBotAction::WebObserve {
+        url: "https://example.com/slow".to_owned(),
+        mode: "extract_text".to_owned(),
+        max_chars: None,
+        timeout_ms: Some(20_000),
+    };
+    let result = execute_broker_action_with_jobs_cancellable(
+        &action,
+        &client,
+        &context(),
+        "human",
+        None,
+        None,
+        Some(&cancel),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    server_task.abort();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelled web_observe must abort promptly, took {elapsed:?}"
+    );
+    assert!(!result.ok);
+    assert_eq!(result.data["error"], json!("cancelled"));
+    assert!(
+        !is_broker_error_result(&result),
+        "cancellation must be non-defect Rejected: {:?}",
+        result
+    );
+}
+
+#[test]
 fn custom_skill_shapes_accept_2000_and_reject_invalid_unicode_and_single_line_breaks() {
     let peers = peers();
     let create =
@@ -9936,7 +10184,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (57, 23, 80)
+        (57, 24, 81)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);
