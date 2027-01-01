@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -189,6 +190,10 @@ class _SyntheticA1Env:
         working_directory: Optional[str] = None,
         on_restart_switch_proc_script: Optional[str] = None,
         fence_environment_file: Optional[str] = None,
+        fence_environment_files: Optional[List[str]] = None,
+        fence_environment: Optional[str] = None,
+        target_environment_files: Optional[List[str]] = None,
+        target_environment: Optional[str] = None,
         on_stop_shell: Optional[str] = None,
     ) -> None:
         pid_val = self.main_pid if main_pid is None else main_pid
@@ -198,11 +203,29 @@ class _SyntheticA1Env:
             else "{ path=/usr/local/bin/bun ; argv[]=/usr/local/bin/bun run broker.ts ; ignore_errors=no }"
         )
         wd_val = str(self.app_dir) if working_directory is None else working_directory
-        env_file_val = (
-            (fence_environment_file + " (ignore_errors=no)")
-            if fence_environment_file is not None
-            else ""
-        )
+
+        def _format_env_files(
+            single: Optional[str],
+            multi: Optional[List[str]],
+        ) -> str:
+            items: List[str] = []
+            if single is not None:
+                items.append(single)
+            if multi is not None:
+                items.extend(multi)
+            formatted: List[str] = []
+            for item in items:
+                if "(ignore_errors=" in item:
+                    formatted.append(item)
+                else:
+                    formatted.append(item + " (ignore_errors=no)")
+            return "\n".join(formatted)
+
+        fence_env_files_val = _format_env_files(fence_environment_file, fence_environment_files)
+        fence_env_inline_val = fence_environment if fence_environment is not None else ""
+        target_env_files_val = _format_env_files(None, target_environment_files)
+        target_env_inline_val = target_environment if target_environment is not None else ""
+
         restart_hook_lines = ""
         if on_restart_switch_proc_script is not None:
             proc_cmdline_path = str(self.proc_root / str(pid_val) / "cmdline")
@@ -256,21 +279,33 @@ class _SyntheticA1Env:
             "    esac\n"
             "  done\n"
             '  if [[ "$prop" == "ExecStart" && "$value_only" -eq 1 ]]; then\n'
-            '    printf "%s\\n" \'' + exec_val + "'\n"
+            '    printf "%s\\n" ' + shlex.quote(exec_val) + "\n"
             '  elif [[ "$prop" == "WorkingDirectory" && "$value_only" -eq 1 ]]; then\n'
-            '    printf "%s\\n" \'' + wd_val + "'\n"
+            '    printf "%s\\n" ' + shlex.quote(wd_val) + "\n"
             '  elif [[ "$prop" == "MainPID" && "$value_only" -eq 1 ]]; then\n'
             '    echo "' + str(pid_val) + '"\n'
-            '  elif [[ "$prop" == "EnvironmentFile" && "$value_only" -eq 1 ]]; then\n'
+            '  elif [[ "$prop" == "Environment" && "$value_only" -eq 1 ]]; then\n'
             '    if [[ "$target_svc" == "' + self.fence_service + '" ]]; then\n'
-            '      printf "%s\\n" \'' + env_file_val + "'\n"
+            '      printf "%s\\n" ' + shlex.quote(fence_env_inline_val) + "\n"
+            '    elif [[ "$target_svc" == "' + self.service + '" ]]; then\n'
+            '      printf "%s\\n" ' + shlex.quote(target_env_inline_val) + "\n"
             "    else\n"
             '      printf "\\n"\n'
             "    fi\n"
+            '  elif [[ "$prop" == "EnvironmentFiles" && "$value_only" -eq 1 ]]; then\n'
+            '    if [[ "$target_svc" == "' + self.fence_service + '" ]]; then\n'
+            '      printf "%s\\n" ' + shlex.quote(fence_env_files_val) + "\n"
+            '    elif [[ "$target_svc" == "' + self.service + '" ]]; then\n'
+            '      printf "%s\\n" ' + shlex.quote(target_env_files_val) + "\n"
+            "    else\n"
+            '      printf "\\n"\n'
+            "    fi\n"
+            '  elif [[ "$value_only" -eq 1 ]]; then\n'
+            '    printf "\\n"\n'
             "  else\n"
             '    echo "MainPID=' + str(pid_val) + '"\n'
-            '    printf "ExecStart=%s\\n" \'' + exec_val + "'\n"
-            '    printf "WorkingDirectory=%s\\n" \'' + wd_val + "'\n"
+            '    printf "ExecStart=%s\\n" ' + shlex.quote(exec_val) + "\n"
+            '    printf "WorkingDirectory=%s\\n" ' + shlex.quote(wd_val) + "\n"
             "  fi\n"
             "  exit 0\n"
             "fi\n"
@@ -2069,6 +2104,201 @@ class TestA1DeployGuard(unittest.TestCase):
                 self.assertFalse(report_b["fence_readiness_ok"])
                 self.assertEqual(report_b["fence_service_final_state"], "active")
                 self.assertTrue(report_b["manual_action_required"])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_40_inline_environment_hubbot_db_mismatch_fails_closed(self) -> None:
+        """Inline systemd Environment=HUBBOT_DB_PATH=... mismatch is rejected fail-closed (rc=20, 0 replaced, 0 restarts)."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: Mismatched inline Environment=HUBBOT_DB_PATH=... -> FAIL CLOSED Stage 2 (rc=20)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                wrong_hubbot_db = env.db_dir / "wrong-inline-hubbot.db"
+                wconn = sqlite3.connect(str(wrong_hubbot_db))
+                wconn.execute("CREATE TABLE hubbot_jobs (id INTEGER PRIMARY KEY, status TEXT)")
+                wconn.commit()
+                wconn.close()
+
+                env.set_fake_systemctl(
+                    fence_environment='RUST_LOG=info "HUBBOT_DB_PATH=' + str(wrong_hubbot_db) + '" OTHER="a b"'
+                )
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 20)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "preflight_checks")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertEqual(report["details"]["resolved_hubbot_db_path"], str(wrong_hubbot_db))
+                self.assertEqual(report["details"]["resolved_source"], "Environment")
+                self.assertEqual(env.systemctl_stop_invocations(), [])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case B: Matching inline Environment=HUBBOT_DB_PATH=... (with quoted tokens) -> PASSES (rc=0)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                env.set_fake_systemctl(
+                    fence_environment='RUST_LOG=info "HUBBOT_DB_PATH=' + str(env.hubbot_db) + '" EXTRA="hello world"'
+                )
+
+                rc_ok, report_ok, _ = env.run_cli()
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(report_ok["ok"])
+                self.assertEqual(report_ok["files_replaced"], 2)
+                self.assertEqual(report_ok["restarts_invoked"], 1)
+                live_chk = report_ok["preflight"]["live_service_db_check"]
+                self.assertTrue(live_chk["environment_checked"])
+                self.assertTrue(live_chk["environment_file_checked"])
+                self.assertEqual(live_chk["resolved_hubbot_db_path"], str(env.hubbot_db))
+                self.assertEqual(live_chk["resolved_hubbot_db_source"], "Environment")
+
+    def test_41_environment_files_plural_overrides_inline_environment(self) -> None:
+        """Systemd EnvironmentFiles (plural) overrides inline Environment=; mismatch or missing file fails closed (rc=20)."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: Inline Environment= matches, BUT EnvironmentFiles (plural) overrides to wrong DB -> FAIL CLOSED
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                wrong_db = env.db_dir / "override-wrong-hubbot.db"
+                wconn = sqlite3.connect(str(wrong_db))
+                wconn.execute("CREATE TABLE hubbot_jobs (id INTEGER PRIMARY KEY, status TEXT)")
+                wconn.commit()
+                wconn.close()
+
+                override_env_file = env.app_dir / "hubbot-override.env"
+                override_env_file.write_text("HUBBOT_DB_PATH=" + str(wrong_db) + "\n", encoding="utf-8")
+
+                env.set_fake_systemctl(
+                    fence_environment="HUBBOT_DB_PATH=" + str(env.hubbot_db),
+                    fence_environment_files=[str(override_env_file)],
+                )
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 20)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "preflight_checks")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertEqual(report["details"]["resolved_hubbot_db_path"], str(wrong_db))
+                self.assertEqual(
+                    report["details"]["resolved_source"],
+                    "EnvironmentFiles:" + str(override_env_file),
+                )
+                self.assertEqual(env.systemctl_stop_invocations(), [])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case B: Inline Environment= is wrong, BUT later EnvironmentFiles (plural) overrides to canonical DB -> PASSES
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                wrong_db = env.db_dir / "stale-inline.db"
+                wrong_db.write_bytes(b"not-used")
+                good_env_file = env.app_dir / "hubbot-good.env"
+                good_env_file.write_text("HUBBOT_DB_PATH=" + str(env.hubbot_db) + "\n", encoding="utf-8")
+
+                env.set_fake_systemctl(
+                    fence_environment="HUBBOT_DB_PATH=" + str(wrong_db),
+                    fence_environment_files=[str(good_env_file)],
+                )
+
+                rc_ok, report_ok, _ = env.run_cli()
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(report_ok["ok"])
+                live_chk = report_ok["preflight"]["live_service_db_check"]
+                self.assertEqual(live_chk["resolved_hubbot_db_path"], str(env.hubbot_db))
+                self.assertEqual(
+                    live_chk["resolved_hubbot_db_source"],
+                    "EnvironmentFiles:" + str(good_env_file),
+                )
+
+            # Case C: Missing non-ignore_errors file in EnvironmentFiles -> FAIL CLOSED (rc=20)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                missing_env = env.app_dir / "does-not-exist.env"
+                env.set_fake_systemctl(
+                    fence_environment="HUBBOT_DB_PATH=" + str(env.hubbot_db),
+                    fence_environment_files=[str(missing_env)],
+                )
+
+                rc_m, report_m, _ = env.run_cli()
+                self.assertEqual(rc_m, 20)
+                self.assertFalse(report_m["ok"])
+                self.assertEqual(report_m["failed_stage"], "preflight_checks")
+                self.assertEqual(report_m["files_replaced"], 0)
+                self.assertEqual(report_m["restarts_invoked"], 0)
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_42_target_service_inline_environment_claude_peers_db_mismatch_fails_closed(self) -> None:
+        """target_service inline Environment=CLAUDE_PEERS_DB=... mismatch against peers.db fails closed (rc=20)."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: Mismatched inline Environment=CLAUDE_PEERS_DB=... on target_service -> FAIL CLOSED (rc=20)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                wrong_peers_db = env.db_dir / "wrong-peers.db"
+                pconn = sqlite3.connect(str(wrong_peers_db))
+                pconn.execute("CREATE TABLE peers (id TEXT PRIMARY KEY)")
+                pconn.commit()
+                pconn.close()
+
+                env.set_fake_systemctl(
+                    target_environment="CLAUDE_PEERS_PORT=7899 CLAUDE_PEERS_DB=" + str(wrong_peers_db),
+                )
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 20)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "preflight_checks")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertEqual(report["details"]["target_service"], env.service)
+                self.assertEqual(report["details"]["resolved_peers_db_path"], str(wrong_peers_db))
+                self.assertEqual(report["details"]["resolved_source"], "Environment")
+                self.assertEqual(env.systemctl_stop_invocations(), [])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case B: Matching inline Environment=CLAUDE_PEERS_DB=... on target_service -> PASSES (rc=0)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                env.set_fake_systemctl(
+                    target_environment='CLAUDE_PEERS_PORT=7899 "CLAUDE_PEERS_DB=' + str(env.peers_db) + '"',
+                )
+
+                rc_ok, report_ok, _ = env.run_cli()
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(report_ok["ok"])
+                self.assertEqual(report_ok["files_replaced"], 2)
+                self.assertEqual(report_ok["restarts_invoked"], 1)
+                target_chk = report_ok["preflight"]["live_service_db_check"]["target_service_db_check"]
+                self.assertTrue(target_chk["environment_checked"])
+                self.assertTrue(target_chk["environment_file_checked"])
+                self.assertEqual(target_chk["resolved_peers_db_path"], str(env.peers_db))
+                self.assertEqual(target_chk["resolved_peers_db_source"], "Environment")
+
+            # Case C: target_service EnvironmentFiles overrides matching inline CLAUDE_PEERS_DB to wrong DB -> FAIL CLOSED
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                wrong_peers_db = env.db_dir / "override-wrong-peers.db"
+                pconn = sqlite3.connect(str(wrong_peers_db))
+                pconn.execute("CREATE TABLE peers (id TEXT PRIMARY KEY)")
+                pconn.commit()
+                pconn.close()
+
+                bad_broker_env = env.app_dir / "broker-override.env"
+                bad_broker_env.write_text("CLAUDE_PEERS_DB=" + str(wrong_peers_db) + "\n", encoding="utf-8")
+
+                env.set_fake_systemctl(
+                    target_environment="CLAUDE_PEERS_DB=" + str(env.peers_db),
+                    target_environment_files=[str(bad_broker_env)],
+                )
+
+                rc_ov, report_ov, _ = env.run_cli()
+                self.assertEqual(rc_ov, 20)
+                self.assertFalse(report_ov["ok"])
+                self.assertEqual(report_ov["failed_stage"], "preflight_checks")
+                self.assertEqual(report_ov["files_replaced"], 0)
+                self.assertEqual(report_ov["restarts_invoked"], 0)
+                self.assertEqual(report_ov["details"]["resolved_peers_db_path"], str(wrong_peers_db))
+                self.assertEqual(
+                    report_ov["details"]["resolved_source"],
+                    "EnvironmentFiles:" + str(bad_broker_env),
+                )
                 env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
 

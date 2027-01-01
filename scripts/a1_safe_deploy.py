@@ -265,8 +265,33 @@ def _validate_positive_timeout(raw_val: Any, context: str, default_val: float) -
     return float(raw_val)
 
 
+def _parse_systemd_inline_environment(raw: str) -> Dict[str, str]:
+    """Parse `systemctl show -p Environment --value` into {KEY: VALUE}.
+
+    Systemd emits space-separated `KEY=VALUE` tokens, double-quoting tokens
+    that contain whitespace or special characters.
+    """
+    result: Dict[str, str] = {}
+    text = raw.strip()
+    if not text:
+        return result
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError as exc:
+        raise ValueError("Failed to parse systemd Environment property: " + str(exc))
+    for token in tokens:
+        if "=" not in token:
+            continue
+        key, val = token.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        result[key] = val
+    return result
+
+
 def _parse_systemd_environment_files(raw: str) -> List[Tuple[str, bool]]:
-    """Parse `systemctl show -p EnvironmentFile --value` into [(path, ignore_errors), ...]."""
+    """Parse `systemctl show -p EnvironmentFiles --value` into [(path, ignore_errors), ...]."""
     entries: List[Tuple[str, bool]] = []
     text = raw.strip()
     if not text:
@@ -309,6 +334,146 @@ def _extract_env_var_from_file(env_file: Path, var_name: str) -> Optional[str]:
             val = val[1:-1]
         found = val
     return found
+
+
+def _resolve_systemd_unit_env_var(
+    systemctl_bin: str,
+    service: str,
+    var_name: str,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Resolve an env var from systemd unit `Environment` + `EnvironmentFiles` (plural).
+
+    Follows real systemd property names and precedence:
+    1. Inline `Environment` (`systemctl show -p Environment --value <service>`)
+    2. `EnvironmentFiles` (`systemctl show -p EnvironmentFiles --value <service>`) in order
+       (later entries override earlier entries and inline `Environment`).
+
+    Fails closed (EXIT_PREFLIGHT_CHECKS) if systemctl fails, `Environment` cannot be
+    parsed, or any non-`ignore_errors` file in `EnvironmentFiles` is missing/unreadable.
+    """
+    try:
+        inline_proc = _run_systemctl(
+            systemctl_bin,
+            ["show", "-p", "Environment", "--value", service],
+            timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "Failed to query systemd Environment for service " + service + ": " + str(exc),
+            {"service": service, "var_name": var_name},
+        )
+    if inline_proc.returncode != 0:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "systemctl show -p Environment --value failed for service "
+            + service
+            + " (rc="
+            + str(inline_proc.returncode)
+            + ")",
+            {
+                "service": service,
+                "var_name": var_name,
+                "returncode": inline_proc.returncode,
+                "stderr": inline_proc.stderr.strip(),
+            },
+        )
+    try:
+        inline_env = _parse_systemd_inline_environment(inline_proc.stdout)
+    except ValueError as exc:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "Failed to parse systemd Environment for service " + service + ": " + str(exc),
+            {"service": service, "var_name": var_name},
+        )
+
+    try:
+        files_proc = _run_systemctl(
+            systemctl_bin,
+            ["show", "-p", "EnvironmentFiles", "--value", service],
+            timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "Failed to query systemd EnvironmentFiles for service " + service + ": " + str(exc),
+            {"service": service, "var_name": var_name},
+        )
+    if files_proc.returncode != 0:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "systemctl show -p EnvironmentFiles --value failed for service "
+            + service
+            + " (rc="
+            + str(files_proc.returncode)
+            + ")",
+            {
+                "service": service,
+                "var_name": var_name,
+                "returncode": files_proc.returncode,
+                "stderr": files_proc.stderr.strip(),
+            },
+        )
+
+    env_files = _parse_systemd_environment_files(files_proc.stdout)
+    resolved_val: Optional[str] = None
+    resolved_source: Optional[str] = None
+    inline_val: Optional[str] = None
+    env_file_val: Optional[str] = None
+
+    if var_name in inline_env:
+        candidate_inline = inline_env[var_name].strip()
+        if candidate_inline:
+            inline_val = candidate_inline
+            resolved_val = candidate_inline
+            resolved_source = "Environment"
+
+    checked_env_files: List[str] = []
+    for env_file_str, ignore_errors in env_files:
+        env_file_path = Path(env_file_str)
+        if not env_file_path.is_file():
+            if ignore_errors:
+                continue
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Required EnvironmentFile for service " + service + " does not exist: " + env_file_str,
+                {"service": service, "environment_file": env_file_str, "var_name": var_name},
+            )
+        try:
+            found_val = _extract_env_var_from_file(env_file_path, var_name)
+        except (OSError, UnicodeDecodeError) as exc:
+            if ignore_errors:
+                continue
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Failed to read EnvironmentFile " + env_file_str + ": " + str(exc),
+                {"service": service, "environment_file": env_file_str, "var_name": var_name},
+            )
+        checked_env_files.append(env_file_str)
+        if found_val is not None and found_val.strip():
+            env_file_val = found_val.strip()
+            resolved_val = env_file_val
+            resolved_source = "EnvironmentFiles:" + env_file_str
+
+    meta: Dict[str, Any] = {
+        "service": service,
+        "var_name": var_name,
+        "environment_checked": True,
+        "environment_files_checked": True,
+        "environment_files": checked_env_files,
+        "inline_value": inline_val,
+        "environment_file_value": env_file_val,
+        "resolved_value": resolved_val,
+        "resolved_source": resolved_source,
+    }
+    return resolved_val, meta
 
 
 def _query_active_hubbot_jobs_on_conn(
@@ -1805,9 +1970,14 @@ def stage_preflight_checks(
     fence_cfg = plan["admission_fence"]
     live_service_db_check: Dict[str, Any] = {
         "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+        "environment_checked": False,
         "environment_file_checked": False,
         "environment_file_hubbot_db_path": None,
+        "resolved_hubbot_db_path": None,
+        "resolved_hubbot_db_source": None,
+        "fence_service_env": None,
         "expected_live_hubbot_db_path": fence_cfg.get("expected_live_hubbot_db_path"),
+        "target_service_db_check": None,
     }
 
     if fence_cfg.get("expected_live_hubbot_db_path"):
@@ -1835,69 +2005,28 @@ def stage_preflight_checks(
 
     if fence_cfg["mode"] == "quiesce_service":
         fence_service = str(fence_cfg["fence_service"])
-        try:
-            env_proc = _run_systemctl(
-                systemctl_bin,
-                ["show", "-p", "EnvironmentFile", "--value", fence_service],
-                timeout=30.0,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Failed to query systemd EnvironmentFile for fence_service " + fence_service + ": " + str(exc),
-                {"fence_service": fence_service},
-            )
-        if env_proc.returncode != 0:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "systemctl show -p EnvironmentFile --value failed for fence_service "
-                + fence_service
-                + " (rc="
-                + str(env_proc.returncode)
-                + ")",
-                {
-                    "fence_service": fence_service,
-                    "returncode": env_proc.returncode,
-                    "stderr": env_proc.stderr.strip(),
-                },
-            )
-        env_files = _parse_systemd_environment_files(env_proc.stdout)
+        env_hubbot_db_val, fence_env_meta = _resolve_systemd_unit_env_var(
+            systemctl_bin=systemctl_bin,
+            service=fence_service,
+            var_name="HUBBOT_DB_PATH",
+        )
+        live_service_db_check["environment_checked"] = True
         live_service_db_check["environment_file_checked"] = True
-        env_hubbot_db_val: Optional[str] = None
-        for env_file_str, ignore_errors in env_files:
-            env_file_path = Path(env_file_str)
-            if not env_file_path.is_file():
-                if ignore_errors:
-                    continue
-                raise DeployStageError(
-                    STAGE_PREFLIGHT_CHECKS,
-                    EXIT_PREFLIGHT_CHECKS,
-                    "Required EnvironmentFile for fence_service " + fence_service + " does not exist: " + env_file_str,
-                    {"fence_service": fence_service, "environment_file": env_file_str},
-                )
-            try:
-                found_val = _extract_env_var_from_file(env_file_path, "HUBBOT_DB_PATH")
-            except OSError as exc:
-                raise DeployStageError(
-                    STAGE_PREFLIGHT_CHECKS,
-                    EXIT_PREFLIGHT_CHECKS,
-                    "Failed to read EnvironmentFile " + env_file_str + ": " + str(exc),
-                    {"fence_service": fence_service, "environment_file": env_file_str},
-                )
-            if found_val is not None and found_val.strip():
-                env_hubbot_db_val = found_val.strip()
+        live_service_db_check["fence_service_env"] = fence_env_meta
 
         if env_hubbot_db_val is not None:
             live_service_db_check["environment_file_hubbot_db_path"] = env_hubbot_db_val
+            live_service_db_check["resolved_hubbot_db_path"] = env_hubbot_db_val
+            live_service_db_check["resolved_hubbot_db_source"] = fence_env_meta["resolved_source"]
             if not Path(env_hubbot_db_val).is_file():
                 raise DeployStageError(
                     STAGE_PREFLIGHT_CHECKS,
                     EXIT_PREFLIGHT_CHECKS,
-                    "Live service EnvironmentFile HUBBOT_DB_PATH does not exist: " + env_hubbot_db_val,
+                    "Live fence_service HUBBOT_DB_PATH does not exist: " + env_hubbot_db_val,
                     {
                         "fence_service": fence_service,
+                        "resolved_hubbot_db_path": env_hubbot_db_val,
+                        "resolved_source": fence_env_meta["resolved_source"],
                         "environment_file_hubbot_db_path": env_hubbot_db_val,
                     },
                 )
@@ -1907,9 +2036,11 @@ def stage_preflight_checks(
                 raise DeployStageError(
                     STAGE_PREFLIGHT_CHECKS,
                     EXIT_PREFLIGHT_CHECKS,
-                    "Failed to resolve canonical identity for EnvironmentFile HUBBOT_DB_PATH: " + str(exc),
+                    "Failed to resolve canonical identity for live fence_service HUBBOT_DB_PATH: " + str(exc),
                     {
                         "fence_service": fence_service,
+                        "resolved_hubbot_db_path": env_hubbot_db_val,
+                        "resolved_source": fence_env_meta["resolved_source"],
                         "environment_file_hubbot_db_path": env_hubbot_db_val,
                     },
                 )
@@ -1917,16 +2048,116 @@ def stage_preflight_checks(
                 raise DeployStageError(
                     STAGE_PREFLIGHT_CHECKS,
                     EXIT_PREFLIGHT_CHECKS,
-                    "Live service EnvironmentFile HUBBOT_DB_PATH canonical identity mismatch with backed-up "
+                    "Live fence_service HUBBOT_DB_PATH canonical identity mismatch with backed-up "
                     + str(plan["canonical_hubbot_db_name"]),
                     {
                         "fence_service": fence_service,
+                        "resolved_hubbot_db_path": env_hubbot_db_val,
+                        "resolved_source": fence_env_meta["resolved_source"],
                         "environment_file_hubbot_db_path": env_hubbot_db_val,
                         "live_service_identity": _identity_to_dict(env_db_id),
                         "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
                     },
                 )
 
+    target_service = str(plan["exec_check"]["service"])
+    peers_db_spec: Optional[Dict[str, Any]] = None
+    for db_spec in plan["databases"]:
+        if db_spec["name"] == "peers.db":
+            peers_db_spec = db_spec
+            break
+
+    env_peers_db_val, target_env_meta = _resolve_systemd_unit_env_var(
+        systemctl_bin=systemctl_bin,
+        service=target_service,
+        var_name="CLAUDE_PEERS_DB",
+    )
+    target_service_db_check: Dict[str, Any] = {
+        "target_service": target_service,
+        "environment_checked": True,
+        "environment_file_checked": True,
+        "target_service_env": target_env_meta,
+        "resolved_peers_db_path": env_peers_db_val,
+        "resolved_peers_db_source": target_env_meta["resolved_source"],
+        "canonical_identity": (
+            peers_db_spec["identity"] if peers_db_spec is not None else None
+        ),
+    }
+    if env_peers_db_val is not None:
+        if peers_db_spec is None:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Live target_service defines CLAUDE_PEERS_DB but peers.db is not in manifest databases[]",
+                {
+                    "target_service": target_service,
+                    "resolved_peers_db_path": env_peers_db_val,
+                    "resolved_source": target_env_meta["resolved_source"],
+                },
+            )
+        canonical_peers_identity = _identity_from_dict(peers_db_spec["identity"])
+        try:
+            live_peers_identity = _file_canonical_identity(str(peers_db_spec["path"]))
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Failed to re-verify canonical identity of peers DB "
+                + str(peers_db_spec["path"])
+                + ": "
+                + str(exc),
+                {"peers_db_path": str(peers_db_spec["path"])},
+            )
+        if live_peers_identity != canonical_peers_identity:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Canonical peers DB identity changed between Stage 1 and Stage 2",
+                {
+                    "expected_identity": _identity_to_dict(canonical_peers_identity),
+                    "actual_identity": _identity_to_dict(live_peers_identity),
+                },
+            )
+        if not Path(env_peers_db_val).is_file():
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Live target_service CLAUDE_PEERS_DB does not exist: " + env_peers_db_val,
+                {
+                    "target_service": target_service,
+                    "resolved_peers_db_path": env_peers_db_val,
+                    "resolved_source": target_env_meta["resolved_source"],
+                },
+            )
+        try:
+            env_peers_id = _file_canonical_identity(env_peers_db_val)
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Failed to resolve canonical identity for live target_service CLAUDE_PEERS_DB: " + str(exc),
+                {
+                    "target_service": target_service,
+                    "resolved_peers_db_path": env_peers_db_val,
+                    "resolved_source": target_env_meta["resolved_source"],
+                },
+            )
+        if env_peers_id != canonical_peers_identity:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Live target_service CLAUDE_PEERS_DB canonical identity mismatch with backed-up "
+                + str(peers_db_spec["name"]),
+                {
+                    "target_service": target_service,
+                    "resolved_peers_db_path": env_peers_db_val,
+                    "resolved_source": target_env_meta["resolved_source"],
+                    "live_service_identity": _identity_to_dict(env_peers_id),
+                    "canonical_identity": _identity_to_dict(canonical_peers_identity),
+                },
+            )
+
+    live_service_db_check["target_service_db_check"] = target_service_db_check
     preflight_info["live_service_db_check"] = live_service_db_check
 
     # 5. Pre-fence active hubbot_jobs check across EVERY DB in databases[] containing hubbot_jobs

@@ -597,7 +597,19 @@ def main() -> int:
         _, pid = _live_state(state_dir, proc_root, svc)
         exec_start = str(svc_cfg["exec_start"])
         wd = str(svc_cfg["cwd"])
-        env_file = str(svc_cfg.get("environment_file", ""))
+        inline_env = str(svc_cfg.get("environment", ""))
+        env_files_raw = svc_cfg.get("environment_files")
+        if env_files_raw is None:
+            single_env_file = str(svc_cfg.get("environment_file", ""))
+            env_files_list = [single_env_file] if single_env_file else []
+        else:
+            env_files_list = [str(item) for item in env_files_raw if str(item)]
+        formatted_env_files = "\n".join(
+            [
+                item if "(ignore_errors=" in item else (item + " (ignore_errors=no)")
+                for item in env_files_list
+            ]
+        )
         if value_only:
             if prop == "ExecStart":
                 sys.stdout.write(exec_start + "\n")
@@ -605,8 +617,10 @@ def main() -> int:
                 sys.stdout.write(wd + "\n")
             elif prop == "MainPID":
                 sys.stdout.write(str(pid) + "\n")
-            elif prop == "EnvironmentFile":
-                sys.stdout.write((env_file + " (ignore_errors=no)\n") if env_file else "\n")
+            elif prop == "Environment":
+                sys.stdout.write(inline_env + "\n")
+            elif prop == "EnvironmentFiles":
+                sys.stdout.write((formatted_env_files + "\n") if formatted_env_files else "\n")
             else:
                 sys.stdout.write("\n")
         else:
@@ -757,6 +771,8 @@ class _RealTwoProcessTopology:
                         + BUN_BIN
                         + " run broker.remote-hub.ts ; ignore_errors=no }"
                     ),
+                    "environment": "CLAUDE_PEERS_DB=" + str(self.peers_db) + " HUBBOT_RUNTIME=rust",
+                    "environment_files": [str(self.hub_env)],
                     "health_url": self.broker_health_url,
                     "stop_wait_sec": 5.0,
                     "start_wait_sec": 12.0,
@@ -787,7 +803,8 @@ class _RealTwoProcessTopology:
                         + str(self.worker_script)
                         + " ; ignore_errors=no }"
                     ),
-                    "environment_file": str(self.hubbot_env),
+                    "environment": "HUBBOT_DB_PATH=" + str(self.hubbot_db),
+                    "environment_files": [str(self.hubbot_env)],
                     "health_url": self.worker_health_url,
                     "stop_wait_sec": worker_stop_wait_sec,
                     "stuck_deactivating_on_stop": worker_stuck_deactivating_on_stop,
