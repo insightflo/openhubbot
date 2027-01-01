@@ -1065,7 +1065,7 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-card{display:grid;gap:7px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
 .hubbot-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .hubbot-card-title{font-size:12.5px;font-weight:700;color:var(--text)}
-.hubbot-card-note{font-size:11.5px;line-height:1.5;color:var(--soft);margin:0}
+.hubbot-card-note{font-size:11.5px;line-height:1.5;color:var(--soft);margin:0;overflow-wrap:anywhere}
 .hubbot-card-state{font-size:10.5px;font-weight:700;border:1px solid var(--border);border-radius:999px;padding:3px 8px;color:var(--soft);background:var(--input-bg)}
 .hubbot-card-state.is-ok{border-color:var(--ok-border);color:var(--success-text)}
 .hubbot-card-state.is-warn{border-color:var(--warn-border);color:var(--notice-text)}
@@ -7770,7 +7770,7 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
     <div class="hubbot-card-head"><strong id="hubbotReviewerTitle" class="hubbot-card-title">GitHub 검토 앱</strong></div>
     <p class="hubbot-card-note" id="hubbotReviewerHint"></p>
     <div id="hubbotReviewerBots" class="hubbot-ops-list" role="group" aria-labelledby="hubbotReviewerTitle"></div>
-    <div class="hubbot-ops-actions"><button type="button" id="hubbotReviewerBtn"></button></div>
+    <div class="hubbot-ops-actions"><a id="hubbotReviewerChoose" href="#" target="_blank" rel="noopener" hidden></a><button type="button" id="hubbotReviewerBtn"></button></div>
     <span id="hubbotReviewerStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
    </div>
    <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
@@ -48917,6 +48917,7 @@ function renderMobileMenuSheet() {
   { kubIcon: 'compass', label: t('화면 안내 다시 보기', 'Replay guided tour'), meta: '', target: 'replayTourMenuBtn' },
   { kubIcon: 'chart', label: t('상단 지표 바', 'Top Metrics Bar'), meta: instOpen ? t('열림', 'Shown') : t('접힘', 'Hidden'), target: 'toggleInstruments' },
   { kubIcon: 'bot', label: t('봇 관리', 'Bot Manager'), meta: inspOpen ? t('열림', 'Open') : t('닫힘', 'Closed'), target: 'toggleInspector' },
+  { kubIcon: 'gear', label: t('허브봇 설정', 'HubBot Settings'), meta: '', action: () => { void openHubBotSettingsDialog($('mobileMenuBtn')); } },
   { kubIcon: 'mic', label: t('음성 · 목소리 · 통화 설정', 'Voice & Call Settings'), meta: '', action: () => { void openVoiceSettingsDialog(); } },
   { kubIcon: 'phone', label: t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'), meta: telephonyConfigCache?.enabled ? t('켜짐', 'ON') : t('꺼짐', 'OFF'), target: 'telephonyAppBtn', action: () => { void openTelephonySettingsDialog(); } },
   ...(isStandalonePwa() ? [] : [{ kubIcon: 'mobile-install', label: t('스마트폰·PC 앱 설치', 'Install App'), meta: deferredInstallPrompt ? t('1클릭 가능', '1-tap ready') : t('안내 보기', 'Guide'), target: 'installAppBtn' }]),
@@ -62871,13 +62872,17 @@ function hubBotReviewerHint(state) {
  if (!Array.isArray(state.repositories)) return t('앱은 있지만 GitHub에서 확인하지 못했습니다: ', 'The app is there, but GitHub could not be asked: ') + text(state.problem);
  return state.repositories.length
   ? t('연결된 저장소: ', 'Repositories: ') + state.repositories.join(', ')
-  : t('앱은 만들었지만 아직 저장소를 고르지 않으셨습니다. GitHub의 앱 설정에서 설치해 주세요.', 'The app is made, but no repository is chosen yet. Install it from its settings on GitHub.');
+  : t('앱은 만들었지만 아직 저장소를 고르지 않으셨습니다.', 'The app is made, but no repository is chosen yet.');
 }
 function renderHubBotReviewer() {
  const state = hubBotReviewerCache, button = $('hubbotReviewerBtn');
  const chosen = new Set((state.reviewers || []).map(bot => bot.id));
  $('hubbotReviewerTitle').textContent = t('GitHub 검토 앱', 'GitHub review app');
  $('hubbotReviewerHint').textContent = hubBotReviewerHint(state);
+ const choose = $('hubbotReviewerChoose');
+ choose.hidden = !state.connected || !Array.isArray(state.repositories) || state.repositories.length > 0;
+ choose.textContent = t('저장소 고르기', 'Choose repositories');
+ choose.href = state.connected ? 'https://github.com/apps/' + encodeURIComponent(text(state.app && state.app.slug)) + '/installations/new' : '#';
  const bots = peers().filter(peer => peer && peer.id && peer.role !== 'human' && peer.id !== 'hubbot' && peer.id !== 'dashboard');
  $('hubbotReviewerBots').replaceChildren(...bots.map(bot => {
   const row = el('label', 'hubbot-toggle-row'), box = el('input');
@@ -62888,6 +62893,7 @@ function renderHubBotReviewer() {
   row.append(el('span', '', text(bot.display_name || bot.alias || bot.id)), box);
   return row;
  }));
+ button.disabled = false;
  button.className = state.connected ? 'danger' : 'primary';
  button.textContent = state.connected ? t('연결 끊기', 'Disconnect') : t('GitHub에서 만들기', 'Make it on GitHub');
  button.onclick = () => { void (state.connected ? removeHubBotReviewer() : startHubBotReviewer()); };
@@ -62925,6 +62931,8 @@ async function startHubBotReviewer() {
   hubBotReviewerFailed(error);
  }
 }
+// The back button can bring this very page back from GitHub.
+window.addEventListener('pageshow', event => { if (event.persisted && $('hubbotReviewerBtn')) void loadHubBotReviewer(); });
 async function removeHubBotReviewer() {
  if (!confirm(t('허브에서 앱의 키를 지웁니다. 앱 자체는 GitHub 설정에서 지우실 수 있습니다. 끊을까요?', 'The hub deletes the app\'s key. You can delete the app itself in your GitHub settings. Disconnect?'))) return;
  try {

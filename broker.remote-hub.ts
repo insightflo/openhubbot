@@ -27296,6 +27296,16 @@ function githubReviewerError(error: unknown): Response {
   throw error;
 }
 
+/**
+ * The owner, as far as this hub can tell. Behind Cloudflare Access that is a
+ * person who signed in there by e-mail: whoever holds the hub token can open a
+ * web session with it, but not that.
+ */
+async function isOwnerAtThePage(req: Request, body: Record<string, unknown>): Promise<boolean> {
+  if (!isPersonWriting(req, body)) return false;
+  return !CF_ACCESS_TEAM_DOMAIN || !CF_ACCESS_AUD || ((await verifyCloudflareAccess(req)) ?? "").includes("@");
+}
+
 /** The owner's side: which app, which bots. Only a person at the web page changes it. */
 async function handleGitHubReviewerRoute(req: Request, url: URL, path: string, method: string): Promise<Response> {
   try {
@@ -27310,7 +27320,7 @@ async function handleGitHubReviewerRoute(req: Request, url: URL, path: string, m
       return Response.json({ ok: true, ...(await githubReviewer.status()) }, { headers: { "Cache-Control": "no-store" } });
     }
     const body = method === "POST" || method === "PUT" ? await readJsonObject(req, { allowEmpty: true }) : {};
-    if (!isPersonWriting(req, body)) {
+    if (!(await isOwnerAtThePage(req, body))) {
       return Response.json({ ok: false, error: "human_only", message: "Only a person at the web page connects a GitHub review app" }, { status: 403 });
     }
     if (method === "POST" && path === "/api/github-reviewer/start") {
@@ -27337,11 +27347,11 @@ async function handleGitHubReviewerReturn(url: URL, path: string): Promise<Respo
   const page = (status: number, ko: string, en: string) => new Response(
     `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Openhubbot</title>` +
     `<style>:root{color-scheme:light dark}body{font:17px/1.6 system-ui,sans-serif;max-width:32rem;margin:18vh auto;padding:0 1.25rem}</style></head>` +
-    `<body><p>${ko}</p><p lang="en">${en}</p></body></html>`,
+    `<body><p>${ko}</p><p lang="en">${en}</p><p><a href="/">허브로 돌아가기 / Back to the hub</a></p></body></html>`,
     { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
   );
   if (path === "/github-reviewer/installed") {
-    return page(200, "검토 앱을 저장소에 연결했어요. 이 창은 닫으셔도 돼요.", "The review app is in your repository. You can close this window.");
+    return page(200, "검토 앱을 저장소에 연결했어요.", "The review app is in your repository.");
   }
   try {
     const next = await githubReviewer.created(url.searchParams.get("code") ?? "", url.searchParams.get("state") ?? "");

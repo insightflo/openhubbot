@@ -41,6 +41,7 @@ class GitHub:
         self.asked: list[tuple[str, str, Any]] = []
         self.pull = {"state": "open", "draft": False, "head": {"sha": HEAD}}
         self.repos = ["acme/app"]
+        self.slug = "openhubbot-reviewer-x"
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -81,7 +82,7 @@ class GitHub:
 
     def answer(self, method: str, path: str, auth: str, body: Any) -> tuple[int, Any]:
         if method == "POST" and path == "/app-manifests/code-12345/conversions":
-            return 201, {"id": 77, "slug": "openhubbot-reviewer-x", "owner": {"login": "acme"}, "pem": self.pem}
+            return 201, {"id": 77, "slug": self.slug, "owner": {"login": "acme"}, "pem": self.pem}
         if auth == "Bearer inst":
             if path == "/installation/repositories":
                 return 200, {"repositories": [{"full_name": name} for name in self.repos]}
@@ -113,6 +114,7 @@ class GitHubReviewerTest(HubBotOpsTestCase):
             "PEERS_GITHUB_API_URL": self.github.url,
             "CLAUDE_PEERS_VAULT_ADMIN_KEY": "vault-admin-key-for-tests",
             "CLAUDE_PEERS_PUBLIC_URL": "https://hub.example",
+            **getattr(self, "cf", {}),
         }
         super().setUp()
         self.reviewer = self.create_peer("Reviewer")
@@ -131,7 +133,10 @@ class GitHubReviewerTest(HubBotOpsTestCase):
                 return error.code, json.loads(error.read() or b"{}"), ""
         if not getattr(self, "cookie", ""):
             self.cookie = send("POST", "/api/auth/session", {"Authorization": f"Bearer {TOKEN}"}, {})[2].split(";")[0]
-        return send(method, path, {"Cookie": self.cookie, "Origin": self.base}, body)[:2]
+        return send(method, path, {"Cookie": self.cookie + self.signed_in(), "Origin": self.base}, body)[:2]
+
+    def signed_in(self) -> str:
+        return ""
 
     def come_back(self, query: str) -> tuple[int, str, str]:
         """GitHub sends the browser back: no cookie, no token."""
@@ -222,6 +227,85 @@ class GitHubReviewerTest(HubBotOpsTestCase):
             self.github.pull = {"state": "open", "draft": False, "head": {"sha": HEAD}, **pull}
             self.assertEqual(self.approve(self.reviewer)[1]["error"], "not_open", pull)
         self.assertEqual(self.reviews(), [])
+
+    def test_a_bot_cannot_speak_for_the_reviewer_or_reach_the_key(self) -> None:
+        self.connect()
+        tokens = {bot: self.request("POST", f"/api/peers/{bot}/tokens", {"label": "t"})[1]["token"] for bot in (self.reviewer, self.maker)}
+
+        def as_bot(bot: str, path: str, body: Any, method: str = "POST") -> tuple[int, Any]:
+            request = urllib.request.Request(self.base + path, method=method, data=json.dumps(body).encode(), headers={
+                "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tokens[bot]}"})
+            try:
+                with urllib.request.urlopen(request, timeout=15) as reply:
+                    return reply.status, json.loads(reply.read())
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        ask = {"repo": "acme/app", "number": 5, "head_sha": HEAD, "review": REVIEW}
+        self.assertEqual(as_bot(self.maker, "/api/github-reviewer/approve", {**ask, "peer_id": self.reviewer})[0], 403)
+        self.assertEqual(as_bot(self.maker, "/api/github-reviewer/approve", ask)[1]["error"], "not_a_reviewer")
+        self.assertEqual(as_bot(self.maker, "/api/github-reviewer/reviewers", {"reviewers": [self.maker]}, "PUT")[0], 403)
+        self.assertEqual(self.reviews(), [])
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "approve_pull_request", "arguments": ask}}
+        self.assertIn("not named this bot", json.dumps(as_bot(self.maker, "/mcp", call)[1]))
+        self.assertIn("900", json.dumps(as_bot(self.reviewer, "/mcp", call)[1]))
+        self.assertEqual(len(self.reviews()), 1)
+
+        # Not even the owner opens the key to a bot by accident.
+        admin = {"Authorization": f"Bearer {TOKEN}", "X-Vault-Admin-Token": "vault-admin-key-for-tests", "Content-Type": "application/json"}
+        with closing(sqlite3.connect(self.db_path)) as db:
+            entry, = db.execute("SELECT id FROM secret_vault_entries").fetchone()
+        request = urllib.request.Request(f"{self.base}/api/vault/entries/{entry}", method="PATCH", data=b'{"allow_lease": true}', headers=admin)
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual((refused.exception.code, json.loads(refused.exception.read())["error"]), (409, "hub_owned"))
+
+    def test_a_late_or_strange_answer_connects_nothing(self) -> None:
+        state, _ = self.start()
+        with closing(sqlite3.connect(self.db_path)) as db:
+            value = json.loads(db.execute("SELECT value FROM hub_settings WHERE key = 'github_reviewer'").fetchone()[0])
+            value["started"]["until"] -= 3_601_000
+            db.execute("UPDATE hub_settings SET value = ? WHERE key = 'github_reviewer'", (json.dumps(value),))
+            db.commit()
+        self.assertEqual(self.come_back(f"created?code=code-12345&state={state}")[0], 400)
+        self.github.slug = "x/../../evil"
+        state, _ = self.start()
+        status, where, page = self.come_back(f"created?code=code-12345&state={state}")
+        self.assertEqual((status, where), (400, ""))
+        self.assertIn('href="/"', page)
+        self.assertFalse(self.web("GET", "/api/github-reviewer")[1]["connected"])
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl is required")
+class BehindCloudflareAccessTest(GitHubReviewerTest):
+    """There the owner is who signed in by e-mail. A web session made with the hub token is not enough."""
+
+    def setUp(self) -> None:
+        keys = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, keys)
+        subprocess.run(["openssl", "genrsa", "-out", "cf.pem", "2048"], cwd=keys, check=True, capture_output=True)
+        modulus = subprocess.run(["openssl", "rsa", "-in", "cf.pem", "-noout", "-modulus"], cwd=keys, check=True, capture_output=True, text=True).stdout
+        number = base64.urlsafe_b64encode(bytes.fromhex(modulus.strip().split("=")[1])).decode().rstrip("=")
+        (keys / "jwks.json").write_text(json.dumps({"keys": [{"kid": "k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": number, "e": "AQAB"}]}))
+        self.keys = keys
+        self.cf = {
+            "CLAUDE_PEERS_CF_ACCESS_TEAM_DOMAIN": "https://127.0.0.1:1", "CLAUDE_PEERS_CF_ACCESS_AUD": "aud",
+            "CLAUDE_PEERS_CF_ACCESS_JWKS_FILE": str(keys / "jwks.json")}
+        super().setUp()
+
+    def signed_in(self) -> str:
+        return self.extra if hasattr(self, "extra") else f"; CF_Authorization={self.passport(email='owner@example.com')}"
+
+    def passport(self, **who: str) -> str:
+        part = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+        body = f"{part({'alg': 'RS256', 'kid': 'k'})}.{part({'iss': 'https://127.0.0.1:1', 'aud': ['aud'], 'exp': 4_000_000_000, **who})}"
+        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "cf.pem"], cwd=self.keys, input=body.encode(), check=True, capture_output=True).stdout
+        return f"{body}.{base64.urlsafe_b64encode(signature).decode().rstrip('=')}"
+
+    def test_a_session_from_the_hub_token_is_not_the_owner(self) -> None:
+        for who in ("", f"; CF_Authorization={self.passport(common_name='a-script')}"):
+            self.extra = who
+            self.assertEqual(self.web("POST", "/api/github-reviewer/start", {"reviewers": [self.reviewer]})[1]["error"], "human_only")
 
 
 if __name__ == "__main__":

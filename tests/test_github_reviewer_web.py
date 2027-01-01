@@ -21,8 +21,9 @@ class Node {
  submit() { sent.push([this.method, this.action, this.kids[0].name, this.kids[0].value]); }
 }
 const sent = [], calls = [];
-const page = Object.fromEntries(['Section', 'Title', 'Hint', 'Bots', 'Btn'].map(id => ['hubbotReviewer' + id, new Node('div')]));
+const page = Object.fromEntries(['Section', 'Title', 'Hint', 'Bots', 'Btn', 'Choose'].map(id => ['hubbotReviewer' + id, new Node('div')]));
 const $ = id => page[id];
+const window = { addEventListener() {} };
 const document = { body: new Node('body') };
 const el = (tag, cls, words) => new Node(tag, cls, words);
 const text = value => value == null ? '' : String(value);
@@ -68,11 +69,14 @@ hub = { connected: true, reviewers: [{ id: 'b1', name: '알파' }], repositories
 await loadHubBotReviewer(); out.names = names(); out.hint = page.hubbotReviewerHint.textContent; out.button = page.hubbotReviewerBtn.textContent;
 const box = page.hubbotReviewerBots.kids[1].kids[1]; box.checked = true; box.on.change(); await wait();
 page.hubbotReviewerBtn.onclick(); await wait(); out.calls = calls;
+hub = { connected: true, app: { slug: 'rev-x' }, reviewers: [], repositories: [] };
+await loadHubBotReviewer(); out.choose = [page.hubbotReviewerChoose.hidden, page.hubbotReviewerChoose.href];
 hub = null; await loadHubBotReviewer(); out.hidden = page.hubbotReviewerSection.hidden;""")
         self.assertEqual(out["names"], [["알파", True], ["베타", False]])
         self.assertEqual((out["hint"], out["button"]), ("연결된 저장소: acme/app", "연결 끊기"))
         self.assertEqual(out["calls"], [
             ["PUT", "/api/github-reviewer/reviewers", '{"reviewers":["b1","b2"]}'], ["DELETE", "/api/github-reviewer", None]])
+        self.assertEqual(out["choose"], [False, "https://github.com/apps/rev-x/installations/new"])
         self.assertTrue(out["hidden"])
 
 

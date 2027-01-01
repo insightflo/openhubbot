@@ -25,13 +25,17 @@ function hubBotReviewerHint(state) {
  if (!Array.isArray(state.repositories)) return t('앱은 있지만 GitHub에서 확인하지 못했습니다: ', 'The app is there, but GitHub could not be asked: ') + text(state.problem);
  return state.repositories.length
   ? t('연결된 저장소: ', 'Repositories: ') + state.repositories.join(', ')
-  : t('앱은 만들었지만 아직 저장소를 고르지 않으셨습니다. GitHub의 앱 설정에서 설치해 주세요.', 'The app is made, but no repository is chosen yet. Install it from its settings on GitHub.');
+  : t('앱은 만들었지만 아직 저장소를 고르지 않으셨습니다.', 'The app is made, but no repository is chosen yet.');
 }
 function renderHubBotReviewer() {
  const state = hubBotReviewerCache, button = $('hubbotReviewerBtn');
  const chosen = new Set((state.reviewers || []).map(bot => bot.id));
  $('hubbotReviewerTitle').textContent = t('GitHub 검토 앱', 'GitHub review app');
  $('hubbotReviewerHint').textContent = hubBotReviewerHint(state);
+ const choose = $('hubbotReviewerChoose');
+ choose.hidden = !state.connected || !Array.isArray(state.repositories) || state.repositories.length > 0;
+ choose.textContent = t('저장소 고르기', 'Choose repositories');
+ choose.href = state.connected ? 'https://github.com/apps/' + encodeURIComponent(text(state.app && state.app.slug)) + '/installations/new' : '#';
  const bots = peers().filter(peer => peer && peer.id && peer.role !== 'human' && peer.id !== 'hubbot' && peer.id !== 'dashboard');
  $('hubbotReviewerBots').replaceChildren(...bots.map(bot => {
   const row = el('label', 'hubbot-toggle-row'), box = el('input');
@@ -42,6 +46,7 @@ function renderHubBotReviewer() {
   row.append(el('span', '', text(bot.display_name || bot.alias || bot.id)), box);
   return row;
  }));
+ button.disabled = false;
  button.className = state.connected ? 'danger' : 'primary';
  button.textContent = state.connected ? t('연결 끊기', 'Disconnect') : t('GitHub에서 만들기', 'Make it on GitHub');
  button.onclick = () => { void (state.connected ? removeHubBotReviewer() : startHubBotReviewer()); };
@@ -79,6 +84,8 @@ async function startHubBotReviewer() {
   hubBotReviewerFailed(error);
  }
 }
+// The back button can bring this very page back from GitHub.
+window.addEventListener('pageshow', event => { if (event.persisted && $('hubbotReviewerBtn')) void loadHubBotReviewer(); });
 async function removeHubBotReviewer() {
  if (!confirm(t('허브에서 앱의 키를 지웁니다. 앱 자체는 GitHub 설정에서 지우실 수 있습니다. 끊을까요?', 'The hub deletes the app\'s key. You can delete the app itself in your GitHub settings. Disconnect?'))) return;
  try {
