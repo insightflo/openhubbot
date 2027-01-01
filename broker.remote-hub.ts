@@ -9037,7 +9037,7 @@ db.run(`
   CREATE TABLE IF NOT EXISTS hub_open_incidents (
     target_key TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('open', 'resolved')),
+    state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'dismissed')),
     opened_at TEXT NOT NULL,
     opened_by TEXT NOT NULL,
     resolved_at TEXT,
@@ -9046,6 +9046,35 @@ db.run(`
     updated_at TEXT NOT NULL
   )
 `);
+{
+  const incTableSql = (db.query(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hub_open_incidents'",
+  ).get() as { sql?: string } | null)?.sql ?? "";
+  if (incTableSql && !incTableSql.includes("'dismissed'")) {
+    db.transaction(() => {
+      db.run(`
+        CREATE TABLE hub_open_incidents_v2 (
+          target_key TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('open', 'resolved', 'dismissed')),
+          opened_at TEXT NOT NULL,
+          opened_by TEXT NOT NULL,
+          resolved_at TEXT,
+          resolved_by TEXT,
+          last_message_id INTEGER,
+          updated_at TEXT NOT NULL
+        )
+      `);
+      db.run(`
+        INSERT INTO hub_open_incidents_v2 (target_key, title, state, opened_at, opened_by, resolved_at, resolved_by, last_message_id, updated_at)
+        SELECT target_key, title, state, opened_at, opened_by, resolved_at, resolved_by, last_message_id, updated_at
+          FROM hub_open_incidents
+      `);
+      db.run("DROP TABLE hub_open_incidents");
+      db.run("ALTER TABLE hub_open_incidents_v2 RENAME TO hub_open_incidents");
+    }).immediate();
+  }
+}
 db.run("CREATE INDEX IF NOT EXISTS idx_hub_open_incidents_state ON hub_open_incidents(state, updated_at DESC)");
 topicColorStorageReady = true;
 ensureTopicColors();
@@ -18474,7 +18503,7 @@ function recordIncidentTransition(
   const existing = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
     .get(marker.targetKey) as HubIncidentRow | null;
   if (marker.kind === "open") {
-    if (!existing || existing.state === "resolved") {
+    if (!existing || existing.state !== "open") {
       db.run(
         `INSERT INTO hub_open_incidents (target_key, title, state, opened_at, opened_by, resolved_at, resolved_by, last_message_id, updated_at)
          VALUES (?, ?, 'open', ?, ?, NULL, NULL, ?, ?)
@@ -18533,7 +18562,7 @@ function recordIncidentTransition(
 
 function listHubIncidents(stateFilter?: string | null): HubIncidentRow[] {
   const normalized = (stateFilter ?? "").trim().toLowerCase();
-  if (normalized === "open" || normalized === "resolved") {
+  if (normalized === "open" || normalized === "resolved" || normalized === "dismissed") {
     return db.query(
       "SELECT * FROM hub_open_incidents WHERE state = ? ORDER BY updated_at DESC LIMIT 200",
     ).all(normalized) as HubIncidentRow[];

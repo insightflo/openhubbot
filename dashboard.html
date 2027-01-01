@@ -23843,6 +23843,9 @@ function execDwRenderDecisionListView(host) {
    if (Array.isArray(item.linked_ids) && item.linked_ids.length) {
     typeCell.append(execEl('span', 'exec-tag is-teal', execT('연결 +' + item.linked_ids.length, '+' + item.linked_ids.length + ' linked')));
    }
+   if (Array.isArray(item.advisory_related_ids) && item.advisory_related_ids.length) {
+    typeCell.append(execEl('span', 'exec-tag', execT('참고 연관 ' + item.advisory_related_ids.length, 'Related ' + item.advisory_related_ids.length)));
+   }
    if (item.linked_resolved) {
     typeCell.append(execEl('span', 'exec-tag is-teal', execT('연결 완료', 'Linked resolved')));
    } else if (item.already_resolved_hint) {

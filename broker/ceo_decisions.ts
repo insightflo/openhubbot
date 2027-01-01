@@ -172,6 +172,7 @@ export interface CanonicalDecisionPreviewItem {
   duplicate_of_id: string | null;
   duplicate_title_ids: string[];
   linked_ids: string[];
+  advisory_related_ids: string[];
   linked_resolved: boolean;
   linked_resolved_reason?: string;
   already_resolved_hint: string | null;
@@ -877,14 +878,16 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
 
     const orgCaseMap = new Map<string, OrgCaseFullRow>();
     const openOcByKey = new Map<string, OrgCaseFullRow>();
-    const openOcByIncidentTitle = new Map<string, OrgCaseFullRow>();
+    const openOcIdsByIncidentTitle = new Map<string, string[]>();
     for (const oc of orgCases) {
       orgCaseMap.set(oc.key, oc);
       if (oc.state === "problem" || oc.state === "person") {
         openOcByKey.set(oc.key, oc);
         const incTitle = String(oc.incident || "").trim();
-        if (incTitle && !openOcByIncidentTitle.has(incTitle)) {
-          openOcByIncidentTitle.set(incTitle, oc);
+        if (incTitle) {
+          const list = openOcIdsByIncidentTitle.get(incTitle) ?? [];
+          list.push(`org_case:${oc.key}`);
+          openOcIdsByIncidentTitle.set(incTitle, list);
         }
       }
       neededPqKeysForOrgCases.add(`queue:org-review:case:${oc.key}`);
@@ -895,6 +898,18 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       } else if (oc.key.startsWith("approval:")) {
         const aid = Number(oc.key.slice("approval:".length));
         if (Number.isInteger(aid) && aid > 0 && !approvalMap.has(aid)) neededApprovalIds.add(aid);
+      }
+    }
+
+    const openIncIdsByTitle = new Map<string, string[]>();
+    for (const inc of incidents) {
+      if (inc.state === "open") {
+        const incTitle = String(inc.title || "").trim();
+        if (incTitle) {
+          const list = openIncIdsByTitle.get(incTitle) ?? [];
+          list.push(`incident:${inc.target_key}`);
+          openIncIdsByTitle.set(incTitle, list);
+        }
       }
     }
 
@@ -1013,6 +1028,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         duplicate_of_id: ap.replaced_by ? `approval:${ap.replaced_by}` : null,
         duplicate_title_ids: [],
         linked_ids: [],
+        advisory_related_ids: [],
         linked_resolved: false,
         already_resolved_hint: null,
         linked_task_id: null,
@@ -1065,11 +1081,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
           linkedResolvedReason = "linked_task_done";
           alreadyResolvedHint = `연결 업무 #${linkedTask.id}이(가) 이미 '${linkedTask.status}' 상태입니다.`;
         }
-        // (b) person_questions <-> org_review_cases (resolved/fixed/closed => linked_resolved)
+        // (b) person_questions <-> org_review_cases (resolved/fixed/closed/cancelled => linked_resolved)
         if (
           !linkedResolved &&
           linkedOc &&
-          (linkedOc.state === "fixed" || linkedOc.state === "closed" || linkedOc.state === "resolved")
+          (linkedOc.state === "fixed" || linkedOc.state === "closed" || linkedOc.state === "resolved" || linkedOc.state === "cancelled")
         ) {
           linkedResolved = true;
           linkedResolvedReason = "org_case_already_resolved";
@@ -1135,6 +1151,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         duplicate_of_id: linkedResolved ? null : duplicateOfId,
         duplicate_title_ids: sameTitles,
         linked_ids: [],
+        advisory_related_ids: [],
         linked_resolved: linkedResolved,
         ...(linkedResolvedReason ? { linked_resolved_reason: linkedResolvedReason } : {}),
         already_resolved_hint: alreadyResolvedHint,
@@ -1195,6 +1212,16 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         }
       }
 
+      const ocIncTitle = String(oc.incident || "").trim();
+      const exactIncKey = oc.key.startsWith("incident:") ? oc.key.slice("incident:".length).trim() : "";
+      const advisoryRelatedForOc = isOpen && ocIncTitle
+        ? [...new Set((openIncIdsByTitle.get(ocIncTitle) ?? []).filter((incId) => incId !== `incident:${exactIncKey}`))].sort()
+        : [];
+      const ocOutcome = oc.state === "cancelled"
+        ? "취소(불필요)"
+        : oc.state === "closed"
+          ? "종결됨"
+          : (oc.fixed_at ? `해결됨 (${oc.fixed_at})` : null);
       const anchorStatus: CanonicalDecisionPreviewItem["anchor_status"] = oc.message_id
         ? "exact_message"
         : (oc.key.startsWith("room:") ? "exact_room" : "none");
@@ -1230,6 +1257,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         duplicate_of_id: linkedResolved ? null : duplicateOfId,
         duplicate_title_ids: [],
         linked_ids: [],
+        advisory_related_ids: advisoryRelatedForOc,
         linked_resolved: linkedResolved,
         ...(linkedResolvedReason ? { linked_resolved_reason: linkedResolvedReason } : {}),
         already_resolved_hint: alreadyResolvedHint,
@@ -1239,7 +1267,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         room_id: oc.key.startsWith("room:") ? oc.key.slice("room:".length) : null,
         anchor_status: anchorStatus,
         revision_token: revisionForOrgCase(oc),
-        outcome: oc.fixed_at ? `해결됨 (${oc.fixed_at})` : null,
+        outcome: ocOutcome,
         action_label: "상세 확인",
         action_target: `/api/executive-overview/decisions/org_case:${encodeURIComponent(oc.key)}`,
       });
@@ -1247,11 +1275,22 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
 
     for (const inc of incidents) {
       const isOpen = inc.state === "open";
+      const trimmedTargetKey = String(inc.target_key || "").trim();
       const incTitle = String(inc.title || "").trim();
-      // (e) org_review_cases <-> hub_open_incidents: match BOTH incident:<target_key> AND trim(oc.incident) === trim(inc.title)
-      const matchedOc = isOpen
-        ? (openOcByKey.get(`incident:${inc.target_key}`) ?? (incTitle ? openOcByIncidentTitle.get(incTitle) : undefined) ?? null)
+      // (e) STRICT explicit-key authoritative linking ONLY: oc.key === 'incident:' + inc.target_key.
+      // Title-only matches (trim(oc.incident) === trim(inc.title)) are NEVER collapsed or mutated —
+      // they are surfaced purely as non-authoritative `advisory_related_ids`.
+      const exactMatchedOc = isOpen && trimmedTargetKey
+        ? (openOcByKey.get(`incident:${inc.target_key}`) ?? openOcByKey.get(`incident:${trimmedTargetKey}`) ?? null)
         : null;
+      const advisoryRelatedForInc = isOpen && incTitle
+        ? [...new Set((openOcIdsByIncidentTitle.get(incTitle) ?? []).filter(
+            (ocId) => !exactMatchedOc || ocId !== `org_case:${exactMatchedOc.key}`,
+          ))].sort()
+        : [];
+      const incOutcome = inc.state === "dismissed"
+        ? "취소·제외 처리됨"
+        : (inc.resolved_at ? `해소됨 (${inc.resolved_at})` : null);
       items.push({
         id: `incident:${inc.target_key}`,
         source_kind: "incident",
@@ -1281,9 +1320,10 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         has_recommend: false,
         has_context_gap: true,
         missing_fields: ["선택지", "원본 대화 연결 근거"],
-        duplicate_of_id: matchedOc ? `org_case:${matchedOc.key}` : null,
+        duplicate_of_id: exactMatchedOc ? `org_case:${exactMatchedOc.key}` : null,
         duplicate_title_ids: [],
         linked_ids: [],
+        advisory_related_ids: advisoryRelatedForInc,
         linked_resolved: false,
         already_resolved_hint: null,
         linked_task_id: null,
@@ -1292,7 +1332,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         room_id: `direct:${deps.hubBotId}`,
         anchor_status: "none",
         revision_token: revisionForIncident(inc),
-        outcome: inc.resolved_at ? `해소됨 (${inc.resolved_at})` : null,
+        outcome: incOutcome,
         action_label: "장애 확인",
         action_target: `/api/executive-overview/decisions/incident:${encodeURIComponent(inc.target_key)}`,
       });
@@ -1339,6 +1379,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         duplicate_of_id: linkedOpenPq ? `question:${linkedOpenPq.id}` : null,
         duplicate_title_ids: [],
         linked_ids: [],
+        advisory_related_ids: [],
         linked_resolved: false,
         already_resolved_hint: null,
         linked_task_id: tk.id,
@@ -2053,7 +2094,7 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
             can_defer: false,
             can_request_clarification: true,
             read_only_reason: isOpen ? null : `이미 '${oc.state}' 상태로 정리된 조직 케이스입니다.`,
-            outcome: oc.fixed_at ? `정리됨 (${oc.fixed_at})` : null,
+            outcome: oc.state === "cancelled" ? "취소(불필요)" : oc.state === "closed" ? "종결됨" : (oc.fixed_at ? `정리됨 (${oc.fixed_at})` : null),
             closed_at: oc.fixed_at || null,
             official_approval_endpoint: null,
           },
@@ -2132,8 +2173,8 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
             can_decide: isOpen,
             can_defer: false,
             can_request_clarification: true,
-            read_only_reason: isOpen ? null : `이미 '${inc.state}' 상태인 장애입니다.`,
-            outcome: inc.resolved_at ? `해소됨 (${inc.resolved_at})` : null,
+            read_only_reason: isOpen ? null : (inc.state === "dismissed" ? "이미 'dismissed' 상태로 취소·제외된 장애입니다." : `이미 '${inc.state}' 상태인 장애입니다.`),
+            outcome: inc.state === "dismissed" ? "취소·제외 처리됨" : (inc.resolved_at ? `해소됨 (${inc.resolved_at})` : null),
             closed_at: inc.resolved_at || null,
             official_approval_endpoint: null,
           },
@@ -2335,39 +2376,21 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       return { status: 200, body: resBody };
     }
 
-    const resolveLinkedIncidentsInTx = (ocKey: string, ocIncidentTitle: string, tsIso: string): string[] => {
-      const closedIds: string[] = [];
-      const seenKeys = new Set<string>();
-      if (ocKey.startsWith("incident:")) {
-        const targetKey = ocKey.slice("incident:".length);
-        if (targetKey) {
-          const matched = safeQueryGet<{ target_key: string }>(
-            "SELECT target_key FROM hub_open_incidents WHERE target_key = ? AND state = 'open'",
-            [targetKey],
-          );
-          if (matched) {
-            db.query("UPDATE hub_open_incidents SET state = 'resolved', resolved_at = ? WHERE target_key = ? AND state = 'open'")
-              .run(tsIso, matched.target_key);
-            seenKeys.add(matched.target_key);
-            closedIds.push(`incident:${matched.target_key}`);
-          }
-        }
-      }
-      const trimmedTitle = String(ocIncidentTitle || "").trim();
-      if (trimmedTitle) {
-        const byTitle = safeQueryAll<{ target_key: string }>(
-          "SELECT target_key FROM hub_open_incidents WHERE state = 'open' AND TRIM(title) = ?",
-          [trimmedTitle],
-        );
-        for (const rowInc of byTitle) {
-          if (seenKeys.has(rowInc.target_key)) continue;
-          db.query("UPDATE hub_open_incidents SET state = 'resolved', resolved_at = ? WHERE target_key = ? AND state = 'open'")
-            .run(tsIso, rowInc.target_key);
-          seenKeys.add(rowInc.target_key);
-          closedIds.push(`incident:${rowInc.target_key}`);
-        }
-      }
-      return closedIds;
+    // Strict explicit-key authoritative linking ONLY: oc.key === 'incident:' + inc.target_key.
+    // NEVER falls back to title matching across incidents.
+    const resolveExplicitLinkedIncidentInTx = (ocKey: string, actor: string, tsIso: string): string[] => {
+      if (!ocKey.startsWith("incident:")) return [];
+      const targetKey = ocKey.slice("incident:".length);
+      if (!targetKey) return [];
+      const matched = safeQueryGet<{ target_key: string }>(
+        "SELECT target_key FROM hub_open_incidents WHERE target_key = ? AND state = 'open'",
+        [targetKey],
+      );
+      if (!matched) return [];
+      db.query(
+        "UPDATE hub_open_incidents SET state = 'resolved', resolved_at = ?, resolved_by = ?, updated_at = ? WHERE target_key = ? AND state = 'open'",
+      ).run(tsIso, actor, tsIso, matched.target_key);
+      return [`incident:${matched.target_key}`];
     };
 
     const settleLinkedQuestionsForOrgCaseInTx = (
@@ -2410,7 +2433,9 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       return { closedIds, clearedKeys };
     };
 
-    const resolveLinkedOrgCaseAndIncidentsForQuestionInTx = (pqKey: string, tsIso: string): string[] => {
+    // Answering or cancelling a CEO question settles/cancels ONLY its explicitly keyed org_review_case
+    // and NEVER marks any operational hub_open_incidents row as 'resolved'.
+    const closeLinkedOrgCaseForQuestionInTx = (pqKey: string, targetState: "closed" | "cancelled"): string[] => {
       const ocKey = extractOrgCaseKeyFromPqKey(pqKey);
       if (!ocKey) return [];
       const oc = safeQueryGet<OrgCaseFullRow>(
@@ -2419,11 +2444,9 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       );
       if (!oc) return [];
       db.query(
-        "UPDATE org_review_cases SET state = 'resolved', fixed_at = ? WHERE key = ? AND state IN ('problem', 'person')",
-      ).run(tsIso, oc.key);
-      const closedIds = [`org_case:${oc.key}`];
-      closedIds.push(...resolveLinkedIncidentsInTx(oc.key, oc.incident || "", tsIso));
-      return closedIds;
+        "UPDATE org_review_cases SET state = ?, fixed_at = '' WHERE key = ? AND state IN ('problem', 'person')",
+      ).run(targetState, oc.key);
+      return [`org_case:${oc.key}`];
     };
 
     if (parsed.kind === "person_question") {
@@ -2486,8 +2509,8 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
               WHERE hub_id = ? AND follows = ? AND state IN ('new', 'open')`,
           ).run(outcome, nowIso, hubId, row.id);
 
-          // Atomic bidirectional closure: also resolve linked org_review_case and any linked incidents.
-          const closedLinkedIds = resolveLinkedOrgCaseAndIncidentsForQuestionInTx(row.key, nowIso);
+          // Atomic closure: settle ONLY explicitly keyed org_review_case (NEVER resolves hub_open_incidents).
+          const closedLinkedIds = closeLinkedOrgCaseForQuestionInTx(row.key, "closed");
 
           const updated = safeQueryGet<PersonQuestionFullRow>(
             "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
@@ -2555,8 +2578,8 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
               WHERE hub_id = ? AND follows = ? AND state IN ('new', 'open')`,
           ).run(outcome, nowIso, hubId, row.id);
 
-          // Atomic bidirectional closure: also resolve linked org_review_case and any linked incidents.
-          const closedLinkedIds = resolveLinkedOrgCaseAndIncidentsForQuestionInTx(row.key, nowIso);
+          // Atomic closure: cancel ONLY explicitly keyed org_review_case (NEVER resolves hub_open_incidents).
+          const closedLinkedIds = closeLinkedOrgCaseForQuestionInTx(row.key, "cancelled");
 
           const updated = safeQueryGet<PersonQuestionFullRow>(
             "SELECT * FROM person_questions WHERE hub_id = ? AND id = ?",
@@ -2658,11 +2681,19 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         if (oc.state !== "problem" && oc.state !== "person") {
           return { status: 409, body: { ok: false, error: "decision_already_closed", state: oc.state, revision_token: currentRev } };
         }
-        db.query("UPDATE org_review_cases SET state = 'resolved', fixed_at = ? WHERE key = ?").run(nowIso, oc.key);
+        if (action === "resolve_case") {
+          db.query("UPDATE org_review_cases SET state = 'resolved', fixed_at = ? WHERE key = ?").run(nowIso, oc.key);
+        } else {
+          db.query("UPDATE org_review_cases SET state = 'cancelled', fixed_at = '' WHERE key = ?").run(oc.key);
+        }
 
-        // Atomic bidirectional closure: settle linked open person_questions AND resolve linked open incidents.
+        // Atomic bidirectional closure (strict explicit-key ONLY):
+        // - settle explicitly keyed person_questions
+        // - ONLY resolve_case (NEVER cancel!) resolves an explicitly keyed `incident:<target_key>` row.
         const settledPqs = settleLinkedQuestionsForOrgCaseInTx(oc.key, outcomeLabel, nowIso);
-        const resolvedIncs = resolveLinkedIncidentsInTx(oc.key, oc.incident || "", nowIso);
+        const resolvedIncs = action === "resolve_case"
+          ? resolveExplicitLinkedIncidentInTx(oc.key, cleanActor, nowIso)
+          : [];
         const closedLinkedIds = [...settledPqs.closedIds, ...resolvedIncs];
 
         const updated = safeQueryGet<OrgCaseFullRow>("SELECT * FROM org_review_cases WHERE key = ?", [oc.key])!;
@@ -2706,29 +2737,36 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         if (inc.state !== "open") {
           return { status: 409, body: { ok: false, error: "decision_already_closed", state: inc.state, revision_token: currentRev } };
         }
-        db.query("UPDATE hub_open_incidents SET state = 'resolved', resolved_at = ? WHERE target_key = ?").run(nowIso, inc.target_key);
+        if (action === "resolve_incident") {
+          db.query(
+            "UPDATE hub_open_incidents SET state = 'resolved', resolved_at = ?, resolved_by = ?, updated_at = ? WHERE target_key = ?",
+          ).run(nowIso, cleanActor, nowIso, inc.target_key);
+        } else {
+          // `cancel` records an explicit non-resolved dismissal state — NEVER falsely marks fault as 'resolved'!
+          db.query(
+            "UPDATE hub_open_incidents SET state = 'dismissed', resolved_at = NULL, resolved_by = ?, updated_at = ? WHERE target_key = ?",
+          ).run(`dismissed:${cleanActor}`, nowIso, inc.target_key);
+        }
 
-        // Atomic bidirectional closure: resolve linked open org_review_cases AND any of their linked person_questions.
-        const incTitle = String(inc.title || "").trim();
-        const linkedOcs = incTitle
-          ? safeQueryAll<OrgCaseFullRow>(
-              `SELECT * FROM org_review_cases
-                WHERE state IN ('problem', 'person')
-                  AND (key = ? OR (TRIM(COALESCE(incident, '')) != '' AND TRIM(incident) = ?))`,
-              [`incident:${inc.target_key}`, incTitle],
-            )
-          : safeQueryAll<OrgCaseFullRow>(
-              "SELECT * FROM org_review_cases WHERE state IN ('problem', 'person') AND key = ?",
-              [`incident:${inc.target_key}`],
-            );
+        // Atomic bidirectional closure (strict explicit-key ONLY: key === 'incident:' + inc.target_key; ZERO title matching!).
+        const linkedOc = safeQueryGet<OrgCaseFullRow>(
+          "SELECT * FROM org_review_cases WHERE state IN ('problem', 'person') AND key = ?",
+          [`incident:${inc.target_key}`],
+        );
         const closedLinkedIds: string[] = [];
         const clearedKeys: string[] = [];
-        for (const oc of linkedOcs) {
-          db.query(
-            "UPDATE org_review_cases SET state = 'resolved', fixed_at = ? WHERE key = ? AND state IN ('problem', 'person')",
-          ).run(nowIso, oc.key);
-          closedLinkedIds.push(`org_case:${oc.key}`);
-          const settled = settleLinkedQuestionsForOrgCaseInTx(oc.key, outcomeLabel, nowIso);
+        if (linkedOc) {
+          if (action === "resolve_incident") {
+            db.query(
+              "UPDATE org_review_cases SET state = 'resolved', fixed_at = ? WHERE key = ? AND state IN ('problem', 'person')",
+            ).run(nowIso, linkedOc.key);
+          } else {
+            db.query(
+              "UPDATE org_review_cases SET state = 'cancelled', fixed_at = '' WHERE key = ? AND state IN ('problem', 'person')",
+            ).run(linkedOc.key);
+          }
+          closedLinkedIds.push(`org_case:${linkedOc.key}`);
+          const settled = settleLinkedQuestionsForOrgCaseInTx(linkedOc.key, outcomeLabel, nowIso);
           closedLinkedIds.push(...settled.closedIds);
           clearedKeys.push(...settled.clearedKeys);
         }

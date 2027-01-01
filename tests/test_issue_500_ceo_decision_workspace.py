@@ -716,14 +716,15 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertIn("defer", hist_actions)
         self.assertTrue(all(h.get("actor_id") and h.get("created_at") for h in d_can_after["action_history"]))
 
-        # Cancel an ops-lane incident directly as well
+        # Cancel an ops-lane incident directly as well (records non-resolved 'dismissed' state)
         st_inc, inc_res = self.req(
             "POST",
             "/api/executive-overview/decisions/incident:inc:test-1/act",
             {"action": "cancel", "confirm": True, "reason": "오탐 확인", "idempotency_key": "cancel-inc-1"},
         )
         self.assertEqual(st_inc, 200, inc_res)
-        self.assertEqual(inc_res["state"], "resolved")
+        self.assertEqual(inc_res["state"], "dismissed")
+        self.assertIsNone(inc_res.get("resolved_at"))
 
         # --- Flow B: Re-brief in chat + 2-click server dedup + zero duplicate card + bot reply anchor ---
         conn = sqlite3.connect(self.db_path)
