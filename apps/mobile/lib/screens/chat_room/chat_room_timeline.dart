@@ -398,19 +398,19 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
         : isPeerB
         ? (isDark ? const Color(0xFFEEF3FB) : const Color(0xFF111827))
         : (isDark ? const Color(0xFFEEF3FB) : const Color(0xFF111827));
-    // Crisp 1px hairline on dark bubbles (Concept 2), subtle warm border on
-    // light incoming bubbles; Peer B keeps a distinct slate surface that is
-    // never equal to the human Mint-Teal outgoing bubble.
-    final bubbleBorder = isDark && alignRight
+    // Crisp 1px hairline on dark bubbles (Concept 2) and calm warm hairline on
+    // light incoming bubbles so every peer/HubBot message reads as a distinct
+    // unit; human outgoing Mint-Teal bubble stays borderless in light mode.
+    final bubbleBorder = isDark
         ? Border.all(
             color: isMine
                 ? AppColors.myBubbleDarkBorder
                 : AppColors.peerBubbleDarkBorder,
             width: 1,
           )
-        : (!isDark && isPeerB)
-        ? Border.all(color: AppColors.lightBorder, width: 0.8)
-        : null;
+        : (!isMine
+              ? Border.all(color: AppColors.lightBorder, width: 1)
+              : null);
     final peerAccent = AppColors.avatarColorFor(m.fromId);
     final showTime = !nextInSameGroup;
     final showUnread = item.undeliveredCount > 0;
@@ -859,7 +859,7 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
               ? (isCompact ? 5 : 8)
               : (isFirstInGroup
                     ? (isCompact ? 5.5 : 8.5)
-                    : (isCompact ? 1.5 : 2.5)),
+                    : (isCompact ? 3 : 4.5)),
           bottom: isCompact ? 0.5 : 1,
         ),
         child: Column(
@@ -1170,18 +1170,11 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                     decoration: BoxDecoration(
                                       color: isHighlighted
                                           ? Color.lerp(
-                                              alignRight
-                                                  ? bubbleBg
-                                                  : (isDark
-                                                        ? AppColors
-                                                              .docSurfaceDark
-                                                        : AppColors.docSurfaceLight),
+                                              bubbleBg,
                                               highlightColor,
                                               isDark ? 0.22 : 0.16,
                                             )
-                                          : (alignRight
-                                                ? bubbleBg
-                                                : Colors.transparent),
+                                          : bubbleBg,
                                       border: isHighlighted
                                           ? Border.all(
                                               color: highlightColor,
@@ -1207,7 +1200,21 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                                 ),
                                               ),
                                             ]
-                                          : const [],
+                                          : (!isDark
+                                                ? [
+                                                    BoxShadow(
+                                                      color: Colors.black
+                                                          .withValues(
+                                                            alpha: 0.035,
+                                                          ),
+                                                      blurRadius: 4,
+                                                      offset: const Offset(
+                                                        0,
+                                                        1,
+                                                      ),
+                                                    ),
+                                                  ]
+                                                : const []),
                                       borderRadius: BorderRadius.only(
                                         topLeft:
                                             !alignRight && isFirstInGroup
@@ -1863,16 +1870,16 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                     if (!alignRight && !isFirstInGroup && !_isSelectionMode)
                       // Grouped follow-up bot replies have no sender header, so
                       // keep time / star / listen / unread reachable in a quiet
-                      // meta row under the document body.
+                      // meta row under the bubble.
                       Padding(
-                        padding: const EdgeInsets.only(left: 2, top: 3),
+                        padding: const EdgeInsets.only(left: 4, top: 3),
                         child: buildDocMeta(),
                       ),
                     if (!alignRight &&
                         !_isSelectionMode &&
                         displayText.trim().isNotEmpty)
                       Padding(
-                        padding: const EdgeInsets.only(left: 1, top: 1),
+                        padding: const EdgeInsets.only(left: 2, top: 1),
                         child: buildDocFooter(),
                       ),
                     if (reactions.isNotEmpty)

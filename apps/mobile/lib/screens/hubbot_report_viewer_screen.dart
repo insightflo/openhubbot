@@ -1208,7 +1208,9 @@ class HubBotReportLinkCard extends StatelessWidget {
     final dark = isDark ?? Theme.of(context).brightness == Brightness.dark;
     final s = AppStrings.of(context);
     final accent = _accentFor(dark);
-    final surface = dark ? AppColors.docSurfaceDark : AppColors.docSurfaceLight;
+    final surface = dark
+        ? const Color(0xFF10192A)
+        : const Color(0xFFF6FAF9);
     final ink = dark ? AppColors.darkText : AppColors.lightText;
     final muted = dark ? AppColors.darkMuted : AppColors.lightMuted;
     final cleanTitle = title.trim();
@@ -1220,20 +1222,20 @@ class HubBotReportLinkCard extends StatelessWidget {
       label: '$cta: $headline',
       child: Material(
         color: surface,
-        borderRadius: BorderRadius.circular(AppRadius.card),
+        borderRadius: BorderRadius.circular(AppRadius.md),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: const ValueKey('hubbot-report-link-card'),
-          borderRadius: BorderRadius.circular(AppRadius.card),
+          borderRadius: BorderRadius.circular(AppRadius.md),
           onTap: onOpen,
           child: Container(
             width: double.infinity,
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(AppRadius.card),
+              borderRadius: BorderRadius.circular(AppRadius.md),
               border: Border.all(
-                color: accent.withValues(alpha: dark ? 0.55 : 0.5),
-                width: 1.2,
+                color: accent.withValues(alpha: dark ? 0.42 : 0.34),
+                width: 1,
               ),
             ),
             child: Row(

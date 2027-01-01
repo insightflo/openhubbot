@@ -1119,12 +1119,16 @@ void main() {
           Border.all(color: AppColors.lightTeal, width: 1.8),
         );
 
-        // Highlight timer clears cleanly after 1.2s without pending timer leaks.
+        // Highlight timer clears cleanly after 1.2s back to the resting light
+        // peer bubble hairline border without pending timer leaks.
         await tester.pump(const Duration(milliseconds: 1300));
         await tester.pumpAndSettle();
         final clearedBubble = tester.widget<AnimatedContainer>(targetFinder);
         final clearedDeco = clearedBubble.decoration! as BoxDecoration;
-        expect(clearedDeco.border, isNull);
+        expect(
+          clearedDeco.border,
+          Border.all(color: AppColors.lightBorder, width: 1),
+        );
       },
     );
   });
