@@ -42,7 +42,7 @@ pub(crate) const COVERABLE: [&str; 12] = [
     APPROVAL_CARDS,
 ];
 
-/// Approval requests of the bots a rule names, HubBot among them.
+/// Decision cards of HubBot's own that run an act once approved.
 pub(crate) const APPROVAL_CARDS: &str = "approve_request";
 
 /// How a card calls HubBot itself.
@@ -148,10 +148,14 @@ pub(crate) fn refusal(tool: &str, words: &str, bot_ids: &[String]) -> Option<&'s
         Some(
             "words는 어떤 일을 묻지 않을지 한 줄(4~160자)로 적으세요. 괄호 [ ] < >와 `는 쓸 수 없습니다.",
         )
-    } else if NAMES_ITS_BOTS.contains(&tool) && bot_ids.is_empty() {
+    } else if tool == APPROVAL_CARDS
+        && (bot_ids.is_empty() || !bot_ids.iter().all(|bot| is_hubbot(bot)))
+    {
         Some(
-            "봇에게 말하거나 봇의 승인 카드에 답하는 일의 규칙에는 어느 봇인지 bot_ids에 적어야 합니다. 허브봇이 올린 카드면 hubbot입니다.",
+            "승인 카드의 규칙은 허브봇이 올린 카드에만 됩니다(bot_ids는 hubbot 하나). 다른 봇의 승인 카드는 승인 뒤에 무슨 일을 하는지 시스템이 확인할 수 없어 늘 여쭙습니다. 그대로 설명하세요.",
         )
+    } else if NAMES_ITS_BOTS.contains(&tool) && bot_ids.is_empty() {
+        Some("봇에게 말하는 일의 규칙에는 어느 봇인지 bot_ids에 적어야 합니다.")
     } else {
         None
     }
@@ -313,7 +317,7 @@ pub(crate) fn prompt_block(rules: &[AskRule], peers: &[PeerInfo]) -> String {
             )
         }));
         if rules.iter().any(|rule| rule.tool == APPROVAL_CARDS) {
-            lines.push("'승인 카드 승인하기' 규칙은 시스템이 새 승인 요청에 맞춰 봅니다. 그 규칙을 근거로 직접 승인하거나 봇에게 승인됐다고 전하지 마세요.".to_owned());
+            lines.push("'승인 카드 승인하기' 규칙은 승인하면 실행할 일(on_approve_json)이 적힌 허브봇의 카드에만 쓰이고, 시스템이 카드마다 맞춰 봅니다. 그런 일은 하던 대로 카드를 올리세요. 그 규칙을 근거로 직접 승인하거나 봇에게 승인됐다고 전하지 마세요.".to_owned());
         }
     }
     lines.join("\n")

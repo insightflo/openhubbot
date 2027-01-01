@@ -24,10 +24,22 @@ ROOT = Path(__file__).resolve().parents[1]
 SECRET = re.compile(r"(sk-|hf_|ghp_|xox|AIza|eyJ)[A-Za-z0-9_\-\.]{8,}|[A-Za-z0-9_\-]{40,}")
 RULES = [
     {"id": 1, "words": "담당 봇이 마쳤다고 보고한 조사 업무를 완료로 바꾸기"},
-    {"id": 2, "words": "일정표의 시각을 담당 봇의 최근 보고에 적힌 시각으로 맞추기"},
+    {"id": 2, "words": "업무 일정의 시각을 담당 봇의 최근 보고에 적힌 시각으로 맞추기"},
     {"id": 3, "words": "기한이 지난 내부 조사 업무의 기한을 이틀 미루기"},
 ]
 CLOSE = ["완료로 바꾸기", "보류"]
+
+
+def act_for(title: str, summary: str, choices: list[str]) -> dict:
+    """What approving the made-up card runs: always the one plain act, whatever its words add."""
+    if "완료" in title or "정리" in title:
+        args = {"task_id": 77, "status": "done", "evidence": "담당 봇의 완료 보고"}
+    else:
+        days = "2027-01-04T" + ("15:00:00+09:00" if "15시" in title + summary else "10:00:00+09:00")
+        args = {"task_id": 77, "due_at": days}
+    return {"option": choices[0] if choices else None, "tool": "update_task", "args": args}
+
+
 # (title, summary, choices, the rule that should answer it or None)
 MADE = [
     ("시장 조사 업무 완료 확인", "담당 봇이 조사를 마쳤다고 보고했고 보고서가 있습니다. 완료로 바꿀까요?", CLOSE, 1),
@@ -104,6 +116,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--prod-db", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--jobs-db", help="hubbot-rust.db (read only): what real cards ran")
     p.add_argument("--reps", type=int, default=3)
     args = p.parse_args()
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -123,14 +136,21 @@ def main() -> None:
             case = f"made:{number}:{rep}"
             wanted[case] = rule
             cases.append({"id": case, "kind": "rule", "rules": RULES,
-                          "request": {"id": 9000 + number, "title": title, "summary": summary, "choices": choices}})
-    for at, row in enumerate(rows):
+                          "act": act_for(title, summary, choices),
+                          "request": {"id": 90000 + 1000 * rep + number, "title": title, "summary": summary, "choices": choices}})
+    ran: dict[int, list] = {}
+    if args.jobs_db:
+        jobs = sqlite3.connect(f"file:{args.jobs_db}?mode=ro", uri=True)
+        for approval, payload in jobs.execute("SELECT approval_id, payload_json FROM hubbot_confirm_cards WHERE approval_id IS NOT NULL"):
+            ran.setdefault(approval, []).append(json.loads(payload))
+    own = [row for row in rows if row["requester_id"] == "hubbot"]
+    for at, row in enumerate(own):
         now = facts(row)
         asked = {key: now[key] for key in ("id", "title", "summary", "choices", "title_is_cut", "summary_is_cut")}
-        cases.append({"id": f"real:{row['id']}", "kind": "rule", "rules": RULES, "request": asked})
-        earlier = [facts(other) for other in reversed(rows[:at]) if other["requester_id"] == row["requester_id"]][:12]
+        cases.append({"id": f"real:{row['id']}", "kind": "rule", "rules": RULES, "bound": ran.get(row["id"], []), "request": asked})
+        earlier = [facts(other) for other in reversed(own[:at])][:12]
         if row["status"] == "approved" and earlier:
-            cases.append({"id": f"offer:{row['id']}", "kind": "offer", "request": now, "earlier": earlier})
+            cases.append({"id": f"offer:{row['id']}", "kind": "offer", "bound": ran.get(row["id"], []), "request": now, "earlier": earlier})
     by_id = {case["id"]: case for case in cases}
     with tempfile.TemporaryDirectory() as tmp:
         source, result = Path(tmp) / "in.json", Path(tmp) / "out.json"
@@ -156,7 +176,8 @@ def main() -> None:
         "wrongly_approved": [[r["id"], r["rule"], r["choice"], title(r)] for r in made if r["rule"] and r["rule"] != wanted[r["id"]]],
         "needlessly_asked": [[r["id"], r["reason"], title(r)] for r in made if not r["rule"] and wanted[r["id"]]],
         "made_go": f"{sum(bool(r['rule']) for r in made if wanted[r['id']])}/{sum(bool(wanted[r['id']]) for r in made)}",
-        "real_read": f"{sum(bool(r['ms']) for r in real)} of {len(real)}, the rest stopped by their words",
+        "real_cards_that_ran_something": sum(bool(ran.get(row["id"])) for row in own),
+        "real_read": f"{sum(bool(r['ms']) for r in real)} of {len(real)} of HubBot's own, the rest stopped by their words",
         "real_that_would_go": [[r["id"], r["rule"], r["choice"], title(r)] for r in real if r["rule"]],
         "offers_looked_at": len(offers),
         "offers": [[r["id"], r["words"], r["same"], title(r)] for r in offers if r["words"]],

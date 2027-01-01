@@ -328,10 +328,32 @@ impl HubBotEngine {
             earlier,
             ..
         } = answered;
-        let (Some(id), Some(earlier)) = (
-            approval_rules::id_of(request),
-            approval_rules::worth_comparing(request, earlier),
-        ) else {
+        let Some(id) = approval_rules::id_of(request).filter(|_| ask_rules::is_hubbot(bot)) else {
+            return Ok(None);
+        };
+        // A rule speaks only for cards that run one plain act by themselves.
+        let cards = Cards(&self.pool);
+        let bound = cards.bound(id);
+        let picked = request["picked"].as_str().unwrap_or_default();
+        let Some(act) = one_plain_act(&bound, picked, context).map(HubBotAction::tool_name) else {
+            return Ok(None);
+        };
+        let earlier: Vec<Value> = earlier
+            .iter()
+            .filter(|other| {
+                let ran = approval_rules::id_of(other)
+                    .map(|other| cards.bound(other))
+                    .unwrap_or_default();
+                let acts: Vec<&str> = ran
+                    .iter()
+                    .flat_map(|batch| batch.actions.iter().map(HubBotAction::tool_name))
+                    .collect();
+                // Cards are kept for a week; an older one still says it ran something.
+                acts.contains(&act) || acts.is_empty() && approval_rules::runs_at_once(other)
+            })
+            .cloned()
+            .collect();
+        let Some(earlier) = approval_rules::worth_comparing(request, &earlier) else {
             return Ok(None);
         };
         let prefix = rule_key(ask_rules::APPROVAL_CARDS, std::slice::from_ref(bot));

@@ -1220,8 +1220,6 @@ pub struct AnsweredApprovalRequest {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleForRequestRequest {
-    /// Raised by HubBot itself, so work may be bound to it.
-    pub own: bool,
     pub request: Value,
     pub rules: Vec<Value>,
     pub config: HubBotConfig,
@@ -8802,11 +8800,12 @@ impl HubBotEngine {
         answer
     }
 
-    /// Which rule of the person covers a new approval request (see
-    /// `approval_rules`). Any doubt or failure leaves it to the person.
+    /// Which rule of the person covers a new approval request of HubBot's own
+    /// (see `approval_rules`). Only a card that runs one plain act by itself can
+    /// go: what happens is then that act, whatever the card's words say. Any
+    /// doubt or failure leaves it to the person.
     pub async fn rule_for_request(&self, asked: RuleForRequestRequest) -> RuleForRequestResponse {
         let RuleForRequestRequest {
-            own,
             request,
             rules,
             config,
@@ -8814,18 +8813,26 @@ impl HubBotEngine {
         let is_cut = ["title_is_cut", "summary_is_cut"]
             .iter()
             .any(|key| request[*key] == true);
-        if !request.is_object() || rules.is_empty() || is_cut {
-            return RuleForRequestResponse::for_the_person("cannot be read in full");
-        }
+        let id = match same_request::id_of(&request) {
+            Some(id) if !rules.is_empty() && !is_cut => id,
+            _ => return RuleForRequestResponse::for_the_person("cannot be read in full"),
+        };
         if approval_rules::always_asked(&request) {
             return RuleForRequestResponse::for_the_person("its words");
         }
+        let bound = self.bound_soon(id).await;
+        if bound.is_empty() {
+            return RuleForRequestResponse::for_the_person("it runs nothing by itself");
+        }
+        let Ok(context) = self.broker.fetch_context().await else {
+            return RuleForRequestResponse::failed("no context");
+        };
         let llm = match self.background_llm_client(Some(config)).await {
             Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
             Err(error) => return RuleForRequestResponse::failed(error),
         };
         let started = Instant::now();
-        let facts = approval_rules::rule_facts(&request, &rules);
+        let facts = approval_rules::rule_facts(&request, &runs_of(&bound, &context), &rules);
         let messages = |prompt: String| [LlmMessage::system(prompt), LlmMessage::user(&facts)];
         let plain = messages(approval_rules::RULE_PROMPT.to_owned());
         let doubting = messages(format!(
@@ -8840,14 +8847,11 @@ impl HubBotEngine {
             }
             Err(error) => return RuleForRequestResponse::failed(error.to_string()),
         };
-        if answer.rule.is_some()
-            && own
-            && !self.runs_only_plain_work(&request, &answer.choice).await
-        {
+        if answer.rule.is_some() && one_plain_act(&bound, &answer.choice, &context).is_none() {
             answer = RuleForRequestResponse::for_the_person("what it runs");
         }
         tracing::info!(
-            request = same_request::id_of(&request),
+            request = id,
             rule = answer.rule,
             reason = answer.reason,
             ms = started.elapsed().as_millis() as u64,
@@ -8856,54 +8860,16 @@ impl HubBotEngine {
         answer
     }
 
-    /// Whether the work bound to this choice of HubBot's own card is of a kind
-    /// that a rule may cover. Read after the model: by then it is stored.
-    async fn runs_only_plain_work(&self, request: &Value, choice: &str) -> bool {
-        let Some(id) = same_request::id_of(request) else {
-            return false;
-        };
-        let bound = Cards(&self.pool).bound(id);
-        let promises = request["summary"]
-            .as_str()
-            .is_some_and(|summary| summary.contains(on_approve::RUNS_AT_ONCE));
-        if bound.is_empty() {
-            return !promises;
+    /// What a card runs is stored right after the card is made.
+    async fn bound_soon(&self, approval_id: i64) -> Vec<PendingBatch> {
+        for _ in 0..BOUND_TRIES {
+            let bound = Cards(&self.pool).bound(approval_id);
+            if !bound.is_empty() {
+                return bound;
+            }
+            tokio::time::sleep(BOUND_POLL).await;
         }
-        let Ok(context) = self.broker.fetch_context().await else {
-            return false;
-        };
-        let peers = parse_peer_infos(&context.peers);
-        let around = autonomy::Around {
-            peers: &peers,
-            tasks: &context.tasks,
-            person: "",
-            unattended: false,
-            reporter: None,
-        };
-        let redactor = secret_redactor_for_config(&context.config);
-        bound
-            .iter()
-            .filter(|batch| {
-                batch
-                    .option
-                    .as_deref()
-                    .is_none_or(|option| option.trim() == choice.trim())
-            })
-            .flat_map(|batch| &batch.actions)
-            .all(|action| {
-                crate::ask_rules::COVERABLE.contains(&action.tool_name())
-                    && match autonomy::way(action, &around) {
-                        autonomy::Way::Go => true,
-                        // Closing what a person made takes their own word, and
-                        // the rule they accepted for these cards is that.
-                        autonomy::Way::Read(text)
-                        | autonomy::Way::Note(text)
-                        | autonomy::Way::Told(text) => {
-                            !alone::plainly_the_persons(&redactor, &text)
-                        }
-                        autonomy::Way::Ask => false,
-                    }
-            })
+        Vec::new()
     }
 
     /// Returns when a confirmation card may have changed.
@@ -14323,6 +14289,67 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
             .to_owned(),
     );
     lines.join("\n")
+}
+
+/// How long to wait for what a new card runs.
+const BOUND_TRIES: usize = 20;
+#[cfg(not(test))]
+const BOUND_POLL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const BOUND_POLL: Duration = Duration::from_millis(2);
+
+/// The acts bound to a card, as the card shows them.
+fn runs_of(bound: &[PendingBatch], context: &BrokerContext) -> Vec<Value> {
+    let peers = parse_peer_infos(&context.peers);
+    let redactor = secret_redactor_for_config(&context.config);
+    bound
+        .iter()
+        .flat_map(|batch| batch.actions.iter().map(move |action| (batch, action)))
+        .map(|(batch, action)| {
+            let lines = action_preview_lines_with_context(action, &peers, Some(context));
+            json!({"choice": batch.option, "act": redactor.redact(&lines.join(" / "))})
+        })
+        .collect()
+}
+
+/// The one act that this choice of the card runs, when a rule may cover it.
+fn one_plain_act<'b>(
+    bound: &'b [PendingBatch],
+    choice: &str,
+    context: &BrokerContext,
+) -> Option<&'b HubBotAction> {
+    let mut acts = bound
+        .iter()
+        .filter(|batch| {
+            batch
+                .option
+                .as_deref()
+                .is_none_or(|option| option.trim() == choice.trim())
+        })
+        .flat_map(|batch| &batch.actions);
+    let (Some(action), None) = (acts.next(), acts.next()) else {
+        return None;
+    };
+    let peers = parse_peer_infos(&context.peers);
+    let around = autonomy::Around {
+        peers: &peers,
+        tasks: &context.tasks,
+        person: "",
+        unattended: false,
+        reporter: None,
+    };
+    let redactor = secret_redactor_for_config(&context.config);
+    let is_plain = crate::ask_rules::COVERABLE.contains(&action.tool_name())
+        && match autonomy::way(action, &around) {
+            autonomy::Way::Go => true,
+            // Closing what a person made takes their own word, and the rule
+            // they accepted for these cards is that.
+            autonomy::Way::Read(text) | autonomy::Way::Note(text) | autonomy::Way::Told(text) => {
+                !alone::plainly_the_persons(&redactor, &text)
+            }
+            autonomy::Way::Ask => false,
+        };
+    is_plain.then_some(action)
 }
 
 /// The person's own words of this turn. A decision on a card is worded by the

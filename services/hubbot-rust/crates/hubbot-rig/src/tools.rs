@@ -2792,10 +2792,10 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "propose_no_ask_rule",
-            "앞으로 같은 종류의 일은 확인 카드 없이 하도록 규칙을 카드로 여쭙니다. 사용자가 이 대화에서 '이런 건 묻지 마', '앞으로 알아서 해'처럼 말했을 때만 부르세요. 수락하셔야 규칙이 됩니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 스킬·공유 규칙은 규칙으로 정할 수 없습니다. 봇이 되풀이해 올리는 승인 카드를 묻지 말라고 하시면 tool에 approve_request, bot_ids에 그 봇(허브봇이 올린 카드면 hubbot)을 적습니다. 음성 통화·무인 루틴에서는 사용할 수 없습니다.",
+            "앞으로 같은 종류의 일은 확인 카드 없이 하도록 규칙을 카드로 여쭙니다. 사용자가 이 대화에서 '이런 건 묻지 마', '앞으로 알아서 해'처럼 말했을 때만 부르세요. 수락하셔야 규칙이 됩니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 스킬·공유 규칙은 규칙으로 정할 수 없습니다. 허브봇이 되풀이해 올리는 승인 카드를 묻지 말라고 하시면 tool에 approve_request, bot_ids에 hubbot을 적습니다. 다른 봇이 올리는 승인 카드는 규칙으로 정할 수 없습니다. 음성 통화·무인 루틴에서는 사용할 수 없습니다.",
             schema_object(
                 json!({
-                    "tool": json!({"type": "string", "enum": crate::ask_rules::COVERABLE, "description": "묻지 않을 일에 해당하는 도구 이름 하나. approve_request는 도구가 아니라 봇이 올리는 승인 카드입니다"}),
+                    "tool": json!({"type": "string", "enum": crate::ask_rules::COVERABLE, "description": "묻지 않을 일에 해당하는 도구 이름 하나. approve_request는 도구가 아니라 허브봇이 올리는 승인 카드입니다"}),
                     "words": str_schema("묻지 않을 일을 사용자의 말로 적은 한 줄(4~160자). 사용자가 말한 것보다 넓히지 않는다. 예: 블로그 시험에서 찾은 문제의 수정 요청을 헌터에게 보내기"),
                     "bot_ids": str_array_schema("이 규칙이 닿는 봇(최대 5). 봇에게 말하거나 일을 맡기는 도구면 꼭 적는다"),
                     "replaces": json!({"type": ["integer", "null"], "description": "바꿀 기존 규칙 번호(선택)"}),

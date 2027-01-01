@@ -298,11 +298,11 @@ impl Cards<'_> {
             .collect()
     }
 
-    /// What approving this decision card would run, as long as nobody answered.
+    /// What approving this decision card runs, or ran.
     pub(crate) fn bound(&self, approval_id: i64) -> Vec<PendingBatch> {
         self.all()
             .into_iter()
-            .filter(|card| card.row.approval_id == Some(approval_id) && card.row.state == OPEN)
+            .filter(|card| card.row.approval_id == Some(approval_id))
             .map(|card| card.batch)
             .collect()
     }
