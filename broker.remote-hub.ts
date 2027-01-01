@@ -7760,15 +7760,26 @@ if (!hasColumn("messages", "trace_json")) {
 if (!hasColumn("messages", "delivery_state")) {
   db.run("ALTER TABLE messages ADD COLUMN delivery_state TEXT DEFAULT ''");
 }
-// Rollback-compatibility fence table (PR #527): records message IDs and their exact
-// original `delivery_state` when an operator runs `scripts/outbox_rollback_preflight.py seal`
-// before an emergency downgrade to a pre-#527 broker, enabling lossless `unseal` on return.
+// Rollback-compatibility fence table (PR #527): emergency delivery-only fence that
+// records message IDs, exact original `delivery_state`, `sealed_delivered`, and an
+// immutable SHA-256 `message_fingerprint` when an operator runs
+// `scripts/outbox_rollback_preflight.py seal --confirm-service-stopped-and-backed-up`
+// before an unavoidable downgrade to a pre-#527 broker, enabling fail-closed atomic
+// CAS `unseal` on return to #527+.
 db.run(`CREATE TABLE IF NOT EXISTS outbox_rollback_fence (
   message_id INTEGER PRIMARY KEY,
   original_delivery_state TEXT NOT NULL,
+  sealed_delivered INTEGER NOT NULL DEFAULT 1,
+  message_fingerprint TEXT NOT NULL DEFAULT '',
   sealed_at TEXT NOT NULL,
   reason TEXT NOT NULL
 )`);
+if (!hasColumn("outbox_rollback_fence", "sealed_delivered")) {
+  db.run("ALTER TABLE outbox_rollback_fence ADD COLUMN sealed_delivered INTEGER NOT NULL DEFAULT 1");
+}
+if (!hasColumn("outbox_rollback_fence", "message_fingerprint")) {
+  db.run("ALTER TABLE outbox_rollback_fence ADD COLUMN message_fingerprint TEXT NOT NULL DEFAULT ''");
+}
 const unansweredIdxRow = db.query(
   "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_unanswered'",
 ).get() as { sql: string | null } | null;

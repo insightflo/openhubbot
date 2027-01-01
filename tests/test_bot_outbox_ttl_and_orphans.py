@@ -1698,6 +1698,9 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
                 )
                 self.assertEqual(rb["sealed_count"], 0)
                 self.assertEqual(rb["recommended_path"], "forward_fix_or_delivery_state_compat_broker")
+                self.assertIn("delivery-only fence", rb["emergency_fence_limitation"])
+                self.assertIn("delivered=1", rb["emergency_fence_limitation"])
+                self.assertIn("--confirm-service-stopped-and-backed-up", rb["recommended_action"])
             finally:
                 h1.stop()
 
@@ -1710,9 +1713,26 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
                 chk_before["by_state"],
                 {"dismissed": 1, "quarantined_expired": 1, "quarantined_overflow": 1},
             )
+            self.assertIn("delivery-only fence", str(chk_before["emergency_fence_limitation"]))
 
-            # Run `seal` atomically
-            rc, seal_res = self._run_preflight(db_path, "seal", "--reason", "emergency_downgrade_test")
+            # `seal` WITHOUT --confirm-service-stopped-and-backed-up MUST fail non-zero with ZERO mutations!
+            rc, seal_refused = self._run_preflight(db_path, "seal", "--reason", "missing_confirm")
+            self.assertNotEqual(rc, 0, seal_refused)
+            self.assertFalse(seal_refused["ok"])
+            self.assertEqual(seal_refused["required_flag"], "--confirm-service-stopped-and-backed-up")
+            rc, chk_still_unsealed = self._run_preflight(db_path, "check")
+            self.assertEqual(rc, 2, chk_still_unsealed)
+            self.assertEqual(chk_still_unsealed["unsealed_non_active_count"], 3)
+            self.assertEqual(chk_still_unsealed["sealed_count"], 0)
+
+            # Run `seal` atomically with explicit operator confirmation flag
+            rc, seal_res = self._run_preflight(
+                db_path,
+                "seal",
+                "--reason",
+                "emergency_downgrade_test",
+                "--confirm-service-stopped-and-backed-up",
+            )
             self.assertEqual(rc, 0, seal_res)
             self.assertTrue(seal_res["legacy_rollback_safe"])
             self.assertEqual(seal_res["sealed_now"], 3)
@@ -1724,7 +1744,11 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
             )
 
             # Repeat `seal` -> strictly idempotent (0 newly sealed, 3 total sealed)
-            rc, seal_again = self._run_preflight(db_path, "seal")
+            rc, seal_again = self._run_preflight(
+                db_path,
+                "seal",
+                "--confirm-service-stopped-and-backed-up",
+            )
             self.assertEqual(rc, 0, seal_again)
             self.assertEqual(seal_again["sealed_now"], 0)
             self.assertEqual(seal_again["sealed_count"], 3)
@@ -1749,11 +1773,13 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
                 self.assertNotIn(expired_id, legacy_undelivered_ids)
                 self.assertNotIn(overflow_id, legacy_undelivered_ids)
 
-                # Verify fence table recorded exact original_delivery_state for all 3 fenced rows
-                fence_map = {
-                    int(r["message_id"]): str(r["original_delivery_state"])
-                    for r in conn.execute("SELECT message_id, original_delivery_state FROM outbox_rollback_fence").fetchall()
-                }
+                # Verify fence table recorded exact original_delivery_state, sealed_delivered=1,
+                # and non-empty 64-hex SHA-256 message_fingerprint for all 3 fenced rows
+                fence_rows = conn.execute(
+                    """SELECT message_id, original_delivery_state, sealed_delivered, message_fingerprint
+                       FROM outbox_rollback_fence""",
+                ).fetchall()
+                fence_map = {int(r["message_id"]): str(r["original_delivery_state"]) for r in fence_rows}
                 self.assertEqual(
                     fence_map,
                     {
@@ -1762,6 +1788,10 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
                         overflow_id: "quarantined_overflow",
                     },
                 )
+                for r in fence_rows:
+                    self.assertEqual(int(r["sealed_delivered"]), 1)
+                    fp = str(r["message_fingerprint"])
+                    self.assertEqual(len(fp), 64, f"expected sha256 hex fingerprint, got {fp!r}")
 
                 # Simulate post-seal activity on legacy broker: insert BOTH an undelivered message
                 # AND a delivered message (legacy broker does not set delivery_state).
@@ -1778,8 +1808,21 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
                 post_seal_delivered_id = int(cur.lastrowid)
                 conn.commit()
 
-            # Return to #527+: run `unseal` atomically
-            rc, unseal_res = self._run_preflight(db_path, "unseal")
+            # `unseal` WITHOUT --confirm-service-stopped-and-backed-up MUST fail non-zero with ZERO mutations!
+            rc, unseal_refused = self._run_preflight(db_path, "unseal")
+            self.assertNotEqual(rc, 0, unseal_refused)
+            self.assertFalse(unseal_refused["ok"])
+            self.assertEqual(unseal_refused["required_flag"], "--confirm-service-stopped-and-backed-up")
+            rc, chk_still_sealed = self._run_preflight(db_path, "check")
+            self.assertEqual(rc, 0, chk_still_sealed)
+            self.assertEqual(chk_still_sealed["sealed_count"], 3)
+
+            # Return to #527+: run `unseal` atomically with explicit operator confirmation flag
+            rc, unseal_res = self._run_preflight(
+                db_path,
+                "unseal",
+                "--confirm-service-stopped-and-backed-up",
+            )
             self.assertEqual(rc, 0, unseal_res)
             self.assertEqual(unseal_res["unsealed_now"], 3)
             self.assertEqual(unseal_res["remaining_sealed_count"], 0)
@@ -1790,7 +1833,11 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
             )
 
             # Repeat `unseal` -> strictly idempotent
-            rc, unseal_again = self._run_preflight(db_path, "unseal")
+            rc, unseal_again = self._run_preflight(
+                db_path,
+                "unseal",
+                "--confirm-service-stopped-and-backed-up",
+            )
             self.assertEqual(rc, 0, unseal_again)
             self.assertEqual(unseal_again["unsealed_now"], 0)
             self.assertEqual(unseal_again["remaining_sealed_count"], 0)
@@ -1843,6 +1890,239 @@ class OutboxRollbackCompatibilityTests(unittest.TestCase):
                 )
             finally:
                 h2.close()
+
+    def _create_sealed_cas_fixture(self, db_path: Path) -> tuple[int, int, int]:
+        """Create a minimal DB with 2 sealed fenced rows (first_id, second_id) and 1 active row."""
+        ts = _iso(datetime.now(timezone.utc) - timedelta(hours=30))
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                """CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    from_id TEXT NOT NULL,
+                    to_id TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    room_id TEXT DEFAULT '',
+                    delivery_state TEXT DEFAULT ''
+                )""",
+            )
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id, delivery_state) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                ("bot-a", "bot-b", "quarantined expired msg", ts, "direct:bot-b", "quarantined_expired"),
+            )
+            first_id = int(cur.lastrowid)
+            cur.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id, delivery_state) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                ("ceo", "ghost-peer", "dismissed orphan msg", ts, "direct:ghost-peer", "dismissed"),
+            )
+            second_id = int(cur.lastrowid)
+            cur.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id, delivery_state) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                ("ceo", "bot-b", "active pending directive", ts, "direct:bot-b", ""),
+            )
+            active_id = int(cur.lastrowid)
+            conn.commit()
+
+        rc, seal_res = self._run_preflight(
+            db_path,
+            "seal",
+            "--confirm-service-stopped-and-backed-up",
+        )
+        self.assertEqual(rc, 0, seal_res)
+        self.assertEqual(seal_res["sealed_now"], 2)
+        self.assertEqual(seal_res["sealed_ids"], [first_id, second_id])
+        return first_id, second_id, active_id
+
+    def test_unseal_cas_aborts_atomically_when_fenced_message_deleted_or_missing(self) -> None:
+        """Negative CAS #1: If one fenced row is deleted during rollback, `unseal` MUST
+        rollback the entire transaction (exit 3), leave the second valid fenced row sealed,
+        and preserve ALL rows in `outbox_rollback_fence` untouched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas_missing.db"
+            first_id, second_id, active_id = self._create_sealed_cas_fixture(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DELETE FROM messages WHERE id = ?", (first_id,))
+                conn.commit()
+
+            rc, res = self._run_preflight(
+                db_path,
+                "unseal",
+                "--confirm-service-stopped-and-backed-up",
+            )
+            self.assertEqual(rc, 3, res)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["rolled_back"])
+            self.assertEqual(res["missing_ids"], [first_id])
+            self.assertEqual(res["fingerprint_mismatches"], [])
+            self.assertEqual(res["state_mismatches"], [])
+
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                # Second valid fenced row MUST stay sealed (delivered=1)!
+                row2 = conn.execute(
+                    "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                    (second_id,),
+                ).fetchone()
+                self.assertEqual((int(row2["delivered"]), row2["delivery_state"]), (1, "dismissed"))
+                # Active row untouched
+                row_act = conn.execute(
+                    "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                    (active_id,),
+                ).fetchone()
+                self.assertEqual((int(row_act["delivered"]), row_act["delivery_state"]), (0, ""))
+                # Fence table MUST remain 100% intact (both rows preserved)
+                fence_ids = [
+                    int(r["message_id"])
+                    for r in conn.execute("SELECT message_id FROM outbox_rollback_fence ORDER BY message_id ASC").fetchall()
+                ]
+                self.assertEqual(fence_ids, [first_id, second_id])
+
+    def test_unseal_cas_aborts_atomically_when_fenced_message_modified_reused_or_missing_fingerprint(self) -> None:
+        """Negative CAS #2: If a fenced row's text or from_id is modified/reused, OR if a
+        fence row lacks a non-empty fingerprint, `unseal` MUST fail-closed (exit 3), roll back
+        atomically, keep every fenced row sealed, and preserve `outbox_rollback_fence`."""
+        # Subcase 2a: text altered
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas_text_changed.db"
+            first_id, second_id, _ = self._create_sealed_cas_fixture(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE messages SET text = ? WHERE id = ?", ("tampered/reused text", first_id))
+                conn.commit()
+
+            rc, res = self._run_preflight(db_path, "unseal", "--confirm-service-stopped-and-backed-up")
+            self.assertEqual(rc, 3, res)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["missing_ids"], [])
+            self.assertEqual(res["state_mismatches"], [])
+            self.assertEqual([m["message_id"] for m in res["fingerprint_mismatches"]], [first_id])
+            self.assertEqual(res["fingerprint_mismatches"][0]["reason"], "fingerprint_mismatch")
+
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = {
+                    int(r["id"]): (int(r["delivered"]), r["delivery_state"])
+                    for r in conn.execute("SELECT id, delivered, delivery_state FROM messages WHERE id IN (?, ?)", (first_id, second_id)).fetchall()
+                }
+                self.assertEqual(rows[first_id], (1, "quarantined_expired"))
+                self.assertEqual(rows[second_id], (1, "dismissed"))
+                fence_count = int(conn.execute("SELECT COUNT(*) FROM outbox_rollback_fence").fetchone()[0])
+                self.assertEqual(fence_count, 2)
+
+        # Subcase 2b: from_id altered (simulated ID reuse)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas_from_changed.db"
+            first_id, second_id, _ = self._create_sealed_cas_fixture(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE messages SET from_id = ? WHERE id = ?", ("different-sender", first_id))
+                conn.commit()
+
+            rc, res = self._run_preflight(db_path, "unseal", "--confirm-service-stopped-and-backed-up")
+            self.assertEqual(rc, 3, res)
+            self.assertFalse(res["ok"])
+            self.assertEqual([m["message_id"] for m in res["fingerprint_mismatches"]], [first_id])
+
+            with sqlite3.connect(db_path) as conn:
+                self.assertEqual(
+                    int(conn.execute("SELECT delivered FROM messages WHERE id = ?", (second_id,)).fetchone()[0]),
+                    1,
+                )
+                self.assertEqual(
+                    int(conn.execute("SELECT COUNT(*) FROM outbox_rollback_fence").fetchone()[0]),
+                    2,
+                )
+
+        # Subcase 2c: legacy/corrupt fence row with empty message_fingerprint -> fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas_empty_fp.db"
+            first_id, second_id, _ = self._create_sealed_cas_fixture(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE outbox_rollback_fence SET message_fingerprint = '' WHERE message_id = ?",
+                    (first_id,),
+                )
+                conn.commit()
+
+            rc, res = self._run_preflight(db_path, "unseal", "--confirm-service-stopped-and-backed-up")
+            self.assertEqual(rc, 3, res)
+            self.assertFalse(res["ok"])
+            self.assertEqual([m["message_id"] for m in res["fingerprint_mismatches"]], [first_id])
+            self.assertEqual(res["fingerprint_mismatches"][0]["reason"], "empty_stored_fingerprint")
+
+            with sqlite3.connect(db_path) as conn:
+                self.assertEqual(
+                    int(conn.execute("SELECT delivered FROM messages WHERE id = ?", (second_id,)).fetchone()[0]),
+                    1,
+                )
+                self.assertEqual(
+                    int(conn.execute("SELECT COUNT(*) FROM outbox_rollback_fence").fetchone()[0]),
+                    2,
+                )
+
+    def test_unseal_cas_aborts_atomically_when_delivery_state_or_delivered_altered(self) -> None:
+        """Negative CAS #3: If a fenced row's `delivery_state` OR `delivered` is altered,
+        `unseal` MUST roll back atomically (exit 3), leave the second valid fenced row sealed,
+        and preserve ALL rows in `outbox_rollback_fence` untouched."""
+        # Subcase 3a: delivery_state altered
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas_state_changed.db"
+            first_id, second_id, _ = self._create_sealed_cas_fixture(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE messages SET delivery_state = 'delivered' WHERE id = ?", (first_id,))
+                conn.commit()
+
+            rc, res = self._run_preflight(db_path, "unseal", "--confirm-service-stopped-and-backed-up")
+            self.assertEqual(rc, 3, res)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["missing_ids"], [])
+            self.assertEqual(res["fingerprint_mismatches"], [])
+            self.assertEqual([m["message_id"] for m in res["state_mismatches"]], [first_id])
+            self.assertEqual(res["state_mismatches"][0]["expected_delivery_state"], "quarantined_expired")
+            self.assertEqual(res["state_mismatches"][0]["actual_delivery_state"], "delivered")
+
+            with sqlite3.connect(db_path) as conn:
+                self.assertEqual(
+                    int(conn.execute("SELECT delivered FROM messages WHERE id = ?", (second_id,)).fetchone()[0]),
+                    1,
+                )
+                self.assertEqual(
+                    int(conn.execute("SELECT COUNT(*) FROM outbox_rollback_fence").fetchone()[0]),
+                    2,
+                )
+
+        # Subcase 3b: delivered altered from 1 to 0
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cas_delivered_changed.db"
+            first_id, second_id, _ = self._create_sealed_cas_fixture(db_path)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE messages SET delivered = 0 WHERE id = ?", (first_id,))
+                conn.commit()
+
+            rc, res = self._run_preflight(db_path, "unseal", "--confirm-service-stopped-and-backed-up")
+            self.assertEqual(rc, 3, res)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["missing_ids"], [])
+            self.assertEqual(res["fingerprint_mismatches"], [])
+            self.assertEqual([m["message_id"] for m in res["state_mismatches"]], [first_id])
+            self.assertEqual(res["state_mismatches"][0]["expected_delivered"], 1)
+            self.assertEqual(res["state_mismatches"][0]["actual_delivered"], 0)
+
+            with sqlite3.connect(db_path) as conn:
+                self.assertEqual(
+                    int(conn.execute("SELECT delivered FROM messages WHERE id = ?", (second_id,)).fetchone()[0]),
+                    1,
+                )
+                self.assertEqual(
+                    int(conn.execute("SELECT COUNT(*) FROM outbox_rollback_fence").fetchone()[0]),
+                    2,
+                )
 
 
 class QueueDashboardUiContractTests(unittest.TestCase):

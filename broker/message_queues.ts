@@ -143,6 +143,7 @@ export interface OutboxRollbackReadiness {
   sealed_by_state: OutboxRollbackStateBreakdown;
   recommended_path: string;
   recommended_action: string;
+  emergency_fence_limitation: string;
 }
 
 export const SERVER_EPHEMERAL_DELIVERY_STATE = "ephemeral_pending";
@@ -2182,6 +2183,9 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       sealedByState.dismissed + sealedByState.quarantined_expired + sealedByState.quarantined_overflow;
     const legacyRollbackSafe = unsealedTotal === 0;
 
+    const emergencyFenceLimitation =
+      "Emergency delivery-only fence: while sealed, a downgraded pre-#527 legacy broker sees fenced rows as delivered=1 in delivery/unanswered stats until unsealed on #527+. Forward-fix or a delivery_state-aware compatibility broker is strongly preferred.";
+
     return {
       ok: true,
       legacy_rollback_safe: legacyRollbackSafe,
@@ -2190,11 +2194,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       sealed_count: sealedTotal,
       sealed_by_state: sealedByState,
       recommended_path: "forward_fix_or_delivery_state_compat_broker",
+      emergency_fence_limitation: emergencyFenceLimitation,
       recommended_action: !legacyRollbackSafe
-        ? "Prefer forward-fix or a compatibility broker honoring delivery_state. If an emergency downgrade to a pre-#527 broker is unavoidable, stop the broker and run `python3 scripts/outbox_rollback_preflight.py --db <db_path> seal` before starting the old broker, then run `unseal` when returning to #527+."
+        ? "Strongly prefer forward-fix or a delivery_state-aware compatibility broker. Only if an emergency downgrade to a pre-#527 broker is unavoidable: note that `seal` is an emergency delivery-only fence (the downgraded legacy broker will see sealed rows as delivered=1 in delivery/unanswered stats until unsealed). Stop the broker, back up the SQLite DB, run `python3 scripts/outbox_rollback_preflight.py --db <db_path> seal --confirm-service-stopped-and-backed-up`, and later run `unseal --confirm-service-stopped-and-backed-up` when returning to #527+."
         : (sealedTotal > 0
-          ? "Database has active rollback fence entries. When returning to #527+, stop the broker and run `python3 scripts/outbox_rollback_preflight.py --db <db_path> unseal` to restore exact dismissed/quarantined states."
-          : "No unsealed dismissed/quarantined rows with delivered=0; prefer forward-fix or a compatibility broker honoring delivery_state."),
+          ? "Database has active emergency delivery-only rollback fence entries (seen as delivered=1 by a downgraded legacy broker). When returning to #527+, stop the broker, back up the SQLite DB, and run `python3 scripts/outbox_rollback_preflight.py --db <db_path> unseal --confirm-service-stopped-and-backed-up` to atomically CAS-verify and restore exact dismissed/quarantined states."
+          : "No unsealed dismissed/quarantined rows with delivered=0; strongly prefer forward-fix or a delivery_state-aware compatibility broker."),
     };
   }
 
