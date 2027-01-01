@@ -110,6 +110,42 @@ async fn an_accepted_card_stores_the_rule_for_that_bots_requests() {
 }
 
 #[tokio::test]
+async fn a_rule_about_hubbots_own_cards_can_be_accepted() {
+    let llm = kind_model().await;
+    let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = proposing(engine);
+    let config = test_config(&llm.url("/v1"));
+    engine.propose_after_approval(AnsweredApprovalRequest {
+        bot: "hubbot".to_owned(),
+        ..answered_request(2, vec![asked_to_close(1, true)], &config)
+    });
+    eventually("a rule is proposed", || proposals(&broker).len() == 1).await;
+    let card = proposals(&broker).remove(0);
+    assert!(card.contains("대상 봇: 허브봇"), "{card}");
+    let press = |quoted: String| HubBotTurnRequest {
+        quoted_text: Some(quoted),
+        ..turn_request("✅ 확인 · 바로 실행", config.clone())
+    };
+    engine.handle_turn(press(card)).await;
+    let stored = requests_to(&broker, "POST", "/api/hubbot/rules");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["bot_ids"], json!(["hubbot"]));
+
+    // Asked for in words, with the name a person uses. Other kinds may not.
+    for (tool, goes) in [("approve_request", true), ("send_message_to_bot", false)] {
+        let action = crate::tools::parse_tool_call(
+            "propose_no_ask_rule",
+            &json!({"tool": tool, "words": DONE_TASKS, "bot_ids": ["허브봇"]}),
+        )
+        .unwrap();
+        let context = engine.broker.fetch_context().await.unwrap();
+        let refused = crate::tools::action_preflight_error(&action, &context, "human");
+        assert_eq!(refused.is_none(), goes, "{tool}: {refused:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_card_that_just_came_only_puts_a_proposal_off() {
     let llm = kind_model().await;
     let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;

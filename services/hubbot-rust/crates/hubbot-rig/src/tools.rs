@@ -9653,9 +9653,13 @@ pub fn action_preflight_error(
             .map(|error| format!("⛔ {error}"))
             .or_else(|| {
                 let stranger = bot_ids.iter().find(|bot| {
-                    !resolve_peer(bot, &peers).is_some_and(|peer| {
-                        classify_peer_info(peer) == TARGET_AGENT_BOT && !peer.is_explicit_external()
-                    })
+                    let is_its_own = tool == crate::ask_rules::APPROVAL_CARDS
+                        && crate::ask_rules::is_hubbot(bot);
+                    !is_its_own
+                        && !resolve_peer(bot, &peers).is_some_and(|peer| {
+                            classify_peer_info(peer) == TARGET_AGENT_BOT
+                                && !peer.is_explicit_external()
+                        })
                 })?;
                 Some(format!(
                     "⛔ '{stranger}'은(는) 이 허브의 봇이 아니어서 규칙에 넣을 수 없습니다."
@@ -10575,7 +10579,7 @@ async fn save_no_ask_rule(
     };
     let bots = bot_ids
         .iter()
-        .map(|bot| resolve_peer_id(bot, peers))
+        .map(|bot| crate::ask_rules::bot_id(tool, bot, peers))
         .collect::<Vec<_>>();
     let saved = broker
         .save_ask_rule(&json!({

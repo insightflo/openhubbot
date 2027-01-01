@@ -9,13 +9,18 @@ What HubBot makes of them is tested in `approval_rules.rs` and
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
+import tempfile
 import threading
 import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
+from tests.test_broker_aliases import REPO_ROOT
 from tests.test_hubbot_ops import _wait_for
 from tests.test_one_card_per_request import Engine, OneCardTestCase
 
@@ -183,6 +188,53 @@ class ApprovalRulesTest(OneCardTestCase):
         time.sleep(0.5)
         self.assertEqual((self.pending(), len(self.engine.read)), ([last["id"]], read))
 
+    def test_many_at_once_do_not_get_round_the_limit(self) -> None:
+        self.accept()
+        self.engine.answer.clear()
+        cards = [self.ask(title=f"한꺼번에 {number}", summary=f"{number}번 일") for number in range(13)]
+        _wait_for(lambda: len(self.engine.read) == 13, description="the readings")
+        self.engine.answer.set()
+        _wait_for(lambda: len(self.pending()) == 3, description="ten to go")
+        time.sleep(0.5)
+        self.assertEqual(len(self.pending()), 3, [card["id"] for card in cards])
+
+    def test_an_answer_after_the_card_rang_counts_for_nothing(self) -> None:
+        script = """
+import { Database } from "bun:sqlite";
+import { createApprovalRules } from "./broker/approval_rules.ts";
+const db = new Database(":memory:");
+db.run("CREATE TABLE company_cycles (card_json TEXT)");
+db.run(`CREATE TABLE human_approvals (id INTEGER, requester_id TEXT, title TEXT, summary TEXT, status TEXT, options_json TEXT,
+  fields_json TEXT, multi_select INTEGER, vault_lease_meta_json TEXT, by_setting TEXT, decided_at TEXT, created_at TEXT, source_room_id TEXT)`);
+for (const id of [1, 2]) db.run("INSERT INTO human_approvals (id, requester_id, title, summary, status, options_json) VALUES (?, 'bot', 't', 's', 'pending', '[]')", [id]);
+const approved = [];
+let ready = true;
+const rules = createApprovalRules({
+  db, isReady: () => ready, rulesFor: () => [{ id: 3, words: "w" }], used: () => {},
+  askHubBot: async () => { await Bun.sleep(60); return { rule: 3, choice: "" }; },
+  tellHubBot: async () => {}, compared: async () => {}, approve: (id) => { approved.push(id); return true; },
+  isOwnBot: () => true, isHubBot: () => false, redact: (text) => text, localTime: (at) => at,
+});
+await rules.reading(1, 10);
+await Bun.sleep(120);
+const second = rules.reading(2, 1000);
+ready = false;
+await second;
+ready = true;
+await rules.reading(2, 1000);
+console.log(JSON.stringify(approved));
+"""
+        path = self.tmp_script(script)
+        done = subprocess.run(["bun", "run", str(path)], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "[2]"), done.stderr)
+
+    def tmp_script(self, source: str) -> Path:
+        handle = tempfile.NamedTemporaryFile("w", suffix=".ts", delete=False, encoding="utf-8")
+        self.addCleanup(os.unlink, handle.name)
+        with handle:
+            handle.write(source.replace("./broker/", f"{REPO_ROOT}/broker/"))
+        return Path(handle.name)
+
     def test_hubbots_own_requests_can_have_a_rule(self) -> None:
         for names, bots in (("Lead", ["hubbot"]), ("정하지 않음", []), ("허브봇", [self.human])):
             self.assertEqual(self.store(names, bots)[0] // 100, 4, names)
@@ -191,6 +243,9 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual(listed["bots"], [{"id": "hubbot", "name": "허브봇"}])
         self.settled(self.ask("hubbot"))
         self.assertTrue(self.engine.read[0]["own"])
+        # HubBot hears that a rule answered, so it stands for nothing beyond the card.
+        turn = _wait_for(lambda: [t for t in self.engine.turns if t.get("approval_decision")], description="HubBot's turn")[0]
+        self.assertTrue(turn["approval_decision"]["by_rule"])
         # Only this kind of rule may name HubBot.
         press = self.message(self.human, "hubbot", "✅ 확인 · 바로 실행", 0)
         status, payload = self.request("POST", "/api/hubbot/rules", {
@@ -214,6 +269,12 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual((told["person"], told["bot"], told["request"]["id"], told["request"]["yes"], told["request"]["picked"]),
                          (self.human, self.lead, last["id"], True, "진행"))
         self.assertEqual([(row["id"], row["yes"]) for row in told["earlier"]], [(no["id"], False), (first["id"], True)])
+        # The web board presses without a name; the owner's own cards carry one.
+        self.engine.told.clear()
+        self.request("POST", f"/api/approvals/{self.ask(title='웹에서 누른 것')['id']}/decide",
+                     {"decision": "approved", "selected_option": "진행", "decided_by": "dashboard"})
+        told = _wait_for(lambda: self.engine.told, description="HubBot to hear of the press on the web")[0]
+        self.assertEqual(told["person"], self.human)
         # Words of their own are no plain yes.
         self.engine.told.clear()
         self.decide(self.ask(title="조사 업무 5번 완료 확인"), note="이번만 그렇게 하세요")

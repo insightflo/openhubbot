@@ -789,6 +789,9 @@ pub struct ApprovalDecision {
     pub card: String,
     /// Every choice the card offered.
     pub choices: Vec<String>,
+    /// A rule answered in the person's place. It stands for what the card runs,
+    /// not for more work that is always asked about.
+    pub by_rule: bool,
 }
 
 /// What became of one approved card.
@@ -8880,7 +8883,7 @@ impl HubBotEngine {
                 batch
                     .option
                     .as_deref()
-                    .is_none_or(|option| option.trim() == choice)
+                    .is_none_or(|option| option.trim() == choice.trim())
             })
             .flat_map(|batch| &batch.actions)
             .all(|action| {
@@ -12326,7 +12329,7 @@ impl HubBotEngine {
                     decided: request
                         .approval_decision
                         .as_ref()
-                        .filter(|_| request.carried_on.is_none()),
+                        .filter(|decision| request.carried_on.is_none() && !decision.by_rule),
                     job_id: None,
                     reporter: None,
                 };

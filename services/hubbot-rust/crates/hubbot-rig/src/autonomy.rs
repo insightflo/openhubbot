@@ -538,7 +538,7 @@ const SAME_ACT: [&[&str]; 8] = [
 ];
 
 /// `text` in lower case, without signs that show nothing but part a word.
-fn readable_lower(text: &str) -> String {
+pub(crate) fn readable_lower(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .filter(|c| {
@@ -556,7 +556,7 @@ fn readable_lower(text: &str) -> String {
         .collect()
 }
 
-fn sentences(lower: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn sentences(lower: &str) -> impl Iterator<Item = &str> {
     lower
         .split(['\n', '.', '!', ';', '。'])
         .flat_map(|line| line.split_inclusive('?'))

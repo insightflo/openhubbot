@@ -293,7 +293,10 @@ impl HubBotEngine {
         words: &str,
         peers: &[PeerInfo],
     ) {
-        let mut bots: Vec<String> = bots.iter().map(|bot| resolve_peer_id(bot, peers)).collect();
+        let mut bots: Vec<String> = bots
+            .iter()
+            .map(|bot| ask_rules::bot_id(tool, bot, peers))
+            .collect();
         bots.sort();
         bots.dedup();
         let key = rule_key(tool, &bots);

@@ -119,7 +119,7 @@ import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
-import { type ApprovalRules, createApprovalRules } from "./broker/approval_rules";
+import { type ApprovalRules, createApprovalRules, ruleOf } from "./broker/approval_rules";
 import { APPROVAL_CARDS, AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
@@ -2032,6 +2032,8 @@ interface HubBotApprovalDecision {
   /** What the card said, title first, and every choice it offered. */
   card: string;
   choices: string[];
+  /** A rule of the owner answered, not a press. */
+  by_rule?: boolean;
 }
 
 /** The HubBot message a person answers: a button press quotes the card it is on. */
@@ -13715,6 +13717,7 @@ function applyHumanApprovalDecision(
           || approval.fields.length > 0,
         card: `${approval.title}\n${approval.summary}`.trim(),
         choices: approval.options,
+        ...(ruleOf(input.bySetting) ? { by_rule: true } : {}),
       },
     });
     if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {

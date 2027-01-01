@@ -212,6 +212,7 @@ const MORE: &str = r#"{"asks": ["배포"], "beyond": ["다른 서버"], "matches
 fn deploy_card(approved: bool, note: bool, config: HubBotConfig) -> HubBotTurnRequest {
     HubBotTurnRequest {
         approval_decision: Some(ApprovalDecision {
+            by_rule: false,
             id: 167,
             approved,
             options: Vec::new(),
@@ -263,6 +264,18 @@ async fn an_answered_card_is_passed_on_without_a_second_one() {
         let acts = own_acts_block(&engine.pool, now_ms());
         assert_eq!(acts.contains("묻지 않고 처리한 일 1건"), goes, "{label}: {acts}");
     }
+}
+
+#[tokio::test]
+async fn a_rule_that_answered_a_card_stands_for_no_act_that_is_always_asked() {
+    let llm = answered_model(tell_alpha("새 버전을 배포해 주세요"), [WITHIN, WITHIN]).await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut request = deploy_card(true, false, alone(&llm));
+    request.approval_decision.as_mut().unwrap().by_rule = true;
+    let turn = engine.handle_turn(request).await;
+    assert!(turn.staged, "{turn:?}");
+    assert!(sent(&broker).is_empty());
 }
 
 #[tokio::test]

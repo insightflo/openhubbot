@@ -80,7 +80,7 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
   // The bot that says why it asks again has a reason to ask the person.
   const concerns = (card: Row) => card.status === "pending" && isPlain(card) && !saysWhyAgain(card.summary) && deps.rulesFor(card.requester_id).length > 0;
 
-  async function look(id: number): Promise<void> {
+  async function look(id: number, isLate: () => boolean): Promise<void> {
     await deps.compared(id);
     const card = read(id);
     if (!card || !concerns(card) || !deps.isReady() || wentToday(card.requester_id) >= MAX_A_DAY) return;
@@ -88,7 +88,8 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
     // While HubBot was reading, the owner may have switched the rule off, and a
     // plan learns the number of its card only after the card was made.
     const rule = verdict && deps.rulesFor(card.requester_id).find(({ id: known }) => known === verdict.rule);
-    if (!verdict || !rule || !isPlain(card)) return;
+    // By then the owner may also hold the card, and others may have gone.
+    if (!verdict || !rule || isLate() || !deps.isReady() || !isPlain(card) || wentToday(card.requester_id) >= MAX_A_DAY) return;
     if (deps.approve(id, verdict.choice, `${SETTING}${rule.id}`, noteFor(rule))) deps.used(rule.id);
   }
 
@@ -105,10 +106,11 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
       const card = read(id);
       if (!card || !concerns(card) || !deps.isReady()) return null;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const looked = look(id).catch((error) => {
+      let late = false;
+      const looked = look(id, () => late).catch((error) => {
         console.warn(`[approval-rules] #${id}: ${error instanceof Error ? error.message : String(error)}`);
       });
-      return Promise.race([looked, new Promise<void>((resolve) => { timer = setTimeout(resolve, maxMs); })]).finally(() => clearTimeout(timer));
+      return Promise.race([looked, new Promise<void>((resolve) => { timer = setTimeout(() => { late = true; resolve(); }, maxMs); })]).finally(() => clearTimeout(timer));
     },
 
     /** The owner answered this card: HubBot looks whether that has become a habit. */
@@ -120,7 +122,9 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
           AND status IN ('approved', 'rejected', 'revised') AND by_setting IS NULL AND replaced_by IS NULL ORDER BY decided_at DESC, id DESC LIMIT 60`,
       ).all(card.requester_id, card.target_human_id, card.id, ago(HABIT_MS)) as Row[]).filter(isPlain).slice(0, MAX_EARLIER);
       if (!earlier.length) return;
-      const person = (card as { decided_by?: string | null }).decided_by || card.target_human_id;
+      // The web board presses as "dashboard", but the owner's cards are in their own name.
+      const pressed = (card as { decided_by?: string | null }).decided_by;
+      const person = pressed && pressed !== "dashboard" ? pressed : card.target_human_id;
       deps.tellHubBot({ person, bot: card.requester_id, request: answered(card), earlier: earlier.map(answered) }).catch((error) => {
         console.warn(`[approval-rules] #${id}: HubBot was not told: ${error instanceof Error ? error.message : String(error)}`);
       });
