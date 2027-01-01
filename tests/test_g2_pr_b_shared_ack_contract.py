@@ -1551,6 +1551,16 @@ class MockBotReportSidecar:
                             },
                         )
                         return
+                    if mode in ("ambiguous_502", "ambiguous_proxy_503", "ambiguous_401", "ambiguous_404"):
+                        code_map = {
+                            "ambiguous_502": (502, {"ok": False, "error": "bad_gateway"}),
+                            "ambiguous_proxy_503": (503, {"ok": False, "error": "upstream_unavailable"}),
+                            "ambiguous_401": (401, {"error": "unauthorized"}),
+                            "ambiguous_404": (404, {"error": "not_found"}),
+                        }
+                        st_code, err_body = code_map[mode]
+                        self._json(st_code, err_body)
+                        return
                 self._record("GET")
                 self._json(404, {"ok": False, "error": "not_found"})
 
@@ -1651,6 +1661,18 @@ class MockBotReportSidecar:
                     elif mode == "http_503":
                         payload = {"ok": False, "accepted": False, "staged": False, "digested": False, "reason": "backpressure_capacity"}
                         status = 503
+                    elif mode == "ambiguous_502":
+                        payload = {"ok": False, "error": "bad_gateway"}
+                        status = 502
+                    elif mode == "ambiguous_proxy_503":
+                        payload = {"ok": False, "error": "upstream_unavailable"}
+                        status = 503
+                    elif mode == "ambiguous_401":
+                        payload = {"error": "unauthorized"}
+                        status = 401
+                    elif mode == "ambiguous_404":
+                        payload = {"error": "not_found"}
+                        status = 404
                     else:  # pragma: no cover - defensive default
                         payload = {"ok": True, "digested": True}
                     self._json(status, payload)
@@ -1898,6 +1920,33 @@ class G2PrBHubBotBotReportCrossBoundaryTests(_G2PrBHarness):
         self.assertEqual(relays[0]["room_id"], room_id, f"fallback lost origin room: {dict(relays[0])}")
         self.assertEqual(relays[0]["reply_to_id"], anchor_id, f"fallback lost reply_to_id: {dict(relays[0])}")
 
+    def test_ambiguous_502_proxy_503_401_404_stay_unknown_never_raw_fallback(self) -> None:
+        """Ambiguous HTTP responses (502, untyped proxy 503, generic 401/404)
+        MUST NEVER trigger raw `보고 도착` fallback — only positive-verified typed
+        Rust rejections (e.g. 503 with ok=false, accepted=false, staged=false,
+        reason=...) or proven pre-connect ECONNREFUSED may fall back."""
+        for mode in ("ambiguous_502", "ambiguous_proxy_503", "ambiguous_401", "ambiguous_404"):
+            with self.subTest(mode=mode):
+                self.rust.set_mode(mode)
+                text = f"ambiguous {mode} report {secrets.token_hex(4)}"
+                report_id = self._bot_report(f"G2Amb{mode}", text)
+                self._wait_for(
+                    lambda rid=report_id: (
+                        (row := self._db_row(
+                            "SELECT state FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                            (rid,),
+                        )) is not None
+                        and row["state"] == "terminal_alarm"
+                    ),
+                    timeout=10.0,
+                )
+                self.assertEqual(self._relay_count(text), 0, f"{mode} must NOT emit raw fallback relay")
+                alarms = self._db_rows(
+                    "SELECT id FROM messages WHERE from_id = 'hubbot' AND text LIKE ?",
+                    (f"%전달 확인 불가%메시지 #{report_id}%",),
+                )
+                self.assertEqual(len(alarms), 1, f"{mode} must emit exactly 1 bounded terminal alarm")
+
     def test_raw_relay_guard_and_insert_are_atomic_on_insert_failure(self) -> None:
         """If insertMessageRow fails inside processHubBotBotReport, the
         hubbot_bot_report_raw_relays guard row MUST roll back atomically
@@ -2121,13 +2170,26 @@ class _TimeoutAfterCommitProxy:
     `/internal/bot-report*` responses AFTER real Rust has already committed to
     SQLite (reproducing Maradot's double-timeout fault-injection scenario)."""
 
-    def __init__(self, upstream_url: str, first_delay_sec: float = 3.0, delay_count: int = 2) -> None:
+    def __init__(
+        self,
+        upstream_url: str,
+        first_delay_sec: float = 3.0,
+        delay_count: int = 2,
+        override_first_post_status: int | None = None,
+        override_first_post_body: bytes | None = None,
+        block_before_forward: threading.Event | None = None,
+    ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.first_delay_sec = first_delay_sec
         self.delay_count = delay_count
+        self.override_first_post_status = override_first_post_status
+        self.override_first_post_body = override_first_post_body
+        self.block_before_forward = block_before_forward
+        self.blocked_hit = threading.Event()
         self.bot_report_statuses: list[tuple[str, str, int, dict[str, Any]]] = []
         self.lock = threading.Lock()
         self._delayed_so_far = 0
+        self._overrode_once = False
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -2137,6 +2199,14 @@ class _TimeoutAfterCommitProxy:
             def _forward(self, method: str) -> None:
                 length = int(self.headers.get("Content-Length") or "0")
                 raw = self.rfile.read(length) if length else None
+                if (
+                    outer.block_before_forward is not None
+                    and method == "POST"
+                    and self.path.startswith("/internal/bot-report")
+                ):
+                    outer.blocked_hit.set()
+                    outer.block_before_forward.wait(timeout=20.0)
+                    return
                 headers = {}
                 for k in ("Content-Type", "Authorization", "Accept"):
                     v = self.headers.get(k)
@@ -2164,12 +2234,23 @@ class _TimeoutAfterCommitProxy:
                     except Exception:
                         parsed = {}
                     should_delay = False
+                    should_override = False
                     with outer.lock:
                         outer.bot_report_statuses.append((method, self.path, status, parsed))
-                        if outer._delayed_so_far < outer.delay_count:
+                        if (
+                            method == "POST"
+                            and outer.override_first_post_status is not None
+                            and not outer._overrode_once
+                        ):
+                            outer._overrode_once = True
+                            should_override = True
+                        elif outer._delayed_so_far < outer.delay_count:
                             outer._delayed_so_far += 1
                             should_delay = True
-                    if should_delay:
+                    if should_override:
+                        status = int(outer.override_first_post_status or 502)
+                        body = outer.override_first_post_body or b'{"ok":false,"error":"bad_gateway"}'
+                    elif should_delay:
                         # Real Rust ALREADY committed to SQLite and answered;
                         # now delay the HTTP response past broker's timeout.
                         time.sleep(outer.first_delay_sec)
@@ -2719,6 +2800,227 @@ class G2PrBRealTwoProcessCombinedTests(unittest.TestCase):
         msgs = self._broker_messages()
         raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
         self.assertEqual(len(raw_relays), 0, f"restart reconcile must emit 0 raw relays: {raw_relays}")
+        self.assertEqual(self._broker_guard_count(report_id), 0)
+
+    def test_real_two_process_502_and_proxy_503_after_stage_commit_zero_double_report(self) -> None:
+        """Exact Maradot 09:44 fault-injection: proxy returns HTTP 502 (or
+        untyped proxy 503) AFTER real Rust (#507) already committed 202 to
+        SQLite. Broker MUST classify both as ambiguous -> 'unknown', reconcile
+        via GET /internal/bot-report/:id/status -> confirmed_applied/staged,
+        with 0 raw relays, 0 alarms, 1 LLM call, 1 digested reply."""
+        def _stop(p: subprocess.Popen | None) -> None:
+            if p is None:
+                return
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=3)
+            if p.stdout:
+                p.stdout.close()
+            if p.stderr:
+                p.stderr.close()
+
+        for label, status_code, body_bytes in [
+            ("http_502_after_commit", 502, b'{"ok":false,"error":"bad_gateway"}'),
+            ("untyped_proxy_503_after_commit", 503, b'{"ok":false,"error":"upstream_unavailable"}'),
+        ]:
+            with self.subTest(case=label):
+                _stop(self.broker_proc)
+                self.broker_proc = None
+                _stop(self.rust_proc)
+                self.rust_proc = None
+                if self.proxy is not None:
+                    self.proxy.close()
+                    self.proxy = None
+                if self.llm is not None:
+                    self.llm.close()
+                    self.llm = None
+                work_dir = self.broker_db.parent
+                self.broker_db = work_dir / f"broker-{label}-{secrets.token_hex(3)}.db"
+                self.rust_db = work_dir / f"rust-{label}-{secrets.token_hex(3)}.db"
+                self.broker_port = _free_port()
+                self.rust_port = _free_port()
+                self.broker_url = f"http://127.0.0.1:{self.broker_port}"
+                self.rust_url = f"http://127.0.0.1:{self.rust_port}"
+
+                digest_reply = f"[선택지] {label} 단건 소화 {secrets.token_hex(4)}"
+                self.llm = _MockOpenAiServer(digest_reply)
+                self.proxy = _TimeoutAfterCommitProxy(
+                    self.rust_url,
+                    first_delay_sec=0.0,
+                    delay_count=0,
+                    override_first_post_status=status_code,
+                    override_first_post_body=body_bytes,
+                )
+                self._start_broker(
+                    self.proxy.base_url,
+                    extra_env={
+                        "HUBBOT_RUST_TIMEOUT_MS": "2000",
+                        "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "150",
+                        "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "5",
+                    },
+                )
+                self._start_rust()
+                self._configure_mock_llm(self.llm.base_url)
+                if not self._rust_has_g1b_inbox():
+                    self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
+
+                bot_id, origin_room = self._create_bot_and_room(f"Comb{status_code}Bot")
+                report_text = f"{label} 커밋후 중복방지 보고 {secrets.token_hex(4)}"
+                st, msg = self._api(
+                    self.broker_url,
+                    "POST",
+                    "/api/messages",
+                    {"from_id": bot_id, "to_id": "hubbot", "room_id": origin_room, "text": report_text},
+                )
+                self.assertEqual(st, 201, msg)
+                report_id = int(msg["id"])
+
+                def _confirmed() -> bool:
+                    conn = sqlite3.connect(self.broker_db, timeout=5)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        row = conn.execute(
+                            "SELECT state FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                            (report_id,),
+                        ).fetchone()
+                        return row is not None and row["state"] in ("confirmed_staged", "confirmed_applied")
+                    finally:
+                        conn.close()
+
+                self.assertTrue(
+                    self._wait_until(
+                        lambda: _confirmed()
+                        and any(r["report_message_id"] == report_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
+                        timeout=18.0,
+                    ),
+                    f"{label}: proxy={self.proxy.bot_report_statuses}, inbox={self._rust_inbox_rows()}",
+                )
+                time.sleep(0.8)
+                msgs = self._broker_messages()
+                raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+                alarms = [m for m in msgs if m["from_id"] == "hubbot" and "전달 확인 불가" in (m["text"] or "")]
+                digested = [m for m in msgs if m["from_id"] == "hubbot" and digest_reply in (m["text"] or "")]
+                self.assertEqual(len(raw_relays), 0, f"{label}: must emit 0 raw relays, got {raw_relays}")
+                self.assertEqual(len(alarms), 0, f"{label}: must emit 0 alarms, got {alarms}")
+                self.assertEqual(self._broker_guard_count(report_id), 0)
+                self.assertEqual(len(digested), 1, f"{label}: expected 1 digested reply, got {digested}")
+                self.assertEqual(digested[0]["room_id"], origin_room)
+
+    def test_real_two_process_broker_crash_before_first_post_outbox_recovers_once(self) -> None:
+        """Transactional outbox crash test: incoming bot report AND its durable
+        `hubbot_bot_report_deliveries` ('unknown') row commit atomically BEFORE
+        the first POST to Rust. SIGKILLing the broker BEFORE the first POST
+        ever reaches Rust must still recover on restart -> GET /status not_found
+        -> idempotent re-POST -> Rust applies 1x -> 1 digested reply, 0 raw relays."""
+        digest_reply = f"[선택지] 초기크래시 아웃박스 복구 {secrets.token_hex(4)}"
+        self.llm = _MockOpenAiServer(digest_reply)
+        gate = threading.Event()
+        self.proxy = _TimeoutAfterCommitProxy(
+            self.rust_url,
+            first_delay_sec=0.0,
+            delay_count=0,
+            block_before_forward=gate,
+        )
+        self._start_broker(
+            self.proxy.base_url,
+            extra_env={
+                "HUBBOT_RUST_TIMEOUT_MS": "4000",
+                "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "15000",
+                "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "5",
+            },
+        )
+        self._start_rust()
+        self._configure_mock_llm(self.llm.base_url)
+        if not self._rust_has_g1b_inbox():
+            gate.set()
+            self.skipTest("peers-hubbot binary lacks G1-B hubbot_pending_report_inbox (pre-#507 binary)")
+
+        bot_id, origin_room = self._create_bot_and_room("CombOutboxCrashBot")
+        report_text = f"초기크래시 아웃박스 복구 보고 {secrets.token_hex(4)}"
+        st, msg = self._api(
+            self.broker_url,
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "room_id": origin_room, "text": report_text},
+        )
+        self.assertEqual(st, 201, msg)
+        report_id = int(msg["id"])
+
+        # Wait until broker hit the pre-forward gate (ZERO bytes reached Rust),
+        # and verify the transactional outbox row is ALREADY committed in SQLite!
+        self.assertTrue(self.proxy.blocked_hit.wait(timeout=8.0), "broker never attempted initial POST")
+        self.assertEqual(self._rust_inbox_rows(), [], "Rust must have received 0 bytes before broker crash")
+        conn = sqlite3.connect(self.broker_db, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT state, last_error FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                (report_id,),
+            ).fetchone()
+            self.assertIsNotNone(row, "atomic outbox row must exist BEFORE first POST reaches Rust")
+            self.assertEqual(row["state"], "unknown")
+        finally:
+            conn.close()
+
+        # SIGKILL broker BEFORE Rust ever saw the initial POST!
+        assert self.broker_proc is not None
+        self.broker_proc.kill()
+        self.broker_proc.wait(timeout=5)
+        gate.set()
+
+        # Reset next_retry_at_ms so restarted broker drains the outbox immediately.
+        conn = sqlite3.connect(self.broker_db, timeout=5)
+        try:
+            conn.execute(
+                "UPDATE hubbot_bot_report_deliveries SET next_retry_at_ms = 0 WHERE report_message_id = ?",
+                (report_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Restart broker pointing directly at real Rust -> startup reconciler
+        # sees GET /status found=false -> re-POSTs -> Rust applies 1x!
+        self._start_broker(
+            self.rust_url,
+            extra_env={
+                "HUBBOT_RUST_TIMEOUT_MS": "4000",
+                "HUBBOT_REPORT_RECONCILE_INTERVAL_MS": "150",
+                "HUBBOT_REPORT_RECONCILE_MAX_ATTEMPTS": "5",
+            },
+        )
+
+        def _outbox_confirmed() -> bool:
+            c2 = sqlite3.connect(self.broker_db, timeout=5)
+            c2.row_factory = sqlite3.Row
+            try:
+                r = c2.execute(
+                    "SELECT state FROM hubbot_bot_report_deliveries WHERE hub_id = 'default' AND report_message_id = ?",
+                    (report_id,),
+                ).fetchone()
+                return r is not None and r["state"] in ("confirmed_staged", "confirmed_applied")
+            finally:
+                c2.close()
+
+        self.assertTrue(
+            self._wait_until(
+                lambda: _outbox_confirmed()
+                and any(r["report_message_id"] == report_id and r["status"] == "applied" for r in self._rust_inbox_rows()),
+                timeout=18.0,
+            ),
+            f"outbox recovery failed: inbox={self._rust_inbox_rows()}",
+        )
+        time.sleep(0.8)
+        msgs = self._broker_messages()
+        raw_relays = [m for m in msgs if m["from_id"] == "hubbot" and "보고 도착" in (m["text"] or "")]
+        digested = [m for m in msgs if m["from_id"] == "hubbot" and digest_reply in (m["text"] or "")]
+        self.assertEqual(len(raw_relays), 0, f"outbox recovery must emit 0 raw relays: {raw_relays}")
+        self.assertEqual(len(digested), 1, f"outbox recovery must emit exactly 1 digested reply: {digested}")
+        self.assertEqual(digested[0]["room_id"], origin_room)
         self.assertEqual(self._broker_guard_count(report_id), 0)
 
     def test_real_two_process_config_restore_without_new_traffic_and_revocation_fence(self) -> None:
