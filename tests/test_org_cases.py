@@ -35,6 +35,7 @@ class CaseEngine(EngineMock):
         self.steps: list[tuple[str, list[dict[str, Any]]]] = []
         self.step: Step = lambda step, _talk: {"text": '{"open":[]}'} if step == "pick" else conclude()
         self.clear = True
+        self.orders: list[dict[str, Any]] = []
         outer = self
         handler = self.httpd.RequestHandlerClass
         review = handler.do_POST
@@ -45,6 +46,7 @@ class CaseEngine(EngineMock):
                 return
             body = json.loads(request.rfile.read(int(request.headers.get("Content-Length") or 0)))
             if request.path == "/internal/order-check":
+                outer.orders.append(body)
                 request.reply({"clear": outer.clear})
                 return
             outer.steps.append((body["step"], body["messages"]))

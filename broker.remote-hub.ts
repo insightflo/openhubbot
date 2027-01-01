@@ -27417,10 +27417,10 @@ function orgCasesMode(): OrgCasesMode {
   return mode === "record" || mode === "act" ? mode : "off";
 }
 
-/** Null when no judgement came. */
-async function orderMayGoAhead(what: string, text: string): Promise<boolean | null> {
+/** Null when no judgement came. `asksFirst`: the bot that gets this work asks the person itself before each step that needs a yes. */
+async function orderMayGoAhead(what: string, text: string, asksFirst = false): Promise<boolean | null> {
   const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
-    what, text, config: loadHubBotConfig(hubBotSettingStore),
+    what, text, asks_first: asksFirst, config: loadHubBotConfig(hubBotSettingStore),
   }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
   return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
 }
@@ -27542,7 +27542,8 @@ const company = createCompanyModule({
   },
   sendToBot: sendAsHubBot,
   reconnect: (botId) => correctedOr(false, () => handlePeerReconnectRequest(botId, { mode: "probe" }).status === 200),
-  mayGoAhead: orderMayGoAhead,
+  // Every task of a round tells its bot to get the owner's yes first (see `carryOut`).
+  mayGoAhead: (what, text) => orderMayGoAhead(what, text, true),
   createTask: (task) => correctedOr(null, () => handleCreateTask({
     title: task.title, description: task.description, status: "in_progress", assignees: [task.botId], created_by: HUBBOT_ID, from_id: HUBBOT_ID,
     due_at: task.dueAt, scheduled_at: task.startAt, theme: task.theme, why: task.why, parent_room_id: task.roomId ?? undefined, dispatch: true,

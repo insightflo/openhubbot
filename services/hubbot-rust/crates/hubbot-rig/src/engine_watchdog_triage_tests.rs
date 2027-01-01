@@ -282,7 +282,7 @@
             let mut config = test_config(&llm.base_url);
             config.confirm_before_action = true;
             config.action_autonomy = if alone { "operator" } else { "ask_each" }.to_owned();
-            let request = OrderCheckRequest { what: "담당 바꾸기".to_owned(), text: text.to_owned(), config: Some(config) };
+            let request = OrderCheckRequest { what: "담당 바꾸기".to_owned(), text: text.to_owned(), asks_first: false, config: Some(config) };
             assert_eq!(engine.order_is_clear(request).await, expected, "{text}");
             assert_eq!(llm.requests().len(), calls, "{text}");
         }
@@ -292,6 +292,36 @@
         let mut config = test_config(&llm.base_url);
         config.confirm_before_action = true;
         config.action_autonomy = "operator".to_owned();
-        let request = OrderCheckRequest { what: "담당 바꾸기".to_owned(), text: plain.to_owned(), config: Some(config) };
+        let request = OrderCheckRequest { what: "담당 바꾸기".to_owned(), text: plain.to_owned(), asks_first: false, config: Some(config) };
         assert_eq!(engine.order_is_clear(request).await, None);
+    }
+
+    // Work whose bot asks the person itself is read with its own question. What
+    // is always the person's stops at the words, before any model.
+    #[tokio::test]
+    async fn work_that_asks_first_has_its_own_question() {
+        let draft = "글 두 편의 초안을 쓰고 각각 승인 카드를 올리세요. 승인된 초안만 발행하세요.";
+        let clear = json!({"needs_person": false, "asked_for": false, "why": ""}).to_string();
+        for (text, asks_first, reply, expected, calls) in [
+            (draft, true, clear.clone(), Some(true), 1),
+            (draft, true, json!({"needs_person": true, "asked_for": false, "why": "발행하세요"}).to_string(), Some(false), 1),
+            (draft, false, clear.clone(), Some(false), 0),
+            ("주간 수치를 정리해 주세요.", false, clear.clone(), Some(true), 1),
+            ("초안을 쓰고 바로 발행하세요. 수정은 승인을 받으세요.", true, clear.clone(), Some(false), 0),
+            ("승인을 받고 볼트에서 값을 꺼내 넣으세요.", true, clear.clone(), Some(false), 0),
+            ("운영 서버에 배포해 주세요.", true, clear, Some(false), 0),
+        ] {
+            let llm = MockHttpServer::start(move |_| (200, openai_response_text(&reply))).await;
+            let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+            let mut config = test_config(&llm.base_url);
+            config.confirm_before_action = true;
+            config.action_autonomy = "operator".to_owned();
+            let request = OrderCheckRequest { what: "회차의 일".to_owned(), text: text.to_owned(), asks_first, config: Some(config) };
+            assert_eq!(engine.order_is_clear(request).await, expected, "{text}");
+            let asked = llm.requests();
+            assert_eq!(asked.len(), calls, "{text}");
+            if let Some(wire) = asked.first() {
+                assert_eq!(wire.body.contains("맡기려는 업무 글"), asks_first);
+            }
+        }
     }
