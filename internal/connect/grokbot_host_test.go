@@ -2,6 +2,8 @@ package connect
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +48,8 @@ type fakeGrokDriver struct {
 	snapshotRows []GrokAssistantRow
 	snapshotBusy bool
 	snapshotErr  error
+	snapshotFn   func(ctx context.Context) (string, []GrokAssistantRow, bool, string, error)
+	sendFn       func(ctx context.Context, botName, prompt string, opts GrokSendOptions) (*GrokSendResult, error)
 	fetchFn      func(ctx context.Context, src, fallbackKind string) ([]byte, string, string, error)
 	sendBlock    chan struct{}
 	sendStarted  chan struct{}
@@ -73,6 +77,12 @@ func (f *fakeGrokDriver) SnapshotTranscript(ctx context.Context) (*GrokTranscrip
 
 func (f *fakeGrokDriver) SnapshotActiveBot(ctx context.Context) (string, []GrokAssistantRow, bool, string, error) {
 	f.mu.Lock()
+	fn := f.snapshotFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.snapshotErr != nil {
 		return "", nil, false, "", f.snapshotErr
@@ -87,11 +97,15 @@ func (f *fakeGrokDriver) SnapshotActiveBot(ctx context.Context) (string, []GrokA
 func (f *fakeGrokDriver) SendAndWait(ctx context.Context, botName, prompt string, opts GrokSendOptions) (*GrokSendResult, error) {
 	f.mu.Lock()
 	f.sendCalls = append(f.sendCalls, fakeGrokSendCall{BotName: botName, Prompt: prompt, FilePaths: append([]string(nil), opts.FilePaths...)})
+	fn := f.sendFn
 	res := f.sendResult
 	err := f.sendErr
 	block := f.sendBlock
 	started := f.sendStarted
 	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, botName, prompt, opts)
+	}
 	if started != nil {
 		select {
 		case started <- struct{}{}:
@@ -154,32 +168,47 @@ type grokUploadRecord struct {
 	Data        []byte
 }
 
+type grokIdemRecord struct {
+	MessageID   int
+	Fingerprint string
+	ToID        string
+	RoomID      string
+}
+
 type grokHubMock struct {
 	t      *testing.T
 	server *httptest.Server
 
-	mu                  sync.Mutex
-	peers               []hub.Peer
-	served              []hub.ServedPeer
-	registerID          string
-	conflictOnce        bool
-	updateRequested     bool
-	messages            []hub.Message
-	repeatMessages      bool
-	inboundAttachments  map[string][]byte
-	registerPayloads    []map[string]any
-	heartbeatPayloads   []map[string]any
-	sendPayloads        []map[string]any
-	activityPayloads    []map[string]any
-	deliveredIDs        []int64
-	uploads             []grokUploadRecord
-	registerCount       int
-	heartbeatCount      int
-	pollCount           int
-	unregisterCount     int
-	listPeersCount      int
-	nextUploadID        int
-	unregisterRequested chan struct{}
+	mu                    sync.Mutex
+	peers                 []hub.Peer
+	served                []hub.ServedPeer
+	registerID            string
+	conflictOnce          bool
+	updateRequested       bool
+	legacyNoIdempotency   bool
+	idemRecords           map[string]grokIdemRecord
+	duplicateReplays      int
+	conflictRejects       int
+	messages              []hub.Message
+	repeatMessages        bool
+	inboundAttachments    map[string][]byte
+	registerPayloads      []map[string]any
+	heartbeatPayloads     []map[string]any
+	sendPayloads          []map[string]any
+	sendFailFn            func(attempt int, body map[string]any) int
+	sendFailAfterCommitFn func(attempt int, body map[string]any) int
+	sendAfterCommitFn     func(attempt int, body map[string]any)
+	sendAttempts          int
+	activityPayloads      []map[string]any
+	deliveredIDs          []int64
+	uploads               []grokUploadRecord
+	registerCount         int
+	heartbeatCount        int
+	pollCount             int
+	unregisterCount       int
+	listPeersCount        int
+	nextUploadID          int
+	unregisterRequested   chan struct{}
 }
 
 func newGrokHubMock(t *testing.T) *grokHubMock {
@@ -187,6 +216,7 @@ func newGrokHubMock(t *testing.T) *grokHubMock {
 	m := &grokHubMock{
 		t:                  t,
 		registerID:         testGrokHostID,
+		idemRecords:        map[string]grokIdemRecord{},
 		inboundAttachments: map[string][]byte{},
 		nextUploadID:       1,
 		served: []hub.ServedPeer{{
@@ -197,6 +227,21 @@ func newGrokHubMock(t *testing.T) *grokHubMock {
 	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
 	t.Cleanup(m.server.Close)
 	return m
+}
+
+func mockSendFingerprint(body map[string]any) string {
+	canon := map[string]any{
+		"from_id":     fmt.Sprint(body["from_id"]),
+		"to_id":       fmt.Sprint(body["to_id"]),
+		"room_id":     fmt.Sprint(body["room_id"]),
+		"reply_to_id": fmt.Sprint(body["reply_to_id"]),
+		"text":        fmt.Sprint(body["text"]),
+		"attachments": body["attachments"],
+		"proactive":   body["proactive"],
+	}
+	b, _ := json.Marshal(canon)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func decodeBodyMap(t *testing.T, r *http.Request) map[string]any {
@@ -241,13 +286,18 @@ func (m *grokHubMock) handle(w http.ResponseWriter, r *http.Request) {
 		conflict := m.conflictOnce && count == 1
 		id := m.registerID
 		served := append([]hub.ServedPeer(nil), m.served...)
+		sendIdem := !m.legacyNoIdempotency
 		m.mu.Unlock()
 		if conflict {
 			w.WriteHeader(409)
 			fmt.Fprint(w, `{"error":"logical name conflict"}`)
 			return
 		}
-		writeJSON(w, map[string]any{"id": id, "served_peers": served})
+		resp := map[string]any{"id": id, "served_peers": served}
+		if sendIdem {
+			resp["send_idempotency"] = true
+		}
+		writeJSON(w, resp)
 	case r.URL.Path == "/heartbeat":
 		body := decodeBodyMap(m.t, r)
 		m.mu.Lock()
@@ -255,8 +305,13 @@ func (m *grokHubMock) handle(w http.ResponseWriter, r *http.Request) {
 		m.heartbeatPayloads = append(m.heartbeatPayloads, body)
 		served := append([]hub.ServedPeer(nil), m.served...)
 		update := m.updateRequested
+		sendIdem := !m.legacyNoIdempotency
 		m.mu.Unlock()
-		writeJSON(w, map[string]any{"ok": true, "served_peers": served, "update_requested": update})
+		resp := map[string]any{"ok": true, "served_peers": served, "update_requested": update}
+		if sendIdem {
+			resp["send_idempotency"] = true
+		}
+		writeJSON(w, resp)
 	case r.URL.Path == "/list-peers":
 		m.mu.Lock()
 		m.listPeersCount++
@@ -287,9 +342,94 @@ func (m *grokHubMock) handle(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/send-message":
 		body := decodeBodyMap(m.t, r)
 		m.mu.Lock()
-		m.sendPayloads = append(m.sendPayloads, body)
+		m.sendAttempts++
+		attempt := m.sendAttempts
+		failFn := m.sendFailFn
+		failAfterCommitFn := m.sendFailAfterCommitFn
+		afterCommitFn := m.sendAfterCommitFn
+		legacy := m.legacyNoIdempotency
 		m.mu.Unlock()
-		writeJSON(w, map[string]any{"ok": true, "id": 900 + len(m.sendPayloads)})
+		if failFn != nil {
+			if status := failFn(attempt, body); status >= 400 {
+				w.WriteHeader(status)
+				fmt.Fprintf(w, `{"error":"injected failure %d"}`, status)
+				return
+			}
+		}
+		rawKey, hasKey := body["idempotency_key"]
+		idemKey := ""
+		if !legacy && hasKey && rawKey != nil {
+			s, ok := rawKey.(string)
+			idemKey = strings.TrimSpace(s)
+			if !ok || idemKey == "" || len(idemKey) > 128 {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]any{"ok": false, "error": "invalid_idempotency_key"})
+				return
+			}
+		}
+		var msgID int
+		var duplicate bool
+		var conflict bool
+		fromID, _ := body["from_id"].(string)
+		toID, _ := body["to_id"].(string)
+		roomID, _ := body["room_id"].(string)
+		fp := mockSendFingerprint(body)
+		m.mu.Lock()
+		if !legacy && idemKey != "" {
+			storageKey := fromID + "\x00" + idemKey
+			if existing, ok := m.idemRecords[storageKey]; ok {
+				if existing.Fingerprint == fp {
+					msgID = existing.MessageID
+					toID = existing.ToID
+					roomID = existing.RoomID
+					duplicate = true
+					m.duplicateReplays++
+				} else {
+					conflict = true
+					m.conflictRejects++
+				}
+			} else {
+				m.sendPayloads = append(m.sendPayloads, body)
+				msgID = 900 + len(m.sendPayloads)
+				m.idemRecords[storageKey] = grokIdemRecord{
+					MessageID:   msgID,
+					Fingerprint: fp,
+					ToID:        toID,
+					RoomID:      roomID,
+				}
+			}
+		} else {
+			m.sendPayloads = append(m.sendPayloads, body)
+			msgID = 900 + len(m.sendPayloads)
+		}
+		m.mu.Unlock()
+		if conflict {
+			w.WriteHeader(http.StatusConflict)
+			writeJSON(w, map[string]any{"ok": false, "error": "idempotency_key_conflict"})
+			return
+		}
+		if afterCommitFn != nil {
+			afterCommitFn(attempt, body)
+		}
+		if failAfterCommitFn != nil {
+			if status := failAfterCommitFn(attempt, body); status >= 400 {
+				w.WriteHeader(status)
+				fmt.Fprintf(w, `{"error":"injected post-commit failure %d"}`, status)
+				return
+			}
+		}
+		if !legacy && idemKey != "" {
+			writeJSON(w, map[string]any{
+				"ok":                  true,
+				"duplicate":           duplicate,
+				"idempotency_applied": true,
+				"message_id":          msgID,
+				"to_id":               toID,
+				"room_id":             roomID,
+			})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "id": msgID})
 	case r.URL.Path == "/activity":
 		body := decodeBodyMap(m.t, r)
 		m.mu.Lock()
@@ -368,6 +508,7 @@ func newGrokTestHost(t *testing.T, mock *grokHubMock, driver *fakeGrokDriver) *D
 	h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
 	h.mu.Lock()
 	h.state.PeerID = testGrokHostID
+	h.state.HubSendIdempotency = !mock.legacyNoIdempotency
 	h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
 	h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
 	h.lastAgentRefresh = time.Now()
@@ -1406,4 +1547,2276 @@ func TestDynamicGrokBotHostRoomContextIsolationAndFailureGuard(t *testing.T) {
 			t.Fatalf("grp:* anti-leak guard broken: %v", sends[3])
 		}
 	})
+}
+
+func TestGrokBotActiveTurnPreventsFollowupDoubleSendUnderRace(t *testing.T) {
+	t.Run("concurrent PollFollowups while SendAndWait is active sends exactly once with reply_to_id", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		mock.setPeers(legacyMachinePeers())
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+
+		block := make(chan struct{})
+		started := make(chan struct{}, 1)
+		driver := &fakeGrokDriver{
+			bots: []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}},
+			snapshotRows: []GrokAssistantRow{
+				{Key: "t100s0", Text: "seed", Idx: 0},
+			},
+			sendStarted: started,
+			sendBlock:   block,
+			sendResult: &GrokSendResult{
+				Text:          "exact turn reply",
+				BeforeKeys:    []string{"t100s0"},
+				DeliveredKeys: []string{"t100s1"},
+			},
+		}
+
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.Async = AsyncReceptionConfig{Enabled: true, AckDelay: 10 * time.Second}
+		h.followupInterval = 5 * time.Millisecond
+		h.followupStable = 8 * time.Millisecond
+
+		mock.setMessages(false, hub.Message{
+			ID: 52301, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:523", Text: "check double send race",
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(block) }) }
+		defer cancel()
+		defer release()
+
+		done := make(chan error, 1)
+		go func() { done <- h.Run(ctx, 20*time.Millisecond, 50*time.Millisecond) }()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SendAndWait did not start")
+		}
+
+		// Simulate Grok finishing DOM render while SendAndWait is still inside its stability wait.
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "t100s0", Text: "seed", Idx: 0},
+			{Key: "t100s1", Text: "exact turn reply", Idx: 1},
+		}
+		driver.mu.Unlock()
+
+		// Let followTicker and direct concurrent PollFollowups tick well past followupStable (8ms).
+		var pollWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			pollWG.Add(1)
+			go func() {
+				defer pollWG.Done()
+				for j := 0; j < 6; j++ {
+					if sent := h.PollFollowups(ctx, 8*time.Millisecond); sent != 0 {
+						t.Errorf("PollFollowups sent %d during active turn", sent)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+		}
+		pollWG.Wait()
+
+		_, _, _, midSends, _, _, _ := mock.snapshot()
+		if len(midSends) != 0 {
+			t.Fatalf("PollFollowups emitted premature send while SendAndWait was active: %v", midSends)
+		}
+
+		// Release SendAndWait and wait for the single authoritative reply to land.
+		release()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			_, _, _, sends, _, _, _ := mock.snapshot()
+			if len(sends) >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("turn reply was not delivered after SendAndWait completed")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Continue polling followups past stability window after turn completes -> still 0 duplicates.
+		time.Sleep(35 * time.Millisecond)
+		if sent := h.PollFollowups(ctx, 8*time.Millisecond); sent != 0 {
+			t.Fatalf("post-turn PollFollowups emitted duplicate: sent=%d", sent)
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("run error=%v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("run did not stop")
+		}
+
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 1 {
+			t.Fatalf("expected exactly 1 send, got %d: %v", len(sends), sends)
+		}
+		if sends[0]["text"] != "exact turn reply" || sends[0]["room_id"] != "task:523" || sends[0]["reply_to_id"] != float64(52301) {
+			t.Fatalf("unexpected send payload: %v", sends[0])
+		}
+	})
+
+	t.Run("PollFollowups snapshot started just before SendAndWait aborts without double send", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{}
+		h := newGrokTestHost(t, mock, driver)
+
+		now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		h.nowFn = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+
+		driver.snapshotRows = []GrokAssistantRow{{Key: "t101s0", Text: "seed", Idx: 0}}
+		h.SeedActiveBot(context.Background())
+		h.rememberHumanRoute("Grok Bot", "human-1", "task:523", testGrokChildID)
+
+		// Pre-seed pending row just before a turn starts, then pause PollFollowups inside SnapshotActiveBot.
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "t101s0", Text: "seed", Idx: 0},
+			{Key: "t101s1", Text: "race boundary reply", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("initial pending pass sent=%d", sent)
+		}
+		nowMu.Lock()
+		now = now.Add(25 * time.Millisecond)
+		nowMu.Unlock()
+
+		snapEntered := make(chan struct{})
+		snapRelease := make(chan struct{})
+		driver.mu.Lock()
+		driver.snapshotFn = func(ctx context.Context) (string, []GrokAssistantRow, bool, string, error) {
+			close(snapEntered)
+			<-snapRelease
+			return "Grok Bot", []GrokAssistantRow{
+				{Key: "t101s0", Text: "seed", Idx: 0},
+				{Key: "t101s1", Text: "race boundary reply", Idx: 1},
+			}, false, "", nil
+		}
+		driver.sendResult = &GrokSendResult{
+			Text:          "race boundary reply",
+			BeforeKeys:    []string{"t101s0"},
+			DeliveredKeys: []string{"t101s1"},
+		}
+		driver.mu.Unlock()
+
+		pollDone := make(chan int, 1)
+		go func() {
+			pollDone <- h.PollFollowups(context.Background(), 10*time.Millisecond)
+		}()
+
+		<-snapEntered
+		// Turn runs and completes while PollFollowups is mid-SnapshotActiveBot.
+		h.processMessage(context.Background(), hub.Message{
+			ID: 52302, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:523", Text: "trigger turn during snapshot",
+		})
+		close(snapRelease)
+
+		if sent := <-pollDone; sent != 0 {
+			t.Fatalf("stale PollFollowups sent=%d, want 0", sent)
+		}
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 1 || sends[0]["reply_to_id"] != float64(52302) || sends[0]["room_id"] != "task:523" {
+			t.Fatalf("expected 1 authoritative send, got: %v", sends)
+		}
+	})
+}
+
+func TestGrokBotAllowsIdenticalReplyTextAcrossDistinctTurnsAndFollowups(t *testing.T) {
+	mock := newGrokHubMock(t)
+	driver := &fakeGrokDriver{}
+	h := newGrokTestHost(t, mock, driver)
+
+	now := time.Date(2027, 1, 1, 12, 10, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return now }
+
+	driver.snapshotRows = []GrokAssistantRow{{Key: "t200s0", Text: "seed", Idx: 0}}
+	h.SeedActiveBot(context.Background())
+
+	// Turn 1 -> "OK" under key t200s1.
+	driver.mu.Lock()
+	driver.sendResult = &GrokSendResult{Text: "OK", BeforeKeys: []string{"t200s0"}, DeliveredKeys: []string{"t200s1"}}
+	driver.mu.Unlock()
+	h.processMessage(context.Background(), hub.Message{
+		ID: 52311, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:7", Text: "first check",
+	})
+
+	// Turn 2 -> identical reply text "OK" under distinct key t201s1 MUST also be delivered!
+	now = now.Add(2 * time.Second)
+	driver.mu.Lock()
+	driver.sendResult = &GrokSendResult{Text: "OK", BeforeKeys: []string{"t200s0", "t200s1"}, DeliveredKeys: []string{"t201s1"}}
+	driver.mu.Unlock()
+	h.processMessage(context.Background(), hub.Message{
+		ID: 52312, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:7", Text: "second check",
+	})
+
+	// Delayed async follow-up with distinct key t201s2 and identical text "OK" MUST also be delivered!
+	driver.mu.Lock()
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "t200s0", Text: "seed", Idx: 0},
+		{Key: "t200s1", Text: "OK", Idx: 1},
+		{Key: "t201s1", Text: "OK", Idx: 2},
+		{Key: "t201s2", Text: "OK", Idx: 3},
+	}
+	driver.mu.Unlock()
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("first followup stability pass sent=%d, want 0", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+		t.Fatalf("second followup pass sent=%d, want 1", sent)
+	}
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("third followup pass resent=%d, want 0", sent)
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 3 {
+		t.Fatalf("expected 3 deliveries (2 distinct turns + 1 distinct followup), got %d: %v", len(sends), sends)
+	}
+	if sends[0]["text"] != "OK" || sends[0]["reply_to_id"] != float64(52311) || sends[0]["room_id"] != "task:7" {
+		t.Fatalf("turn 1 payload wrong: %v", sends[0])
+	}
+	if sends[1]["text"] != "OK" || sends[1]["reply_to_id"] != float64(52312) || sends[1]["room_id"] != "task:7" {
+		t.Fatalf("turn 2 payload wrong: %v", sends[1])
+	}
+	if sends[2]["text"] != "OK" || sends[2]["room_id"] != "task:7" {
+		t.Fatalf("followup payload wrong: %v", sends[2])
+	}
+	if _, hasReplyTo := sends[2]["reply_to_id"]; hasReplyTo {
+		t.Fatalf("genuine followup should not set reply_to_id: %v", sends[2])
+	}
+}
+
+func TestGrokBotSendFailureReleasesClaimAndRetryRecovers(t *testing.T) {
+	t.Run("followup send failure releases claim and succeeds on next poll", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{}
+		h := newGrokTestHost(t, mock, driver)
+
+		now := time.Date(2027, 1, 1, 12, 20, 0, 0, time.UTC)
+		h.nowFn = func() time.Time { return now }
+
+		driver.snapshotRows = []GrokAssistantRow{{Key: "t300s0", Text: "seed", Idx: 0}}
+		h.SeedActiveBot(context.Background())
+		h.rememberHumanRoute("Grok Bot", "human-1", "task:30", testGrokChildID)
+
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "t300s0", Text: "seed", Idx: 0},
+			{Key: "t300s1", Text: "retryable followup", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("initial stability poll sent=%d", sent)
+		}
+		now = now.Add(20 * time.Millisecond)
+
+		// Fail first /send-message attempt with HTTP 500.
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("failed send should report sent=0, got %d", sent)
+		}
+
+		// Claim must be released and key must NOT be marked delivered.
+		h.mu.RLock()
+		stillClaimed := h.isRowKeyClaimedLocked("Grok Bot", "t300s1")
+		markedDelivered := h.isDeliveredKeyLocked("Grok Bot", "t300s1")
+		h.mu.RUnlock()
+		if stillClaimed || markedDelivered {
+			t.Fatalf("after failure: stillClaimed=%v markedDelivered=%v (both must be false)", stillClaimed, markedDelivered)
+		}
+
+		// Next poll recovers cleanly.
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("retry poll sent=%d, want 1", sent)
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-recovery poll resent=%d, want 0", sent)
+		}
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 1 || sends[0]["text"] != "retryable followup" || sends[0]["room_id"] != "task:30" {
+			t.Fatalf("recovered followup sends=%v", sends)
+		}
+	})
+
+	t.Run("direct turn send failure releases claim so followup recovers without loss", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "recoverable turn answer",
+				BeforeKeys:    []string{"t301s0"},
+				DeliveredKeys: []string{"t301s1"},
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+
+		now := time.Date(2027, 1, 1, 12, 25, 0, 0, time.UTC)
+		h.nowFn = func() time.Time { return now }
+
+		// Fail the direct turn send once (500 is non-retried by hub.Client.do).
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 52321, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "need answer",
+		})
+
+		h.mu.RLock()
+		stillClaimed := h.isRowKeyClaimedLocked("Grok Bot", "t301s1")
+		markedDelivered := h.isDeliveredKeyLocked("Grok Bot", "t301s1")
+		isPending := h.isPendingRowKeyLocked("Grok Bot", "t301s1")
+		h.mu.RUnlock()
+		if stillClaimed || markedDelivered || !isPending {
+			t.Fatalf("failed turn state wrong: claimed=%v delivered=%v pending=%v", stillClaimed, markedDelivered, isPending)
+		}
+
+		// Recovery via PollFollowups once hub is healthy again delivers persisted pending reply with exact reply_to_id.
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "t301s0", Text: "seed", Idx: 0},
+			{Key: "t301s1", Text: "recoverable turn answer", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("recovery poll sent=%d, want 1", sent)
+		}
+		now = now.Add(20 * time.Millisecond)
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-recovery poll resent=%d, want 0", sent)
+		}
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 1 || sends[0]["text"] != "recoverable turn answer" || sends[0]["room_id"] != "task:31" || sends[0]["reply_to_id"] != float64(52321) {
+			t.Fatalf("recovered sends=%v", sends)
+		}
+	})
+
+	t.Run("streamed partial bubble failure retries only failed bubble key", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{
+			sendFn: func(ctx context.Context, botName, prompt string, opts GrokSendOptions) (*GrokSendResult, error) {
+				opts.OnBubble("t302s1", "first bubble ok", nil)
+				opts.OnBubble("t302s2", "second bubble fails once", nil)
+				return &GrokSendResult{
+					Text:          "first bubble ok\n\nsecond bubble fails once",
+					BeforeKeys:    []string{"t302s0"},
+					DeliveredKeys: []string{"t302s1", "t302s2"},
+				}, nil
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+
+		now := time.Date(2027, 1, 1, 12, 28, 0, 0, time.UTC)
+		h.nowFn = func() time.Time { return now }
+
+		// Fail only the 2nd send attempt (bubble 2; HTTP 500 definite failure).
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 2 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 52322, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:32", Text: "stream two bubbles",
+		})
+
+		h.mu.RLock()
+		k1Delivered := h.isDeliveredKeyLocked("Grok Bot", "t302s1")
+		k2Delivered := h.isDeliveredKeyLocked("Grok Bot", "t302s2")
+		k2Claimed := h.isRowKeyClaimedLocked("Grok Bot", "t302s2")
+		k2Pending := h.isPendingRowKeyLocked("Grok Bot", "t302s2")
+		h.mu.RUnlock()
+		if !k1Delivered || k2Delivered || k2Claimed || !k2Pending {
+			t.Fatalf("partial bubble state wrong: k1Delivered=%v k2Delivered=%v k2Claimed=%v k2Pending=%v", k1Delivered, k2Delivered, k2Claimed, k2Pending)
+		}
+
+		// Followup poll retries ONLY t302s2; t302s1 is never resent.
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "t302s0", Text: "seed", Idx: 0},
+			{Key: "t302s1", Text: "first bubble ok", Idx: 1},
+			{Key: "t302s2", Text: "second bubble fails once", Idx: 2},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("followup retry of failed bubble sent=%d, want 1", sent)
+		}
+		now = now.Add(20 * time.Millisecond)
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-recovery followup poll resent=%d, want 0", sent)
+		}
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 2 {
+			t.Fatalf("expected 2 total sends (bubble 1 + recovered bubble 2), got %d: %v", len(sends), sends)
+		}
+		if sends[0]["text"] != "first bubble ok" || sends[0]["reply_to_id"] != float64(52322) {
+			t.Fatalf("bubble 1 payload wrong: %v", sends[0])
+		}
+		if sends[1]["text"] != "second bubble fails once" || sends[1]["room_id"] != "task:32" {
+			t.Fatalf("recovered bubble 2 payload wrong: %v", sends[1])
+		}
+		if _, hasReplyTo := sends[1]["reply_to_id"]; hasReplyTo {
+			t.Fatalf("second bubble retry should not set reply_to_id: %v", sends[1])
+		}
+	})
+}
+
+func TestGrokBotDelayedAsyncFollowupAfterTurnCompletion(t *testing.T) {
+	mock := newGrokHubMock(t)
+	driver := &fakeGrokDriver{
+		sendResult: &GrokSendResult{
+			Text:          "initial reply",
+			BeforeKeys:    []string{"t400s0"},
+			DeliveredKeys: []string{"t400s1"},
+		},
+	}
+	h := newGrokTestHost(t, mock, driver)
+
+	now := time.Date(2027, 1, 1, 12, 30, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return now }
+
+	// 1. Direct turn finishes.
+	h.processMessage(context.Background(), hub.Message{
+		ID: 52331, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:42", Text: "run deep check",
+	})
+
+	// 2. Immediate PollFollowups sees only t400s1 -> 0 duplicates.
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "t400s0", Text: "seed", Idx: 0},
+		{Key: "t400s1", Text: "initial reply", Idx: 1},
+	}
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("post-turn poll sent=%d, want 0", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("post-turn stable poll resent turn reply: sent=%d", sent)
+	}
+
+	// 3. Genuine delayed async follow-up bubble t400s2 arrives later -> delivered cleanly!
+	now = now.Add(30 * time.Second)
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "t400s0", Text: "seed", Idx: 0},
+		{Key: "t400s1", Text: "initial reply", Idx: 1},
+		{Key: "t400s2", Text: "delayed async result", Idx: 2},
+	}
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("first delayed followup poll sent=%d before stability", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+		t.Fatalf("delayed followup poll sent=%d, want 1", sent)
+	}
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("delayed followup resent=%d, want 0", sent)
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 2 {
+		t.Fatalf("expected 2 sends (direct reply + delayed followup), got %d: %v", len(sends), sends)
+	}
+	if sends[0]["text"] != "initial reply" || sends[0]["reply_to_id"] != float64(52331) || sends[0]["room_id"] != "task:42" {
+		t.Fatalf("direct reply wrong: %v", sends[0])
+	}
+	if sends[1]["text"] != "delayed async result" || sends[1]["room_id"] != "task:42" {
+		t.Fatalf("delayed followup wrong: %v", sends[1])
+	}
+	if _, hasReplyTo := sends[1]["reply_to_id"]; hasReplyTo {
+		t.Fatalf("delayed followup must not set reply_to_id: %v", sends[1])
+	}
+}
+
+func TestGrokBotDeliveredKeysPersistAcrossRestartWithoutDuplicateResend(t *testing.T) {
+	mock := newGrokHubMock(t)
+	dir := t.TempDir()
+	hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+
+	now := time.Date(2027, 1, 1, 12, 40, 0, 0, time.UTC)
+	driver := &fakeGrokDriver{
+		sendResult: &GrokSendResult{
+			Text:          "persisted turn reply",
+			BeforeKeys:    []string{"t500s0"},
+			DeliveredKeys: []string{"t500s1"},
+		},
+	}
+
+	h1 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	h1.nowFn = func() time.Time { return now }
+	h1.mu.Lock()
+	h1.state.PeerID = testGrokHostID
+	h1.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+	h1.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+	h1.mu.Unlock()
+
+	// Deliver turn reply t500s1 and async followup t500s2 before restart.
+	h1.processMessage(context.Background(), hub.Message{
+		ID: 52341, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:50", Text: "before restart",
+	})
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "t500s0", Text: "seed", Idx: 0},
+		{Key: "t500s1", Text: "persisted turn reply", Idx: 1},
+		{Key: "t500s2", Text: "persisted followup", Idx: 2},
+	}
+	_ = h1.PollFollowups(context.Background(), 10*time.Millisecond)
+	now = now.Add(20 * time.Millisecond)
+	if sent := h1.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+		t.Fatalf("pre-restart followup sent=%d, want 1", sent)
+	}
+
+	// Simulate full process restart with a brand-new DynamicGrokBotHost reading bridge-state.json.
+	h2 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	h2.nowFn = func() time.Time { return now }
+	h2.mu.Lock()
+	h2.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+	h2.seededBots["Grok Bot"] = true
+	h2.mu.Unlock()
+
+	h2.mu.RLock()
+	hasK1 := h2.isDeliveredKeyLocked("Grok Bot", "t500s1")
+	hasK2 := h2.isDeliveredKeyLocked("Grok Bot", "t500s2")
+	h2.mu.RUnlock()
+	if !hasK1 || !hasK2 {
+		t.Fatalf("restarted host lost persisted delivered keys: hasK1=%v hasK2=%v", hasK1, hasK2)
+	}
+
+	// Even with seededBots already true and old rows still visible, restarted host sends 0 duplicates.
+	if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("restarted host resent old rows (pass 1): sent=%d", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("restarted host resent old rows (pass 2): sent=%d", sent)
+	}
+
+	// Brand-new row t500s3 arriving after restart IS delivered cleanly.
+	driver.snapshotRows = append(driver.snapshotRows, GrokAssistantRow{Key: "t500s3", Text: "post-restart followup", Idx: 3})
+	if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("post-restart new row sent before stability: %d", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+		t.Fatalf("post-restart new row sent=%d, want 1", sent)
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 3 {
+		t.Fatalf("expected 3 total sends across restart, got %d: %v", len(sends), sends)
+	}
+	if sends[2]["text"] != "post-restart followup" || sends[2]["room_id"] != "task:50" {
+		t.Fatalf("post-restart followup payload wrong: %v", sends[2])
+	}
+}
+
+func TestGrokBotPendingDeliverySurvivesDifferentRoomTurnAndBeforeKeys(t *testing.T) {
+	mock := newGrokHubMock(t)
+	driver := &fakeGrokDriver{}
+	h := newGrokTestHost(t, mock, driver)
+
+	now := time.Date(2027, 1, 1, 13, 0, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return now }
+
+	// Fail Request 801's /send-message attempt with HTTP 500; succeed all later sends.
+	mock.mu.Lock()
+	mock.sendFailFn = func(attempt int, body map[string]any) int {
+		if attempt == 1 {
+			return http.StatusInternalServerError
+		}
+		return 0
+	}
+	mock.mu.Unlock()
+
+	// 1. Request 801 in task:31 produces row r1 -> send fails HTTP 500.
+	driver.mu.Lock()
+	driver.sendResult = &GrokSendResult{
+		Text:          "answer for 801",
+		BeforeKeys:    []string{"r0"},
+		DeliveredKeys: []string{"r1"},
+	}
+	driver.mu.Unlock()
+	h.processMessage(context.Background(), hub.Message{
+		ID: 801, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:31", Text: "first question in task 31",
+	})
+
+	h.mu.RLock()
+	r1PendingBeforeB := h.isPendingRowKeyLocked("Grok Bot", "r1")
+	r1DeliveredBeforeB := h.isDeliveredKeyLocked("Grok Bot", "r1")
+	h.mu.RUnlock()
+	if !r1PendingBeforeB || r1DeliveredBeforeB {
+		t.Fatalf("after 801 failure: pending=%v delivered=%v (want true, false)", r1PendingBeforeB, r1DeliveredBeforeB)
+	}
+
+	// 2. Request 802 in DIFFERENT room task:32 (and different human) succeeds; BeforeKeys includes r1!
+	now = now.Add(5 * time.Second)
+	driver.mu.Lock()
+	driver.sendResult = &GrokSendResult{
+		Text:          "answer for 802",
+		BeforeKeys:    []string{"r0", "r1"},
+		DeliveredKeys: []string{"r2"},
+	}
+	driver.mu.Unlock()
+	h.processMessage(context.Background(), hub.Message{
+		ID: 802, FromID: "human-2", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:32", Text: "second question in task 32",
+	})
+
+	// BeforeKeys from Request 802 MUST NOT overwrite pending r1 as delivered.
+	h.mu.RLock()
+	r1PendingAfterB := h.isPendingRowKeyLocked("Grok Bot", "r1")
+	r1DeliveredAfterB := h.isDeliveredKeyLocked("Grok Bot", "r1")
+	r2DeliveredAfterB := h.isDeliveredKeyLocked("Grok Bot", "r2")
+	h.mu.RUnlock()
+	if !r1PendingAfterB || r1DeliveredAfterB || !r2DeliveredAfterB {
+		t.Fatalf("after 802 success: r1Pending=%v r1Delivered=%v r2Delivered=%v (want true, false, true)", r1PendingAfterB, r1DeliveredAfterB, r2DeliveredAfterB)
+	}
+
+	// 3. PollFollowups retries r1 using its EXACT immutable original route (task:31, human-1, reply_to_id=801).
+	driver.mu.Lock()
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "r0", Text: "seed", Idx: 0},
+		{Key: "r1", Text: "answer for 801", Idx: 1},
+		{Key: "r2", Text: "answer for 802", Idx: 2},
+	}
+	driver.mu.Unlock()
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+		t.Fatalf("PollFollowups retry sent=%d, want 1", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("post-retry PollFollowups resent=%d, want 0", sent)
+	}
+
+	h.mu.RLock()
+	r1PendingFinal := h.isPendingRowKeyLocked("Grok Bot", "r1")
+	r1DeliveredFinal := h.isDeliveredKeyLocked("Grok Bot", "r1")
+	h.mu.RUnlock()
+	if r1PendingFinal || !r1DeliveredFinal {
+		t.Fatalf("after retry: r1Pending=%v r1Delivered=%v (want false, true)", r1PendingFinal, r1DeliveredFinal)
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 2 {
+		t.Fatalf("expected 2 sends (802 + retried 801), got %d: %v", len(sends), sends)
+	}
+	if sends[0]["room_id"] != "task:32" || sends[0]["to_id"] != "human-2" || sends[0]["reply_to_id"] != float64(802) || sends[0]["text"] != "answer for 802" {
+		t.Fatalf("request 802 send wrong: %v", sends[0])
+	}
+	if sends[1]["from_id"] != testGrokChildID || sends[1]["to_id"] != "human-1" || sends[1]["room_id"] != "task:31" || sends[1]["reply_to_id"] != float64(801) || sends[1]["text"] != "answer for 801" {
+		t.Fatalf("retried request 801 lost original route/reply_to_id: %v", sends[1])
+	}
+}
+
+func TestGrokBotPendingDeliverySurvivesRestartAndSeedActiveBot(t *testing.T) {
+	t.Run("restart plus SeedActiveBot does not wipe pending r1 and recovers exact route", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		now := time.Date(2027, 1, 1, 13, 10, 0, 0, time.UTC)
+
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "persisted answer 801",
+				Media:         []GrokMedia{{Kind: "image", Src: "data:image/png;base64,AAA"}},
+				BeforeKeys:    []string{"r0"},
+				DeliveredKeys: []string{"r1"},
+			},
+			fetchFn: func(ctx context.Context, src, fallbackKind string) ([]byte, string, string, error) {
+				return []byte("png-bytes"), "chart.png", "image/png", nil
+			},
+		}
+
+		h1 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h1.nowFn = func() time.Time { return now }
+		h1.mu.Lock()
+		h1.state.PeerID = testGrokHostID
+		h1.state.HubSendIdempotency = true
+		h1.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h1.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h1.mu.Unlock()
+
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h1.processMessage(context.Background(), hub.Message{
+			ID: 801, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "question before crash",
+		})
+
+		// Verify persisted bridge-state.json contains pending r1.
+		diskState := loadGrokBridgeState(filepath.Join(dir, "bridge-state.json"), "GrokBot")
+		rec, ok := diskState.PendingDeliveries["Grok Bot"]["r1"]
+		if !ok || rec.RoomID != "task:31" || rec.ReplyToID != 801 || rec.ToID != "human-1" || rec.FromID != testGrokChildID || len(rec.AttachmentIDs) != 1 {
+			t.Fatalf("persisted pending record wrong: ok=%v rec=%+v", ok, rec)
+		}
+
+		// Simulate full process restart.
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "r0", Text: "seed", Idx: 0},
+			{Key: "r1", Text: "persisted answer 801", Idx: 1},
+		}
+		driver.mu.Unlock()
+
+		h2 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h2.nowFn = func() time.Time { return now }
+		h2.mu.Lock()
+		h2.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h2.mu.Unlock()
+
+		// SeedActiveBot sees r1 in DOM -> MUST NOT overwrite pending r1 as delivered.
+		h2.SeedActiveBot(context.Background())
+		h2.mu.RLock()
+		r0Del := h2.isDeliveredKeyLocked("Grok Bot", "r0")
+		r1Del := h2.isDeliveredKeyLocked("Grok Bot", "r1")
+		r1Pend := h2.isPendingRowKeyLocked("Grok Bot", "r1")
+		h2.mu.RUnlock()
+		if !r0Del || r1Del || !r1Pend {
+			t.Fatalf("SeedActiveBot corrupted pending r1: r0Del=%v r1Del=%v r1Pend=%v", r0Del, r1Del, r1Pend)
+		}
+
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("post-restart PollFollowups sent=%d, want 1", sent)
+		}
+		now = now.Add(20 * time.Millisecond)
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-restart second PollFollowups resent=%d, want 0", sent)
+		}
+
+		_, _, _, sends, _, _, uploads := mock.snapshot()
+		if len(sends) != 1 {
+			t.Fatalf("expected 1 recovered send, got %d: %v", len(sends), sends)
+		}
+		if len(uploads) != 1 {
+			t.Fatalf("expected attachment to be reused without re-upload, uploads=%d", len(uploads))
+		}
+		atts, _ := sends[0]["attachments"].([]any)
+		if sends[0]["from_id"] != testGrokChildID || sends[0]["to_id"] != "human-1" || sends[0]["room_id"] != "task:31" || sends[0]["reply_to_id"] != float64(801) || sends[0]["text"] != "persisted answer 801" || len(atts) != 1 {
+			t.Fatalf("recovered send payload wrong: %v", sends[0])
+		}
+	})
+
+	t.Run("restart then Request B in different room with BeforeKeys then PollFollowups recovers r1", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		now := time.Date(2027, 1, 1, 13, 15, 0, 0, time.UTC)
+
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "answer 801 before restart",
+				BeforeKeys:    []string{"r0"},
+				DeliveredKeys: []string{"r1"},
+			},
+		}
+
+		h1 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h1.nowFn = func() time.Time { return now }
+		h1.mu.Lock()
+		h1.state.PeerID = testGrokHostID
+		h1.state.HubSendIdempotency = true
+		h1.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h1.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h1.mu.Unlock()
+
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h1.processMessage(context.Background(), hub.Message{
+			ID: 801, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "req 801",
+		})
+
+		// Restart host, run SeedActiveBot, then handle Request 802 in task:32 with BeforeKeys containing r1.
+		h2 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h2.nowFn = func() time.Time { return now }
+		h2.mu.Lock()
+		h2.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h2.mu.Unlock()
+
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "r0", Text: "seed", Idx: 0},
+			{Key: "r1", Text: "answer 801 before restart", Idx: 1},
+		}
+		driver.mu.Unlock()
+		h2.SeedActiveBot(context.Background())
+
+		driver.mu.Lock()
+		driver.sendResult = &GrokSendResult{
+			Text:          "answer 802 after restart",
+			BeforeKeys:    []string{"r0", "r1"},
+			DeliveredKeys: []string{"r2"},
+		}
+		driver.mu.Unlock()
+		h2.processMessage(context.Background(), hub.Message{
+			ID: 802, FromID: "human-2", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:32", Text: "req 802",
+		})
+
+		driver.mu.Lock()
+		driver.snapshotRows = append(driver.snapshotRows, GrokAssistantRow{Key: "r2", Text: "answer 802 after restart", Idx: 2})
+		driver.mu.Unlock()
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("PollFollowups after restart+B sent=%d, want 1", sent)
+		}
+
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 2 {
+			t.Fatalf("expected 2 sends, got %d: %v", len(sends), sends)
+		}
+		if sends[0]["room_id"] != "task:32" || sends[0]["reply_to_id"] != float64(802) {
+			t.Fatalf("request 802 send wrong: %v", sends[0])
+		}
+		if sends[1]["room_id"] != "task:31" || sends[1]["to_id"] != "human-1" || sends[1]["reply_to_id"] != float64(801) || sends[1]["text"] != "answer 801 before restart" {
+			t.Fatalf("recovered r1 after restart+B wrong: %v", sends[1])
+		}
+	})
+}
+
+func TestGrokBotFailedFirstStreamedBubblePreservesReplyToID(t *testing.T) {
+	t.Run("single failed first streamed bubble preserves reply_to_id=m.ID on retry", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{
+			sendFn: func(ctx context.Context, botName, prompt string, opts GrokSendOptions) (*GrokSendResult, error) {
+				opts.OnBubble("sb1", "first streamed bubble", nil)
+				return &GrokSendResult{
+					Text:          "first streamed bubble",
+					BeforeKeys:    []string{"sb0"},
+					DeliveredKeys: []string{"sb1"},
+				}, nil
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 901, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:41", Text: "stream one bubble",
+		})
+
+		// sendTurnReply must NOT immediately double-attempt sb1 during the same turn.
+		mock.mu.Lock()
+		attemptsAfterTurn := mock.sendAttempts
+		mock.mu.Unlock()
+		if attemptsAfterTurn != 1 {
+			t.Fatalf("expected exactly 1 send attempt during turn, got %d", attemptsAfterTurn)
+		}
+
+		// Subsequent turn in another room with BeforeKeys=[sb0, sb1] must not erase sb1.
+		driver.mu.Lock()
+		driver.sendFn = nil
+		driver.sendResult = &GrokSendResult{
+			Text:          "other room reply",
+			BeforeKeys:    []string{"sb0", "sb1"},
+			DeliveredKeys: []string{"sb2"},
+		}
+		driver.mu.Unlock()
+		h.processMessage(context.Background(), hub.Message{
+			ID: 902, FromID: "human-2", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:42", Text: "other room turn",
+		})
+
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "sb0", Text: "seed", Idx: 0},
+			{Key: "sb1", Text: "first streamed bubble", Idx: 1},
+			{Key: "sb2", Text: "other room reply", Idx: 2},
+		}
+		driver.mu.Unlock()
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("PollFollowups retry sent=%d, want 1", sent)
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-retry PollFollowups resent=%d, want 0", sent)
+		}
+
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 2 {
+			t.Fatalf("expected 2 sends, got %d: %v", len(sends), sends)
+		}
+		if sends[1]["text"] != "first streamed bubble" || sends[1]["room_id"] != "task:41" || sends[1]["to_id"] != "human-1" || sends[1]["reply_to_id"] != float64(901) {
+			t.Fatalf("retried first streamed bubble lost reply_to_id or route: %v", sends[1])
+		}
+	})
+
+	t.Run("failed first streamed bubble plus succeeded second bubble preserves reply_to_id on first bubble retry", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{
+			sendFn: func(ctx context.Context, botName, prompt string, opts GrokSendOptions) (*GrokSendResult, error) {
+				opts.OnBubble("sb2_1", "bubble one fails once", nil)
+				opts.OnBubble("sb2_2", "bubble two succeeds", nil)
+				return &GrokSendResult{
+					Text:          "bubble one fails once\n\nbubble two succeeds",
+					BeforeKeys:    []string{"sb2_0"},
+					DeliveredKeys: []string{"sb2_1", "sb2_2"},
+				}, nil
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 903, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:43", Text: "two bubbles first fails",
+		})
+
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "sb2_0", Text: "seed", Idx: 0},
+			{Key: "sb2_1", Text: "bubble one fails once", Idx: 1},
+			{Key: "sb2_2", Text: "bubble two succeeds", Idx: 2},
+		}
+		driver.mu.Unlock()
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("PollFollowups retry of first bubble sent=%d, want 1", sent)
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-retry PollFollowups resent=%d, want 0", sent)
+		}
+
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 2 {
+			t.Fatalf("expected 2 sends (bubble 2 + retried bubble 1), got %d: %v", len(sends), sends)
+		}
+		if sends[0]["text"] != "bubble two succeeds" || sends[0]["room_id"] != "task:43" {
+			t.Fatalf("bubble 2 send wrong: %v", sends[0])
+		}
+		if _, hasReplyTo := sends[0]["reply_to_id"]; hasReplyTo {
+			t.Fatalf("bubble 2 should not steal reply_to_id owned by pending bubble 1: %v", sends[0])
+		}
+		if sends[1]["text"] != "bubble one fails once" || sends[1]["room_id"] != "task:43" || sends[1]["reply_to_id"] != float64(903) {
+			t.Fatalf("retried bubble 1 did not preserve reply_to_id=903: %v", sends[1])
+		}
+	})
+}
+
+func TestGrokBotAmbiguousSendTimeoutDoesNotDuplicateSend(t *testing.T) {
+	t.Run("post-commit HTTP timeout suppresses blind retry across PollFollowups, next turn, and restart", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		mock.legacyNoIdempotency = true
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		hc.HTTP = &http.Client{Timeout: 45 * time.Millisecond}
+
+		now := time.Date(2027, 1, 1, 13, 30, 0, 0, time.UTC)
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "committed before timeout",
+				BeforeKeys:    []string{"amb0"},
+				DeliveredKeys: []string{"amb1"},
+			},
+		}
+
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.nowFn = func() time.Time { return now }
+		h.mu.Lock()
+		h.state.PeerID = testGrokHostID
+		h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h.mu.Unlock()
+
+		handlerDone := make(chan struct{}, 1)
+		mock.mu.Lock()
+		mock.sendAfterCommitFn = func(attempt int, body map[string]any) {
+			if attempt == 1 {
+				time.Sleep(150 * time.Millisecond)
+				select {
+				case handlerDone <- struct{}{}:
+				default:
+				}
+			}
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 951, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:55", Text: "trigger ambiguous timeout",
+		})
+
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("mock server handler did not finish")
+		}
+
+		// Must be classified as unknown (NOT pending, NOT claimed) and must NOT have retried inside HTTP client.
+		h.mu.RLock()
+		isUnknown := h.isUnknownRowKeyLocked("Grok Bot", "amb1")
+		isPending := h.isPendingRowKeyLocked("Grok Bot", "amb1")
+		isClaimed := h.isRowKeyClaimedLocked("Grok Bot", "amb1")
+		h.mu.RUnlock()
+		if !isUnknown || isPending || isClaimed {
+			t.Fatalf("ambiguous timeout state wrong: unknown=%v pending=%v claimed=%v", isUnknown, isPending, isClaimed)
+		}
+
+		mock.mu.Lock()
+		attemptsAfterTimeout := mock.sendAttempts
+		mock.sendAfterCommitFn = nil
+		mock.mu.Unlock()
+		if attemptsAfterTimeout != 1 {
+			t.Fatalf("ambiguous timeout triggered blind HTTP retries: attempts=%d, want 1", attemptsAfterTimeout)
+		}
+
+		// Restore healthy client timeout and verify PollFollowups, next turn, and restart NEVER blind-resend amb1.
+		hc.HTTP = &http.Client{Timeout: 5 * time.Second}
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "amb0", Text: "seed", Idx: 0},
+			{Key: "amb1", Text: "committed before timeout", Idx: 1},
+		}
+		driver.mu.Unlock()
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("PollFollowups resent ambiguous row (pass 1): sent=%d", sent)
+		}
+		now = now.Add(30 * time.Millisecond)
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("PollFollowups resent ambiguous row (pass 2): sent=%d", sent)
+		}
+
+		// Next turn succeeds normally without resending amb1.
+		driver.mu.Lock()
+		driver.sendResult = &GrokSendResult{
+			Text:          "subsequent normal reply",
+			BeforeKeys:    []string{"amb0", "amb1"},
+			DeliveredKeys: []string{"amb2"},
+		}
+		driver.mu.Unlock()
+		h.processMessage(context.Background(), hub.Message{
+			ID: 952, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:56", Text: "next question",
+		})
+
+		// Restart from bridge-state.json -> amb1 stays unknown and is never blind-resent.
+		driver.mu.Lock()
+		driver.snapshotRows = append(driver.snapshotRows, GrokAssistantRow{Key: "amb2", Text: "subsequent normal reply", Idx: 2})
+		driver.mu.Unlock()
+		h2 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h2.nowFn = func() time.Time { return now }
+		h2.mu.Lock()
+		h2.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h2.mu.Unlock()
+		h2.SeedActiveBot(context.Background())
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("restarted host resent ambiguous row: sent=%d", sent)
+		}
+		now = now.Add(30 * time.Millisecond)
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("restarted host resent ambiguous row (pass 2): sent=%d", sent)
+		}
+
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 2 {
+			t.Fatalf("expected exactly 2 committed hub messages (1 amb1 + 1 amb2), got %d: %v", len(sends), sends)
+		}
+		if sends[0]["text"] != "committed before timeout" || sends[0]["reply_to_id"] != float64(951) {
+			t.Fatalf("first committed message wrong: %v", sends[0])
+		}
+		if sends[1]["text"] != "subsequent normal reply" || sends[1]["reply_to_id"] != float64(952) {
+			t.Fatalf("second committed message wrong: %v", sends[1])
+		}
+	})
+
+	t.Run("HTTP 504 gateway timeout is treated as ambiguous and not blind-resent", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		mock.legacyNoIdempotency = true
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "maybe committed behind proxy",
+				BeforeKeys:    []string{"g504_0"},
+				DeliveredKeys: []string{"g504_1"},
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+		now := time.Date(2027, 1, 1, 13, 35, 0, 0, time.UTC)
+		h.nowFn = func() time.Time { return now }
+
+		mock.mu.Lock()
+		mock.sendFailFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusGatewayTimeout
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 954, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:58", Text: "proxy timeout",
+		})
+
+		h.mu.RLock()
+		isUnknown := h.isUnknownRowKeyLocked("Grok Bot", "g504_1")
+		isPending := h.isPendingRowKeyLocked("Grok Bot", "g504_1")
+		h.mu.RUnlock()
+		if !isUnknown || isPending {
+			t.Fatalf("504 classification wrong: unknown=%v pending=%v", isUnknown, isPending)
+		}
+
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "g504_0", Text: "seed", Idx: 0},
+			{Key: "g504_1", Text: "maybe committed behind proxy", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("504 row should not be blind-resent (pass 1): sent=%d", sent)
+		}
+		now = now.Add(30 * time.Millisecond)
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("504 row should not be blind-resent (pass 2): sent=%d", sent)
+		}
+	})
+
+	t.Run("pre-send dial error is definite failure and recovers on retry", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "answer after connection refused",
+				BeforeKeys:    []string{"dial0"},
+				DeliveredKeys: []string{"dial1"},
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+
+		// Closed local server guarantees a pre-send dial error (connection refused).
+		deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := deadSrv.URL
+		deadSrv.Close()
+
+		liveURL := h.Hub.BaseURL
+		h.Hub.BaseURL = deadURL
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 953, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:57", Text: "hub down during send",
+		})
+
+		h.mu.RLock()
+		isPending := h.isPendingRowKeyLocked("Grok Bot", "dial1")
+		isUnknown := h.isUnknownRowKeyLocked("Grok Bot", "dial1")
+		h.mu.RUnlock()
+		if !isPending || isUnknown {
+			t.Fatalf("pre-send dial error classification wrong: pending=%v unknown=%v", isPending, isUnknown)
+		}
+
+		// Hub comes back online -> PollFollowups recovers dial1 with exact route & reply_to_id.
+		h.Hub.BaseURL = liveURL
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "dial0", Text: "seed", Idx: 0},
+			{Key: "dial1", Text: "answer after connection refused", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("PollFollowups recovery after dial error sent=%d, want 1", sent)
+		}
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 1 || sends[0]["room_id"] != "task:57" || sends[0]["reply_to_id"] != float64(953) || sends[0]["text"] != "answer after connection refused" {
+			t.Fatalf("recovered send after dial error wrong: %v", sends)
+		}
+	})
+}
+
+func TestGrokBotCrashAfterCommitBeforeSaveDeduplicatesOnRestart(t *testing.T) {
+	t.Run("commit-after-before-save replays exact idempotency_key and commits exactly once", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		stateFile := filepath.Join(dir, "bridge-state.json")
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		now := time.Date(2027, 1, 1, 14, 0, 0, 0, time.UTC)
+
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "answer committed before crash",
+				BeforeKeys:    []string{"c1_0"},
+				DeliveredKeys: []string{"c1_1"},
+			},
+		}
+
+		h1 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h1.nowFn = func() time.Time { return now }
+		h1.mu.Lock()
+		h1.state.PeerID = testGrokHostID
+		h1.state.HubSendIdempotency = true
+		h1.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h1.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h1.mu.Unlock()
+
+		// Capture the exact pre-send bridge-state.json bytes (written BEFORE HTTP POST /send-message)
+		// and simulate a hard crash before the post-send saveState() can persist DeliveredKeys.
+		var preSaveBytes []byte
+		var preSendCaptured bool
+		h1.saveStateFn = func(path string, st GrokBridgeState) error {
+			if !preSendCaptured {
+				if rec, ok := st.PendingDeliveries["Grok Bot"]["c1_1"]; ok && rec.IdempotencyKey != "" {
+					if err := saveGrokBridgeState(path, st); err != nil {
+						return err
+					}
+					b, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					preSaveBytes = b
+					preSendCaptured = true
+					return nil
+				}
+				return saveGrokBridgeState(path, st)
+			}
+			// Simulate process crash before post-send saveState reaches disk.
+			return nil
+		}
+
+		h1.processMessage(context.Background(), hub.Message{
+			ID: 801, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "question before crash-after-commit",
+		})
+
+		if !preSendCaptured || len(preSaveBytes) == 0 {
+			t.Fatal("expected pre-send outbox saveState to persist PendingDeliveries before HTTP send")
+		}
+
+		// Hub already committed attempt #1 with HTTP 200.
+		_, _, _, sendsBeforeRestart, _, _, _ := mock.snapshot()
+		if len(sendsBeforeRestart) != 1 {
+			t.Fatalf("expected 1 committed message before restart, got %d", len(sendsBeforeRestart))
+		}
+		origKey, _ := sendsBeforeRestart[0]["idempotency_key"].(string)
+		if origKey == "" {
+			t.Fatalf("initial /send-message missing idempotency_key: %v", sendsBeforeRestart[0])
+		}
+
+		// Restore the pre-save bridge-state.json bytes into a fresh StateDir and boot a brand-new host.
+		restartDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(restartDir, "bridge-state.json"), preSaveBytes, 0600); err != nil {
+			t.Fatalf("write pre-save state: %v", err)
+		}
+		if _, err := os.Stat(stateFile); err != nil {
+			t.Fatalf("expected original pre-send state file on disk: %v", err)
+		}
+		hc2 := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: restartDir})
+		driver.mu.Lock()
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "c1_0", Text: "seed", Idx: 0},
+			{Key: "c1_1", Text: "answer committed before crash", Idx: 1},
+		}
+		driver.mu.Unlock()
+
+		h2 := NewDynamicGrokBotHost(hc2, driver, "GrokBot")
+		h2.nowFn = func() time.Time { return now }
+		h2.mu.Lock()
+		h2.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h2.mu.Unlock()
+
+		// SeedActiveBot sees c1_1 in DOM -> must keep it pending, NOT overwrite as delivered.
+		h2.SeedActiveBot(context.Background())
+		pendingSnap := h2.PendingDeliveriesSnapshot()
+		if pendingSnap["Grok Bot"]["c1_1"].IdempotencyKey != origKey {
+			t.Fatalf("restarted pending entry did not preserve idempotency_key: got %q want %q",
+				pendingSnap["Grok Bot"]["c1_1"].IdempotencyKey, origKey)
+		}
+
+		// PollFollowups replays the exact idempotency_key -> hub returns duplicate:true with 0 duplicate rows.
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("restarted PollFollowups replay sent=%d, want 1", sent)
+		}
+		now = now.Add(20 * time.Millisecond)
+		if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("subsequent PollFollowups sent=%d, want 0", sent)
+		}
+
+		_, _, _, sendsFinal, _, _, _ := mock.snapshot()
+		mock.mu.Lock()
+		dupReplays := mock.duplicateReplays
+		totalAttempts := mock.sendAttempts
+		mock.mu.Unlock()
+
+		if len(sendsFinal) != 1 {
+			t.Fatalf("expected EXACTLY 1 unique committed hub message after crash-after-commit restart, got %d: %v", len(sendsFinal), sendsFinal)
+		}
+		if dupReplays != 1 || totalAttempts != 2 {
+			t.Fatalf("expected 2 HTTP attempts with 1 idempotent duplicate replay, got attempts=%d duplicateReplays=%d", totalAttempts, dupReplays)
+		}
+		if sendsFinal[0]["room_id"] != "task:31" || sendsFinal[0]["reply_to_id"] != float64(801) || sendsFinal[0]["to_id"] != "human-1" || sendsFinal[0]["text"] != "answer committed before crash" {
+			t.Fatalf("committed payload mismatch: %v", sendsFinal[0])
+		}
+		if len(h2.PendingDeliveriesSnapshot()) != 0 || h2.UnknownDeliveryCount() != 0 {
+			t.Fatalf("expected empty pending/unknown after replay, pending=%v unknown=%d", h2.PendingDeliveriesSnapshot(), h2.UnknownDeliveryCount())
+		}
+	})
+
+	t.Run("409 idempotency_key_conflict surfaces operator-visible UnknownDelivery and stops auto-retry", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{}
+		h := newGrokTestHost(t, mock, driver)
+
+		var logs []string
+		var logMu sync.Mutex
+		h.Logger = func(msg string) {
+			logMu.Lock()
+			logs = append(logs, msg)
+			logMu.Unlock()
+		}
+
+		// Pre-seed hub with an existing committed idempotency key for a DIFFERENT payload.
+		conflictKey := "grok:conflict-key-fixed"
+		mock.mu.Lock()
+		mock.idemRecords[testGrokChildID+"\x00"+conflictKey] = grokIdemRecord{
+			MessageID:   999,
+			Fingerprint: "different-fingerprint",
+			ToID:        "human-1",
+			RoomID:      "task:99",
+		}
+		mock.mu.Unlock()
+
+		// Place a pending delivery that reuses conflictKey with a mismatched payload.
+		h.mu.Lock()
+		h.state.PendingDeliveries = map[string]map[string]GrokPendingDelivery{
+			"Grok Bot": {
+				"conf1": {
+					BotName:        "Grok Bot",
+					RowKey:         "conf1",
+					RowKeys:        []string{"conf1"},
+					IdempotencyKey: conflictKey,
+					FromID:         testGrokChildID,
+					ToID:           "human-1",
+					RoomID:         "task:31",
+					ReplyToID:      801,
+					Text:           "mutated payload",
+					CreatedAt:      "2027-01-01T14:00:00Z",
+				},
+			},
+		}
+		h.mu.Unlock()
+
+		if sent := h.RetryPendingDeliveries(context.Background()); sent != 0 {
+			t.Fatalf("409 conflict should return sent=0, got %d", sent)
+		}
+		if len(h.PendingDeliveriesSnapshot()) != 0 {
+			t.Fatalf("409 conflict must remove entry from auto-retry PendingDeliveries: %v", h.PendingDeliveriesSnapshot())
+		}
+		if h.UnknownDeliveryCount() != 1 {
+			t.Fatalf("expected UnknownDeliveryCount=1, got %d", h.UnknownDeliveryCount())
+		}
+		unk := h.UnknownDeliveriesSnapshot()["Grok Bot"]["conf1"]
+		if unk.Reason != "idempotency_key_conflict" || unk.IdempotencyKey != conflictKey {
+			t.Fatalf("unexpected unknown conflict record: %+v", unk)
+		}
+		// Subsequent retry sends 0 additional HTTP requests.
+		mock.mu.Lock()
+		attemptsAfterConflict := mock.sendAttempts
+		conflicts := mock.conflictRejects
+		mock.mu.Unlock()
+		if conflicts != 1 || attemptsAfterConflict != 1 {
+			t.Fatalf("expected 1 conflict attempt, got attempts=%d conflicts=%d", attemptsAfterConflict, conflicts)
+		}
+		if sent := h.RetryPendingDeliveries(context.Background()); sent != 0 {
+			t.Fatalf("second RetryPendingDeliveries should do nothing, got %d", sent)
+		}
+		mock.mu.Lock()
+		attemptsAfterSecond := mock.sendAttempts
+		mock.mu.Unlock()
+		if attemptsAfterSecond != 1 {
+			t.Fatalf("409 conflict must not endlessly retry: attempts=%d", attemptsAfterSecond)
+		}
+
+		logMu.Lock()
+		joined := strings.Join(logs, "\n")
+		logMu.Unlock()
+		if !strings.Contains(joined, "WARNING: unknown delivery") || !strings.Contains(joined, "idempotency_key_conflict") {
+			t.Fatalf("expected explicit operator-visible conflict warning log, got: %s", joined)
+		}
+	})
+}
+
+func TestGrokBotCrashBeforeSendRecoversExactRouteOnce(t *testing.T) {
+	mock := newGrokHubMock(t)
+	dir := t.TempDir()
+	hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+	now := time.Date(2027, 1, 1, 14, 10, 0, 0, time.UTC)
+
+	driver := &fakeGrokDriver{
+		sendResult: &GrokSendResult{
+			Text:          "persisted before network write",
+			BeforeKeys:    []string{"cbs0"},
+			DeliveredKeys: []string{"cbs1"},
+		},
+	}
+
+	h1 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	h1.nowFn = func() time.Time { return now }
+	h1.mu.Lock()
+	h1.state.PeerID = testGrokHostID
+	h1.state.HubSendIdempotency = true
+	h1.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+	h1.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+	h1.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel context right after pre-send outbox saveState succeeds to simulate crash before network write.
+	h1.saveStateFn = func(path string, st GrokBridgeState) error {
+		if err := saveGrokBridgeState(path, st); err != nil {
+			return err
+		}
+		if _, ok := st.PendingDeliveries["Grok Bot"]["cbs1"]; ok {
+			cancel()
+		}
+		return nil
+	}
+
+	h1.processMessage(ctx, hub.Message{
+		ID: 801, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:31", Text: "crash right before http send",
+	})
+
+	// 0 HTTP requests sent before crash.
+	mock.mu.Lock()
+	attemptsBeforeRestart := mock.sendAttempts
+	mock.mu.Unlock()
+	if attemptsBeforeRestart != 0 {
+		t.Fatalf("expected 0 hub HTTP requests before crash, got %d", attemptsBeforeRestart)
+	}
+
+	// Boot brand-new host from persisted bridge-state.json.
+	driver.mu.Lock()
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "cbs0", Text: "seed", Idx: 0},
+		{Key: "cbs1", Text: "persisted before network write", Idx: 1},
+	}
+	driver.mu.Unlock()
+
+	h2 := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	h2.nowFn = func() time.Time { return now }
+	h2.mu.Lock()
+	h2.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+	h2.mu.Unlock()
+
+	h2.SeedActiveBot(context.Background())
+	if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+		t.Fatalf("post-crash PollFollowups sent=%d, want 1", sent)
+	}
+	now = now.Add(20 * time.Millisecond)
+	if sent := h2.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("second PollFollowups sent=%d, want 0", sent)
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 1 {
+		t.Fatalf("expected exactly 1 recovered message, got %d: %v", len(sends), sends)
+	}
+	if sends[0]["room_id"] != "task:31" || sends[0]["reply_to_id"] != float64(801) || sends[0]["to_id"] != "human-1" || sends[0]["text"] != "persisted before network write" {
+		t.Fatalf("recovered payload mismatch: %v", sends[0])
+	}
+}
+
+func TestGrokBotPreSendSaveStateFailureFailsClosed(t *testing.T) {
+	mock := newGrokHubMock(t)
+	driver := &fakeGrokDriver{}
+	h := newGrokTestHost(t, mock, driver)
+
+	now := time.Date(2027, 1, 1, 14, 20, 0, 0, time.UTC)
+	h.nowFn = func() time.Time { return now }
+
+	var logs []string
+	var logMu sync.Mutex
+	h.Logger = func(msg string) {
+		logMu.Lock()
+		logs = append(logs, msg)
+		logMu.Unlock()
+	}
+
+	// Seed bot and remember route before injecting disk write failure.
+	driver.snapshotRows = []GrokAssistantRow{{Key: "fc0", Text: "seed", Idx: 0}}
+	h.SeedActiveBot(context.Background())
+	h.rememberHumanRoute("Grok Bot", "human-1", "task:31", testGrokChildID)
+
+	// Inject saveState failure (simulating full disk / unwritable state dir).
+	h.saveStateFn = func(path string, st GrokBridgeState) error {
+		return errors.New("injected disk full error")
+	}
+
+	// 1. Direct turn reply -> must fail closed with 0 HTTP sends.
+	driver.sendResult = &GrokSendResult{
+		Text:          "must not send without outbox",
+		BeforeKeys:    []string{"fc0"},
+		DeliveredKeys: []string{"fc1"},
+	}
+	h.processMessage(context.Background(), hub.Message{
+		ID: 811, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:31", Text: "direct turn with unwritable disk",
+	})
+
+	// 2. Streamed bubble -> must fail closed with 0 HTTP sends.
+	driver.sendFn = func(ctx context.Context, botName, prompt string, opts GrokSendOptions) (*GrokSendResult, error) {
+		opts.OnBubble("fc2", "streamed bubble must not send", nil)
+		return &GrokSendResult{
+			Text:          "streamed bubble must not send",
+			BeforeKeys:    []string{"fc0"},
+			DeliveredKeys: []string{"fc2"},
+		}, nil
+	}
+	h.processMessage(context.Background(), hub.Message{
+		ID: 812, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+		RoomID: "task:31", Text: "streamed turn with unwritable disk",
+	})
+
+	// 3. Follow-up poll -> must fail closed with 0 HTTP sends.
+	driver.sendFn = nil
+	driver.snapshotRows = []GrokAssistantRow{
+		{Key: "fc0", Text: "seed", Idx: 0},
+		{Key: "fc3", Text: "followup must not send", Idx: 1},
+	}
+	_ = h.PollFollowups(context.Background(), 10*time.Millisecond)
+	now = now.Add(20 * time.Millisecond)
+	if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+		t.Fatalf("followup with failed pre-send saveState should send 0, got %d", sent)
+	}
+
+	mock.mu.Lock()
+	totalAttempts := mock.sendAttempts
+	mock.mu.Unlock()
+	if totalAttempts != 0 {
+		t.Fatalf("pre-send saveState failure must fail closed with 0 HTTP /send-message requests, got %d", totalAttempts)
+	}
+	if len(h.PendingDeliveriesSnapshot()) != 0 {
+		t.Fatalf("failed pre-send staging must roll back in-memory PendingDeliveries: %v", h.PendingDeliveriesSnapshot())
+	}
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "CRITICAL: refusing to send") {
+		t.Fatalf("expected explicit fail-closed CRITICAL log, got: %s", joined)
+	}
+}
+
+func TestGrokBotHTTP500AfterCommitIdempotentVsLegacyUnknownVisibility(t *testing.T) {
+	t.Run("idempotent hub: HTTP 500 AFTER commit safely retries same idempotency_key -> duplicate:true, 1 committed msg", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "committed before 500",
+				BeforeKeys:    []string{"p500_0"},
+				DeliveredKeys: []string{"p500_1"},
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+		now := time.Date(2027, 1, 1, 14, 30, 0, 0, time.UTC)
+		h.nowFn = func() time.Time { return now }
+
+		// Hub commits attempt 1 to DB/idempotency store, then returns HTTP 500!
+		mock.mu.Lock()
+		mock.sendFailAfterCommitFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 821, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "trigger post-commit 500 on idempotent hub",
+		})
+
+		// Because hub supports idempotency, entry stays in PendingDeliveries (NOT UnknownDeliveries) with same key.
+		pending := h.PendingDeliveriesSnapshot()["Grok Bot"]["p500_1"]
+		if pending.IdempotencyKey == "" || h.UnknownDeliveryCount() != 0 {
+			t.Fatalf("expected pending with idempotency_key and 0 unknown, pending=%+v unknown=%d", pending, h.UnknownDeliveryCount())
+		}
+
+		// Retry via PollFollowups -> sends exact same idempotency_key -> hub returns duplicate:true!
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "p500_0", Text: "seed", Idx: 0},
+			{Key: "p500_1", Text: "committed before 500", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 1 {
+			t.Fatalf("idempotent retry after post-commit 500 sent=%d, want 1", sent)
+		}
+		now = now.Add(20 * time.Millisecond)
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("post-recovery PollFollowups resent=%d, want 0", sent)
+		}
+
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		mock.mu.Lock()
+		dupReplays := mock.duplicateReplays
+		attempts := mock.sendAttempts
+		mock.mu.Unlock()
+		if len(sends) != 1 || dupReplays != 1 || attempts != 2 {
+			t.Fatalf("expected 1 unique committed message across 2 attempts (1 duplicate replay), got sends=%d dupReplays=%d attempts=%d",
+				len(sends), dupReplays, attempts)
+		}
+		if sends[0]["room_id"] != "task:31" || sends[0]["reply_to_id"] != float64(821) {
+			t.Fatalf("committed payload wrong: %v", sends[0])
+		}
+		if len(h.PendingDeliveriesSnapshot()) != 0 || h.UnknownDeliveryCount() != 0 {
+			t.Fatalf("expected clean state after replay, pending=%v unknown=%d", h.PendingDeliveriesSnapshot(), h.UnknownDeliveryCount())
+		}
+	})
+
+	t.Run("legacy non-idempotent hub: HTTP 500 transitions to operator-visible UnknownDeliveries without duplicating", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		mock.legacyNoIdempotency = true
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "legacy hub post-commit 500",
+				BeforeKeys:    []string{"l500_0"},
+				DeliveredKeys: []string{"l500_1"},
+			},
+		}
+		h := newGrokTestHost(t, mock, driver)
+		now := time.Date(2027, 1, 1, 14, 35, 0, 0, time.UTC)
+		h.nowFn = func() time.Time { return now }
+
+		var logs []string
+		var logMu sync.Mutex
+		h.Logger = func(msg string) {
+			logMu.Lock()
+			logs = append(logs, msg)
+			logMu.Unlock()
+		}
+
+		// Legacy hub commits and returns HTTP 500.
+		mock.mu.Lock()
+		mock.sendFailAfterCommitFn = func(attempt int, body map[string]any) int {
+			if attempt == 1 {
+				return http.StatusInternalServerError
+			}
+			return 0
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 822, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "legacy 500 question",
+		})
+
+		if h.UnknownDeliveryCount() != 1 || len(h.PendingDeliveriesSnapshot()) != 0 {
+			t.Fatalf("legacy 500 should record UnknownDelivery (no blind retry): unknown=%d pending=%v",
+				h.UnknownDeliveryCount(), h.PendingDeliveriesSnapshot())
+		}
+		unk := h.UnknownDeliveriesSnapshot()["Grok Bot"]["l500_1"]
+		if unk.Reason != "ambiguous_legacy_hub" || unk.RoomID != "task:31" || unk.ReplyToID != 822 {
+			t.Fatalf("unexpected legacy UnknownDelivery record: %+v", unk)
+		}
+
+		logMu.Lock()
+		joined := strings.Join(logs, "\n")
+		logMu.Unlock()
+		if !strings.Contains(joined, "WARNING: unknown delivery") || !strings.Contains(joined, "ambiguous_legacy_hub") || !strings.Contains(joined, "unknown_count=1") {
+			t.Fatalf("expected explicit operator-visible warning log, got: %s", joined)
+		}
+
+		// PollFollowups must NEVER blindly duplicate-send on legacy hub.
+		driver.snapshotRows = []GrokAssistantRow{
+			{Key: "l500_0", Text: "seed", Idx: 0},
+			{Key: "l500_1", Text: "legacy hub post-commit 500", Idx: 1},
+		}
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("legacy unknown delivery must not be blind-resent: sent=%d", sent)
+		}
+		now = now.Add(30 * time.Millisecond)
+		if sent := h.PollFollowups(context.Background(), 10*time.Millisecond); sent != 0 {
+			t.Fatalf("legacy unknown delivery must not be blind-resent (pass 2): sent=%d", sent)
+		}
+		_, _, _, sends, _, _, _ := mock.snapshot()
+		if len(sends) != 1 {
+			t.Fatalf("expected 1 committed message (no blind duplicate on legacy hub), got %d", len(sends))
+		}
+	})
+
+	t.Run("legacy non-idempotent hub: post-write timeout transitions to operator-visible UnknownDeliveries", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		mock.legacyNoIdempotency = true
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		hc.HTTP = &http.Client{Timeout: 45 * time.Millisecond}
+
+		now := time.Date(2027, 1, 1, 14, 40, 0, 0, time.UTC)
+		driver := &fakeGrokDriver{
+			sendResult: &GrokSendResult{
+				Text:          "legacy hub post-write timeout",
+				BeforeKeys:    []string{"lto0"},
+				DeliveredKeys: []string{"lto1"},
+			},
+		}
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.nowFn = func() time.Time { return now }
+		h.mu.Lock()
+		h.state.PeerID = testGrokHostID
+		h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h.mu.Unlock()
+
+		var logs []string
+		var logMu sync.Mutex
+		h.Logger = func(msg string) {
+			logMu.Lock()
+			logs = append(logs, msg)
+			logMu.Unlock()
+		}
+
+		handlerDone := make(chan struct{}, 1)
+		mock.mu.Lock()
+		mock.sendAfterCommitFn = func(attempt int, body map[string]any) {
+			if attempt == 1 {
+				time.Sleep(150 * time.Millisecond)
+				select {
+				case handlerDone <- struct{}{}:
+				default:
+				}
+			}
+		}
+		mock.mu.Unlock()
+
+		h.processMessage(context.Background(), hub.Message{
+			ID: 823, FromID: "human-1", FromKind: "human", ToID: testGrokChildID,
+			RoomID: "task:31", Text: "legacy timeout question",
+		})
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("mock server handler did not finish")
+		}
+
+		if h.UnknownDeliveryCount() != 1 || len(h.PendingDeliveriesSnapshot()) != 0 {
+			t.Fatalf("legacy timeout should record UnknownDelivery: unknown=%d pending=%v",
+				h.UnknownDeliveryCount(), h.PendingDeliveriesSnapshot())
+		}
+		logMu.Lock()
+		joined := strings.Join(logs, "\n")
+		logMu.Unlock()
+		if !strings.Contains(joined, "WARNING: unknown delivery") || !strings.Contains(joined, "ambiguous_legacy_hub") {
+			t.Fatalf("expected explicit operator-visible warning log, got: %s", joined)
+		}
+	})
+}
+
+func TestGrokBotSaveStateSerializedPreSendOutboxNotClobbered(t *testing.T) {
+	type writeObs struct {
+		rev        uint64
+		hasPending bool
+		idemKey    string
+	}
+
+	waitForCondition := func(t *testing.T, desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(1 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	t.Run("older saveState paused mid-write cannot clobber concurrent stageAndPersistPendingDelivery", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		driver := &fakeGrokDriver{}
+		now := time.Date(2027, 1, 1, 15, 0, 0, 0, time.UTC)
+
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.nowFn = func() time.Time { return now }
+		h.mu.Lock()
+		h.state.PeerID = testGrokHostID
+		h.state.HubSendIdempotency = true
+		h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h.stateRev++
+		h.mu.Unlock()
+		h.recordHumanTurn("Grok Bot", "human-1", "task:31", testGrokChildID)
+
+		aInWrite := make(chan struct{})
+		releaseA := make(chan struct{})
+		var obsMu sync.Mutex
+		var obs []writeObs
+		callIdx := 0
+
+		h.mu.Lock()
+		h.saveWriteHook = func(rev uint64, data []byte) error {
+			var st GrokBridgeState
+			if err := json.Unmarshal(data, &st); err != nil {
+				return err
+			}
+			rec, ok := st.PendingDeliveries["Grok Bot"]["p1"]
+			obsMu.Lock()
+			idx := callIdx
+			callIdx++
+			obs = append(obs, writeObs{rev: rev, hasPending: ok, idemKey: rec.IdempotencyKey})
+			obsMu.Unlock()
+			if idx == 0 {
+				close(aInWrite)
+				<-releaseA
+			}
+			return nil
+		}
+		h.mu.Unlock()
+
+		// Goroutine A starts saveState() on older state (before B stages outbox) and pauses mid-write.
+		aErrCh := make(chan error, 1)
+		go func() {
+			aErrCh <- h.saveState()
+		}()
+		select {
+		case <-aInWrite:
+		case <-time.After(3 * time.Second):
+			t.Fatal("goroutine A did not enter saveWriteHook")
+		}
+
+		// Concurrently, Goroutine B stages pending outbox entry p1 and calls saveState() (blocked on saveMu).
+		type stageResult struct {
+			rec GrokPendingDelivery
+			err error
+		}
+		bDone := make(chan stageResult, 1)
+		go func() {
+			rec, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+				BotName:       "Grok Bot",
+				RowKey:        "p1",
+				RowKeys:       []string{"p1"},
+				FromID:        testGrokChildID,
+				ToID:          "human-1",
+				RoomID:        "task:31",
+				ReplyToID:     801,
+				Text:          "must survive concurrent older saveState",
+				TurnMessageID: 801,
+			}, nil)
+			bDone <- stageResult{rec: rec, err: err}
+		}()
+
+		// Confirm B finished mutating h.state under h.mu (not blocked by A's disk write) and is waiting on saveMu.
+		waitForCondition(t, "goroutine B to stage p1 in memory", func() bool {
+			return h.PendingDeliveriesSnapshot()["Grok Bot"]["p1"].IdempotencyKey != ""
+		})
+		select {
+		case res := <-bDone:
+			t.Fatalf("goroutine B completed saveState before goroutine A released saveMu: %+v", res)
+		default:
+		}
+
+		// Release A's write barrier and wait for both A and B to finish.
+		close(releaseA)
+		if err := <-aErrCh; err != nil {
+			t.Fatalf("goroutine A saveState failed: %v", err)
+		}
+		bRes := <-bDone
+		if bRes.err != nil {
+			t.Fatalf("goroutine B stageAndPersistPendingDelivery failed: %v", bRes.err)
+		}
+		if bRes.rec.IdempotencyKey == "" {
+			t.Fatal("expected non-empty IdempotencyKey from stageAndPersistPendingDelivery")
+		}
+
+		obsMu.Lock()
+		gotObs := append([]writeObs(nil), obs...)
+		obsMu.Unlock()
+		if len(gotObs) != 2 {
+			t.Fatalf("expected 2 serialized writes, got %d: %+v", len(gotObs), gotObs)
+		}
+		if !(gotObs[0].rev < gotObs[1].rev) {
+			t.Fatalf("expected strictly increasing write revs, got %+v", gotObs)
+		}
+		if gotObs[0].hasPending || !gotObs[1].hasPending || gotObs[1].idemKey != bRes.rec.IdempotencyKey {
+			t.Fatalf("unexpected write order/contents: %+v (want p1 key=%q on write 2)", gotObs, bRes.rec.IdempotencyKey)
+		}
+
+		// Reload bridge-state.json into a fresh host -> B's pending outbox must be intact on disk.
+		reloaded := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		got := reloaded.PendingDeliveriesSnapshot()["Grok Bot"]["p1"]
+		if got.IdempotencyKey != bRes.rec.IdempotencyKey || got.RoomID != "task:31" || got.ReplyToID != 801 || got.Text != "must survive concurrent older saveState" {
+			t.Fatalf("reloaded disk state clobbered or corrupted B's outbox: got %+v, want key=%q room=task:31 reply_to=801",
+				got, bRes.rec.IdempotencyKey)
+		}
+	})
+
+	t.Run("reverse interleaving: B acquires saveMu first, then A runs saveState -> disk monotonically preserves B outbox", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		driver := &fakeGrokDriver{}
+		now := time.Date(2027, 1, 1, 15, 5, 0, 0, time.UTC)
+
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.nowFn = func() time.Time { return now }
+		h.recordHumanTurn("Grok Bot", "human-1", "task:31", testGrokChildID)
+
+		bInWrite := make(chan struct{})
+		releaseB := make(chan struct{})
+		var obsMu sync.Mutex
+		var obs []writeObs
+		callIdx := 0
+
+		h.mu.Lock()
+		h.saveWriteHook = func(rev uint64, data []byte) error {
+			var st GrokBridgeState
+			if err := json.Unmarshal(data, &st); err != nil {
+				return err
+			}
+			rec, ok := st.PendingDeliveries["Grok Bot"]["p2"]
+			obsMu.Lock()
+			idx := callIdx
+			callIdx++
+			obs = append(obs, writeObs{rev: rev, hasPending: ok, idemKey: rec.IdempotencyKey})
+			obsMu.Unlock()
+			if idx == 0 {
+				close(bInWrite)
+				<-releaseB
+			}
+			return nil
+		}
+		h.mu.Unlock()
+
+		// Goroutine A is spawned before B mutates, waiting on a pre-saveMu gate so B wins saveMu first.
+		allowACall := make(chan struct{})
+		aCalling := make(chan struct{})
+		aErrCh := make(chan error, 1)
+		go func() {
+			<-allowACall
+			close(aCalling)
+			aErrCh <- h.saveState()
+		}()
+
+		// Goroutine B mutates state, stages p2, acquires saveMu first, and pauses mid-write.
+		type stageResult struct {
+			rec GrokPendingDelivery
+			err error
+		}
+		bDone := make(chan stageResult, 1)
+		go func() {
+			rec, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+				BotName:       "Grok Bot",
+				RowKey:        "p2",
+				RowKeys:       []string{"p2"},
+				FromID:        testGrokChildID,
+				ToID:          "human-1",
+				RoomID:        "task:31",
+				ReplyToID:     801,
+				Text:          "reverse interleaving outbox entry",
+				TurnMessageID: 801,
+			}, nil)
+			bDone <- stageResult{rec: rec, err: err}
+		}()
+
+		select {
+		case <-bInWrite:
+		case <-time.After(3 * time.Second):
+			t.Fatal("goroutine B did not enter saveWriteHook")
+		}
+
+		// Let A enter saveState() while B holds saveMu -> A must wait for B and then snapshot LATEST state.
+		close(allowACall)
+		<-aCalling
+		select {
+		case err := <-aErrCh:
+			t.Fatalf("goroutine A returned before goroutine B released saveMu: %v", err)
+		default:
+		}
+
+		close(releaseB)
+		bRes := <-bDone
+		if bRes.err != nil {
+			t.Fatalf("goroutine B failed: %v", bRes.err)
+		}
+		if err := <-aErrCh; err != nil {
+			t.Fatalf("goroutine A failed: %v", err)
+		}
+
+		obsMu.Lock()
+		gotObs := append([]writeObs(nil), obs...)
+		obsMu.Unlock()
+		if len(gotObs) != 2 {
+			t.Fatalf("expected 2 serialized writes, got %d: %+v", len(gotObs), gotObs)
+		}
+		if gotObs[1].rev < gotObs[0].rev || !gotObs[0].hasPending || !gotObs[1].hasPending || gotObs[1].idemKey != bRes.rec.IdempotencyKey {
+			t.Fatalf("goroutine A regressed disk or dropped p2 outbox: %+v", gotObs)
+		}
+
+		reloaded := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		got := reloaded.PendingDeliveriesSnapshot()["Grok Bot"]["p2"]
+		if got.IdempotencyKey != bRes.rec.IdempotencyKey || got.RoomID != "task:31" || got.ReplyToID != 801 || got.Text != "reverse interleaving outbox entry" {
+			t.Fatalf("reloaded disk state missing p2 outbox after reverse interleaving: got %+v", got)
+		}
+	})
+
+	t.Run("write failure does not advance lastSavedRev and fails closed cleanly", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		driver := &fakeGrokDriver{}
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.recordHumanTurn("Grok Bot", "human-1", "task:31", testGrokChildID)
+		if err := h.saveState(); err != nil {
+			t.Fatalf("initial saveState failed: %v", err)
+		}
+		h.saveMu.Lock()
+		revBefore := h.lastSavedRev
+		h.saveMu.Unlock()
+		if revBefore == 0 {
+			t.Fatal("expected initial lastSavedRev > 0")
+		}
+
+		h.mu.Lock()
+		h.saveWriteHook = func(rev uint64, data []byte) error {
+			return errors.New("injected atomic write failure")
+		}
+		h.mu.Unlock()
+
+		_, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+			BotName:       "Grok Bot",
+			RowKey:        "pfail",
+			RowKeys:       []string{"pfail"},
+			FromID:        testGrokChildID,
+			ToID:          "human-1",
+			RoomID:        "task:31",
+			ReplyToID:     801,
+			Text:          "should fail closed",
+			TurnMessageID: 801,
+		}, nil)
+		if err == nil {
+			t.Fatal("expected stageAndPersistPendingDelivery error on saveWriteHook failure")
+		}
+
+		h.saveMu.Lock()
+		revAfterFail := h.lastSavedRev
+		h.saveMu.Unlock()
+		if revAfterFail != revBefore {
+			t.Fatalf("failed saveState must NOT advance lastSavedRev: before=%d after=%d", revBefore, revAfterFail)
+		}
+		if len(h.PendingDeliveriesSnapshot()) != 0 {
+			t.Fatalf("failed staging must roll back pending deliveries: %v", h.PendingDeliveriesSnapshot())
+		}
+
+		// Clear hook and confirm subsequent save succeeds and advances lastSavedRev.
+		h.mu.Lock()
+		h.saveWriteHook = nil
+		h.mu.Unlock()
+		if err := h.saveState(); err != nil {
+			t.Fatalf("recovery saveState failed: %v", err)
+		}
+		h.saveMu.Lock()
+		revAfterRecover := h.lastSavedRev
+		h.saveMu.Unlock()
+		if revAfterRecover <= revBefore {
+			t.Fatalf("expected lastSavedRev to advance after recovery save: before=%d after=%d", revBefore, revAfterRecover)
+		}
+	})
+}
+
+func TestGrokBotSaveStatePostCommitDoesNotResurrectStalePending(t *testing.T) {
+	type writeObs struct {
+		rev          uint64
+		hasPending   bool
+		hasDelivered bool
+	}
+
+	mock := newGrokHubMock(t)
+	dir := t.TempDir()
+	hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+	driver := &fakeGrokDriver{}
+	now := time.Date(2027, 1, 1, 15, 10, 0, 0, time.UTC)
+
+	h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	h.nowFn = func() time.Time { return now }
+	h.mu.Lock()
+	h.state.PeerID = testGrokHostID
+	h.state.HubSendIdempotency = true
+	h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+	h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+	h.stateRev++
+	h.mu.Unlock()
+
+	// Stage pending entry P ("r1") durably onto disk first.
+	staged, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+		BotName:       "Grok Bot",
+		RowKey:        "r1",
+		RowKeys:       []string{"r1"},
+		FromID:        testGrokChildID,
+		ToID:          "human-1",
+		RoomID:        "task:31",
+		ReplyToID:     801,
+		Text:          "committed reply must not resurrect stale pending",
+		TurnMessageID: 801,
+	}, []string{"r1"})
+	if err != nil {
+		t.Fatalf("stageAndPersistPendingDelivery failed: %v", err)
+	}
+	if staged.IdempotencyKey == "" {
+		t.Fatal("expected staged pending entry to have non-empty IdempotencyKey")
+	}
+
+	containsKey := func(keys []string, want string) bool {
+		for _, k := range keys {
+			if k == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	aInWrite := make(chan struct{})
+	releaseA := make(chan struct{})
+	var obsMu sync.Mutex
+	var obs []writeObs
+	callIdx := 0
+
+	h.mu.Lock()
+	h.saveWriteHook = func(rev uint64, data []byte) error {
+		var st GrokBridgeState
+		if err := json.Unmarshal(data, &st); err != nil {
+			return err
+		}
+		_, hasPending := st.PendingDeliveries["Grok Bot"]["r1"]
+		hasDelivered := containsKey(st.DeliveredKeys["Grok Bot"], "r1")
+		obsMu.Lock()
+		idx := callIdx
+		callIdx++
+		obs = append(obs, writeObs{rev: rev, hasPending: hasPending, hasDelivered: hasDelivered})
+		obsMu.Unlock()
+		if idx == 0 {
+			close(aInWrite)
+			<-releaseA
+		}
+		return nil
+	}
+	h.mu.Unlock()
+
+	// Goroutine A starts a concurrent saveState() while P ("r1") is still pending and pauses mid-write.
+	aErrCh := make(chan error, 1)
+	go func() {
+		aErrCh <- h.saveState()
+	}()
+	select {
+	case <-aInWrite:
+	case <-time.After(3 * time.Second):
+		t.Fatal("goroutine A did not enter saveWriteHook")
+	}
+
+	// Concurrently, Goroutine B commits P against the hub, clears PendingDeliveries, adds r1 to DeliveredKeys,
+	// and calls saveState() (blocked on saveMu until A finishes).
+	type commitResult struct {
+		delivered bool
+		err       error
+	}
+	bDone := make(chan commitResult, 1)
+	go func() {
+		delivered, sendErr := h.executeStagedPendingDelivery(context.Background(), staged, []string{"r1"}, "post-commit save race test")
+		bDone <- commitResult{delivered: delivered, err: sendErr}
+	}()
+
+	// Wait until B has committed in memory (removed P from PendingDeliveries) and is waiting on saveMu.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(h.PendingDeliveriesSnapshot()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for goroutine B to commit P in memory")
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	select {
+	case res := <-bDone:
+		t.Fatalf("goroutine B returned before goroutine A released saveMu: %+v", res)
+	default:
+	}
+
+	// Release A's barrier and wait for both goroutines to complete.
+	close(releaseA)
+	if err := <-aErrCh; err != nil {
+		t.Fatalf("goroutine A saveState failed: %v", err)
+	}
+	bRes := <-bDone
+	if !bRes.delivered || bRes.err != nil {
+		t.Fatalf("goroutine B commit failed: delivered=%v err=%v", bRes.delivered, bRes.err)
+	}
+
+	obsMu.Lock()
+	gotObs := append([]writeObs(nil), obs...)
+	obsMu.Unlock()
+	if len(gotObs) != 2 {
+		t.Fatalf("expected 2 serialized writes, got %d: %+v", len(gotObs), gotObs)
+	}
+	if !(gotObs[0].rev < gotObs[1].rev) {
+		t.Fatalf("expected strictly increasing write revs, got %+v", gotObs)
+	}
+	if !gotObs[0].hasPending || gotObs[0].hasDelivered {
+		t.Fatalf("expected write 1 (A) to capture pre-commit pending state, got %+v", gotObs[0])
+	}
+	if gotObs[1].hasPending || !gotObs[1].hasDelivered {
+		t.Fatalf("expected write 2 (B) to persist post-commit delivered state, got %+v", gotObs[1])
+	}
+
+	// Reload bridge-state.json into a fresh host -> P must NOT be resurrected and r1 MUST be in DeliveredKeys.
+	reloaded := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	if len(reloaded.PendingDeliveriesSnapshot()) != 0 {
+		t.Fatalf("stale pending delivery P was resurrected on disk: %+v", reloaded.PendingDeliveriesSnapshot())
+	}
+	reloaded.mu.RLock()
+	reloadedDelivered := append([]string(nil), reloaded.state.DeliveredKeys["Grok Bot"]...)
+	reloaded.mu.RUnlock()
+	if !containsKey(reloadedDelivered, "r1") {
+		t.Fatalf("expected r1 in reloaded DeliveredKeys, got %v", reloadedDelivered)
+	}
+	if reloaded.UnknownDeliveryCount() != 0 {
+		t.Fatalf("expected 0 unknown deliveries, got %d", reloaded.UnknownDeliveryCount())
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 1 || sends[0]["idempotency_key"] != staged.IdempotencyKey {
+		t.Fatalf("expected exactly 1 committed hub message with idempotency_key=%q, got %v", staged.IdempotencyKey, sends)
+	}
 }

@@ -3,18 +3,23 @@ package connect
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/insightflo/peers-bridge/internal/config"
@@ -30,6 +35,8 @@ const (
 	DefaultGrokHumanRouteTTL      = 24 * time.Hour
 	DefaultGrokTopicRouteFreshTTL = 10 * time.Minute
 	DefaultGrokGroupFollowupTTL   = 10 * time.Minute
+
+	maxGrokIdempotentPendingAttempts = 20
 )
 
 type GrokHumanRoute struct {
@@ -39,15 +46,112 @@ type GrokHumanRoute struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+type GrokPendingDelivery struct {
+	BotName        string      `json:"bot_name"`
+	RowKey         string      `json:"row_key"`
+	RowKeys        []string    `json:"row_keys,omitempty"`
+	IdempotencyKey string      `json:"idempotency_key,omitempty"`
+	FromID         string      `json:"from_id"`
+	ToID           string      `json:"to_id"`
+	RoomID         string      `json:"room_id,omitempty"`
+	ReplyToID      int64       `json:"reply_to_id,omitempty"`
+	Text           string      `json:"text"`
+	Media          []GrokMedia `json:"media,omitempty"`
+	AttachmentIDs  []string    `json:"attachment_ids,omitempty"`
+	TurnMessageID  int64       `json:"turn_message_id,omitempty"`
+	CreatedAt      string      `json:"created_at"`
+	LastError      string      `json:"last_error,omitempty"`
+	Attempts       int         `json:"attempts,omitempty"`
+}
+
+type GrokUnknownDelivery struct {
+	BotName        string   `json:"bot_name"`
+	RowKey         string   `json:"row_key"`
+	RowKeys        []string `json:"row_keys,omitempty"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+	FromID         string   `json:"from_id"`
+	ToID           string   `json:"to_id"`
+	RoomID         string   `json:"room_id,omitempty"`
+	ReplyToID      int64    `json:"reply_to_id,omitempty"`
+	TurnMessageID  int64    `json:"turn_message_id,omitempty"`
+	RecordedAt     string   `json:"recorded_at"`
+	LastError      string   `json:"last_error,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+}
+
 type GrokBridgeState struct {
-	Alias            string                               `json:"alias"`
-	PeerID           string                               `json:"peer_id"`
-	Agents           []hub.AgentSpec                      `json:"agents"`
-	SeenMessageIDs   []int64                              `json:"seen_message_ids"`
-	HumanRoutes      map[string]GrokHumanRoute            `json:"human_routes"`
-	PeerOriginRoutes map[string]map[string]GrokHumanRoute `json:"peer_origin_routes"`
-	DeliveredKeys    map[string][]string                  `json:"delivered_keys"`
-	UpdatedAt        string                               `json:"updated_at"`
+	Alias              string                                    `json:"alias"`
+	PeerID             string                                    `json:"peer_id"`
+	HubSendIdempotency bool                                      `json:"hub_send_idempotency,omitempty"`
+	Agents             []hub.AgentSpec                           `json:"agents"`
+	SeenMessageIDs     []int64                                   `json:"seen_message_ids"`
+	HumanRoutes        map[string]GrokHumanRoute                 `json:"human_routes"`
+	PeerOriginRoutes   map[string]map[string]GrokHumanRoute      `json:"peer_origin_routes"`
+	DeliveredKeys      map[string][]string                       `json:"delivered_keys"`
+	PendingDeliveries  map[string]map[string]GrokPendingDelivery `json:"pending_deliveries,omitempty"`
+	UnknownDeliveries  map[string]map[string]GrokUnknownDelivery `json:"unknown_deliveries,omitempty"`
+	UpdatedAt          string                                    `json:"updated_at"`
+}
+
+func sanitizeGrokKeyToken(raw string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == ':' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "x"
+	}
+	return b.String()
+}
+
+func buildGrokIdempotencyKey(fromID, botName, rowKey string, seq uint64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", fromID, botName, rowKey, seq)))
+	digest := hex.EncodeToString(sum[:12])
+	key := fmt.Sprintf("grok:%s:%s:%d:%s", sanitizeGrokKeyToken(fromID, 20), sanitizeGrokKeyToken(rowKey, 36), seq, digest)
+	if len(key) > 128 {
+		key = key[:128]
+	}
+	return key
+}
+
+func cleanGrokRowKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneGrokPendingDelivery(rec GrokPendingDelivery) GrokPendingDelivery {
+	out := rec
+	out.RowKeys = append([]string(nil), rec.RowKeys...)
+	out.Media = append([]GrokMedia(nil), rec.Media...)
+	out.AttachmentIDs = append([]string(nil), rec.AttachmentIDs...)
+	return out
+}
+
+func cloneGrokUnknownDelivery(rec GrokUnknownDelivery) GrokUnknownDelivery {
+	out := rec
+	out.RowKeys = append([]string(nil), rec.RowKeys...)
+	return out
 }
 
 func normalizeGrokBridgeState(st *GrokBridgeState, alias string) {
@@ -85,6 +189,117 @@ func normalizeGrokBridgeState(st *GrokBridgeState, alias string) {
 	if st.DeliveredKeys == nil {
 		st.DeliveredKeys = map[string][]string{}
 	}
+	protected := map[string]map[string]bool{}
+	markProtected := func(bot, key string, rowKeys []string) {
+		if protected[bot] == nil {
+			protected[bot] = map[string]bool{}
+		}
+		if key != "" {
+			protected[bot][key] = true
+		}
+		for _, rk := range rowKeys {
+			if rk != "" {
+				protected[bot][rk] = true
+			}
+		}
+	}
+	cleanPending := map[string]map[string]GrokPendingDelivery{}
+	for bot, byKey := range st.PendingDeliveries {
+		botKey := normalizeGrokLabel(bot)
+		if botKey == "" || len(byKey) == 0 {
+			continue
+		}
+		entries := make([]GrokPendingDelivery, 0, len(byKey))
+		for mapKey, rec := range byKey {
+			rowKey := strings.TrimSpace(rec.RowKey)
+			if rowKey == "" {
+				rowKey = strings.TrimSpace(mapKey)
+			}
+			rec.BotName = botKey
+			rec.RowKey = rowKey
+			rec.IdempotencyKey = strings.TrimSpace(rec.IdempotencyKey)
+			rec.FromID = strings.TrimSpace(rec.FromID)
+			rec.ToID = strings.TrimSpace(rec.ToID)
+			rec.RoomID = strings.TrimSpace(rec.RoomID)
+			rec.Text = strings.TrimSpace(rec.Text)
+			rec.RowKeys = cleanGrokRowKeys(rec.RowKeys)
+			rec.AttachmentIDs = cleanGrokRowKeys(rec.AttachmentIDs)
+			rec.Media = append([]GrokMedia(nil), rec.Media...)
+			if rowKey == "" || rec.FromID == "" || rec.ToID == "" || (rec.Text == "" && len(rec.Media) == 0 && len(rec.AttachmentIDs) == 0) {
+				continue
+			}
+			if rec.IdempotencyKey == "" {
+				rec.IdempotencyKey = buildGrokIdempotencyKey(rec.FromID, botKey, rowKey, 0)
+			}
+			entries = append(entries, rec)
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].CreatedAt != entries[j].CreatedAt {
+				return entries[i].CreatedAt < entries[j].CreatedAt
+			}
+			return entries[i].RowKey < entries[j].RowKey
+		})
+		if len(entries) > 200 {
+			entries = entries[len(entries)-200:]
+		}
+		inner := make(map[string]GrokPendingDelivery, len(entries))
+		for _, rec := range entries {
+			inner[rec.RowKey] = rec
+			markProtected(botKey, rec.RowKey, rec.RowKeys)
+		}
+		cleanPending[botKey] = inner
+	}
+	st.PendingDeliveries = cleanPending
+
+	cleanUnknown := map[string]map[string]GrokUnknownDelivery{}
+	for bot, byKey := range st.UnknownDeliveries {
+		botKey := normalizeGrokLabel(bot)
+		if botKey == "" || len(byKey) == 0 {
+			continue
+		}
+		entries := make([]GrokUnknownDelivery, 0, len(byKey))
+		for mapKey, rec := range byKey {
+			rowKey := strings.TrimSpace(rec.RowKey)
+			if rowKey == "" {
+				rowKey = strings.TrimSpace(mapKey)
+			}
+			rec.BotName = botKey
+			rec.RowKey = rowKey
+			rec.IdempotencyKey = strings.TrimSpace(rec.IdempotencyKey)
+			rec.FromID = strings.TrimSpace(rec.FromID)
+			rec.ToID = strings.TrimSpace(rec.ToID)
+			rec.RoomID = strings.TrimSpace(rec.RoomID)
+			rec.Reason = strings.TrimSpace(rec.Reason)
+			rec.RowKeys = cleanGrokRowKeys(rec.RowKeys)
+			if rowKey == "" {
+				continue
+			}
+			entries = append(entries, rec)
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].RecordedAt != entries[j].RecordedAt {
+				return entries[i].RecordedAt < entries[j].RecordedAt
+			}
+			return entries[i].RowKey < entries[j].RowKey
+		})
+		if len(entries) > 200 {
+			entries = entries[len(entries)-200:]
+		}
+		inner := make(map[string]GrokUnknownDelivery, len(entries))
+		for _, rec := range entries {
+			inner[rec.RowKey] = rec
+			markProtected(botKey, rec.RowKey, rec.RowKeys)
+		}
+		cleanUnknown[botKey] = inner
+	}
+	st.UnknownDeliveries = cleanUnknown
+
 	seen := append([]int64(nil), st.SeenMessageIDs...)
 	sort.Slice(seen, func(i, j int) bool { return seen[i] < seen[j] })
 	if len(seen) > 500 {
@@ -92,11 +307,13 @@ func normalizeGrokBridgeState(st *GrokBridgeState, alias string) {
 	}
 	st.SeenMessageIDs = seen
 	for bot, keys := range st.DeliveredKeys {
+		botKey := normalizeGrokLabel(bot)
+		prot := protected[botKey]
 		clean := make([]string, 0, len(keys))
 		existing := map[string]bool{}
 		for _, key := range keys {
 			key = strings.TrimSpace(key)
-			if key != "" && !existing[key] {
+			if key != "" && !existing[key] && !prot[key] {
 				existing[key] = true
 				clean = append(clean, key)
 			}
@@ -141,13 +358,74 @@ func cloneGrokBridgeState(st GrokBridgeState) GrokBridgeState {
 	for k, v := range st.DeliveredKeys {
 		out.DeliveredKeys[k] = append([]string(nil), v...)
 	}
+	out.PendingDeliveries = make(map[string]map[string]GrokPendingDelivery, len(st.PendingDeliveries))
+	for bot, byKey := range st.PendingDeliveries {
+		if len(byKey) == 0 {
+			continue
+		}
+		inner := make(map[string]GrokPendingDelivery, len(byKey))
+		for k, rec := range byKey {
+			inner[k] = cloneGrokPendingDelivery(rec)
+		}
+		out.PendingDeliveries[bot] = inner
+	}
+	out.UnknownDeliveries = make(map[string]map[string]GrokUnknownDelivery, len(st.UnknownDeliveries))
+	for bot, byKey := range st.UnknownDeliveries {
+		if len(byKey) == 0 {
+			continue
+		}
+		inner := make(map[string]GrokUnknownDelivery, len(byKey))
+		for k, rec := range byKey {
+			inner[k] = cloneGrokUnknownDelivery(rec)
+		}
+		out.UnknownDeliveries[bot] = inner
+	}
 	return out
 }
 
-func saveGrokBridgeState(path string, st GrokBridgeState) error {
+func writeGrokBridgeStateBytesAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := config.SecureDir(dir); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func saveGrokBridgeStateWithHook(path string, st GrokBridgeState, rev uint64, hook func(rev uint64, data []byte) error) error {
 	normalizeGrokBridgeState(&st, st.Alias)
 	st.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	return config.WriteJSONAtomic(path, st, 0600)
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	data := append(b, '\n')
+	if hook != nil {
+		if err := hook(rev, data); err != nil {
+			return err
+		}
+	}
+	return writeGrokBridgeStateBytesAtomic(path, data)
+}
+
+func saveGrokBridgeState(path string, st GrokBridgeState) error {
+	return saveGrokBridgeStateWithHook(path, st, 0, nil)
 }
 
 func grokClientMeta() map[string]string {
@@ -185,19 +463,33 @@ type DynamicGrokBotHost struct {
 	WakeJumpThreshold       time.Duration
 	OnWake                  func(jump time.Duration)
 
-	nowFn          func() time.Time
-	monoFn         func() time.Duration
-	sseMinBackoff  time.Duration
-	sseMaxBackoff  time.Duration
-	streamEventsFn func(context.Context, string, func(hub.Event)) error
+	nowFn            func() time.Time
+	monoFn           func() time.Duration
+	saveStateFn      func(path string, st GrokBridgeState) error
+	saveWriteHook    func(rev uint64, data []byte) error
+	sseMinBackoff    time.Duration
+	sseMaxBackoff    time.Duration
+	streamEventsFn   func(context.Context, string, func(hub.Event)) error
+	followupInterval time.Duration
+	followupStable   time.Duration
+
+	deliverySeq atomic.Uint64
+
+	// Lock ordering invariant: saveMu -> h.mu (NEVER acquire saveMu while holding h.mu).
+	saveMu       sync.Mutex
+	lastSavedRev uint64 // protected by saveMu
 
 	mu               sync.RWMutex
 	state            GrokBridgeState
+	stateRev         uint64 // protected by mu; incremented on every mutation to state
 	served           map[string]hub.ServedPeer
 	lastHumanTurn    map[string]GrokHumanRoute
 	roomTracker      *RoomContextTracker
 	dispatcher       *AsyncDispatcher
 	seededBots       map[string]bool
+	activeTurns      map[string]int
+	turnSeq          map[string]uint64
+	claimedKeys      map[string]map[string]bool
 	followupPending  map[string]grokFollowupPending
 	followupBusy     map[string]string
 	interruptSeqs    map[string]int64
@@ -226,9 +518,13 @@ func NewDynamicGrokBotHost(hc *hub.Client, driver GrokBotDriver, alias string) *
 	h := &DynamicGrokBotHost{
 		Hub: hc, Driver: driver, Alias: alias, Logger: func(string) {},
 		state: *st, served: map[string]hub.ServedPeer{}, lastHumanTurn: map[string]GrokHumanRoute{},
-		roomTracker: NewRoomContextTracker(),
-		seededBots:  map[string]bool{}, followupPending: map[string]grokFollowupPending{},
-		followupBusy: map[string]string{}, interruptSeqs: map[string]int64{},
+		roomTracker:     NewRoomContextTracker(),
+		seededBots:      map[string]bool{},
+		activeTurns:     map[string]int{},
+		turnSeq:         map[string]uint64{},
+		claimedKeys:     map[string]map[string]bool{},
+		followupPending: map[string]grokFollowupPending{},
+		followupBusy:    map[string]string{}, interruptSeqs: map[string]int64{},
 		mediaCache: map[string]string{}, interruptEvent: NewGrokInterruptEvent(),
 		wakeCh: make(chan struct{}, 1),
 	}
@@ -278,10 +574,95 @@ func (h *DynamicGrokBotHost) ServedSnapshot() map[string]hub.ServedPeer {
 }
 
 func (h *DynamicGrokBotHost) saveState() error {
+	// Strict lock order: saveMu -> h.mu (NEVER acquire saveMu while holding h.mu).
+	// Holding saveMu across snapshot capture + atomic disk write guarantees that
+	// concurrent callers serialize and no older snapshot can ever overwrite a
+	// newer snapshot on disk.
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+
 	h.mu.RLock()
+	rev := h.stateRev
 	st := cloneGrokBridgeState(h.state)
+	fn := h.saveStateFn
+	writeHook := h.saveWriteHook
 	h.mu.RUnlock()
-	return saveGrokBridgeState(h.statePath(), st)
+
+	if rev < h.lastSavedRev {
+		return nil
+	}
+
+	path := h.statePath()
+	var err error
+	if fn != nil {
+		err = fn(path, st)
+	} else {
+		err = saveGrokBridgeStateWithHook(path, st, rev, writeHook)
+	}
+	if err != nil {
+		return err
+	}
+	if rev > h.lastSavedRev {
+		h.lastSavedRev = rev
+	}
+	return nil
+}
+
+func (h *DynamicGrokBotHost) HubSupportsSendIdempotency() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.state.HubSendIdempotency
+}
+
+func (h *DynamicGrokBotHost) setHubSendIdempotency(supported bool) {
+	h.mu.Lock()
+	h.state.HubSendIdempotency = supported
+	h.stateRev++
+	h.mu.Unlock()
+}
+
+func (h *DynamicGrokBotHost) PendingDeliveriesSnapshot() map[string]map[string]GrokPendingDelivery {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[string]map[string]GrokPendingDelivery, len(h.state.PendingDeliveries))
+	for bot, byKey := range h.state.PendingDeliveries {
+		if len(byKey) == 0 {
+			continue
+		}
+		inner := make(map[string]GrokPendingDelivery, len(byKey))
+		for k, rec := range byKey {
+			inner[k] = cloneGrokPendingDelivery(rec)
+		}
+		out[bot] = inner
+	}
+	return out
+}
+
+func (h *DynamicGrokBotHost) UnknownDeliveriesSnapshot() map[string]map[string]GrokUnknownDelivery {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[string]map[string]GrokUnknownDelivery, len(h.state.UnknownDeliveries))
+	for bot, byKey := range h.state.UnknownDeliveries {
+		if len(byKey) == 0 {
+			continue
+		}
+		inner := make(map[string]GrokUnknownDelivery, len(byKey))
+		for k, rec := range byKey {
+			inner[k] = cloneGrokUnknownDelivery(rec)
+		}
+		out[bot] = inner
+	}
+	return out
+}
+
+func (h *DynamicGrokBotHost) UnknownDeliveryCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	total := 0
+	for _, byKey := range h.state.UnknownDeliveries {
+		total += len(byKey)
+	}
+	return total
 }
 
 func (h *DynamicGrokBotHost) updateServed(peers []hub.ServedPeer) {
@@ -455,6 +836,9 @@ func (h *DynamicGrokBotHost) refreshAgentsWithPeers(ctx context.Context, require
 	h.mu.Lock()
 	changed := !sameGrokAgentSpecs(h.state.Agents, specs)
 	h.state.Agents = specs
+	if changed {
+		h.stateRev++
+	}
 	h.lastAgentRefresh = time.Now()
 	h.mu.Unlock()
 	h.Hub.SetAgents(specs)
@@ -471,12 +855,18 @@ func (h *DynamicGrokBotHost) RefreshAgents(ctx context.Context) error {
 func (h *DynamicGrokBotHost) heartbeatWithID(ctx context.Context, id string) (*hub.HeartbeatResponse, error) {
 	body := map[string]any{"id": id, "bridge_mode": "cloud", "agents": h.AgentsSnapshot()}
 	mergeStringMap(body, grokClientMeta())
-	var out hub.HeartbeatResponse
+	var out struct {
+		hub.HeartbeatResponse
+		SendIdempotency bool `json:"send_idempotency"`
+	}
 	if err := h.Hub.JSON(ctx, "POST", "/heartbeat", body, &out); err != nil {
 		return nil, err
 	}
+	if out.SendIdempotency {
+		h.setHubSendIdempotency(true)
+	}
 	h.updateServed(out.ServedPeers)
-	return &out, nil
+	return &out.HeartbeatResponse, nil
 }
 
 func (h *DynamicGrokBotHost) prepareAgentsForAdoption(ctx context.Context, hostID string) {
@@ -504,6 +894,7 @@ func (h *DynamicGrokBotHost) prepareAgentsForAdoption(ctx context.Context, hostI
 	changed := !sameGrokAgentSpecs(h.state.Agents, specs)
 	if changed {
 		h.state.Agents = specs
+		h.stateRev++
 	}
 	h.mu.Unlock()
 	if changed {
@@ -525,6 +916,7 @@ func (h *DynamicGrokBotHost) adoptHost(ctx context.Context, id string) error {
 	}
 	h.mu.Lock()
 	h.state.PeerID = id
+	h.stateRev++
 	h.mu.Unlock()
 	if h.Hub != nil {
 		_ = h.Hub.SavePeerID(id)
@@ -569,6 +961,7 @@ func (h *DynamicGrokBotHost) reconcileCurrentAgents(ctx context.Context) error {
 	changed := !sameGrokAgentSpecs(h.state.Agents, specs)
 	if changed {
 		h.state.Agents = specs
+		h.stateRev++
 	}
 	h.mu.Unlock()
 	if changed {
@@ -664,8 +1057,9 @@ func (h *DynamicGrokBotHost) register(ctx context.Context, refreshAgents bool) e
 	}
 	mergeStringMap(payload, grokClientMeta())
 	var res struct {
-		ID          string           `json:"id"`
-		ServedPeers []hub.ServedPeer `json:"served_peers"`
+		ID              string           `json:"id"`
+		ServedPeers     []hub.ServedPeer `json:"served_peers"`
+		SendIdempotency bool             `json:"send_idempotency"`
 	}
 	err := h.Hub.JSON(ctx, "POST", "/register", payload, &res)
 	if err != nil && hub.IsHTTPStatus(err, 409) {
@@ -690,7 +1084,12 @@ func (h *DynamicGrokBotHost) register(ctx context.Context, refreshAgents bool) e
 	}
 	h.mu.Lock()
 	h.state.PeerID = res.ID
+	h.state.HubSendIdempotency = res.SendIdempotency
+	h.stateRev++
 	h.mu.Unlock()
+	if n := h.UnknownDeliveryCount(); n > 0 {
+		h.log(fmt.Sprintf("WARNING: %d unresolved unknown delivery record(s) present in bridge-state.json (operator inspection required)", n))
+	}
 	_ = h.Hub.SavePeerID(res.ID)
 	h.updateServed(res.ServedPeers)
 	if err := h.reconcileCurrentAgents(ctx); err != nil {
@@ -719,22 +1118,7 @@ func (h *DynamicGrokBotHost) recordDeliveredKeys(botName string, keys []string) 
 		return
 	}
 	h.mu.Lock()
-	cur := append([]string(nil), h.state.DeliveredKeys[botName]...)
-	existing := map[string]bool{}
-	for _, key := range cur {
-		existing[key] = true
-	}
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key != "" && !existing[key] {
-			existing[key] = true
-			cur = append(cur, key)
-		}
-	}
-	if len(cur) > 500 {
-		cur = cur[len(cur)-500:]
-	}
-	h.state.DeliveredKeys[botName] = cur
+	h.recordDeliveredKeysLocked(botName, keys)
 	h.mu.Unlock()
 }
 
@@ -844,6 +1228,7 @@ func (h *DynamicGrokBotHost) rememberHumanRoute(botName, toID, roomID, replyFrom
 		ToID: toID, RoomID: roomID, ReplyFromID: replyFromID,
 		UpdatedAt: h.now().Format(time.RFC3339),
 	}
+	h.stateRev++
 	h.mu.Unlock()
 }
 
@@ -871,6 +1256,7 @@ func (h *DynamicGrokBotHost) recordHumanTurn(botName, toID, roomID, replyFromID 
 	}
 	h.state.HumanRoutes[botName] = route
 	h.lastHumanTurn[botName] = route
+	h.stateRev++
 	h.mu.Unlock()
 	return route
 }
@@ -898,6 +1284,7 @@ func (h *DynamicGrokBotHost) rememberPeerOriginRoute(botName, remotePeerID strin
 		h.state.PeerOriginRoutes[botName] = map[string]GrokHumanRoute{}
 	}
 	h.state.PeerOriginRoutes[botName][remotePeerID] = route
+	h.stateRev++
 	h.mu.Unlock()
 }
 
@@ -1374,7 +1761,61 @@ func (h *DynamicGrokBotHost) uploadRowMedia(ctx context.Context, fromPeerID stri
 	return out
 }
 
-func (h *DynamicGrokBotHost) sendGrokMessage(ctx context.Context, fromID, toID, text, roomID string, replyToID int64, attachmentIDs []string) error {
+type grokSendOutcome int
+
+const (
+	grokSendOutcomeDelivered grokSendOutcome = iota
+	grokSendOutcomeDefiniteFailure
+	grokSendOutcomeAmbiguous
+	grokSendOutcomeConflict
+)
+
+type grokSendResult struct {
+	Outcome            grokSendOutcome
+	Duplicate          bool
+	IdempotencyApplied bool
+	MessageID          int64
+	ErrorCode          string
+	Err                error
+}
+
+func isGrokPreSendNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return false
+}
+
+func isGrokTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// sendGrokMessageTracked executes a single non-retried POST /send-message
+// (with an optional stable idempotency_key) and classifies failures into
+// definite pre-commit rejections, 409 idempotency conflicts, vs ambiguous
+// post-write outcomes where the hub may already have committed the message.
+func (h *DynamicGrokBotHost) sendGrokMessageTracked(ctx context.Context, fromID, toID, text, roomID string, replyToID int64, attachmentIDs []string, idempotencyKey string) grokSendResult {
+	if h == nil || h.Hub == nil {
+		return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, Err: errors.New("hub client is required")}
+	}
+	if err := ctx.Err(); err != nil {
+		return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, Err: err}
+	}
 	body := map[string]any{"from_id": fromID, "to_id": toID, "text": text}
 	if roomID != "" {
 		body["room_id"] = roomID
@@ -1385,7 +1826,107 @@ func (h *DynamicGrokBotHost) sendGrokMessage(ctx context.Context, fromID, toID, 
 	if len(attachmentIDs) > 0 {
 		body["attachments"] = attachmentIDs
 	}
-	return h.Hub.JSON(ctx, "POST", "/send-message", body, nil)
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if idempotencyKey != "" {
+		body["idempotency_key"] = idempotencyKey
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, Err: err}
+	}
+	var wroteRequest atomic.Bool
+	var gotFirstByte atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteRequest.Store(true)
+			}
+		},
+		GotFirstResponseByte: func() {
+			gotFirstByte.Store(true)
+		},
+	}
+	reqCtx := httptrace.WithClientTrace(ctx, trace)
+	base := strings.TrimRight(h.Hub.BaseURL, "/")
+	req, err := http.NewRequestWithContext(reqCtx, "POST", base+"/send-message", bytes.NewReader(payload))
+	if err != nil {
+		return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, Err: err}
+	}
+	req.Header.Set("User-Agent", "peers-go/"+version.Version)
+	req.Header.Set("Content-Type", "application/json")
+	if auth := config.NormalizeAuth(h.Hub.Auth); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	hc := h.Hub.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		if isGrokPreSendNetworkError(err) {
+			return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, Err: err}
+		}
+		if wroteRequest.Load() || gotFirstByte.Load() || isGrokTimeoutError(err) {
+			return grokSendResult{Outcome: grokSendOutcomeAmbiguous, Err: err}
+		}
+		return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, Err: err}
+	}
+	b, rerr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if rerr != nil {
+		return grokSendResult{Outcome: grokSendOutcomeAmbiguous, Err: rerr}
+	}
+	var parsed struct {
+		OK                 *bool  `json:"ok"`
+		Duplicate          bool   `json:"duplicate"`
+		IdempotencyApplied bool   `json:"idempotency_applied"`
+		MessageID          int64  `json:"message_id"`
+		ID                 int64  `json:"id"`
+		Error              string `json:"error"`
+	}
+	if len(b) > 0 {
+		_ = json.Unmarshal(b, &parsed)
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if parsed.OK != nil && !*parsed.OK {
+			errMsg := strings.TrimSpace(parsed.Error)
+			if errMsg == "" {
+				errMsg = "send-message rejected"
+			}
+			return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, ErrorCode: parsed.Error, Err: errors.New(errMsg)}
+		}
+		if idempotencyKey != "" {
+			h.setHubSendIdempotency(parsed.IdempotencyApplied)
+		}
+		msgID := parsed.MessageID
+		if msgID == 0 {
+			msgID = parsed.ID
+		}
+		return grokSendResult{
+			Outcome:            grokSendOutcomeDelivered,
+			Duplicate:          parsed.Duplicate,
+			IdempotencyApplied: parsed.IdempotencyApplied,
+			MessageID:          msgID,
+		}
+	}
+	he := &hub.HTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(b))}
+	if resp.StatusCode == http.StatusConflict && idempotencyKey != "" {
+		errCode := strings.TrimSpace(parsed.Error)
+		if errCode == "" {
+			errCode = "idempotency_key_conflict"
+		}
+		return grokSendResult{Outcome: grokSendOutcomeConflict, ErrorCode: errCode, Err: he}
+	}
+	if resp.StatusCode == http.StatusInternalServerError ||
+		resp.StatusCode == http.StatusBadGateway ||
+		resp.StatusCode == http.StatusGatewayTimeout {
+		return grokSendResult{Outcome: grokSendOutcomeAmbiguous, ErrorCode: parsed.Error, Err: he}
+	}
+	return grokSendResult{Outcome: grokSendOutcomeDefiniteFailure, ErrorCode: parsed.Error, Err: he}
+}
+
+func (h *DynamicGrokBotHost) sendGrokMessage(ctx context.Context, fromID, toID, text, roomID string, replyToID int64, attachmentIDs []string) error {
+	return h.sendGrokMessageTracked(ctx, fromID, toID, text, roomID, replyToID, attachmentIDs, "").Err
 }
 
 func isBotPeerDMMessage(m hub.Message) bool {
@@ -1461,29 +2002,105 @@ func (h *DynamicGrokBotHost) processMessage(ctx context.Context, m hub.Message) 
 		attachReplyTo = 0
 	}
 
+	var bubbleMu sync.Mutex
 	streamedCount := 0
+	bubbleAttemptedCount := 0
+	firstBubbleReplyUsed := false
 	var streamedTexts []string
 	var emitBubbleErr error
+	turnDeliveredKeys := map[string]bool{}
+	failedBubbleKeys := map[string]bool{}
 	emitBubble := func(rowKey, text string, media []GrokMedia) {
 		clean := strings.TrimSpace(text)
+		rowKey = strings.TrimSpace(rowKey)
 		if clean != "" {
+			bubbleMu.Lock()
 			streamedTexts = append(streamedTexts, clean)
+			bubbleMu.Unlock()
+		}
+		if rowKey != "" {
+			bubbleMu.Lock()
+			alreadyInTurn := turnDeliveredKeys[rowKey] || failedBubbleKeys[rowKey]
+			bubbleMu.Unlock()
+			if alreadyInTurn || !h.tryClaimTurnRowKey(botName, rowKey) {
+				return
+			}
 		}
 		attIDs := h.uploadRowMedia(ctx, replyFromID, media)
 		if clean == "" && len(attIDs) == 0 {
+			if rowKey != "" {
+				h.releaseRowKeyClaim(botName, rowKey)
+			}
 			return
 		}
+		bubbleMu.Lock()
+		bubbleAttemptedCount++
+		attemptIdx := bubbleAttemptedCount
 		replyTo := int64(0)
-		if streamedCount == 0 && attachReplyTo != 0 {
+		if !firstBubbleReplyUsed && attachReplyTo != 0 {
 			replyTo = attachReplyTo
+			firstBubbleReplyUsed = true
 		}
-		if err := h.sendGrokMessage(ctx, replyFromID, targetToID, clean, targetRoomID, replyTo, attIDs); err != nil && emitBubbleErr == nil {
-			emitBubbleErr = err
+		bubbleMu.Unlock()
+		pendingKey := rowKey
+		var rowKeys []string
+		var claimed []string
+		if rowKey != "" {
+			rowKeys = []string{rowKey}
+			claimed = []string{rowKey}
+		} else {
+			pendingKey = fmt.Sprintf("turn:%d:bubble:%d", m.ID, attemptIdx)
+			if m.ID == 0 {
+				pendingKey = fmt.Sprintf("turn:%d:bubble:%d", h.now().UnixNano(), attemptIdx)
+			}
 		}
+		staged, stageErr := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+			BotName:       botName,
+			RowKey:        pendingKey,
+			RowKeys:       rowKeys,
+			FromID:        replyFromID,
+			ToID:          targetToID,
+			RoomID:        targetRoomID,
+			ReplyToID:     replyTo,
+			Text:          clean,
+			Media:         append([]GrokMedia(nil), media...),
+			AttachmentIDs: append([]string(nil), attIDs...),
+			TurnMessageID: m.ID,
+		}, claimed)
+		if stageErr != nil {
+			bubbleMu.Lock()
+			if rowKey != "" {
+				failedBubbleKeys[rowKey] = true
+			}
+			if emitBubbleErr == nil {
+				emitBubbleErr = stageErr
+			}
+			bubbleMu.Unlock()
+			return
+		}
+		delivered, err := h.executeStagedPendingDelivery(ctx, staged, claimed, "streamed bubble delivery error")
+		if !delivered {
+			bubbleMu.Lock()
+			if rowKey != "" {
+				failedBubbleKeys[rowKey] = true
+			}
+			if emitBubbleErr == nil {
+				emitBubbleErr = err
+			}
+			bubbleMu.Unlock()
+			return
+		}
+		bubbleMu.Lock()
 		streamedCount++
-		h.recordDeliveredKeys(botName, []string{rowKey})
-		_ = h.saveState()
+		if rowKey != "" {
+			turnDeliveredKeys[rowKey] = true
+			delete(failedBubbleKeys, rowKey)
+		}
+		bubbleMu.Unlock()
 	}
+
+	endTurn := h.beginActiveTurn(botName)
+	defer endTurn()
 
 	h.interruptEvent.Clear()
 	var activityLease *ActivityLease
@@ -1516,14 +2133,28 @@ func (h *DynamicGrokBotHost) processMessage(ctx context.Context, m hub.Message) 
 	if currRoom != "" {
 		h.setLastRoomForBot(botName, currRoom)
 	}
-	if emitBubbleErr != nil {
-		h.log("streamed bubble delivery warning: " + emitBubbleErr.Error())
+	bubbleMu.Lock()
+	localEmitErr := emitBubbleErr
+	localStreamedCount := streamedCount
+	localBubbleAttemptedCount := bubbleAttemptedCount
+	localStreamedTexts := append([]string(nil), streamedTexts...)
+	localTurnDelivered := make(map[string]bool, len(turnDeliveredKeys))
+	for k, v := range turnDeliveredKeys {
+		localTurnDelivered[k] = v
+	}
+	localFailedKeys := make(map[string]bool, len(failedBubbleKeys))
+	for k, v := range failedBubbleKeys {
+		localFailedKeys[k] = v
+	}
+	bubbleMu.Unlock()
+	if localEmitErr != nil {
+		h.log("streamed bubble delivery warning: " + localEmitErr.Error())
 	}
 	if res == nil {
 		res = &GrokSendResult{}
 	}
 	if isHuman && fromID != "" {
-		turnOutputs := append([]string(nil), streamedTexts...)
+		turnOutputs := append([]string(nil), localStreamedTexts...)
 		if txt := strings.TrimSpace(res.Text); txt != "" {
 			turnOutputs = append(turnOutputs, txt)
 		}
@@ -1536,30 +2167,96 @@ func (h *DynamicGrokBotHost) processMessage(ctx context.Context, m hub.Message) 
 		h.interruptEvent.Clear()
 	}
 	h.recordDeliveredKeys(botName, res.BeforeKeys)
-	h.recordDeliveredKeys(botName, res.DeliveredKeys)
 	h.mu.Lock()
 	h.seededBots[botName] = true
 	h.mu.Unlock()
 
-	if wasInterrupted {
-		if streamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
-			attIDs := h.uploadRowMedia(ctx, replyFromID, res.Media)
-			if strings.TrimSpace(res.Text) != "" || len(attIDs) > 0 {
-				_ = h.sendGrokMessage(ctx, replyFromID, targetToID, strings.TrimSpace(res.Text), targetRoomID, attachReplyTo, attIDs)
+	sendTurnReply := func(logPrefix string) {
+		if len(res.DeliveredKeys) == 0 && localBubbleAttemptedCount > 0 {
+			return
+		}
+		handledBubbleKeys := make(map[string]bool, len(localTurnDelivered)+len(localFailedKeys))
+		for k, v := range localTurnDelivered {
+			if v {
+				handledBubbleKeys[k] = true
 			}
 		}
+		for k, v := range localFailedKeys {
+			if v {
+				handledBubbleKeys[k] = true
+			}
+		}
+		claimedKeys, canSend := h.claimTurnKeys(botName, res.DeliveredKeys, handledBubbleKeys)
+		if !canSend {
+			return
+		}
+		attIDs := h.uploadRowMedia(ctx, replyFromID, res.Media)
+		cleanText := strings.TrimSpace(res.Text)
+		if cleanText == "" && len(attIDs) == 0 {
+			h.releaseRowKeyClaims(botName, claimedKeys)
+			return
+		}
+		pendingKey := ""
+		var rowKeys []string
+		if len(claimedKeys) > 0 {
+			pendingKey = claimedKeys[0]
+			rowKeys = append([]string(nil), claimedKeys...)
+		} else if m.ID != 0 {
+			pendingKey = fmt.Sprintf("turn:%d", m.ID)
+		} else {
+			pendingKey = fmt.Sprintf("turn:%d", h.now().UnixNano())
+		}
+		staged, stageErr := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+			BotName:       botName,
+			RowKey:        pendingKey,
+			RowKeys:       rowKeys,
+			FromID:        replyFromID,
+			ToID:          targetToID,
+			RoomID:        targetRoomID,
+			ReplyToID:     attachReplyTo,
+			Text:          cleanText,
+			Media:         append([]GrokMedia(nil), res.Media...),
+			AttachmentIDs: append([]string(nil), attIDs...),
+			TurnMessageID: m.ID,
+		}, claimedKeys)
+		if stageErr != nil {
+			return
+		}
+		_, _ = h.executeStagedPendingDelivery(ctx, staged, claimedKeys, logPrefix)
+	}
+
+	if wasInterrupted {
+		if localStreamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
+			sendTurnReply("interrupted reply delivery error")
+		} else if localStreamedCount > 0 {
+			succeeded := make([]string, 0, len(res.DeliveredKeys))
+			for _, k := range res.DeliveredKeys {
+				k = strings.TrimSpace(k)
+				if k != "" && !localFailedKeys[k] {
+					succeeded = append(succeeded, k)
+				}
+			}
+			h.recordDeliveredKeys(botName, succeeded)
+		}
 		stopReply := int64(0)
-		if streamedCount == 0 && strings.TrimSpace(res.Text) == "" && len(res.Media) == 0 {
+		if localStreamedCount == 0 && strings.TrimSpace(res.Text) == "" && len(res.Media) == 0 {
 			stopReply = attachReplyTo
 		}
 		_ = h.sendGrokMessage(ctx, replyFromID, targetToID, fmt.Sprintf("⏹ [%s] 현재 작업을 중단했습니다.", botName), targetRoomID, stopReply, nil)
 	} else if res.IsReactionOnly && botDM {
+		h.recordDeliveredKeys(botName, res.DeliveredKeys)
 		h.log(fmt.Sprintf("reaction-only ack (%s) to bot %s — closed cleanly without echo", res.Text, fromID))
-	} else if streamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
-		attIDs := h.uploadRowMedia(ctx, replyFromID, res.Media)
-		if strings.TrimSpace(res.Text) != "" || len(attIDs) > 0 {
-			_ = h.sendGrokMessage(ctx, replyFromID, targetToID, strings.TrimSpace(res.Text), targetRoomID, attachReplyTo, attIDs)
+	} else if localStreamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
+		sendTurnReply("reply delivery error")
+	} else if localStreamedCount > 0 {
+		succeeded := make([]string, 0, len(res.DeliveredKeys))
+		for _, k := range res.DeliveredKeys {
+			k = strings.TrimSpace(k)
+			if k != "" && !localFailedKeys[k] {
+				succeeded = append(succeeded, k)
+			}
 		}
+		h.recordDeliveredKeys(botName, succeeded)
 	}
 	if activityLease == nil {
 		h.reportActivity(replyFromID, "idle", "")
@@ -1669,6 +2366,7 @@ func (h *DynamicGrokBotHost) markSeen(ids ...int64) {
 		vals = vals[len(vals)-500:]
 	}
 	h.state.SeenMessageIDs = vals
+	h.stateRev++
 	h.mu.Unlock()
 }
 
@@ -1771,6 +2469,664 @@ func grokAssistantSignature(row GrokAssistantRow) string {
 	return strings.TrimSpace(row.Text) + "|" + strings.Join(media, "|")
 }
 
+func (h *DynamicGrokBotHost) clearFollowupPendingLocked(botName string) {
+	prefix := botName + "\x00"
+	for pkey := range h.followupPending {
+		if strings.HasPrefix(pkey, prefix) {
+			delete(h.followupPending, pkey)
+		}
+	}
+}
+
+func (h *DynamicGrokBotHost) hasAnyActiveTurnLocked() bool {
+	for _, count := range h.activeTurns {
+		if count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *DynamicGrokBotHost) beginActiveTurn(botName string) func() {
+	botKey := normalizeGrokLabel(botName)
+	if botKey == "" {
+		botKey = "Grok Bot"
+	}
+	h.mu.Lock()
+	if h.activeTurns == nil {
+		h.activeTurns = map[string]int{}
+	}
+	if h.turnSeq == nil {
+		h.turnSeq = map[string]uint64{}
+	}
+	h.activeTurns[botKey]++
+	h.turnSeq[botKey]++
+	h.clearFollowupPendingLocked(botKey)
+	delete(h.followupBusy, botKey)
+	h.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.mu.Lock()
+			h.clearFollowupPendingLocked(botKey)
+			delete(h.followupBusy, botKey)
+			if h.activeTurns != nil {
+				if h.activeTurns[botKey] <= 1 {
+					delete(h.activeTurns, botKey)
+				} else {
+					h.activeTurns[botKey]--
+				}
+			}
+			if h.turnSeq == nil {
+				h.turnSeq = map[string]uint64{}
+			}
+			h.turnSeq[botKey]++
+			h.mu.Unlock()
+		})
+	}
+}
+
+func (h *DynamicGrokBotHost) isDeliveredKeyLocked(botName, key string) bool {
+	for _, existing := range h.state.DeliveredKeys[botName] {
+		if existing == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *DynamicGrokBotHost) isPendingRowKeyLocked(botName, key string) bool {
+	botName = normalizeGrokLabel(botName)
+	key = strings.TrimSpace(key)
+	if botName == "" || key == "" {
+		return false
+	}
+	byKey := h.state.PendingDeliveries[botName]
+	if len(byKey) == 0 {
+		return false
+	}
+	if _, ok := byKey[key]; ok {
+		return true
+	}
+	for _, rec := range byKey {
+		for _, rk := range rec.RowKeys {
+			if rk == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *DynamicGrokBotHost) isUnknownRowKeyLocked(botName, key string) bool {
+	botName = normalizeGrokLabel(botName)
+	key = strings.TrimSpace(key)
+	if botName == "" || key == "" {
+		return false
+	}
+	byKey := h.state.UnknownDeliveries[botName]
+	if len(byKey) == 0 {
+		return false
+	}
+	if _, ok := byKey[key]; ok {
+		return true
+	}
+	for _, rec := range byKey {
+		for _, rk := range rec.RowKeys {
+			if rk == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *DynamicGrokBotHost) recordDeliveredKeysLocked(botName string, keys []string) {
+	botName = normalizeGrokLabel(botName)
+	if botName == "" || len(keys) == 0 {
+		return
+	}
+	if h.state.DeliveredKeys == nil {
+		h.state.DeliveredKeys = map[string][]string{}
+	}
+	cur := append([]string(nil), h.state.DeliveredKeys[botName]...)
+	existing := map[string]bool{}
+	for _, key := range cur {
+		existing[key] = true
+	}
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" || existing[key] {
+			continue
+		}
+		if h.isPendingRowKeyLocked(botName, key) || h.isUnknownRowKeyLocked(botName, key) {
+			continue
+		}
+		existing[key] = true
+		cur = append(cur, key)
+	}
+	if len(cur) > 500 {
+		cur = cur[len(cur)-500:]
+	}
+	h.state.DeliveredKeys[botName] = cur
+	h.stateRev++
+}
+
+func (h *DynamicGrokBotHost) removeDeliveredKeysLocked(botName string, keys []string) {
+	botName = normalizeGrokLabel(botName)
+	if botName == "" || len(keys) == 0 {
+		return
+	}
+	cur := h.state.DeliveredKeys[botName]
+	if len(cur) == 0 {
+		return
+	}
+	drop := map[string]bool{}
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			drop[k] = true
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	filtered := make([]string, 0, len(cur))
+	for _, k := range cur {
+		if !drop[k] {
+			filtered = append(filtered, k)
+		}
+	}
+	h.state.DeliveredKeys[botName] = filtered
+	h.stateRev++
+}
+
+func (h *DynamicGrokBotHost) releaseRowKeyClaimsLocked(botKey string, keys []string) {
+	if byKey := h.claimedKeys[botKey]; byKey != nil {
+		for _, k := range keys {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				delete(byKey, k)
+			}
+		}
+		if len(byKey) == 0 {
+			delete(h.claimedKeys, botKey)
+		}
+	}
+}
+
+// stageAndPersistPendingDelivery durably records an outbound delivery intent
+// (including its stable per-delivery idempotency_key) into bridge-state.json
+// BEFORE any HTTP POST /send-message is sent. If saveState fails, it rolls
+// back the staged entry, releases claims, and fails closed so zero network
+// sends occur without durable outbox state.
+func (h *DynamicGrokBotHost) stageAndPersistPendingDelivery(rec GrokPendingDelivery, claimed []string) (GrokPendingDelivery, error) {
+	botKey := normalizeGrokLabel(rec.BotName)
+	if botKey == "" {
+		botKey = "Grok Bot"
+	}
+	rowKey := strings.TrimSpace(rec.RowKey)
+	rec.BotName = botKey
+	rec.RowKey = rowKey
+	rec.FromID = strings.TrimSpace(rec.FromID)
+	rec.ToID = strings.TrimSpace(rec.ToID)
+	rec.RoomID = strings.TrimSpace(rec.RoomID)
+	rec.Text = strings.TrimSpace(rec.Text)
+	rec.RowKeys = cleanGrokRowKeys(rec.RowKeys)
+	rec.AttachmentIDs = cleanGrokRowKeys(rec.AttachmentIDs)
+	rec.Media = append([]GrokMedia(nil), rec.Media...)
+	if rowKey == "" || rec.FromID == "" || rec.ToID == "" || (rec.Text == "" && len(rec.Media) == 0 && len(rec.AttachmentIDs) == 0) {
+		h.releaseRowKeyClaims(botKey, claimed)
+		return rec, errors.New("invalid pending delivery payload")
+	}
+
+	var prevRec GrokPendingDelivery
+	var hadPrev bool
+	h.mu.Lock()
+	if h.state.PendingDeliveries == nil {
+		h.state.PendingDeliveries = map[string]map[string]GrokPendingDelivery{}
+	}
+	if h.state.PendingDeliveries[botKey] == nil {
+		h.state.PendingDeliveries[botKey] = map[string]GrokPendingDelivery{}
+	}
+	if existing, ok := h.state.PendingDeliveries[botKey][rowKey]; ok {
+		prevRec = cloneGrokPendingDelivery(existing)
+		hadPrev = true
+		if strings.TrimSpace(existing.IdempotencyKey) != "" {
+			rec.IdempotencyKey = strings.TrimSpace(existing.IdempotencyKey)
+		}
+		if existing.CreatedAt != "" {
+			rec.CreatedAt = existing.CreatedAt
+		}
+		rec.Attempts = existing.Attempts
+	}
+	if strings.TrimSpace(rec.IdempotencyKey) == "" {
+		seq := h.deliverySeq.Add(1)
+		rec.IdempotencyKey = buildGrokIdempotencyKey(rec.FromID, botKey, rowKey, seq)
+	}
+	if rec.CreatedAt == "" {
+		rec.CreatedAt = h.now().Format(time.RFC3339Nano)
+	}
+	h.state.PendingDeliveries[botKey][rowKey] = cloneGrokPendingDelivery(rec)
+	protected := append([]string{rowKey}, rec.RowKeys...)
+	h.removeDeliveredKeysLocked(botKey, protected)
+	for _, k := range protected {
+		delete(h.followupPending, botKey+"\x00"+k)
+	}
+	h.stateRev++
+	h.mu.Unlock()
+
+	if err := h.saveState(); err != nil {
+		h.mu.Lock()
+		if curMap := h.state.PendingDeliveries[botKey]; curMap != nil {
+			if hadPrev {
+				curMap[rowKey] = prevRec
+			} else {
+				delete(curMap, rowKey)
+				if len(curMap) == 0 {
+					delete(h.state.PendingDeliveries, botKey)
+				}
+			}
+			h.stateRev++
+		}
+		h.releaseRowKeyClaimsLocked(botKey, claimed)
+		h.mu.Unlock()
+		h.log(fmt.Sprintf("CRITICAL: refusing to send %s/%s (pre-send durable outbox save failed): %v", botKey, rowKey, err))
+		return rec, err
+	}
+	return rec, nil
+}
+
+func (h *DynamicGrokBotHost) executeStagedPendingDelivery(ctx context.Context, rec GrokPendingDelivery, claimed []string, logPrefix string) (bool, error) {
+	botKey := normalizeGrokLabel(rec.BotName)
+	if botKey == "" {
+		botKey = "Grok Bot"
+	}
+	res := h.sendGrokMessageTracked(ctx, rec.FromID, rec.ToID, rec.Text, rec.RoomID, rec.ReplyToID, rec.AttachmentIDs, rec.IdempotencyKey)
+	switch res.Outcome {
+	case grokSendOutcomeDelivered:
+		h.mu.Lock()
+		if curMap := h.state.PendingDeliveries[botKey]; curMap != nil {
+			delete(curMap, rec.RowKey)
+			if len(curMap) == 0 {
+				delete(h.state.PendingDeliveries, botKey)
+			}
+		}
+		if len(rec.RowKeys) > 0 {
+			h.recordDeliveredKeysLocked(botKey, rec.RowKeys)
+		}
+		for _, ck := range append([]string{rec.RowKey}, rec.RowKeys...) {
+			ck = strings.TrimSpace(ck)
+			if ck != "" {
+				delete(h.followupPending, botKey+"\x00"+ck)
+			}
+		}
+		h.releaseRowKeyClaimsLocked(botKey, claimed)
+		h.stateRev++
+		h.mu.Unlock()
+		_ = h.saveState()
+		return true, nil
+
+	case grokSendOutcomeConflict:
+		errText := "idempotency_key_conflict"
+		if res.Err != nil {
+			errText = res.Err.Error()
+		}
+		h.recordUnknownAndReleaseClaims(GrokUnknownDelivery{
+			BotName:        botKey,
+			RowKey:         rec.RowKey,
+			RowKeys:        append([]string(nil), rec.RowKeys...),
+			IdempotencyKey: rec.IdempotencyKey,
+			FromID:         rec.FromID,
+			ToID:           rec.ToID,
+			RoomID:         rec.RoomID,
+			ReplyToID:      rec.ReplyToID,
+			TurnMessageID:  rec.TurnMessageID,
+			LastError:      errText,
+			Reason:         "idempotency_key_conflict",
+		}, claimed)
+		_ = h.saveState()
+		h.log(fmt.Sprintf("WARNING: unknown delivery recorded [reason=idempotency_key_conflict] bot=%s row_key=%s room=%s reply_to=%d idempotency_key=%s unknown_count=%d err=%s",
+			botKey, rec.RowKey, rec.RoomID, rec.ReplyToID, rec.IdempotencyKey, h.UnknownDeliveryCount(), errText))
+		return false, res.Err
+
+	case grokSendOutcomeDefiniteFailure:
+		errText := "send failed"
+		if res.Err != nil {
+			errText = res.Err.Error()
+		}
+		h.mu.Lock()
+		if curMap := h.state.PendingDeliveries[botKey]; curMap != nil {
+			if existing, ok := curMap[rec.RowKey]; ok {
+				existing.Attempts++
+				existing.LastError = errText
+				if len(existing.AttachmentIDs) == 0 && len(rec.AttachmentIDs) > 0 {
+					existing.AttachmentIDs = append([]string(nil), rec.AttachmentIDs...)
+				}
+				curMap[rec.RowKey] = existing
+				h.stateRev++
+			}
+		}
+		h.releaseRowKeyClaimsLocked(botKey, claimed)
+		h.mu.Unlock()
+		h.log(logPrefix + ": " + errText)
+		_ = h.saveState()
+		return false, res.Err
+
+	default: // grokSendOutcomeAmbiguous
+		errText := "ambiguous delivery outcome"
+		if res.Err != nil {
+			errText = res.Err.Error()
+		}
+		idempotentHub := h.HubSupportsSendIdempotency()
+		if idempotentHub && rec.IdempotencyKey != "" && rec.Attempts+1 < maxGrokIdempotentPendingAttempts {
+			h.mu.Lock()
+			if curMap := h.state.PendingDeliveries[botKey]; curMap != nil {
+				if existing, ok := curMap[rec.RowKey]; ok {
+					existing.Attempts++
+					existing.LastError = errText
+					if len(existing.AttachmentIDs) == 0 && len(rec.AttachmentIDs) > 0 {
+						existing.AttachmentIDs = append([]string(nil), rec.AttachmentIDs...)
+					}
+					curMap[rec.RowKey] = existing
+					h.stateRev++
+				}
+			}
+			h.releaseRowKeyClaimsLocked(botKey, claimed)
+			h.mu.Unlock()
+			h.log(fmt.Sprintf("%s (ambiguous failure on idempotent hub; queued for safe replay with idempotency_key=%s): %s",
+				logPrefix, rec.IdempotencyKey, errText))
+			_ = h.saveState()
+			return false, res.Err
+		}
+		reason := "ambiguous_legacy_hub"
+		if idempotentHub {
+			reason = "idempotent_retries_exhausted"
+		}
+		h.recordUnknownAndReleaseClaims(GrokUnknownDelivery{
+			BotName:        botKey,
+			RowKey:         rec.RowKey,
+			RowKeys:        append([]string(nil), rec.RowKeys...),
+			IdempotencyKey: rec.IdempotencyKey,
+			FromID:         rec.FromID,
+			ToID:           rec.ToID,
+			RoomID:         rec.RoomID,
+			ReplyToID:      rec.ReplyToID,
+			TurnMessageID:  rec.TurnMessageID,
+			LastError:      errText,
+			Reason:         reason,
+		}, claimed)
+		_ = h.saveState()
+		h.log(fmt.Sprintf("WARNING: unknown delivery recorded [reason=%s] bot=%s row_key=%s room=%s reply_to=%d idempotency_key=%s unknown_count=%d err=%s",
+			reason, botKey, rec.RowKey, rec.RoomID, rec.ReplyToID, rec.IdempotencyKey, h.UnknownDeliveryCount(), errText))
+		return false, res.Err
+	}
+}
+
+func (h *DynamicGrokBotHost) recordUnknownAndReleaseClaims(rec GrokUnknownDelivery, claimed []string) {
+	botKey := normalizeGrokLabel(rec.BotName)
+	if botKey == "" {
+		botKey = "Grok Bot"
+	}
+	rowKey := strings.TrimSpace(rec.RowKey)
+	rec.BotName = botKey
+	rec.RowKey = rowKey
+	rec.FromID = strings.TrimSpace(rec.FromID)
+	rec.ToID = strings.TrimSpace(rec.ToID)
+	rec.RoomID = strings.TrimSpace(rec.RoomID)
+	rec.RowKeys = cleanGrokRowKeys(rec.RowKeys)
+	if rec.RecordedAt == "" {
+		rec.RecordedAt = h.now().Format(time.RFC3339Nano)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if rowKey != "" {
+		if h.state.UnknownDeliveries == nil {
+			h.state.UnknownDeliveries = map[string]map[string]GrokUnknownDelivery{}
+		}
+		if h.state.UnknownDeliveries[botKey] == nil {
+			h.state.UnknownDeliveries[botKey] = map[string]GrokUnknownDelivery{}
+		}
+		h.state.UnknownDeliveries[botKey][rowKey] = cloneGrokUnknownDelivery(rec)
+		if byKey := h.state.PendingDeliveries[botKey]; byKey != nil {
+			delete(byKey, rowKey)
+			if len(byKey) == 0 {
+				delete(h.state.PendingDeliveries, botKey)
+			}
+		}
+		protected := append([]string{rowKey}, rec.RowKeys...)
+		h.removeDeliveredKeysLocked(botKey, protected)
+		for _, k := range protected {
+			delete(h.followupPending, botKey+"\x00"+k)
+		}
+		h.stateRev++
+	}
+	h.releaseRowKeyClaimsLocked(botKey, claimed)
+}
+
+func (h *DynamicGrokBotHost) isRowKeyClaimedLocked(botName, key string) bool {
+	byKey := h.claimedKeys[botName]
+	return byKey != nil && byKey[key]
+}
+
+func (h *DynamicGrokBotHost) tryClaimTurnRowKey(botName, key string) bool {
+	botKey := normalizeGrokLabel(botName)
+	key = strings.TrimSpace(key)
+	if botKey == "" || key == "" {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.isRowKeyClaimedLocked(botKey, key) {
+		return false
+	}
+	if h.claimedKeys == nil {
+		h.claimedKeys = map[string]map[string]bool{}
+	}
+	if h.claimedKeys[botKey] == nil {
+		h.claimedKeys[botKey] = map[string]bool{}
+	}
+	h.claimedKeys[botKey][key] = true
+	return true
+}
+
+func (h *DynamicGrokBotHost) claimTurnKeys(botName string, keys []string, turnDelivered map[string]bool) ([]string, bool) {
+	botKey := normalizeGrokLabel(botName)
+	clean := make([]string, 0, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			clean = append(clean, k)
+		}
+	}
+	if botKey == "" || len(clean) == 0 {
+		return nil, true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.claimedKeys == nil {
+		h.claimedKeys = map[string]map[string]bool{}
+	}
+	if h.claimedKeys[botKey] == nil {
+		h.claimedKeys[botKey] = map[string]bool{}
+	}
+	claimed := make([]string, 0, len(clean))
+	for _, k := range clean {
+		if turnDelivered[k] || h.isRowKeyClaimedLocked(botKey, k) {
+			continue
+		}
+		h.claimedKeys[botKey][k] = true
+		claimed = append(claimed, k)
+	}
+	if len(claimed) == 0 {
+		return nil, false
+	}
+	return claimed, true
+}
+
+func (h *DynamicGrokBotHost) releaseRowKeyClaim(botName, key string) {
+	h.releaseRowKeyClaims(botName, []string{key})
+}
+
+func (h *DynamicGrokBotHost) releaseRowKeyClaims(botName string, keys []string) {
+	botKey := normalizeGrokLabel(botName)
+	if botKey == "" || len(keys) == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.releaseRowKeyClaimsLocked(botKey, keys)
+	h.mu.Unlock()
+}
+
+func (h *DynamicGrokBotHost) RetryPendingDeliveries(ctx context.Context) int {
+	if h.PeerID() == "" {
+		return 0
+	}
+	h.mu.RLock()
+	if h.hasAnyActiveTurnLocked() {
+		h.mu.RUnlock()
+		return 0
+	}
+	seqBefore := make(map[string]uint64, len(h.turnSeq))
+	for k, v := range h.turnSeq {
+		seqBefore[k] = v
+	}
+	h.mu.RUnlock()
+	return h.retryPendingDeliveries(ctx, seqBefore)
+}
+
+func (h *DynamicGrokBotHost) retryPendingDeliveries(ctx context.Context, seqBefore map[string]uint64) int {
+	type pendingRef struct {
+		botName   string
+		rowKey    string
+		createdAt string
+	}
+	h.mu.RLock()
+	refs := []pendingRef{}
+	for botName, byKey := range h.state.PendingDeliveries {
+		for rowKey, rec := range byKey {
+			refs = append(refs, pendingRef{botName: botName, rowKey: rowKey, createdAt: rec.CreatedAt})
+		}
+	}
+	h.mu.RUnlock()
+	if len(refs) == 0 {
+		return 0
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].createdAt != refs[j].createdAt {
+			return refs[i].createdAt < refs[j].createdAt
+		}
+		if refs[i].botName != refs[j].botName {
+			return refs[i].botName < refs[j].botName
+		}
+		return refs[i].rowKey < refs[j].rowKey
+	})
+
+	sent := 0
+	for _, ref := range refs {
+		if ctx.Err() != nil {
+			break
+		}
+		var rec GrokPendingDelivery
+		var claimKeys []string
+		h.mu.Lock()
+		if h.activeTurns[ref.botName] > 0 || (seqBefore != nil && h.turnSeq[ref.botName] != seqBefore[ref.botName]) {
+			h.mu.Unlock()
+			continue
+		}
+		byKey := h.state.PendingDeliveries[ref.botName]
+		cur, ok := byKey[ref.rowKey]
+		if !ok {
+			h.mu.Unlock()
+			continue
+		}
+		claimKeys = cleanGrokRowKeys(append([]string{cur.RowKey}, cur.RowKeys...))
+		conflict := false
+		for _, ck := range claimKeys {
+			if h.isRowKeyClaimedLocked(ref.botName, ck) {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			h.mu.Unlock()
+			continue
+		}
+		if h.claimedKeys == nil {
+			h.claimedKeys = map[string]map[string]bool{}
+		}
+		if h.claimedKeys[ref.botName] == nil {
+			h.claimedKeys[ref.botName] = map[string]bool{}
+		}
+		for _, ck := range claimKeys {
+			h.claimedKeys[ref.botName][ck] = true
+		}
+		rec = cloneGrokPendingDelivery(cur)
+		h.mu.Unlock()
+
+		attIDs := append([]string(nil), rec.AttachmentIDs...)
+		if len(attIDs) == 0 && len(rec.Media) > 0 && h.Driver != nil {
+			attIDs = h.uploadRowMedia(ctx, rec.FromID, rec.Media)
+			if len(attIDs) > 0 {
+				h.mu.Lock()
+				if curMap := h.state.PendingDeliveries[ref.botName]; curMap != nil {
+					if existing, ok := curMap[ref.rowKey]; ok {
+						existing.AttachmentIDs = append([]string(nil), attIDs...)
+						curMap[ref.rowKey] = existing
+						rec.AttachmentIDs = append([]string(nil), attIDs...)
+						h.stateRev++
+					}
+				}
+				h.mu.Unlock()
+				if saveErr := h.saveState(); saveErr != nil {
+					h.releaseRowKeyClaims(ref.botName, claimKeys)
+					h.log(fmt.Sprintf("CRITICAL: refusing to retry %s/%s (pre-send attachment persistence failed): %v", ref.botName, ref.rowKey, saveErr))
+					continue
+				}
+			}
+		}
+		if strings.TrimSpace(rec.Text) == "" && len(attIDs) == 0 {
+			h.mu.Lock()
+			if curMap := h.state.PendingDeliveries[ref.botName]; curMap != nil {
+				delete(curMap, ref.rowKey)
+				if len(curMap) == 0 {
+					delete(h.state.PendingDeliveries, ref.botName)
+				}
+				h.stateRev++
+			}
+			h.releaseRowKeyClaimsLocked(ref.botName, claimKeys)
+			h.mu.Unlock()
+			_ = h.saveState()
+			continue
+		}
+		if strings.TrimSpace(rec.IdempotencyKey) == "" {
+			rec.IdempotencyKey = buildGrokIdempotencyKey(rec.FromID, ref.botName, rec.RowKey, 0)
+			h.mu.Lock()
+			if curMap := h.state.PendingDeliveries[ref.botName]; curMap != nil {
+				if existing, ok := curMap[ref.rowKey]; ok {
+					existing.IdempotencyKey = rec.IdempotencyKey
+					curMap[ref.rowKey] = existing
+					h.stateRev++
+				}
+			}
+			h.mu.Unlock()
+			if saveErr := h.saveState(); saveErr != nil {
+				h.releaseRowKeyClaims(ref.botName, claimKeys)
+				h.log(fmt.Sprintf("CRITICAL: refusing to retry %s/%s (pre-send idempotency_key persistence failed): %v", ref.botName, ref.rowKey, saveErr))
+				continue
+			}
+		}
+		rec.AttachmentIDs = attIDs
+		if ok, _ := h.executeStagedPendingDelivery(ctx, rec, claimKeys, fmt.Sprintf("pending delivery retry failed for %s/%s", ref.botName, ref.rowKey)); ok {
+			sent++
+		}
+	}
+	return sent
+}
+
 func (h *DynamicGrokBotHost) SeedActiveBot(ctx context.Context) {
 	if h.Driver == nil {
 		return
@@ -1778,6 +3134,10 @@ func (h *DynamicGrokBotHost) SeedActiveBot(ctx context.Context) {
 	botName, assistants, _, _, err := h.Driver.SnapshotActiveBot(ctx)
 	if err != nil {
 		return
+	}
+	botName = normalizeGrokLabel(botName)
+	if botName == "" {
+		botName = "Grok Bot"
 	}
 	keys := []string{}
 	for _, row := range assistants {
@@ -1799,14 +3159,42 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 	if stable <= 0 {
 		stable = 2200 * time.Millisecond
 	}
+	h.mu.RLock()
+	if h.hasAnyActiveTurnLocked() {
+		h.mu.RUnlock()
+		return 0
+	}
+	seqBefore := make(map[string]uint64, len(h.turnSeq))
+	for k, v := range h.turnSeq {
+		seqBefore[k] = v
+	}
+	h.mu.RUnlock()
+
+	retried := h.retryPendingDeliveries(ctx, seqBefore)
+
 	botName, assistants, busy, busyLabel, err := h.Driver.SnapshotActiveBot(ctx)
 	if err != nil {
-		return 0
+		return retried
+	}
+	botName = normalizeGrokLabel(botName)
+	if botName == "" {
+		botName = "Grok Bot"
+	}
+	turnInterrupted := func() bool {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		return h.activeTurns[botName] > 0 || h.turnSeq[botName] != seqBefore[botName]
+	}
+	if turnInterrupted() {
+		return retried
 	}
 	h.mu.RLock()
 	seeded := h.seededBots[botName]
 	h.mu.RUnlock()
 	if !seeded {
+		if turnInterrupted() {
+			return retried
+		}
 		keys := []string{}
 		for _, row := range assistants {
 			if row.Key != "" {
@@ -1818,7 +3206,7 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 		h.seededBots[botName] = true
 		h.mu.Unlock()
 		_ = h.saveState()
-		return 0
+		return retried
 	}
 	peerID := h.resolvePeerForBot(botName)
 	if peerID != "" {
@@ -1861,6 +3249,9 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 	}
 	sent := 0
 	for _, row := range assistants {
+		if turnInterrupted() {
+			break
+		}
 		key := strings.TrimSpace(row.Key)
 		txt := strings.TrimSpace(row.Text)
 		if key == "" || (txt == "" && len(row.Media) == 0) || delivered[key] {
@@ -1869,6 +3260,14 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 		sig := grokAssistantSignature(row)
 		pkey := botName + "\x00" + key
 		h.mu.Lock()
+		if h.activeTurns[botName] > 0 || h.turnSeq[botName] != seqBefore[botName] {
+			h.mu.Unlock()
+			break
+		}
+		if h.isDeliveredKeyLocked(botName, key) || h.isRowKeyClaimedLocked(botName, key) || h.isPendingRowKeyLocked(botName, key) || h.isUnknownRowKeyLocked(botName, key) {
+			h.mu.Unlock()
+			continue
+		}
 		prev, ok := h.followupPending[pkey]
 		if !ok || prev.Signature != sig {
 			h.followupPending[pkey] = grokFollowupPending{Signature: sig, ChangedAt: now}
@@ -1891,34 +3290,72 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 			h.log(fmt.Sprintf("follow-up deferred for %s/%s: no human route resolved", botName, key))
 			continue
 		}
-		attIDs := h.uploadRowMedia(ctx, peerID, row.Media)
-		if txt != "" || len(attIDs) > 0 {
-			if err := h.sendGrokMessage(ctx, peerID, toID, txt, roomID, 0, attIDs); err != nil {
-				h.log("follow-up delivery error: " + err.Error())
-				continue
+		h.mu.Lock()
+		aborted := h.activeTurns[botName] > 0 || h.turnSeq[botName] != seqBefore[botName]
+		claimed := false
+		if !aborted && !h.isDeliveredKeyLocked(botName, key) && !h.isRowKeyClaimedLocked(botName, key) && !h.isPendingRowKeyLocked(botName, key) && !h.isUnknownRowKeyLocked(botName, key) {
+			if h.claimedKeys == nil {
+				h.claimedKeys = map[string]map[string]bool{}
 			}
+			if h.claimedKeys[botName] == nil {
+				h.claimedKeys[botName] = map[string]bool{}
+			}
+			h.claimedKeys[botName][key] = true
+			claimed = true
+		}
+		h.mu.Unlock()
+		if aborted {
+			break
+		}
+		if !claimed {
+			continue
+		}
+		attIDs := h.uploadRowMedia(ctx, peerID, row.Media)
+		if txt == "" && len(attIDs) == 0 {
+			h.releaseRowKeyClaim(botName, key)
+			continue
+		}
+		if turnInterrupted() {
+			h.releaseRowKeyClaim(botName, key)
+			break
+		}
+		staged, stageErr := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+			BotName:       botName,
+			RowKey:        key,
+			RowKeys:       []string{key},
+			FromID:        peerID,
+			ToID:          toID,
+			RoomID:        roomID,
+			ReplyToID:     0,
+			Text:          txt,
+			Media:         append([]GrokMedia(nil), row.Media...),
+			AttachmentIDs: append([]string(nil), attIDs...),
+		}, []string{key})
+		if stageErr != nil {
+			continue
+		}
+		if ok, _ := h.executeStagedPendingDelivery(ctx, staged, []string{key}, "follow-up delivery error"); ok {
 			sent++
+			delivered[key] = true
+		}
+	}
+	if !turnInterrupted() {
+		visible := map[string]bool{}
+		for _, row := range assistants {
+			visible[row.Key] = true
 		}
 		h.mu.Lock()
-		delete(h.followupPending, pkey)
-		h.mu.Unlock()
-		h.recordDeliveredKeys(botName, []string{key})
-		delivered[key] = true
-		_ = h.saveState()
-	}
-	visible := map[string]bool{}
-	for _, row := range assistants {
-		visible[row.Key] = true
-	}
-	h.mu.Lock()
-	for pkey := range h.followupPending {
-		parts := strings.SplitN(pkey, "\x00", 2)
-		if len(parts) == 2 && parts[0] == botName && !visible[parts[1]] {
-			delete(h.followupPending, pkey)
+		if h.activeTurns[botName] == 0 && h.turnSeq[botName] == seqBefore[botName] {
+			for pkey := range h.followupPending {
+				parts := strings.SplitN(pkey, "\x00", 2)
+				if len(parts) == 2 && parts[0] == botName && !visible[parts[1]] {
+					delete(h.followupPending, pkey)
+				}
+			}
 		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
-	return sent
+	return retried + sent
 }
 
 func maxDuration(a, b time.Duration) time.Duration {
@@ -2043,9 +3480,17 @@ func (h *DynamicGrokBotHost) Run(ctx context.Context, poll, hbInterval time.Dura
 			h.Driver.Close()
 		}
 	}()
+	followInterval := h.followupInterval
+	if followInterval <= 0 {
+		followInterval = DefaultGrokBotFollowupPollSec
+	}
+	followStable := h.followupStable
+	if followStable <= 0 {
+		followStable = 2200 * time.Millisecond
+	}
 	pollTicker := time.NewTicker(poll)
 	hbTicker := time.NewTicker(hbInterval)
-	followTicker := time.NewTicker(DefaultGrokBotFollowupPollSec)
+	followTicker := time.NewTicker(followInterval)
 	defer pollTicker.Stop()
 	defer hbTicker.Stop()
 	defer followTicker.Stop()
@@ -2166,7 +3611,7 @@ func (h *DynamicGrokBotHost) Run(ctx context.Context, poll, hbInterval time.Dura
 				h.log("poll error: " + err.Error())
 			}
 		case <-followTicker.C:
-			h.PollFollowups(runCtx, 2200*time.Millisecond)
+			h.PollFollowups(runCtx, followStable)
 		}
 	}
 }
