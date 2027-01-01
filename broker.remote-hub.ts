@@ -3938,10 +3938,11 @@ function slimInternalContextTasks(): Array<Record<string, unknown>> {
 
 /** Context diet: every room except hidden completed `task:*` rooms and archived `grp:*` rooms. */
 function listInternalContextRooms(): ChatRoomPublic[] {
-  const hidden = new Set(readHiddenTaskRoomPrefs().hidden_room_ids);
+  const prefs = readHiddenTaskRoomPrefs();
+  const hidden = new Set(prefs.hidden_room_ids);
   const archivedGroups = new Set(readArchivedGroupRoomPrefs().hidden_group_room_ids);
-  if (!hidden.size && !archivedGroups.size) return listChatRooms();
-  return listChatRooms().filter((room) => !hidden.has(room.id) && !archivedGroups.has(room.id));
+  if (!prefs.auto_hide_completed && !hidden.size && !archivedGroups.size) return listChatRooms();
+  return listChatRooms().filter((room) => !isHiddenTaskRoom(room, prefs, hidden) && !archivedGroups.has(room.id));
 }
 
 /** Operator-facing hub settings surfaced to Rust HubBot (additive context key). */
@@ -8099,14 +8100,73 @@ function listPeerRooms(q?: string, limit = 100): ChatRoomPublic[] {
 }
 
 /** Hub-only `/api/rooms` filter: peer-facing MCP/RPC callers never use this. */
-function listRoomsForApi(kind?: unknown, q?: unknown): ChatRoomPublic[] {
+function listRoomsForApi(
+  kind?: unknown,
+  q?: unknown,
+  opts?: { includeHidden?: boolean },
+): ChatRoomPublic[] {
   if (typeof kind === "string" && kind.trim().toLowerCase() === "direct") {
     return listDirectRooms(typeof q === "string" ? q : undefined);
   }
   if (typeof kind === "string" && kind.trim().toLowerCase() === "peer") {
     return listPeerRooms(typeof q === "string" ? q : undefined);
   }
-  return filterChatRooms(listChatRooms(), kind, q);
+  const baseRooms = opts?.includeHidden === true ? listChatRooms() : excludeHiddenTaskRooms(listChatRooms());
+  return filterChatRooms(baseRooms, kind, q);
+}
+
+function parseIncludeHiddenFlag(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return false;
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized || normalized === "0" || normalized === "false") return false;
+    if (normalized === "1" || normalized === "true") return true;
+  }
+  throw new RequestValidationError("include_hidden must be a boolean (1, true, 0, or false)");
+}
+
+function isCompletedTaskRoomPublic(room: ChatRoomPublic): boolean {
+  if (!room.id.startsWith("task:")) return false;
+  const taskStatus = typeof room.task_status === "string" ? room.task_status.trim().toLowerCase() : "";
+  if (taskStatus === "done" || taskStatus === "completed") return true;
+  return room.status === "completed";
+}
+
+function isHiddenTaskRoom(
+  room: ChatRoomPublic,
+  prefs: HiddenTaskRoomPrefs,
+  hiddenIds: ReadonlySet<string>,
+): boolean {
+  if (!room.id.startsWith("task:")) return false;
+  if (hiddenIds.has(room.id)) return true;
+  return prefs.auto_hide_completed === true && isCompletedTaskRoomPublic(room);
+}
+
+function excludeHiddenTaskRooms(rooms: ChatRoomPublic[]): ChatRoomPublic[] {
+  const prefs = readHiddenTaskRoomPrefs();
+  if (!prefs.auto_hide_completed && prefs.hidden_room_ids.length === 0) return rooms;
+  const hiddenIds = new Set(prefs.hidden_room_ids);
+  return rooms.filter((room) => !isHiddenTaskRoom(room, prefs, hiddenIds));
+}
+
+/**
+ * Snapshot room projection for Web/Mobile clients: excludes hidden `task:*`
+ * rooms whose task has fallen outside the bounded `snapshot().tasks` window
+ * (otherwise clients calling `taskForRoom(id)` cannot recognize them as done
+ * and resurrect them as active), while preserving in-window hidden completed
+ * task rooms so existing restore / auto-hide controls keep working.
+ */
+function listSnapshotRooms(snapshotTaskIds: ReadonlySet<number>): ChatRoomPublic[] {
+  const rooms = listChatRooms();
+  const prefs = readHiddenTaskRoomPrefs();
+  if (!prefs.auto_hide_completed && prefs.hidden_room_ids.length === 0) return rooms;
+  const hiddenIds = new Set(prefs.hidden_room_ids);
+  return rooms.filter((room) => {
+    if (!isHiddenTaskRoom(room, prefs, hiddenIds)) return true;
+    const taskId = parseTaskRoomId(room.id);
+    return taskId !== null && snapshotTaskIds.has(taskId);
+  });
 }
 
 function parseTaskRoomId(roomId: string | null | undefined): number | null {
@@ -23287,6 +23347,7 @@ function snapshot() {
   const peers = dashboardPeers() as (PeerWithAlias & { undelivered_count: number })[];
   const allTasks = listTasks(500);
   const tasks = allTasks.slice(0, 120);
+  const snapshotTaskIds = new Set(tasks.map((task) => task.id));
   const hubbotPeers = buildHubBotPeerViews(
     peers as unknown as Array<Record<string, unknown>>,
     allTasks,
@@ -23326,7 +23387,7 @@ function snapshot() {
     },
     peers,
     deleted_peers: listDeletedPeers(20),
-    rooms: listChatRooms(),
+    rooms: listSnapshotRooms(snapshotTaskIds),
     topic_colors: readTopicColorPrefs(),
     tasks,
     task_counts: taskCounts(),
@@ -26214,12 +26275,13 @@ const MCP_TOOLS = [
   },
   {
     name: "list_rooms",
-    description: "List chat rooms on the hub (group rooms 'grp:*' and task rooms 'task:*'), optionally filtered by kind or a case-insensitive room id/name substring.",
+    description: "List chat rooms on the hub (group rooms 'grp:*' and task rooms 'task:*'), optionally filtered by kind or a case-insensitive room id/name substring. Hidden completed task rooms are excluded by default unless include_hidden is true.",
     inputSchema: {
       type: "object",
       properties: {
         kind: { type: "string", enum: ["all", "grp", "task"], description: "Filter rooms by kind (default: all)." },
         q: { type: "string", description: "Case-insensitive substring filter on room id or name." },
+        include_hidden: { type: "boolean", description: "Include hidden completed task rooms (default: false)." },
       },
       additionalProperties: false,
     },
@@ -26614,9 +26676,11 @@ async function executeMcpTool(
     case "list_schedules":
       return queryBotSchedules({ bot_id: args.bot_id, room_id: args.room_id, status: args.status, from: args.from, to: args.to, limit: args.limit });
     case "list_rooms": {
+      const includeHidden = parseIncludeHiddenFlag(args.include_hidden);
+      const rooms = includeHidden ? listChatRooms() : excludeHiddenTaskRooms(listChatRooms());
       return {
         rooms: filterChatRooms(
-          listChatRooms(),
+          rooms,
           typeof args.kind === "string" ? args.kind : undefined,
           typeof args.q === "string" ? args.q : undefined,
         ),
@@ -28965,8 +29029,8 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/rooms": {
           const kindParam = url.searchParams.get("kind");
           const qParam = url.searchParams.get("q");
-          if (kindParam === null && qParam === null) return jsonResponse(req, { rooms: listChatRooms() });
-          return jsonResponse(req, { rooms: listRoomsForApi(kindParam, qParam) });
+          const includeHidden = parseIncludeHiddenFlag(url.searchParams.get("include_hidden"));
+          return jsonResponse(req, { rooms: listRoomsForApi(kindParam, qParam, { includeHidden }) });
         }
         case "/api/incidents":
           return Response.json({
@@ -30442,7 +30506,9 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/list-rooms": {
           const kind = typeof body.kind === "string" ? body.kind : undefined;
           const q = typeof body.q === "string" ? body.q : undefined;
-          return Response.json({ rooms: filterChatRooms(listChatRooms(), kind, q) });
+          const includeHidden = parseIncludeHiddenFlag(body.include_hidden);
+          const rooms = includeHidden ? listChatRooms() : excludeHiddenTaskRooms(listChatRooms());
+          return Response.json({ rooms: filterChatRooms(rooms, kind, q) });
         }
         case "/list-room-messages": {
           const rawRoom = typeof body.room_id === "string" ? body.room_id : "";
