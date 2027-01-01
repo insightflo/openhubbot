@@ -642,7 +642,12 @@ export function createCompanyModule(deps: CompanyDeps) {
   const failed = (bet: Bet): boolean => bet.outcome === "flat" || bet.outcome === "worse";
   const helped = (bet: Bet): boolean => bet.outcome === "moved";
 
-  const outcomeLabel = (bet: Bet): string => !bet.outcome ? "" : bet.outcome === "answered" && bet.shows_by ? `끝냄, 결과는 ${bet.shows_by}에 보임` : OUTCOME_LABEL[bet.outcome];
+  /** That a bot says it is finished is its report, not something the hub has checked, and it reads that way. */
+  const outcomeLabel = (bet: Bet): string => {
+    if (!bet.outcome) return "";
+    const label = bet.outcome !== "answered" || (!bet.shows_by && !bet.finished) ? OUTCOME_LABEL[bet.outcome] : bet.finished ? "끝났다고 보고받음" : "끝냄";
+    return `${label}${bet.finished && bet.outcome !== "answered" ? " (일이 끝났다는 것은 봇의 보고)" : ""}${bet.outcome === "answered" && bet.shows_by ? `, 결과는 ${bet.shows_by}에 보임` : ""}`;
+  };
   const betLine = (bet: Bet): string => {
     const measure = measureOf(bet.measure_id);
     return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.shows_by && !bet.outcome ? ` (결과는 ${bet.shows_by}에 보임)` : ""}${bet.outcome ? `, 결과 ${outcomeLabel(bet)}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}${bet.finished ? `, 업무는 열려 있지만 ${who(bet.finished.by)}이(가) 끝냈다고 함: "${bet.finished.quote}"` : ""}`;
