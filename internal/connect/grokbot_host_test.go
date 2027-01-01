@@ -3345,3 +3345,478 @@ func TestGrokBotHTTP500AfterCommitIdempotentVsLegacyUnknownVisibility(t *testing
 		}
 	})
 }
+
+func TestGrokBotSaveStateSerializedPreSendOutboxNotClobbered(t *testing.T) {
+	type writeObs struct {
+		rev        uint64
+		hasPending bool
+		idemKey    string
+	}
+
+	waitForCondition := func(t *testing.T, desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(1 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	t.Run("older saveState paused mid-write cannot clobber concurrent stageAndPersistPendingDelivery", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		driver := &fakeGrokDriver{}
+		now := time.Date(2027, 1, 1, 15, 0, 0, 0, time.UTC)
+
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.nowFn = func() time.Time { return now }
+		h.mu.Lock()
+		h.state.PeerID = testGrokHostID
+		h.state.HubSendIdempotency = true
+		h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+		h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+		h.stateRev++
+		h.mu.Unlock()
+		h.recordHumanTurn("Grok Bot", "human-1", "task:31", testGrokChildID)
+
+		aInWrite := make(chan struct{})
+		releaseA := make(chan struct{})
+		var obsMu sync.Mutex
+		var obs []writeObs
+		callIdx := 0
+
+		h.mu.Lock()
+		h.saveWriteHook = func(rev uint64, data []byte) error {
+			var st GrokBridgeState
+			if err := json.Unmarshal(data, &st); err != nil {
+				return err
+			}
+			rec, ok := st.PendingDeliveries["Grok Bot"]["p1"]
+			obsMu.Lock()
+			idx := callIdx
+			callIdx++
+			obs = append(obs, writeObs{rev: rev, hasPending: ok, idemKey: rec.IdempotencyKey})
+			obsMu.Unlock()
+			if idx == 0 {
+				close(aInWrite)
+				<-releaseA
+			}
+			return nil
+		}
+		h.mu.Unlock()
+
+		// Goroutine A starts saveState() on older state (before B stages outbox) and pauses mid-write.
+		aErrCh := make(chan error, 1)
+		go func() {
+			aErrCh <- h.saveState()
+		}()
+		select {
+		case <-aInWrite:
+		case <-time.After(3 * time.Second):
+			t.Fatal("goroutine A did not enter saveWriteHook")
+		}
+
+		// Concurrently, Goroutine B stages pending outbox entry p1 and calls saveState() (blocked on saveMu).
+		type stageResult struct {
+			rec GrokPendingDelivery
+			err error
+		}
+		bDone := make(chan stageResult, 1)
+		go func() {
+			rec, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+				BotName:       "Grok Bot",
+				RowKey:        "p1",
+				RowKeys:       []string{"p1"},
+				FromID:        testGrokChildID,
+				ToID:          "human-1",
+				RoomID:        "task:31",
+				ReplyToID:     801,
+				Text:          "must survive concurrent older saveState",
+				TurnMessageID: 801,
+			}, nil)
+			bDone <- stageResult{rec: rec, err: err}
+		}()
+
+		// Confirm B finished mutating h.state under h.mu (not blocked by A's disk write) and is waiting on saveMu.
+		waitForCondition(t, "goroutine B to stage p1 in memory", func() bool {
+			return h.PendingDeliveriesSnapshot()["Grok Bot"]["p1"].IdempotencyKey != ""
+		})
+		select {
+		case res := <-bDone:
+			t.Fatalf("goroutine B completed saveState before goroutine A released saveMu: %+v", res)
+		default:
+		}
+
+		// Release A's write barrier and wait for both A and B to finish.
+		close(releaseA)
+		if err := <-aErrCh; err != nil {
+			t.Fatalf("goroutine A saveState failed: %v", err)
+		}
+		bRes := <-bDone
+		if bRes.err != nil {
+			t.Fatalf("goroutine B stageAndPersistPendingDelivery failed: %v", bRes.err)
+		}
+		if bRes.rec.IdempotencyKey == "" {
+			t.Fatal("expected non-empty IdempotencyKey from stageAndPersistPendingDelivery")
+		}
+
+		obsMu.Lock()
+		gotObs := append([]writeObs(nil), obs...)
+		obsMu.Unlock()
+		if len(gotObs) != 2 {
+			t.Fatalf("expected 2 serialized writes, got %d: %+v", len(gotObs), gotObs)
+		}
+		if !(gotObs[0].rev < gotObs[1].rev) {
+			t.Fatalf("expected strictly increasing write revs, got %+v", gotObs)
+		}
+		if gotObs[0].hasPending || !gotObs[1].hasPending || gotObs[1].idemKey != bRes.rec.IdempotencyKey {
+			t.Fatalf("unexpected write order/contents: %+v (want p1 key=%q on write 2)", gotObs, bRes.rec.IdempotencyKey)
+		}
+
+		// Reload bridge-state.json into a fresh host -> B's pending outbox must be intact on disk.
+		reloaded := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		got := reloaded.PendingDeliveriesSnapshot()["Grok Bot"]["p1"]
+		if got.IdempotencyKey != bRes.rec.IdempotencyKey || got.RoomID != "task:31" || got.ReplyToID != 801 || got.Text != "must survive concurrent older saveState" {
+			t.Fatalf("reloaded disk state clobbered or corrupted B's outbox: got %+v, want key=%q room=task:31 reply_to=801",
+				got, bRes.rec.IdempotencyKey)
+		}
+	})
+
+	t.Run("reverse interleaving: B acquires saveMu first, then A runs saveState -> disk monotonically preserves B outbox", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		driver := &fakeGrokDriver{}
+		now := time.Date(2027, 1, 1, 15, 5, 0, 0, time.UTC)
+
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.nowFn = func() time.Time { return now }
+		h.recordHumanTurn("Grok Bot", "human-1", "task:31", testGrokChildID)
+
+		bInWrite := make(chan struct{})
+		releaseB := make(chan struct{})
+		var obsMu sync.Mutex
+		var obs []writeObs
+		callIdx := 0
+
+		h.mu.Lock()
+		h.saveWriteHook = func(rev uint64, data []byte) error {
+			var st GrokBridgeState
+			if err := json.Unmarshal(data, &st); err != nil {
+				return err
+			}
+			rec, ok := st.PendingDeliveries["Grok Bot"]["p2"]
+			obsMu.Lock()
+			idx := callIdx
+			callIdx++
+			obs = append(obs, writeObs{rev: rev, hasPending: ok, idemKey: rec.IdempotencyKey})
+			obsMu.Unlock()
+			if idx == 0 {
+				close(bInWrite)
+				<-releaseB
+			}
+			return nil
+		}
+		h.mu.Unlock()
+
+		// Goroutine A is spawned before B mutates, waiting on a pre-saveMu gate so B wins saveMu first.
+		allowACall := make(chan struct{})
+		aCalling := make(chan struct{})
+		aErrCh := make(chan error, 1)
+		go func() {
+			<-allowACall
+			close(aCalling)
+			aErrCh <- h.saveState()
+		}()
+
+		// Goroutine B mutates state, stages p2, acquires saveMu first, and pauses mid-write.
+		type stageResult struct {
+			rec GrokPendingDelivery
+			err error
+		}
+		bDone := make(chan stageResult, 1)
+		go func() {
+			rec, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+				BotName:       "Grok Bot",
+				RowKey:        "p2",
+				RowKeys:       []string{"p2"},
+				FromID:        testGrokChildID,
+				ToID:          "human-1",
+				RoomID:        "task:31",
+				ReplyToID:     801,
+				Text:          "reverse interleaving outbox entry",
+				TurnMessageID: 801,
+			}, nil)
+			bDone <- stageResult{rec: rec, err: err}
+		}()
+
+		select {
+		case <-bInWrite:
+		case <-time.After(3 * time.Second):
+			t.Fatal("goroutine B did not enter saveWriteHook")
+		}
+
+		// Let A enter saveState() while B holds saveMu -> A must wait for B and then snapshot LATEST state.
+		close(allowACall)
+		<-aCalling
+		select {
+		case err := <-aErrCh:
+			t.Fatalf("goroutine A returned before goroutine B released saveMu: %v", err)
+		default:
+		}
+
+		close(releaseB)
+		bRes := <-bDone
+		if bRes.err != nil {
+			t.Fatalf("goroutine B failed: %v", bRes.err)
+		}
+		if err := <-aErrCh; err != nil {
+			t.Fatalf("goroutine A failed: %v", err)
+		}
+
+		obsMu.Lock()
+		gotObs := append([]writeObs(nil), obs...)
+		obsMu.Unlock()
+		if len(gotObs) != 2 {
+			t.Fatalf("expected 2 serialized writes, got %d: %+v", len(gotObs), gotObs)
+		}
+		if gotObs[1].rev < gotObs[0].rev || !gotObs[0].hasPending || !gotObs[1].hasPending || gotObs[1].idemKey != bRes.rec.IdempotencyKey {
+			t.Fatalf("goroutine A regressed disk or dropped p2 outbox: %+v", gotObs)
+		}
+
+		reloaded := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		got := reloaded.PendingDeliveriesSnapshot()["Grok Bot"]["p2"]
+		if got.IdempotencyKey != bRes.rec.IdempotencyKey || got.RoomID != "task:31" || got.ReplyToID != 801 || got.Text != "reverse interleaving outbox entry" {
+			t.Fatalf("reloaded disk state missing p2 outbox after reverse interleaving: got %+v", got)
+		}
+	})
+
+	t.Run("write failure does not advance lastSavedRev and fails closed cleanly", func(t *testing.T) {
+		mock := newGrokHubMock(t)
+		dir := t.TempDir()
+		hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+		driver := &fakeGrokDriver{}
+		h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+		h.recordHumanTurn("Grok Bot", "human-1", "task:31", testGrokChildID)
+		if err := h.saveState(); err != nil {
+			t.Fatalf("initial saveState failed: %v", err)
+		}
+		h.saveMu.Lock()
+		revBefore := h.lastSavedRev
+		h.saveMu.Unlock()
+		if revBefore == 0 {
+			t.Fatal("expected initial lastSavedRev > 0")
+		}
+
+		h.mu.Lock()
+		h.saveWriteHook = func(rev uint64, data []byte) error {
+			return errors.New("injected atomic write failure")
+		}
+		h.mu.Unlock()
+
+		_, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+			BotName:       "Grok Bot",
+			RowKey:        "pfail",
+			RowKeys:       []string{"pfail"},
+			FromID:        testGrokChildID,
+			ToID:          "human-1",
+			RoomID:        "task:31",
+			ReplyToID:     801,
+			Text:          "should fail closed",
+			TurnMessageID: 801,
+		}, nil)
+		if err == nil {
+			t.Fatal("expected stageAndPersistPendingDelivery error on saveWriteHook failure")
+		}
+
+		h.saveMu.Lock()
+		revAfterFail := h.lastSavedRev
+		h.saveMu.Unlock()
+		if revAfterFail != revBefore {
+			t.Fatalf("failed saveState must NOT advance lastSavedRev: before=%d after=%d", revBefore, revAfterFail)
+		}
+		if len(h.PendingDeliveriesSnapshot()) != 0 {
+			t.Fatalf("failed staging must roll back pending deliveries: %v", h.PendingDeliveriesSnapshot())
+		}
+
+		// Clear hook and confirm subsequent save succeeds and advances lastSavedRev.
+		h.mu.Lock()
+		h.saveWriteHook = nil
+		h.mu.Unlock()
+		if err := h.saveState(); err != nil {
+			t.Fatalf("recovery saveState failed: %v", err)
+		}
+		h.saveMu.Lock()
+		revAfterRecover := h.lastSavedRev
+		h.saveMu.Unlock()
+		if revAfterRecover <= revBefore {
+			t.Fatalf("expected lastSavedRev to advance after recovery save: before=%d after=%d", revBefore, revAfterRecover)
+		}
+	})
+}
+
+func TestGrokBotSaveStatePostCommitDoesNotResurrectStalePending(t *testing.T) {
+	type writeObs struct {
+		rev          uint64
+		hasPending   bool
+		hasDelivered bool
+	}
+
+	mock := newGrokHubMock(t)
+	dir := t.TempDir()
+	hc := hub.New(config.Config{BrokerURL: mock.server.URL, BrokerAuth: "tok", Name: "GrokBot", StateDir: dir})
+	driver := &fakeGrokDriver{}
+	now := time.Date(2027, 1, 1, 15, 10, 0, 0, time.UTC)
+
+	h := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	h.nowFn = func() time.Time { return now }
+	h.mu.Lock()
+	h.state.PeerID = testGrokHostID
+	h.state.HubSendIdempotency = true
+	h.state.Agents = []hub.AgentSpec{{ID: "grokbot:Grok Bot", Name: "Grok Bot"}}
+	h.served[testGrokChildID] = hub.ServedPeer{ID: testGrokChildID, Alias: "그록봇", AgentID: "grokbot:Grok Bot"}
+	h.stateRev++
+	h.mu.Unlock()
+
+	// Stage pending entry P ("r1") durably onto disk first.
+	staged, err := h.stageAndPersistPendingDelivery(GrokPendingDelivery{
+		BotName:       "Grok Bot",
+		RowKey:        "r1",
+		RowKeys:       []string{"r1"},
+		FromID:        testGrokChildID,
+		ToID:          "human-1",
+		RoomID:        "task:31",
+		ReplyToID:     801,
+		Text:          "committed reply must not resurrect stale pending",
+		TurnMessageID: 801,
+	}, []string{"r1"})
+	if err != nil {
+		t.Fatalf("stageAndPersistPendingDelivery failed: %v", err)
+	}
+	if staged.IdempotencyKey == "" {
+		t.Fatal("expected staged pending entry to have non-empty IdempotencyKey")
+	}
+
+	containsKey := func(keys []string, want string) bool {
+		for _, k := range keys {
+			if k == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	aInWrite := make(chan struct{})
+	releaseA := make(chan struct{})
+	var obsMu sync.Mutex
+	var obs []writeObs
+	callIdx := 0
+
+	h.mu.Lock()
+	h.saveWriteHook = func(rev uint64, data []byte) error {
+		var st GrokBridgeState
+		if err := json.Unmarshal(data, &st); err != nil {
+			return err
+		}
+		_, hasPending := st.PendingDeliveries["Grok Bot"]["r1"]
+		hasDelivered := containsKey(st.DeliveredKeys["Grok Bot"], "r1")
+		obsMu.Lock()
+		idx := callIdx
+		callIdx++
+		obs = append(obs, writeObs{rev: rev, hasPending: hasPending, hasDelivered: hasDelivered})
+		obsMu.Unlock()
+		if idx == 0 {
+			close(aInWrite)
+			<-releaseA
+		}
+		return nil
+	}
+	h.mu.Unlock()
+
+	// Goroutine A starts a concurrent saveState() while P ("r1") is still pending and pauses mid-write.
+	aErrCh := make(chan error, 1)
+	go func() {
+		aErrCh <- h.saveState()
+	}()
+	select {
+	case <-aInWrite:
+	case <-time.After(3 * time.Second):
+		t.Fatal("goroutine A did not enter saveWriteHook")
+	}
+
+	// Concurrently, Goroutine B commits P against the hub, clears PendingDeliveries, adds r1 to DeliveredKeys,
+	// and calls saveState() (blocked on saveMu until A finishes).
+	type commitResult struct {
+		delivered bool
+		err       error
+	}
+	bDone := make(chan commitResult, 1)
+	go func() {
+		delivered, sendErr := h.executeStagedPendingDelivery(context.Background(), staged, []string{"r1"}, "post-commit save race test")
+		bDone <- commitResult{delivered: delivered, err: sendErr}
+	}()
+
+	// Wait until B has committed in memory (removed P from PendingDeliveries) and is waiting on saveMu.
+	deadline := time.Now().Add(3 * time.Second)
+	for len(h.PendingDeliveriesSnapshot()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for goroutine B to commit P in memory")
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	select {
+	case res := <-bDone:
+		t.Fatalf("goroutine B returned before goroutine A released saveMu: %+v", res)
+	default:
+	}
+
+	// Release A's barrier and wait for both goroutines to complete.
+	close(releaseA)
+	if err := <-aErrCh; err != nil {
+		t.Fatalf("goroutine A saveState failed: %v", err)
+	}
+	bRes := <-bDone
+	if !bRes.delivered || bRes.err != nil {
+		t.Fatalf("goroutine B commit failed: delivered=%v err=%v", bRes.delivered, bRes.err)
+	}
+
+	obsMu.Lock()
+	gotObs := append([]writeObs(nil), obs...)
+	obsMu.Unlock()
+	if len(gotObs) != 2 {
+		t.Fatalf("expected 2 serialized writes, got %d: %+v", len(gotObs), gotObs)
+	}
+	if !(gotObs[0].rev < gotObs[1].rev) {
+		t.Fatalf("expected strictly increasing write revs, got %+v", gotObs)
+	}
+	if !gotObs[0].hasPending || gotObs[0].hasDelivered {
+		t.Fatalf("expected write 1 (A) to capture pre-commit pending state, got %+v", gotObs[0])
+	}
+	if gotObs[1].hasPending || !gotObs[1].hasDelivered {
+		t.Fatalf("expected write 2 (B) to persist post-commit delivered state, got %+v", gotObs[1])
+	}
+
+	// Reload bridge-state.json into a fresh host -> P must NOT be resurrected and r1 MUST be in DeliveredKeys.
+	reloaded := NewDynamicGrokBotHost(hc, driver, "GrokBot")
+	if len(reloaded.PendingDeliveriesSnapshot()) != 0 {
+		t.Fatalf("stale pending delivery P was resurrected on disk: %+v", reloaded.PendingDeliveriesSnapshot())
+	}
+	reloaded.mu.RLock()
+	reloadedDelivered := append([]string(nil), reloaded.state.DeliveredKeys["Grok Bot"]...)
+	reloaded.mu.RUnlock()
+	if !containsKey(reloadedDelivered, "r1") {
+		t.Fatalf("expected r1 in reloaded DeliveredKeys, got %v", reloadedDelivered)
+	}
+	if reloaded.UnknownDeliveryCount() != 0 {
+		t.Fatalf("expected 0 unknown deliveries, got %d", reloaded.UnknownDeliveryCount())
+	}
+
+	_, _, _, sends, _, _, _ := mock.snapshot()
+	if len(sends) != 1 || sends[0]["idempotency_key"] != staged.IdempotencyKey {
+		t.Fatalf("expected exactly 1 committed hub message with idempotency_key=%q, got %v", staged.IdempotencyKey, sends)
+	}
+}
