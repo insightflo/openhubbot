@@ -42,6 +42,8 @@ export const VAULT_PROXY_MIN_SECRET_CHARS = 16;
 export const VAULT_PROXY_MAX_RESPONSE_BYTES = 1024 * 1024;
 export const VAULT_PROXY_MAX_RETURN_CHARS = 256 * 1024;
 
+/** `created_by` of an entry the hub itself works with. Nobody opens it to a bot. */
+const OWN = "hub";
 export const VAULT_ADMIN_KEY_MIN_LENGTH = 16;
 export const VAULT_ADMIN_KEY_MAX_LENGTH = 512;
 const VAULT_ADMIN_KEY_BODY_MAX_BYTES = 4096;
@@ -1416,6 +1418,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
   function patchEntry(id: number, body: Record<string, unknown>): VaultEntryRow {
     const row = getEntryById(id);
     if (!row) throw new VaultHttpError(404, "vault_entry_not_found", "Vault entry not found");
+    if (row.created_by === OWN) throw new VaultHttpError(409, "hub_owned", "The hub itself works with this entry. Change it where you connected it.");
     const { key } = resolveMasterKey();
     const ts = nowIso();
 
@@ -1591,6 +1594,33 @@ export function createVaultModule(deps: VaultModuleDeps) {
     })();
     audit({ entry_id: id, entry_name: row.name, action: "delete", actor: "human" });
   }
+
+  /** A secret the hub itself works with. No bot can use or lease it, and the owner sees it listed like any other. */
+  const own = {
+    /** Throws where the vault could not store anything. */
+    ready(): void {
+      checkPreconditions();
+      resolveMasterKey();
+    },
+    store(name: string, label: string, value: string): void {
+      db.transaction(() => {
+        const old = getEntryByName(name);
+        if (old) deleteEntry(old.id);
+        insertEntry({ name, label, kind: "token", value, allow_proxy: false, allow_lease: false, created_by: OWN });
+      })();
+    },
+    use(name: string, by: string): string {
+      const row = getEntryByName(name);
+      if (!row) throw new VaultHttpError(404, "vault_entry_not_found", "Vault entry not found");
+      const value = decryptVaultRow(resolveMasterKey().key, row);
+      audit({ entry_id: row.id, entry_name: row.name, action: "hub_use", actor: "hub", detail: by });
+      return value;
+    },
+    remove(name: string): void {
+      const row = getEntryByName(name);
+      if (row) deleteEntry(row.id);
+    },
+  };
 
   // --- Auth ------------------------------------------------------------------
 
@@ -2503,6 +2533,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
     insertEntry,
     patchEntry,
     deleteEntry,
+    own,
     proxyFetch,
     requestLease,
     createLeaseForApproval,

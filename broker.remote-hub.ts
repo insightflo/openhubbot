@@ -112,6 +112,7 @@ import {
 } from "./broker/hubbot_files";
 import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
+import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
 import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
@@ -26103,6 +26104,21 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "approve_pull_request",
+    description: "Approve a GitHub pull request you have reviewed, under the hub's review app. Only for a bot the owner named as reviewer, never for a change you made yourself. It approves exactly the commit in head_sha; a later push needs a new review. It does not merge.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "owner/name" },
+        number: { type: "integer", description: "The pull request's number." },
+        head_sha: { type: "string", description: "The full 40-character commit you reviewed, the pull request's head." },
+        review: { type: "string", description: "What you checked and what you found. It is posted on the pull request." },
+      },
+      required: ["repo", "number", "head_sha", "review"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "get_guide",
     description: "Return the public hub onboarding guide (peer routes, shared-state rules, formatting, and shell-safety tips). Never returns secrets or operator-only playbooks.",
     inputSchema: {
@@ -26470,6 +26486,12 @@ async function executeMcpTool(
         taskId: args.task_id,
       });
       return { ok: true, approval: result.approval };
+    }
+    case "approve_pull_request": {
+      if (!boundPeerId) {
+        throw new RequestValidationError("Sender peer not bound. Connect with `/mcp?peer=<your-peer-id>` or `?alias=<name>`.");
+      }
+      return await githubReviewer.approve(boundPeerId, args);
     }
     case "vault_proxy_fetch": {
       const auth = vault.authenticateBotKey(vaultBotKey);
@@ -27253,6 +27275,93 @@ const approvalMerge: ApprovalMerge = createApprovalMerge({
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
 });
+
+const githubReviewer = createGitHubReviewer({
+  getSetting: getHubSettingValue,
+  setSetting: (key, value) => {
+    db.run("INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value]);
+  },
+  vault: vault.own,
+  botName: (id) => {
+    const peer = getPeer(id);
+    return peer && !isHubBotTargetId(id) && !isHumanPeerId(id) ? peer.display_name || peer.alias || peer.id : null;
+  },
+  apiUrl: process.env.PEERS_GITHUB_API_URL,
+});
+
+function githubReviewerError(error: unknown): Response {
+  if (error instanceof GitHubReviewerError || error instanceof VaultHttpError) {
+    return Response.json({ ok: false, error: error.code, message: error.message }, { status: error.status });
+  }
+  throw error;
+}
+
+/**
+ * The owner, as far as this hub can tell. Behind Cloudflare Access that is a
+ * person who signed in there by e-mail: whoever holds the hub token can open a
+ * web session with it, but not that.
+ */
+async function isOwnerAtThePage(req: Request, body: Record<string, unknown>): Promise<boolean> {
+  if (!isPersonWriting(req, body)) return false;
+  return !CF_ACCESS_TEAM_DOMAIN || !CF_ACCESS_AUD || ((await verifyCloudflareAccess(req)) ?? "").includes("@");
+}
+
+/** The owner's side: which app, which bots. Only a person at the web page changes it. */
+async function handleGitHubReviewerRoute(req: Request, url: URL, path: string, method: string): Promise<Response> {
+  try {
+    if (method === "POST" && path === "/api/github-reviewer/approve") {
+      const body = await readJsonObject(req);
+      bindPeerIdentity(req, body, ["peer_id"]);
+      const peer = typeof body.peer_id === "string" ? resolvePeer(body.peer_id) : null;
+      if (!peer) throw new RequestValidationError("peer_id is required");
+      return Response.json(await githubReviewer.approve(peer.id, body));
+    }
+    if (method === "GET" && path === "/api/github-reviewer") {
+      return Response.json({ ok: true, ...(await githubReviewer.status()) }, { headers: { "Cache-Control": "no-store" } });
+    }
+    const body = method === "POST" || method === "PUT" ? await readJsonObject(req, { allowEmpty: true }) : {};
+    if (!(await isOwnerAtThePage(req, body))) {
+      return Response.json({ ok: false, error: "human_only", message: "Only a person at the web page connects a GitHub review app" }, { status: 403 });
+    }
+    if (method === "POST" && path === "/api/github-reviewer/start") {
+      const configured = (process.env.CLAUDE_PEERS_PUBLIC_URL ?? process.env.PEERS_PUBLIC_URL ?? "").trim();
+      const origin = /^https?:\/\//i.test(configured) ? new URL(configured).origin : inferPublicOrigin(req, url);
+      return Response.json({ ok: true, ...githubReviewer.start(body, origin) }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "PUT" && path === "/api/github-reviewer/reviewers") {
+      githubReviewer.setReviewers(body);
+      return Response.json({ ok: true });
+    }
+    if (method === "DELETE" && path === "/api/github-reviewer") {
+      githubReviewer.remove();
+      return Response.json({ ok: true });
+    }
+    return Response.json({ error: "not_found" }, { status: 404 });
+  } catch (error) {
+    return githubReviewerError(error);
+  }
+}
+
+/** Where GitHub sends the owner's browser back. The one-time secret in the address is the proof, since a cookie may not come along. */
+async function handleGitHubReviewerReturn(url: URL, path: string): Promise<Response> {
+  const page = (status: number, ko: string, en: string) => new Response(
+    `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Openhubbot</title>` +
+    `<style>:root{color-scheme:light dark}body{font:17px/1.6 system-ui,sans-serif;max-width:32rem;margin:18vh auto;padding:0 1.25rem}</style></head>` +
+    `<body><p>${ko}</p><p lang="en">${en}</p><p><a href="/">허브로 돌아가기 / Back to the hub</a></p></body></html>`,
+    { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+  );
+  if (path === "/github-reviewer/installed") {
+    return page(200, "검토 앱을 저장소에 연결했어요.", "The review app is in your repository.");
+  }
+  try {
+    const next = await githubReviewer.created(url.searchParams.get("code") ?? "", url.searchParams.get("state") ?? "");
+    return new Response(null, { status: 302, headers: { Location: next, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+  } catch (error) {
+    if (!(error instanceof GitHubReviewerError || error instanceof VaultHttpError)) throw error;
+    console.error("[github-reviewer]", error.code);
+    return page(400, "연결하지 못했어요. 허브 설정에서 다시 시작해 주세요.", "This did not work. Please start again from the hub's settings.");
+  }
+}
 
 const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
   db,
@@ -28220,6 +28329,9 @@ async function route(req: Request, url: URL): Promise<Response> {
       return oauthResp ?? Response.json({ error: "not_found" }, { status: 404 });
     }
   }
+  if (method === "GET" && (rawPath === "/github-reviewer/created" || rawPath === "/github-reviewer/installed")) {
+    return await handleGitHubReviewerReturn(url, rawPath);
+  }
   // Clearing the stream cookie needs no credential: it only expires `ohb_sse`,
   // and the dashboard calls it after its token has already been forgotten.
   // It still goes through the same-origin check below.
@@ -28356,6 +28468,9 @@ async function route(req: Request, url: URL): Promise<Response> {
   try {
     if (path.startsWith("/api/vault/")) {
       return await vault.handleRoute(req, url, path, method);
+    }
+    if (path === "/api/github-reviewer" || path.startsWith("/api/github-reviewer/")) {
+      return await handleGitHubReviewerRoute(req, url, path, method);
     }
     if (authSessionClear) {
       return Response.json({ ok: true }, {

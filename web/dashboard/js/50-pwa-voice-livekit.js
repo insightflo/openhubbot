@@ -288,6 +288,7 @@ function renderMobileMenuSheet() {
   { kubIcon: 'compass', label: t('화면 안내 다시 보기', 'Replay guided tour'), meta: '', target: 'replayTourMenuBtn' },
   { kubIcon: 'chart', label: t('상단 지표 바', 'Top Metrics Bar'), meta: instOpen ? t('열림', 'Shown') : t('접힘', 'Hidden'), target: 'toggleInstruments' },
   { kubIcon: 'bot', label: t('봇 관리', 'Bot Manager'), meta: inspOpen ? t('열림', 'Open') : t('닫힘', 'Closed'), target: 'toggleInspector' },
+  { kubIcon: 'gear', label: t('허브봇 설정', 'HubBot Settings'), meta: '', action: () => { void openHubBotSettingsDialog($('mobileMenuBtn')); } },
   { kubIcon: 'mic', label: t('음성 · 목소리 · 통화 설정', 'Voice & Call Settings'), meta: '', action: () => { void openVoiceSettingsDialog(); } },
   { kubIcon: 'phone', label: t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'), meta: telephonyConfigCache?.enabled ? t('켜짐', 'ON') : t('꺼짐', 'OFF'), target: 'telephonyAppBtn', action: () => { void openTelephonySettingsDialog(); } },
   ...(isStandalonePwa() ? [] : [{ kubIcon: 'mobile-install', label: t('스마트폰·PC 앱 설치', 'Install App'), meta: deferredInstallPrompt ? t('1클릭 가능', '1-tap ready') : t('안내 보기', 'Guide'), target: 'installAppBtn' }]),

@@ -328,6 +328,8 @@ const PEER_TOKEN_ALLOWED_ROUTES: readonly RouteRule[] = [
   ["POST", exact("/api/approvals")],
   ["GET", /^\/api\/approvals\/\d+$/],
   ["POST", /^\/api\/approvals\/\d+\/cancel$/],
+  // A review by a bot the owner named (broker/github_reviewer.ts checks that)
+  ["POST", exact("/api/github-reviewer/approve")],
   // Vault bot-key routes (still require X-Vault-Bot-Key inside the handler)
   ["POST", exact("/api/vault/proxy-fetch")],
   ["POST", exact("/api/vault/lease-request")],

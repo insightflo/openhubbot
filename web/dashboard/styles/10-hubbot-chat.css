@@ -30,7 +30,7 @@
 .hubbot-card{display:grid;gap:7px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
 .hubbot-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .hubbot-card-title{font-size:12.5px;font-weight:700;color:var(--text)}
-.hubbot-card-note{font-size:11.5px;line-height:1.5;color:var(--soft);margin:0}
+.hubbot-card-note{font-size:11.5px;line-height:1.5;color:var(--soft);margin:0;overflow-wrap:anywhere}
 .hubbot-card-state{font-size:10.5px;font-weight:700;border:1px solid var(--border);border-radius:999px;padding:3px 8px;color:var(--soft);background:var(--input-bg)}
 .hubbot-card-state.is-ok{border-color:var(--ok-border);color:var(--success-text)}
 .hubbot-card-state.is-warn{border-color:var(--warn-border);color:var(--notice-text)}
@@ -121,6 +121,7 @@
 .hubbot-ops-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hubbot-ops-actions button{flex:0 1 auto}
 .hubbot-ops-list{display:grid;gap:8px}
+#hubbotReviewerBots{max-height:220px;overflow:auto}
 .hubbot-ops-item{display:grid;gap:6px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px}
 .hubbot-ops-item.is-inactive{opacity:.72}
 .hubbot-ops-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
