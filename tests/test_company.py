@@ -6,8 +6,10 @@ about any hub's owner may be needed for a round to work.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -100,6 +102,14 @@ class CompanyCase(OrgCasesCase):
         self.assertIn(f"지표 {self.measure}", text)
         self.say(self.other, "hubbot", f"지표 {self.measure} = {value}", ago(minutes=4), f"direct:{self.other}", asked)
 
+    def a_week_of_work(self) -> None:
+        """All of it at once: the hub looks every few milliseconds, and a round that is due beside a reading from minutes ago never happens."""
+        with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE tasks SET status = 'done'")
+            db.execute("UPDATE company_readings SET read_at = ?", (ago(days=7, minutes=5),))
+            db.execute("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
+
     def cycle(self, **wants: Any) -> dict[str, Any]:
         def found() -> dict[str, Any] | None:
             unit = self.company_now()
@@ -127,9 +137,7 @@ class RoundTests(CompanyCase):
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM company_cycles"), [(1,)], "one round at a time")
 
         # The work was done and the number did not move. Doing it is not success.
-        self.sqlite_exec("UPDATE tasks SET status = 'done' WHERE id = ?", (bet["task_id"],))
-        self.sqlite_exec("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
-        self.sqlite_exec("UPDATE company_readings SET read_at = ?", (ago(days=7, minutes=5),))
+        self.a_week_of_work()
         self.answer("10 (오늘, 계산대 장부)", 2)
         self.bets = [self.bet(kind="poc", title="다시 온 까닭 묻기", expect=2)]
         done = self.cycle(no=1, state="done")
@@ -325,9 +333,7 @@ class RoundTests(CompanyCase):
         self.assertIn(f"결과는 {self.day(30)}에 보임", description)
 
         # Finished, and too early to say whether it worked. The next plan still hears of it.
-        self.sqlite_exec("UPDATE tasks SET status = 'done'")
-        self.sqlite_exec("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
-        self.sqlite_exec("UPDATE company_readings SET read_at = ?", (ago(days=7, minutes=5),))
+        self.a_week_of_work()
         self.engine.step = lambda kind, talk: judge("keep") if kind.startswith("company_judge") else step(kind, talk)
         self.answer("10", 2)
         [bet] = self.cycle(no=1, state="done")["bets"]
