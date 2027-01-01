@@ -5,6 +5,7 @@ import ast
 import fcntl
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -17,11 +18,22 @@ import threading
 import tokenize
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "a1_safe_deploy.py"
 WRAPPER_SCRIPT = REPO_ROOT / "scripts" / "a1_safe_deploy.sh"
+
+
+def _load_deploy_module() -> Any:
+    spec = importlib.util.spec_from_file_location("a1_safe_deploy_mod", str(DEPLOY_SCRIPT))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+DEPLOY_MOD = _load_deploy_module()
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -54,7 +66,12 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
 class _SyntheticA1Env:
     """Self-contained synthetic A1 fixture with SQLite DBs, files, fake systemctl, and /proc."""
 
-    def __init__(self, tmp_dir: Path, health_url: str = "http://127.0.0.1:18999/health") -> None:
+    def __init__(
+        self,
+        tmp_dir: Path,
+        health_url: str = "http://127.0.0.1:18999/health",
+        journal_mode: str = "WAL",
+    ) -> None:
         self.root = tmp_dir
         self.app_dir = tmp_dir / "app"
         self.stage_dir = tmp_dir / "stage"
@@ -63,9 +80,12 @@ class _SyntheticA1Env:
         self.proc_root = tmp_dir / "proc"
         self.bin_dir = tmp_dir / "bin"
         self.systemd_dir = tmp_dir / "systemd"
+        self.systemd_state_dir = tmp_dir / "systemd-state"
         self.service = "peers-broker.service"
+        self.fence_service = "peers-hubbot.service"
         self.main_pid = 4242
         self.health_url = health_url
+        self.journal_mode = journal_mode
 
         for d in (
             self.app_dir,
@@ -75,6 +95,7 @@ class _SyntheticA1Env:
             self.proc_root,
             self.bin_dir,
             self.systemd_dir,
+            self.systemd_state_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -109,7 +130,7 @@ class _SyntheticA1Env:
         self.src_broker.write_bytes(self.v2_broker_bytes)
         self.src_org.write_bytes(self.v2_org_bytes)
 
-        # Real SQLite DBs: peers.db (WAL mode) + hubbot-rust.db
+        # Real SQLite DBs: peers.db + hubbot-rust.db (configurable journal_mode: WAL or DELETE)
         self.peers_db = self.db_dir / "peers.db"
         self.hubbot_db = self.db_dir / "hubbot-rust.db"
         self._init_peers_db()
@@ -118,9 +139,11 @@ class _SyntheticA1Env:
         # Synthetic /proc/<MainPID>
         self.set_proc_cmdline([b"/usr/local/bin/bun", b"run", b"broker.ts", b"--port", b"7899"], self.app_dir)
 
-        # Fake systemctl logging EVERY call
+        # Fake systemctl logging EVERY call & tracking per-service state
         self.systemctl_log = tmp_dir / "systemctl.log"
         self.fake_systemctl = self.bin_dir / "systemctl"
+        self.set_service_state(self.service, "active")
+        self.set_service_state(self.fence_service, "active")
         self.set_fake_systemctl(
             active_state="active",
             main_pid=self.main_pid,
@@ -133,7 +156,7 @@ class _SyntheticA1Env:
 
     def _init_peers_db(self) -> None:
         conn = sqlite3.connect(str(self.peers_db))
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA journal_mode=" + self.journal_mode)
         conn.execute("CREATE TABLE peers (id TEXT PRIMARY KEY, name TEXT NOT NULL)")
         conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
         conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
@@ -145,7 +168,7 @@ class _SyntheticA1Env:
 
     def _init_hubbot_db(self) -> None:
         conn = sqlite3.connect(str(self.hubbot_db))
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA journal_mode=" + self.journal_mode)
         conn.execute(
             "CREATE TABLE hubbot_jobs ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -156,6 +179,15 @@ class _SyntheticA1Env:
         conn.execute("INSERT INTO hubbot_jobs (title, status) VALUES ('old-fail', 'failed')")
         conn.commit()
         conn.close()
+
+    def set_service_state(self, svc: str, state: str) -> None:
+        (self.systemd_state_dir / (svc + ".state")).write_text(state + "\n", encoding="utf-8")
+
+    def service_state(self, svc: str) -> str:
+        p = self.systemd_state_dir / (svc + ".state")
+        if not p.is_file():
+            return "unknown"
+        return p.read_text(encoding="utf-8").strip()
 
     def set_proc_cmdline(self, argv_bytes: List[bytes], cwd_dir: Path) -> None:
         pid_dir = self.proc_root / str(self.main_pid)
@@ -173,6 +205,8 @@ class _SyntheticA1Env:
         exec_start: Optional[str] = None,
         working_directory: Optional[str] = None,
         on_restart_switch_proc_script: Optional[str] = None,
+        fence_environment_file: Optional[str] = None,
+        on_stop_shell: Optional[str] = None,
     ) -> None:
         pid_val = self.main_pid if main_pid is None else main_pid
         exec_val = (
@@ -181,6 +215,11 @@ class _SyntheticA1Env:
             else "{ path=/usr/local/bin/bun ; argv[]=/usr/local/bin/bun run broker.ts ; ignore_errors=no }"
         )
         wd_val = str(self.app_dir) if working_directory is None else working_directory
+        env_file_val = (
+            (fence_environment_file + " (ignore_errors=no)")
+            if fence_environment_file is not None
+            else ""
+        )
         restart_hook_lines = ""
         if on_restart_switch_proc_script is not None:
             proc_cmdline_path = str(self.proc_root / str(pid_val) / "cmdline")
@@ -191,27 +230,46 @@ class _SyntheticA1Env:
                 + proc_cmdline_path
                 + '"\n'
             )
+        stop_hook_lines = ""
+        if on_stop_shell is not None:
+            stop_hook_lines = "  " + on_stop_shell + "\n"
 
+        state_dir = str(self.systemd_state_dir)
         script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             'echo "$*" >> "' + str(self.systemctl_log) + '"\n'
+            'STATE_DIR="' + state_dir + '"\n'
             'cmd="${1:-}"\n'
+            'svc="${2:-}"\n'
             'if [[ "$cmd" == "restart" ]]; then\n'
+            '  echo "active" > "${STATE_DIR}/${svc}.state"\n'
             + restart_hook_lines
             + "  exit 0\n"
+            'elif [[ "$cmd" == "stop" ]]; then\n'
+            '  echo "inactive" > "${STATE_DIR}/${svc}.state"\n'
+            + stop_hook_lines
+            + "  exit 0\n"
+            'elif [[ "$cmd" == "start" ]]; then\n'
+            '  echo "active" > "${STATE_DIR}/${svc}.state"\n'
+            "  exit 0\n"
             'elif [[ "$cmd" == "is-active" ]]; then\n'
-            '  echo "' + active_state + '"\n'
-            '  if [[ "' + active_state + '" == "active" ]]; then exit 0; else exit 3; fi\n'
+            '  st="' + active_state + '"\n'
+            '  if [[ -f "${STATE_DIR}/${svc}.state" ]]; then\n'
+            '    st="$(cat "${STATE_DIR}/${svc}.state")"\n'
+            "  fi\n"
+            '  echo "$st"\n'
+            '  if [[ "$st" == "active" ]]; then exit 0; else exit 3; fi\n'
             'elif [[ "$cmd" == "show" ]]; then\n'
             "  prop=''\n"
             "  value_only=0\n"
+            "  target_svc=''\n"
             "  shift\n"
             "  while [[ $# -gt 0 ]]; do\n"
             '    case "$1" in\n'
             '      -p) prop="${2:-}"; shift 2 ;;\n'
             '      --value) value_only=1; shift ;;\n'
-            "      *) shift ;;\n"
+            '      *) target_svc="$1"; shift ;;\n'
             "    esac\n"
             "  done\n"
             '  if [[ "$prop" == "ExecStart" && "$value_only" -eq 1 ]]; then\n'
@@ -220,6 +278,12 @@ class _SyntheticA1Env:
             '    printf "%s\\n" \'' + wd_val + "'\n"
             '  elif [[ "$prop" == "MainPID" && "$value_only" -eq 1 ]]; then\n'
             '    echo "' + str(pid_val) + '"\n'
+            '  elif [[ "$prop" == "EnvironmentFile" && "$value_only" -eq 1 ]]; then\n'
+            '    if [[ "$target_svc" == "' + self.fence_service + '" ]]; then\n'
+            '      printf "%s\\n" \'' + env_file_val + "'\n"
+            "    else\n"
+            '      printf "\\n"\n'
+            "    fi\n"
             "  else\n"
             '    echo "MainPID=' + str(pid_val) + '"\n'
             '    printf "ExecStart=%s\\n" \'' + exec_val + "'\n"
@@ -265,6 +329,10 @@ class _SyntheticA1Env:
                 "expected_executed_path": str(self.dest_broker),
                 "expected_sha256": _sha256_bytes(self.v2_broker_bytes),
             },
+            "admission_fence": {
+                "mode": "quiesce_service",
+                "fence_service": self.fence_service,
+            },
             "backup_extra_files": [str(self.extra_env), str(self.unit_file)],
             "hubbot_db_path": str(self.hubbot_db),
             "min_free_bytes": 1024,
@@ -281,6 +349,30 @@ class _SyntheticA1Env:
 
     def systemctl_restart_invocations(self) -> List[str]:
         return [c for c in self.systemctl_invocations() if c.startswith("restart ")]
+
+    def systemctl_stop_invocations(self) -> List[str]:
+        return [c for c in self.systemctl_invocations() if c.startswith("stop ")]
+
+    def systemctl_start_invocations(self) -> List[str]:
+        return [c for c in self.systemctl_invocations() if c.startswith("start ")]
+
+    def run_python_api(
+        self,
+        fault_hook: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        dry_run: bool = False,
+        hubbot_db: Optional[str] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        return DEPLOY_MOD.run_deploy(
+            manifest_path=self.manifest_path,
+            backup_root=self.backup_root,
+            systemctl_bin=str(self.fake_systemctl),
+            proc_root=self.proc_root,
+            hubbot_db=hubbot_db,
+            dry_run=dry_run,
+            health_retries=2,
+            health_retry_delay=0.05,
+            fault_hook=fault_hook,
+        )
 
     def run_cli(
         self,
@@ -355,6 +447,91 @@ class _LocalHealthServer:
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
+
+
+class _LocalHttpQuiesceServer:
+    """Ephemeral local HTTP server simulating http_quiesce pause/status/resume control endpoints."""
+
+    def __init__(self) -> None:
+        self.admission_paused = False
+        self.in_flight = 0
+        self.pause_calls = 0
+        self.status_calls = 0
+        self.resume_calls = 0
+        self._server: Optional[http.server.ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.base_url = ""
+
+    def __enter__(self) -> "_LocalHttpQuiesceServer":
+        ctrl = self
+
+        class _QuiesceHandler(http.server.BaseHTTPRequestHandler):
+            def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                content_len = int(self.headers.get("Content-Length", "0"))
+                if content_len > 0:
+                    self.rfile.read(content_len)
+                if self.path == "/pause":
+                    ctrl.pause_calls += 1
+                    ctrl.admission_paused = True
+                    self._send_json(
+                        200,
+                        {"admission_paused": ctrl.admission_paused, "in_flight": ctrl.in_flight},
+                    )
+                    return
+                if self.path == "/resume":
+                    ctrl.resume_calls += 1
+                    ctrl.admission_paused = False
+                    self._send_json(
+                        200,
+                        {"admission_paused": ctrl.admission_paused, "in_flight": ctrl.in_flight},
+                    )
+                    return
+                self._send_json(404, {"error": "not found"})
+
+            def do_GET(self) -> None:
+                if self.path == "/status":
+                    ctrl.status_calls += 1
+                    self._send_json(
+                        200,
+                        {"admission_paused": ctrl.admission_paused, "in_flight": ctrl.in_flight},
+                    )
+                    return
+                self._send_json(404, {"error": "not found"})
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuiesceHandler)
+        port = self._server.server_address[1]
+        self.base_url = "http://127.0.0.1:" + str(port)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+    @property
+    def pause_url(self) -> str:
+        return self.base_url + "/pause"
+
+    @property
+    def status_url(self) -> str:
+        return self.base_url + "/status"
+
+    @property
+    def resume_url(self) -> str:
+        return self.base_url + "/resume"
 
 
 class TestA1DeployGuard(unittest.TestCase):
@@ -1097,9 +1274,516 @@ class TestA1DeployGuard(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("db_auto_restore_forbidden=true", proc.stdout)
-        self.assertIn("--lock-file", proc.stdout)
-        self.assertIn("--profile", proc.stdout)
+        normalized = " ".join(proc.stdout.split())
+        self.assertIn("db_auto_restore_forbidden=true", normalized)
+        self.assertIn("--lock-file", normalized)
+        self.assertIn("--profile", normalized)
+        self.assertIn("BEGIN IMMEDIATE", normalized)
+        self.assertIn("canonical", normalized)
+
+    def test_25_regression_maradot_bypass1_toctou_before_restore_open_delete_and_wal(self) -> None:
+        """Exact Maradot Bypass #1: before_restore_open tries to INSERT running job into live hubbot-rust.db.
+
+        Must fail closed in BOTH DELETE and WAL modes:
+        - BEGIN IMMEDIATE blocks concurrent writer with OperationalError (database is locked)
+        - deploy exits nonzero, files_replaced == 0, restarts == 0
+        - live hubbot-rust.db SHA-256, mtime_ns, and row count completely unchanged (0 corruption)
+        - fence_service cleanly restarted in finally:
+        """
+        for jmode in ("DELETE", "WAL"):
+            with self.subTest(journal_mode=jmode):
+                with _LocalHealthServer() as health_srv:
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(
+                            Path(td), health_url=health_srv.url, journal_mode=jmode
+                        )
+                        hubbot_sha_before = _sha256_path(env.hubbot_db)
+                        hubbot_mtime_before = env.hubbot_db.stat().st_mtime_ns
+                        peers_sha_before = _sha256_path(env.peers_db)
+
+                        caught_errors: List[Exception] = []
+
+                        def maradot_toctou_hook(event: str, ctx: Dict[str, Any]) -> None:
+                            if event == "before_restore_open" and ctx.get("db_name") == "hubbot-rust.db":
+                                wconn = sqlite3.connect(str(env.hubbot_db), timeout=0.1)
+                                try:
+                                    wconn.execute(
+                                        "INSERT INTO hubbot_jobs (title, status) VALUES ('maradot-race', 'running')"
+                                    )
+                                    wconn.commit()
+                                except sqlite3.OperationalError as exc:
+                                    caught_errors.append(exc)
+                                    raise
+                                finally:
+                                    wconn.close()
+
+                        rc, report = env.run_python_api(fault_hook=maradot_toctou_hook)
+
+                        # 1. BEGIN IMMEDIATE MUST have blocked the concurrent writer with database is locked
+                        self.assertEqual(len(caught_errors), 1)
+                        self.assertIsInstance(caught_errors[0], sqlite3.OperationalError)
+                        self.assertIn("locked", str(caught_errors[0]).lower())
+
+                        # 2. Deploy MUST exit nonzero with 0 files replaced and 0 target restarts
+                        self.assertNotEqual(rc, 0)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+                        # 3. Live hubbot-rust.db MUST be byte-for-byte unchanged with 0 corruption
+                        self.assertEqual(_sha256_path(env.hubbot_db), hubbot_sha_before)
+                        self.assertEqual(env.hubbot_db.stat().st_mtime_ns, hubbot_mtime_before)
+                        self.assertEqual(_sha256_path(env.peers_db), peers_sha_before)
+                        chk = sqlite3.connect(str(env.hubbot_db))
+                        try:
+                            self.assertEqual(
+                                [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()],
+                                ["ok"],
+                            )
+                            rows = chk.execute("SELECT title, status FROM hubbot_jobs").fetchall()
+                            self.assertEqual(len(rows), 2)
+                            self.assertNotIn(("maradot-race", "running"), rows)
+                        finally:
+                            chk.close()
+
+                        # 4. fence_service MUST be cleanly restarted in finally:
+                        self.assertEqual(env.service_state(env.fence_service), "active")
+                        self.assertIn("stop " + env.fence_service, env.systemctl_stop_invocations())
+                        self.assertIn("start " + env.fence_service, env.systemctl_start_invocations())
+                        self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+                        self.assertTrue(report["admission_fence"]["db_lock_released"])
+
+    def test_26_regression_prefence_race_during_systemctl_stop_delete_and_wal(self) -> None:
+        """Pre-fence race: running job commits right after Stage 2 pre-check while fence_service is stopping.
+
+        Post-stop check INSIDE BEGIN IMMEDIATE MUST catch active_jobs == 1, exit nonzero,
+        files_replaced == 0, restarts == 0 on target service, live DB untouched (running row preserved),
+        and fence_service cleanly restarted in finally: (tested in BOTH DELETE and WAL modes).
+        """
+        for jmode in ("DELETE", "WAL"):
+            with self.subTest(journal_mode=jmode, variant="python_hook"):
+                with tempfile.TemporaryDirectory() as td:
+                    env = _SyntheticA1Env(Path(td), journal_mode=jmode)
+
+                    def prefence_commit_hook(event: str, ctx: Dict[str, Any]) -> None:
+                        if event == "before_fence_acquire":
+                            wconn = sqlite3.connect(str(env.hubbot_db), timeout=5.0)
+                            try:
+                                wconn.execute(
+                                    "INSERT INTO hubbot_jobs (title, status) VALUES ('stop-window-race', 'running')"
+                                )
+                                wconn.commit()
+                            finally:
+                                wconn.close()
+
+                    rc, report = env.run_python_api(fault_hook=prefence_commit_hook)
+                    self.assertEqual(rc, 21)
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["failed_stage"], "admission_fence")
+                    self.assertEqual(report["files_replaced"], 0)
+                    self.assertEqual(report["restarts_invoked"], 0)
+                    self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
+                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+                    # Live DB preserved intact (committed running job row still present, integrity ok)
+                    chk = sqlite3.connect(str(env.hubbot_db))
+                    try:
+                        self.assertEqual(
+                            [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()],
+                            ["ok"],
+                        )
+                        running_rows = chk.execute(
+                            "SELECT title FROM hubbot_jobs WHERE status = 'running'"
+                        ).fetchall()
+                        self.assertEqual(running_rows, [("stop-window-race",)])
+                    finally:
+                        chk.close()
+
+                    # fence_service restarted cleanly in finally:
+                    self.assertEqual(env.service_state(env.fence_service), "active")
+                    self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+                    self.assertTrue(report["admission_fence"]["db_lock_released"])
+
+            with self.subTest(journal_mode=jmode, variant="cli_during_systemctl_stop"):
+                with tempfile.TemporaryDirectory() as td:
+                    env = _SyntheticA1Env(Path(td), journal_mode=jmode)
+                    insert_cmd = (
+                        sys.executable
+                        + ' -c "import sqlite3; c=sqlite3.connect(\''
+                        + str(env.hubbot_db)
+                        + "'); c.execute(\\\"INSERT INTO hubbot_jobs (title, status) "
+                        + "VALUES ('stop-cli-race', 'claimed')\\\"); c.commit(); c.close()\""
+                    )
+                    env.set_fake_systemctl(on_stop_shell=insert_cmd)
+
+                    rc, report, _ = env.run_cli()
+                    self.assertEqual(rc, 21)
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["failed_stage"], "admission_fence")
+                    self.assertEqual(report["files_replaced"], 0)
+                    self.assertEqual(report["restarts_invoked"], 0)
+                    self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
+                    self.assertEqual(report["details"]["in_flight_jobs"][0]["status"], "claimed")
+                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+                    self.assertEqual(env.service_state(env.fence_service), "active")
+                    self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+
+    def test_27_regression_maradot_bypass2_hubbot_db_path_override_mismatch(self) -> None:
+        """Exact Maradot Bypass #2: real hubbot-rust.db has running job, empty fake DB passed as hubbot_db_path.
+
+        Must fail closed immediately in Stage 1 (canonical identity mismatch) for BOTH manifest override
+        and CLI --hubbot-db override, AND defense-in-depth must scan every DB in databases[].
+        """
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            # Insert real active running job into backed-up hubbot-rust.db
+            conn = sqlite3.connect(str(env.hubbot_db))
+            conn.execute("INSERT INTO hubbot_jobs (title, status) VALUES ('real-active-job', 'running')")
+            conn.commit()
+            conn.close()
+            real_hubbot_sha_before = _sha256_path(env.hubbot_db)
+
+            # Create separate empty decoy DB with an empty hubbot_jobs table
+            decoy_db = env.db_dir / "decoy-empty-hubbot.db"
+            dconn = sqlite3.connect(str(decoy_db))
+            dconn.execute(
+                "CREATE TABLE hubbot_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, status TEXT NOT NULL)"
+            )
+            dconn.commit()
+            dconn.close()
+
+            # Case A: manifest.hubbot_db_path override points to decoy DB -> FAIL CLOSED Stage 1
+            manifest_override = env.default_manifest()
+            manifest_override["hubbot_db_path"] = str(decoy_db)
+            env.write_manifest(manifest_override)
+
+            rc_a, report_a, _ = env.run_cli()
+            self.assertEqual(rc_a, 10)
+            self.assertFalse(report_a["ok"])
+            self.assertEqual(report_a["failed_stage"], "validate_manifest")
+            self.assertEqual(report_a["files_replaced"], 0)
+            self.assertEqual(report_a["restarts_invoked"], 0)
+            self.assertEqual(_sha256_path(env.hubbot_db), real_hubbot_sha_before)
+            env.assert_zero_mutations(self)
+
+            # Case B: CLI --hubbot-db override points to decoy DB (even with valid manifest) -> FAIL CLOSED Stage 1
+            env.write_manifest(env.default_manifest())
+            rc_b, report_b, _ = env.run_cli(extra_args=["--hubbot-db", str(decoy_db)])
+            self.assertEqual(rc_b, 10)
+            self.assertFalse(report_b["ok"])
+            self.assertEqual(report_b["failed_stage"], "validate_manifest")
+            self.assertEqual(report_b["files_replaced"], 0)
+            self.assertEqual(report_b["restarts_invoked"], 0)
+            self.assertEqual(_sha256_path(env.hubbot_db), real_hubbot_sha_before)
+            env.assert_zero_mutations(self)
+
+            # Case C (defense-in-depth): real hubbot-rust.db is idle, but another DB in databases[] has running hubbot_jobs
+            conn2 = sqlite3.connect(str(env.hubbot_db))
+            conn2.execute("UPDATE hubbot_jobs SET status = 'completed' WHERE status = 'running'")
+            conn2.commit()
+            conn2.close()
+            shadow_db = env.db_dir / "shadow.db"
+            sconn = sqlite3.connect(str(shadow_db))
+            sconn.execute("CREATE TABLE hubbot_jobs (id INTEGER PRIMARY KEY, title TEXT, status TEXT)")
+            sconn.execute("INSERT INTO hubbot_jobs (title, status) VALUES ('shadow-active', 'running')")
+            sconn.commit()
+            sconn.close()
+            manifest_shadow = env.default_manifest()
+            manifest_shadow["databases"].append(
+                {
+                    "name": "shadow.db",
+                    "path": str(shadow_db),
+                    "required_tables": ["hubbot_jobs"],
+                }
+            )
+            env.write_manifest(manifest_shadow)
+            rc_c, report_c, _ = env.run_cli()
+            self.assertEqual(rc_c, 20)
+            self.assertFalse(report_c["ok"])
+            self.assertEqual(report_c["failed_stage"], "preflight_checks")
+            self.assertEqual(report_c["files_replaced"], 0)
+            self.assertEqual(report_c["restarts_invoked"], 0)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_28_canonical_identity_symlink_hardlink_and_environment_file(self) -> None:
+        """Verify symlink matching same canonical identity succeeds, while hardlink & EnvironmentFile mismatch fail closed."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: symlink pointing to exact canonical hubbot-rust.db in BOTH hubbot_db_path & EnvironmentFile -> PASSES
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                symlink_db = env.db_dir / "hubbot-current.db"
+                os.symlink(str(env.hubbot_db), str(symlink_db))
+                hubbot_env_file = env.app_dir / "hubbot.env"
+                hubbot_env_file.write_text(
+                    'HUBBOT_DB_PATH="' + str(symlink_db) + '"\n',
+                    encoding="utf-8",
+                )
+                env.set_fake_systemctl(fence_environment_file=str(hubbot_env_file))
+
+                manifest = env.default_manifest()
+                manifest["hubbot_db_path"] = str(symlink_db)
+                manifest["admission_fence"]["expected_live_hubbot_db_path"] = str(symlink_db)
+                env.write_manifest(manifest)
+
+                rc_ok, report_ok, _ = env.run_cli()
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(report_ok["ok"])
+                self.assertEqual(report_ok["files_replaced"], 2)
+                self.assertEqual(report_ok["restarts_invoked"], 1)
+                self.assertTrue(report_ok["preflight"]["live_service_db_check"]["environment_file_checked"])
+
+            # Case B: EnvironmentFile HUBBOT_DB_PATH points to a DIFFERENT DB -> FAIL CLOSED Stage 2
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                other_db = env.db_dir / "other-live-hubbot.db"
+                oconn = sqlite3.connect(str(other_db))
+                oconn.execute("CREATE TABLE hubbot_jobs (id INTEGER PRIMARY KEY, status TEXT)")
+                oconn.commit()
+                oconn.close()
+
+                bad_env_file = env.app_dir / "hubbot.env"
+                bad_env_file.write_text(
+                    "HUBBOT_DB_PATH=" + str(other_db) + "\n",
+                    encoding="utf-8",
+                )
+                env.set_fake_systemctl(fence_environment_file=str(bad_env_file))
+
+                rc_env, report_env, _ = env.run_cli()
+                self.assertEqual(rc_env, 20)
+                self.assertFalse(report_env["ok"])
+                self.assertEqual(report_env["failed_stage"], "preflight_checks")
+                self.assertEqual(report_env["files_replaced"], 0)
+                self.assertEqual(report_env["restarts_invoked"], 0)
+                self.assertEqual(env.systemctl_stop_invocations(), [])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case C: Hardlink at different path (same st_ino, different realpath) -> FAIL CLOSED Stage 1
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                hardlink_db = env.db_dir / "hubbot-hardlink.db"
+                os.link(str(env.hubbot_db), str(hardlink_db))
+                manifest = env.default_manifest()
+                manifest["hubbot_db_path"] = str(hardlink_db)
+                env.write_manifest(manifest)
+
+                rc_hl, report_hl, _ = env.run_cli()
+                self.assertEqual(rc_hl, 10)
+                self.assertFalse(report_hl["ok"])
+                self.assertEqual(report_hl["failed_stage"], "validate_manifest")
+                self.assertEqual(report_hl["files_replaced"], 0)
+                self.assertEqual(report_hl["restarts_invoked"], 0)
+                env.assert_zero_mutations(self)
+
+            # Case D: Mismatched admission_fence.expected_live_hubbot_db_path -> FAIL CLOSED Stage 1
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                other_db = env.db_dir / "other-live.db"
+                other_db.write_bytes(b"not-the-same-db")
+                manifest = env.default_manifest()
+                manifest["admission_fence"]["expected_live_hubbot_db_path"] = str(other_db)
+                env.write_manifest(manifest)
+
+                rc_exp, report_exp, _ = env.run_cli()
+                self.assertEqual(rc_exp, 10)
+                self.assertFalse(report_exp["ok"])
+                self.assertEqual(report_exp["failed_stage"], "validate_manifest")
+                self.assertEqual(report_exp["files_replaced"], 0)
+                self.assertEqual(report_exp["restarts_invoked"], 0)
+                env.assert_zero_mutations(self)
+
+    def test_29_fault_omitted_or_none_admission_fence_in_a1_profile(self) -> None:
+        """Omitted, null, mode='none', or incomplete admission_fence MUST fail closed in Stage 1 (exit 10)."""
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            bad_cases: List[Tuple[str, Any]] = [
+                ("omit", "__OMIT__"),
+                ("null", None),
+                ("mode_none", {"mode": "none"}),
+                ("mode_unknown", {"mode": "best_effort"}),
+                ("quiesce_missing_service", {"mode": "quiesce_service"}),
+                ("http_missing_resume", {
+                    "mode": "http_quiesce",
+                    "pause_url": "http://127.0.0.1:9999/pause",
+                    "status_url": "http://127.0.0.1:9999/status",
+                }),
+            ]
+            for label, bad_fence in bad_cases:
+                with self.subTest(case=label):
+                    manifest = env.default_manifest()
+                    if bad_fence == "__OMIT__":
+                        del manifest["admission_fence"]
+                    else:
+                        manifest["admission_fence"] = bad_fence
+                    env.write_manifest(manifest)
+
+                    rc, report, _ = env.run_cli()
+                    self.assertEqual(rc, 10)
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["failed_stage"], "validate_manifest")
+                    self.assertEqual(report["files_replaced"], 0)
+                    self.assertEqual(report["restarts_invoked"], 0)
+                    env.assert_zero_mutations(self)
+
+    def test_30_wal_mode_live_db_happy_path_and_same_service_deploy(self) -> None:
+        """WAL-mode live DBs (even with active reader + uncheckpointed WAL frames) deploy cleanly under BEGIN IMMEDIATE."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: WAL-mode live DBs with uncheckpointed frames + target != fence_service
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url, journal_mode="WAL")
+                # Hold a read-only observer open and commit a new completed row so -wal is non-empty!
+                observer = sqlite3.connect(str(env.hubbot_db))
+                try:
+                    observer.execute("SELECT COUNT(*) FROM hubbot_jobs").fetchone()
+                    writer = sqlite3.connect(str(env.hubbot_db))
+                    writer.execute(
+                        "INSERT INTO hubbot_jobs (title, status) VALUES ('wal-uncheckpointed', 'completed')"
+                    )
+                    writer.commit()
+                    writer.close()
+
+                    rc, report, _ = env.run_cli()
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(report["ok"])
+                    self.assertEqual(report["files_replaced"], 2)
+                    self.assertEqual(report["restarts_invoked"], 1)
+                    self.assertEqual(env.service_state(env.fence_service), "active")
+                    self.assertEqual(
+                        report["admission_fence"]["assertions_passed"],
+                        ["post_acquire", "before_apply", "before_file_swap", "before_restart"],
+                    )
+                    self.assertTrue(report["admission_fence"]["fence_service_stopped_by_deploy"])
+                    self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+                    self.assertTrue(report["admission_fence"]["db_lock_released"])
+
+                    # Backup copy MUST contain all 3 rows and be in DELETE journal mode for safe mode=ro
+                    b_manifest = json.loads(
+                        Path(report["backup_manifest_path"]).read_text(encoding="utf-8")
+                    )
+                    h_bak = [d for d in b_manifest["databases"] if d["name"] == "hubbot-rust.db"][0]
+                    self.assertEqual(h_bak["required_tables_counts"], {"hubbot_jobs": 3})
+                    self.assertTrue(h_bak["restore_open_ok"])
+                finally:
+                    observer.close()
+
+                # Live DB integrity + all 3 rows intact
+                chk = sqlite3.connect(str(env.hubbot_db))
+                try:
+                    self.assertEqual(
+                        [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()], ["ok"]
+                    )
+                    self.assertEqual(
+                        chk.execute("SELECT COUNT(*) FROM hubbot_jobs").fetchone()[0], 3
+                    )
+                finally:
+                    chk.close()
+
+            # Case B: Deploying fence_service itself (target_service == fence_service)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url, journal_mode="WAL")
+                manifest = env.default_manifest()
+                manifest["exec_check"]["service"] = env.fence_service
+                env.write_manifest(manifest)
+
+                rc2, report2, _ = env.run_cli()
+                self.assertEqual(rc2, 0)
+                self.assertTrue(report2["ok"])
+                self.assertEqual(report2["files_replaced"], 2)
+                self.assertEqual(report2["restarts_invoked"], 1)
+                self.assertTrue(report2["restart"]["same_as_fence_service"])
+                self.assertEqual(report2["restart"]["action"], "start")
+                self.assertEqual(env.service_state(env.fence_service), "active")
+                self.assertTrue(report2["admission_fence"]["db_lock_released"])
+
+    def test_31_http_quiesce_mode_happy_path_and_mid_deploy_breach(self) -> None:
+        """http_quiesce happy path + breach before Stage 4 (0 replaced) + breach before Stage 5 (code rolled back)."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: Happy path
+            with _LocalHttpQuiesceServer() as qsrv:
+                with tempfile.TemporaryDirectory() as td:
+                    env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                    manifest = env.default_manifest()
+                    manifest["admission_fence"] = {
+                        "mode": "http_quiesce",
+                        "pause_url": qsrv.pause_url,
+                        "status_url": qsrv.status_url,
+                        "resume_url": qsrv.resume_url,
+                    }
+                    env.write_manifest(manifest)
+
+                    rc, report, _ = env.run_cli()
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(report["ok"])
+                    self.assertEqual(report["files_replaced"], 2)
+                    self.assertEqual(report["restarts_invoked"], 1)
+                    self.assertEqual(qsrv.pause_calls, 1)
+                    self.assertGreaterEqual(qsrv.status_calls, 3)
+                    self.assertEqual(qsrv.resume_calls, 1)
+                    self.assertFalse(qsrv.admission_paused)
+                    self.assertTrue(report["admission_fence"]["http_paused_by_deploy"])
+                    self.assertTrue(report["admission_fence"]["http_resumed_by_deploy"])
+                    self.assertTrue(report["admission_fence"]["db_lock_released"])
+
+            # Case B: admission_paused drops to False BEFORE Stage 4 -> 0 replaced, 0 restarts, resume_url still called!
+            with _LocalHttpQuiesceServer() as qsrv:
+                with tempfile.TemporaryDirectory() as td:
+                    env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                    manifest = env.default_manifest()
+                    manifest["admission_fence"] = {
+                        "mode": "http_quiesce",
+                        "pause_url": qsrv.pause_url,
+                        "status_url": qsrv.status_url,
+                        "resume_url": qsrv.resume_url,
+                    }
+                    env.write_manifest(manifest)
+
+                    def drop_pause_before_apply(event: str, ctx: Dict[str, Any]) -> None:
+                        if event == "before_fence_assert" and ctx.get("checkpoint") == "before_apply":
+                            qsrv.admission_paused = False
+
+                    rc_b, report_b = env.run_python_api(fault_hook=drop_pause_before_apply)
+                    self.assertEqual(rc_b, 21)
+                    self.assertFalse(report_b["ok"])
+                    self.assertEqual(report_b["failed_stage"], "admission_fence")
+                    self.assertEqual(report_b["files_replaced"], 0)
+                    self.assertEqual(report_b["restarts_invoked"], 0)
+                    self.assertEqual(qsrv.pause_calls, 1)
+                    self.assertEqual(qsrv.resume_calls, 1)
+                    self.assertTrue(report_b["admission_fence"]["http_resumed_by_deploy"])
+                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case C: admission_paused drops to False right BEFORE Stage 5 restart -> code rolled back, 0 restarts, resume_url called!
+            with _LocalHttpQuiesceServer() as qsrv:
+                with tempfile.TemporaryDirectory() as td:
+                    env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                    hubbot_sha_before = _sha256_path(env.hubbot_db)
+                    manifest = env.default_manifest()
+                    manifest["admission_fence"] = {
+                        "mode": "http_quiesce",
+                        "pause_url": qsrv.pause_url,
+                        "status_url": qsrv.status_url,
+                        "resume_url": qsrv.resume_url,
+                    }
+                    env.write_manifest(manifest)
+
+                    def drop_pause_before_restart(event: str, ctx: Dict[str, Any]) -> None:
+                        if event == "before_fence_assert" and ctx.get("checkpoint") == "before_restart":
+                            qsrv.admission_paused = False
+
+                    rc_c, report_c = env.run_python_api(fault_hook=drop_pause_before_restart)
+                    self.assertEqual(rc_c, 21)
+                    self.assertFalse(report_c["ok"])
+                    self.assertEqual(report_c["failed_stage"], "admission_fence")
+                    self.assertEqual(report_c["files_rolled_back"], 2)
+                    self.assertEqual(report_c["restarts_invoked"], 0)
+                    self.assertTrue(report_c["details"]["code_rolled_back_before_restart"])
+                    self.assertTrue(report_c["details"]["rollback_succeeded"])
+                    self.assertEqual(env.dest_broker.read_bytes(), env.v1_broker_bytes)
+                    self.assertEqual(env.dest_org.read_bytes(), env.v1_org_bytes)
+                    self.assertEqual(_sha256_path(env.hubbot_db), hubbot_sha_before)
+                    self.assertEqual(env.systemctl_restart_invocations(), [])
+                    self.assertEqual(qsrv.resume_calls, 1)
+                    self.assertTrue(report_c["admission_fence"]["http_resumed_by_deploy"])
 
 
 if __name__ == "__main__":

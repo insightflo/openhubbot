@@ -11,12 +11,20 @@ Safety invariants:
 - Strict A1 required-profile enforcement (default ON: non-empty databases including
   required core A1 DBs `peers.db` + `hubbot-rust.db`, non-empty `required_tables`
   per DB verified on BOTH live DB and restore-opened backup snapshot, non-empty
-  `health_url`, explicit `min_free_bytes > 0`, and non-empty `backup_extra_files`).
+  `health_url`, explicit `min_free_bytes > 0`, non-empty `backup_extra_files`,
+  exact canonical `(realpath, st_dev, st_ino)` identity enforcement for
+  `hubbot_db_path` and live service `HUBBOT_DB_PATH`, and mandatory verifiable
+  `admission_fence` in mode `quiesce_service` or `http_quiesce`).
+- Continuous admission/claim fence held from post-Stage-2 through Stage 5:
+  service-side quiesce (`systemctl stop <fence_service>` or HTTP `pause_url`)
+  PLUS live SQLite `BEGIN IMMEDIATE` writer-blocking transaction on canonical
+  `hubbot-rust.db` with `PRAGMA data_version` and active-job invariants asserted
+  before Stage 4 file swap and before Stage 5 restart.
 - Pre-deploy live systemd `ExecStart` (and active `/proc/<MainPID>/cmdline` + `cwd`)
   verified against `expected_executed_path` BEFORE any file write or restart.
 - Multi-file atomic staging (stage + fsync ALL target temp files before ANY replace)
   with pre-deploy copies under `<backup_dir>/code-pre-deploy/` and immediate code-only
-  rollback on mid-swap failure.
+  rollback on mid-swap or pre-restart fence failure.
 - Production SQLite databases are NEVER auto-restored from past snapshots
   (`db_auto_restore_forbidden: true`).
 
@@ -24,9 +32,9 @@ Stage ordering (strictly fail-closed; ANY pre-apply failure aborts with
 files_replaced=0 and restarts_invoked=0):
   Stage 0: acquire_lock       (exit 11)
   Stage 1: validate_manifest  (exit 10)
-  Stage 2: preflight_checks   (exit 20)
+  Stage 2: preflight_checks   (exit 20; admission_fence sub-stage exit 21)
   Stage 3: backup_and_verify  (exit 30; restore_open sub-stage exit 31)
-  --- HARD GATE (Stages 0, 1, 2, AND 3 must all succeed 100%) ---
+  --- HARD GATE (Stages 0, 1, 2, fence, AND 3 must all succeed 100%) ---
   Stage 4: apply_files        (exit 40; code-only rollback on mid-swap failure, 0 restarts, 0 DB touches)
   Stage 5: restart_service    (exit 50)
   Stage 6: post_verify        (exit 60)
@@ -59,6 +67,7 @@ EXIT_USAGE_ERROR = 2
 EXIT_VALIDATE_MANIFEST = 10
 EXIT_LOCK_CONTENTION = 11
 EXIT_PREFLIGHT_CHECKS = 20
+EXIT_ADMISSION_FENCE = 21
 EXIT_BACKUP_AND_VERIFY = 30
 EXIT_RESTORE_OPEN = 31
 EXIT_APPLY_FILES = 40
@@ -68,6 +77,7 @@ EXIT_POST_VERIFY = 60
 STAGE_ACQUIRE_LOCK = "acquire_lock"
 STAGE_VALIDATE_MANIFEST = "validate_manifest"
 STAGE_PREFLIGHT_CHECKS = "preflight_checks"
+STAGE_ADMISSION_FENCE = "admission_fence"
 STAGE_BACKUP_AND_VERIFY = "backup_and_verify"
 STAGE_RESTORE_OPEN = "restore_open"
 STAGE_APPLY_FILES = "apply_files"
@@ -76,11 +86,14 @@ STAGE_POST_VERIFY = "post_verify"
 
 DEFAULT_PROFILE = "a1"
 ALLOWED_PROFILES = ("a1",)
+ALLOWED_FENCE_MODES = ("quiesce_service", "http_quiesce")
+DEFAULT_FENCE_SERVICE_TIMEOUT = 30.0
+DEFAULT_FENCE_HTTP_TIMEOUT = 10.0
 DEFAULT_REQUIRED_DB_NAMES = ("peers.db", "hubbot-rust.db")
 DEFAULT_LOCK_FILENAME = ".a1-safe-deploy.lock"
 DB_AUTO_RESTORE_FORBIDDEN = True
 
-IN_FLIGHT_JOB_STATUSES = ("running", "queued", "in_progress")
+IN_FLIGHT_JOB_STATUSES = ("running", "queued", "in_progress", "claimed")
 FAULT_INJECT_ENV = "A1_DEPLOY_FAULT_INJECT"
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -172,6 +185,208 @@ def _canonical_path(path_str: str) -> str:
     if os.path.exists(parent):
         return os.path.join(os.path.realpath(parent), base)
     return os.path.normpath(expanded)
+
+
+def _file_canonical_identity(path_str: str) -> Tuple[str, int, int]:
+    """Return exact canonical file identity (realpath, st_dev, st_ino)."""
+    real_path = os.path.realpath(path_str)
+    st = os.stat(real_path)
+    return (real_path, int(st.st_dev), int(st.st_ino))
+
+
+def _identity_to_dict(identity: Tuple[str, int, int]) -> Dict[str, Any]:
+    return {
+        "realpath": identity[0],
+        "st_dev": int(identity[1]),
+        "st_ino": int(identity[2]),
+    }
+
+
+def _identity_from_dict(data: Dict[str, Any]) -> Tuple[str, int, int]:
+    return (str(data["realpath"]), int(data["st_dev"]), int(data["st_ino"]))
+
+
+def _validate_http_url(raw_url: Any, context: str) -> str:
+    url = _validate_non_empty_str(raw_url, context)
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise DeployStageError(
+            STAGE_VALIDATE_MANIFEST,
+            EXIT_VALIDATE_MANIFEST,
+            context + " must start with http:// or https://",
+            {"field": context, "url": url},
+        )
+    parsed = urllib.parse.urlparse(url)
+    if not parsed.netloc:
+        raise DeployStageError(
+            STAGE_VALIDATE_MANIFEST,
+            EXIT_VALIDATE_MANIFEST,
+            context + " must include a valid host",
+            {"field": context, "url": url},
+        )
+    return url
+
+
+def _validate_positive_timeout(raw_val: Any, context: str, default_val: float) -> float:
+    if raw_val is None:
+        return default_val
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or float(raw_val) <= 0.0:
+        raise DeployStageError(
+            STAGE_VALIDATE_MANIFEST,
+            EXIT_VALIDATE_MANIFEST,
+            context + " must be a positive number (> 0)",
+            {"field": context, "value": raw_val},
+        )
+    return float(raw_val)
+
+
+def _parse_systemd_environment_files(raw: str) -> List[Tuple[str, bool]]:
+    """Parse `systemctl show -p EnvironmentFile --value` into [(path, ignore_errors), ...]."""
+    entries: List[Tuple[str, bool]] = []
+    text = raw.strip()
+    if not text:
+        return entries
+    for match in re.finditer(r"(\S+)(?:\s+\(ignore_errors=(yes|no)\))?", text):
+        token = match.group(1).strip()
+        ignore_flag = match.group(2)
+        if not token:
+            continue
+        ignore_errors = False
+        if token.startswith("-"):
+            ignore_errors = True
+            token = token[1:]
+        if ignore_flag == "yes":
+            ignore_errors = True
+        if token:
+            entries.append((token, ignore_errors))
+    return entries
+
+
+def _extract_env_var_from_file(env_file: Path, var_name: str) -> Optional[str]:
+    """Read a systemd EnvironmentFile and return the last value for var_name, if defined."""
+    found: Optional[str] = None
+    content = env_file.read_text(encoding="utf-8")
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip() != var_name:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and (
+            (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+        ):
+            val = val[1:-1]
+        found = val
+    return found
+
+
+def _query_active_hubbot_jobs_on_conn(
+    conn: sqlite3.Connection,
+    db_label: str,
+    stage: str,
+    exit_code: int,
+    require_table: bool = True,
+) -> Optional[List[Dict[str, Any]]]:
+    """Query active hubbot_jobs rows on an open connection.
+
+    Returns None if require_table=False and hubbot_jobs table does not exist.
+    """
+    table_row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hubbot_jobs'"
+    ).fetchone()
+    if table_row is None:
+        if require_table:
+            raise DeployStageError(
+                stage,
+                exit_code,
+                "hubbot_jobs table missing in " + db_label,
+                {"db_path": db_label},
+            )
+        return None
+
+    cols = [
+        str(r[1])
+        for r in conn.execute("PRAGMA table_info(hubbot_jobs)").fetchall()
+    ]
+    if "status" not in cols:
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "hubbot_jobs table missing 'status' column in " + db_label,
+            {"db_path": db_label, "columns": cols},
+        )
+
+    if "id" in cols:
+        id_col = "id"
+    elif "job_id" in cols:
+        id_col = "job_id"
+    else:
+        id_col = "rowid"
+
+    status_placeholders = ", ".join(["?" for _ in IN_FLIGHT_JOB_STATUSES])
+    query = (
+        "SELECT "
+        + id_col
+        + " AS job_id, status FROM hubbot_jobs "
+        + "WHERE LOWER(COALESCE(status, '')) IN ("
+        + status_placeholders
+        + ") ORDER BY "
+        + id_col
+    )
+    rows = conn.execute(query, tuple(IN_FLIGHT_JOB_STATUSES)).fetchall()
+    return [
+        {"db": db_label, "job_id": row[0], "status": str(row[1])}
+        for row in rows
+    ]
+
+
+def _check_all_dbs_for_active_hubbot_jobs(
+    plan: Dict[str, Any],
+    stage: str,
+    exit_code: int,
+    skip_canonical_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Defense-in-depth scan of EVERY DB in plan['databases'] containing a hubbot_jobs table."""
+    canonical_hubbot_path = str(plan["hubbot_db_path"])
+    all_active: List[Dict[str, Any]] = []
+    for db_spec in plan["databases"]:
+        db_path_str = str(db_spec["path"])
+        if skip_canonical_path is not None and db_path_str == skip_canonical_path:
+            continue
+        is_canonical = (db_path_str == canonical_hubbot_path)
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _open_sqlite_readonly(Path(db_path_str))
+            active_rows = _query_active_hubbot_jobs_on_conn(
+                conn=conn,
+                db_label=db_path_str,
+                stage=stage,
+                exit_code=exit_code,
+                require_table=is_canonical,
+            )
+            if active_rows:
+                all_active.extend(active_rows)
+        except DeployStageError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise DeployStageError(
+                stage,
+                exit_code,
+                "Failed to inspect hubbot_jobs in " + db_path_str + ": " + str(exc),
+                {"db_name": db_spec["name"], "db_path": db_path_str},
+            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    return all_active
 
 
 def _fsync_directory(dir_path: Path) -> None:
@@ -462,10 +677,20 @@ def stage_validate_manifest(
             seen_tables.add(t_name)
             required_tables.append(t_name)
 
-        resolved_db_path = str(db_path.resolve())
+        try:
+            db_identity = _file_canonical_identity(str(db_path))
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "Failed to resolve canonical identity for database " + db_name + ": " + str(exc),
+                {"name": db_name, "path": db_path_str},
+            )
+        resolved_db_path = db_identity[0]
         db_spec = {
             "name": db_name,
             "path": resolved_db_path,
+            "identity": _identity_to_dict(db_identity),
             "required_tables": required_tables,
         }
         validated_dbs.append(db_spec)
@@ -486,29 +711,78 @@ def stage_validate_manifest(
             },
         )
 
-    # 3. Validate hubbot_db_path (explicit override/manifest, or resolved from hubbot-rust.db in databases)
-    hubbot_db_path: Optional[str] = None
-    if hubbot_db_override is not None:
-        raw_hubbot_db: Any = hubbot_db_override
-    elif raw_manifest.get("hubbot_db_path") is not None:
-        raw_hubbot_db = raw_manifest.get("hubbot_db_path")
-    elif "hubbot-rust.db" in db_by_name:
-        raw_hubbot_db = db_by_name["hubbot-rust.db"]["path"]
-    else:
-        raw_hubbot_db = None
+    # 3. Canonical identity enforcement for hubbot-rust.db & hubbot_db_path
+    canonical_hubbot_spec: Optional[Dict[str, Any]] = db_by_name.get("hubbot-rust.db")
+    if canonical_hubbot_spec is None:
+        hubbot_candidates = [
+            d for d in validated_dbs if "hubbot_jobs" in d["required_tables"]
+        ]
+        if len(hubbot_candidates) == 1:
+            canonical_hubbot_spec = hubbot_candidates[0]
+        elif len(hubbot_candidates) > 1:
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "Ambiguous canonical hubbot_jobs database: multiple entries declare hubbot_jobs without hubbot-rust.db",
+                {"candidates": [d["name"] for d in hubbot_candidates]},
+            )
+    if canonical_hubbot_spec is None:
+        raise DeployStageError(
+            STAGE_VALIDATE_MANIFEST,
+            EXIT_VALIDATE_MANIFEST,
+            "Manifest must include canonical hubbot-rust.db (or a database declaring hubbot_jobs) in databases[]",
+            {"present_db_names": sorted(seen_db_names)},
+        )
 
-    if raw_hubbot_db is not None:
-        hdb_str = _validate_non_empty_str(raw_hubbot_db, "hubbot_db_path")
+    canonical_hubbot_identity = _identity_from_dict(canonical_hubbot_spec["identity"])
+    hubbot_db_path = canonical_hubbot_identity[0]
+
+    # Verify BOTH manifest hubbot_db_path (if set) AND CLI --hubbot-db override (if set)
+    # against the EXACT canonical (realpath, st_dev, st_ino) of backed-up hubbot-rust.db
+    hubbot_override_checks: List[Tuple[str, Any]] = []
+    if raw_manifest.get("hubbot_db_path") is not None:
+        hubbot_override_checks.append(("manifest.hubbot_db_path", raw_manifest.get("hubbot_db_path")))
+    if hubbot_db_override is not None:
+        hubbot_override_checks.append(("cli.--hubbot-db", hubbot_db_override))
+
+    for source_label, raw_hdb in hubbot_override_checks:
+        hdb_str = _validate_non_empty_str(raw_hdb, source_label)
         hdb_path = Path(hdb_str)
         if not hdb_path.is_file():
             raise DeployStageError(
                 STAGE_VALIDATE_MANIFEST,
                 EXIT_VALIDATE_MANIFEST,
-                "hubbot_db_path does not exist: " + hdb_str,
-                {"hubbot_db_path": hdb_str},
+                source_label + " does not exist or is not a regular file: " + hdb_str,
+                {"source": source_label, "hubbot_db_path": hdb_str},
             )
-        hubbot_db_path = str(hdb_path.resolve())
-        db_resolved_paths.add(hubbot_db_path)
+        try:
+            override_identity = _file_canonical_identity(hdb_str)
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "Failed to resolve canonical identity for " + source_label + ": " + str(exc),
+                {"source": source_label, "hubbot_db_path": hdb_str},
+            )
+        if override_identity != canonical_hubbot_identity:
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "Canonical identity mismatch for "
+                + source_label
+                + ": must match backed-up "
+                + canonical_hubbot_spec["name"]
+                + " (realpath, st_dev, st_ino)",
+                {
+                    "source": source_label,
+                    "provided_path": hdb_str,
+                    "provided_identity": _identity_to_dict(override_identity),
+                    "canonical_db_name": canonical_hubbot_spec["name"],
+                    "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+                },
+            )
+
+    db_resolved_paths.add(hubbot_db_path)
 
     # 4. Validate files
     raw_files = raw_manifest.get("files")
@@ -772,23 +1046,103 @@ def stage_validate_manifest(
             EXIT_VALIDATE_MANIFEST,
             "Missing required 'health_url' (must be provided in manifest or via --health-url)",
         )
-    h_url = _validate_non_empty_str(raw_health, "health_url")
-    if not (h_url.startswith("http://") or h_url.startswith("https://")):
+    effective_health_url = _validate_http_url(raw_health, "health_url")
+
+    # 9. Validate MANDATORY admission_fence (FAIL CLOSED if omitted or mode == "none" or unsupported)
+    raw_fence = raw_manifest.get("admission_fence")
+    if not isinstance(raw_fence, dict):
         raise DeployStageError(
             STAGE_VALIDATE_MANIFEST,
             EXIT_VALIDATE_MANIFEST,
-            "health_url must start with http:// or https://",
-            {"health_url": h_url},
+            "Manifest 'admission_fence' is mandatory in profile '"
+            + profile
+            + "' and must be an object with mode in "
+            + ", ".join(ALLOWED_FENCE_MODES),
+            {"profile": profile, "allowed_modes": list(ALLOWED_FENCE_MODES)},
         )
-    parsed_url = urllib.parse.urlparse(h_url)
-    if not parsed_url.netloc:
+
+    fence_mode = _validate_non_empty_str(raw_fence.get("mode"), "admission_fence.mode")
+    if fence_mode not in ALLOWED_FENCE_MODES:
         raise DeployStageError(
             STAGE_VALIDATE_MANIFEST,
             EXIT_VALIDATE_MANIFEST,
-            "health_url must include a valid host",
-            {"health_url": h_url},
+            "Unsupported or forbidden admission_fence.mode '"
+            + fence_mode
+            + "' (must be one of: "
+            + ", ".join(ALLOWED_FENCE_MODES)
+            + ")",
+            {"mode": fence_mode, "allowed_modes": list(ALLOWED_FENCE_MODES)},
         )
-    effective_health_url = h_url
+
+    expected_live_hubbot_db_path: Optional[str] = None
+    if raw_fence.get("expected_live_hubbot_db_path") is not None:
+        exp_live_str = _validate_non_empty_str(
+            raw_fence.get("expected_live_hubbot_db_path"),
+            "admission_fence.expected_live_hubbot_db_path",
+        )
+        if not Path(exp_live_str).is_file():
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "admission_fence.expected_live_hubbot_db_path does not exist: " + exp_live_str,
+                {"expected_live_hubbot_db_path": exp_live_str},
+            )
+        try:
+            exp_live_identity = _file_canonical_identity(exp_live_str)
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "Failed to resolve canonical identity for admission_fence.expected_live_hubbot_db_path: " + str(exc),
+                {"expected_live_hubbot_db_path": exp_live_str},
+            )
+        if exp_live_identity != canonical_hubbot_identity:
+            raise DeployStageError(
+                STAGE_VALIDATE_MANIFEST,
+                EXIT_VALIDATE_MANIFEST,
+                "admission_fence.expected_live_hubbot_db_path canonical identity mismatch with backed-up "
+                + canonical_hubbot_spec["name"],
+                {
+                    "expected_live_hubbot_db_path": exp_live_str,
+                    "provided_identity": _identity_to_dict(exp_live_identity),
+                    "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+                },
+            )
+        expected_live_hubbot_db_path = exp_live_str
+
+    validated_fence: Dict[str, Any] = {
+        "mode": fence_mode,
+        "expected_live_hubbot_db_path": expected_live_hubbot_db_path,
+    }
+    if fence_mode == "quiesce_service":
+        validated_fence["fence_service"] = _validate_non_empty_str(
+            raw_fence.get("fence_service"), "admission_fence.fence_service"
+        )
+        validated_fence["stop_timeout_seconds"] = _validate_positive_timeout(
+            raw_fence.get("stop_timeout_seconds"),
+            "admission_fence.stop_timeout_seconds",
+            DEFAULT_FENCE_SERVICE_TIMEOUT,
+        )
+        validated_fence["start_timeout_seconds"] = _validate_positive_timeout(
+            raw_fence.get("start_timeout_seconds"),
+            "admission_fence.start_timeout_seconds",
+            DEFAULT_FENCE_SERVICE_TIMEOUT,
+        )
+    elif fence_mode == "http_quiesce":
+        validated_fence["pause_url"] = _validate_http_url(
+            raw_fence.get("pause_url"), "admission_fence.pause_url"
+        )
+        validated_fence["status_url"] = _validate_http_url(
+            raw_fence.get("status_url"), "admission_fence.status_url"
+        )
+        validated_fence["resume_url"] = _validate_http_url(
+            raw_fence.get("resume_url"), "admission_fence.resume_url"
+        )
+        validated_fence["http_timeout_seconds"] = _validate_positive_timeout(
+            raw_fence.get("http_timeout_seconds"),
+            "admission_fence.http_timeout_seconds",
+            DEFAULT_FENCE_HTTP_TIMEOUT,
+        )
 
     return {
         "profile": profile,
@@ -806,6 +1160,9 @@ def stage_validate_manifest(
         },
         "backup_extra_files": backup_extra_files,
         "hubbot_db_path": hubbot_db_path,
+        "canonical_hubbot_db_name": canonical_hubbot_spec["name"],
+        "canonical_hubbot_identity": _identity_to_dict(canonical_hubbot_identity),
+        "admission_fence": validated_fence,
         "min_free_bytes": min_free_bytes,
         "health_url": effective_health_url,
     }
@@ -1342,81 +1699,856 @@ def stage_preflight_checks(
             }
         )
 
-    # 4. Check hubbot_jobs idle
-    hubbot_db_path_str = plan.get("hubbot_db_path")
-    if hubbot_db_path_str:
-        conn = None
+    # 4. Canonical identity & live service DB identity verification
+    canonical_hubbot_identity = _identity_from_dict(plan["canonical_hubbot_identity"])
+    hubbot_db_path_str = str(plan["hubbot_db_path"])
+    try:
+        live_hubbot_identity = _file_canonical_identity(hubbot_db_path_str)
+    except OSError as exc:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "Failed to re-verify canonical identity of hubbot DB " + hubbot_db_path_str + ": " + str(exc),
+            {"hubbot_db_path": hubbot_db_path_str},
+        )
+    if live_hubbot_identity != canonical_hubbot_identity:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "Canonical hubbot DB identity changed between Stage 1 and Stage 2",
+            {
+                "expected_identity": _identity_to_dict(canonical_hubbot_identity),
+                "actual_identity": _identity_to_dict(live_hubbot_identity),
+            },
+        )
+
+    fence_cfg = plan["admission_fence"]
+    live_service_db_check: Dict[str, Any] = {
+        "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+        "environment_file_checked": False,
+        "environment_file_hubbot_db_path": None,
+        "expected_live_hubbot_db_path": fence_cfg.get("expected_live_hubbot_db_path"),
+    }
+
+    if fence_cfg.get("expected_live_hubbot_db_path"):
+        exp_live_path = str(fence_cfg["expected_live_hubbot_db_path"])
         try:
-            conn = _open_sqlite_readonly(Path(hubbot_db_path_str))
-            table_row = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hubbot_jobs'"
-            ).fetchone()
-            if table_row is None:
-                raise DeployStageError(
-                    STAGE_PREFLIGHT_CHECKS,
-                    EXIT_PREFLIGHT_CHECKS,
-                    "hubbot_jobs table missing in " + hubbot_db_path_str,
-                    {"hubbot_db_path": hubbot_db_path_str},
-                )
-
-            cols = [
-                str(r["name"])
-                for r in conn.execute("PRAGMA table_info(hubbot_jobs)").fetchall()
-            ]
-            if "status" not in cols:
-                raise DeployStageError(
-                    STAGE_PREFLIGHT_CHECKS,
-                    EXIT_PREFLIGHT_CHECKS,
-                    "hubbot_jobs table missing 'status' column in " + hubbot_db_path_str,
-                    {"hubbot_db_path": hubbot_db_path_str, "columns": cols},
-                )
-
-            if "id" in cols:
-                id_col = "id"
-            elif "job_id" in cols:
-                id_col = "job_id"
-            else:
-                id_col = "rowid"
-
-            query = (
-                "SELECT "
-                + id_col
-                + " AS job_id, status FROM hubbot_jobs "
-                + "WHERE LOWER(COALESCE(status, '')) IN ('running', 'queued', 'in_progress') "
-                + "ORDER BY "
-                + id_col
-            )
-            rows = conn.execute(query).fetchall()
-            in_flight = [
-                {"job_id": row["job_id"], "status": str(row["status"])}
-                for row in rows
-            ]
-        except DeployStageError:
-            raise
-        except sqlite3.Error as exc:
+            exp_live_id = _file_canonical_identity(exp_live_path)
+        except OSError as exc:
             raise DeployStageError(
                 STAGE_PREFLIGHT_CHECKS,
                 EXIT_PREFLIGHT_CHECKS,
-                "Failed to query hubbot_jobs in " + hubbot_db_path_str + ": " + str(exc),
-                {"hubbot_db_path": hubbot_db_path_str},
+                "Failed to verify expected_live_hubbot_db_path " + exp_live_path + ": " + str(exc),
+                {"expected_live_hubbot_db_path": exp_live_path},
             )
-        finally:
+        if exp_live_id != canonical_hubbot_identity:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "expected_live_hubbot_db_path canonical identity mismatch with backed-up hubbot-rust.db",
+                {
+                    "expected_live_hubbot_db_path": exp_live_path,
+                    "actual_identity": _identity_to_dict(exp_live_id),
+                    "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+                },
+            )
+
+    if fence_cfg["mode"] == "quiesce_service":
+        fence_service = str(fence_cfg["fence_service"])
+        try:
+            env_proc = _run_systemctl(
+                systemctl_bin,
+                ["show", "-p", "EnvironmentFile", "--value", fence_service],
+                timeout=30.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "Failed to query systemd EnvironmentFile for fence_service " + fence_service + ": " + str(exc),
+                {"fence_service": fence_service},
+            )
+        if env_proc.returncode != 0:
+            raise DeployStageError(
+                STAGE_PREFLIGHT_CHECKS,
+                EXIT_PREFLIGHT_CHECKS,
+                "systemctl show -p EnvironmentFile --value failed for fence_service "
+                + fence_service
+                + " (rc="
+                + str(env_proc.returncode)
+                + ")",
+                {
+                    "fence_service": fence_service,
+                    "returncode": env_proc.returncode,
+                    "stderr": env_proc.stderr.strip(),
+                },
+            )
+        env_files = _parse_systemd_environment_files(env_proc.stdout)
+        live_service_db_check["environment_file_checked"] = True
+        env_hubbot_db_val: Optional[str] = None
+        for env_file_str, ignore_errors in env_files:
+            env_file_path = Path(env_file_str)
+            if not env_file_path.is_file():
+                if ignore_errors:
+                    continue
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Required EnvironmentFile for fence_service " + fence_service + " does not exist: " + env_file_str,
+                    {"fence_service": fence_service, "environment_file": env_file_str},
+                )
+            try:
+                found_val = _extract_env_var_from_file(env_file_path, "HUBBOT_DB_PATH")
+            except OSError as exc:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Failed to read EnvironmentFile " + env_file_str + ": " + str(exc),
+                    {"fence_service": fence_service, "environment_file": env_file_str},
+                )
+            if found_val is not None and found_val.strip():
+                env_hubbot_db_val = found_val.strip()
+
+        if env_hubbot_db_val is not None:
+            live_service_db_check["environment_file_hubbot_db_path"] = env_hubbot_db_val
+            if not Path(env_hubbot_db_val).is_file():
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live service EnvironmentFile HUBBOT_DB_PATH does not exist: " + env_hubbot_db_val,
+                    {
+                        "fence_service": fence_service,
+                        "environment_file_hubbot_db_path": env_hubbot_db_val,
+                    },
+                )
+            try:
+                env_db_id = _file_canonical_identity(env_hubbot_db_val)
+            except OSError as exc:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Failed to resolve canonical identity for EnvironmentFile HUBBOT_DB_PATH: " + str(exc),
+                    {
+                        "fence_service": fence_service,
+                        "environment_file_hubbot_db_path": env_hubbot_db_val,
+                    },
+                )
+            if env_db_id != canonical_hubbot_identity:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live service EnvironmentFile HUBBOT_DB_PATH canonical identity mismatch with backed-up "
+                    + str(plan["canonical_hubbot_db_name"]),
+                    {
+                        "fence_service": fence_service,
+                        "environment_file_hubbot_db_path": env_hubbot_db_val,
+                        "live_service_identity": _identity_to_dict(env_db_id),
+                        "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+                    },
+                )
+
+    preflight_info["live_service_db_check"] = live_service_db_check
+
+    # 5. Pre-fence active hubbot_jobs check across EVERY DB in databases[] containing hubbot_jobs
+    in_flight = _check_all_dbs_for_active_hubbot_jobs(
+        plan=plan,
+        stage=STAGE_PREFLIGHT_CHECKS,
+        exit_code=EXIT_PREFLIGHT_CHECKS,
+    )
+    preflight_info["in_flight_jobs"] = in_flight
+    if len(in_flight) > 0:
+        raise DeployStageError(
+            STAGE_PREFLIGHT_CHECKS,
+            EXIT_PREFLIGHT_CHECKS,
+            "Aborting deploy: active in-flight hubbot_jobs detected (" + str(len(in_flight)) + ")",
+            {"hubbot_db_path": hubbot_db_path_str, "in_flight_jobs": in_flight},
+        )
+
+    return preflight_info
+
+
+def _http_json_request(
+    url: str,
+    method: str,
+    timeout: float,
+    stage: str,
+    exit_code: int,
+) -> Dict[str, Any]:
+    """Perform an HTTP JSON request and require HTTP 200 with a JSON object payload."""
+    body_bytes: Optional[bytes] = None
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    if method.upper() == "POST":
+        body_bytes = b"{}"
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = int(resp.getcode())
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "HTTP fence endpoint returned error " + str(exc.code) + " for " + url + ": " + str(exc.reason),
+            {"url": url, "method": method, "status": int(exc.code)},
+        )
+    except (urllib.error.URLError, OSError) as exc:
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "Failed to reach HTTP fence endpoint " + url + ": " + str(exc),
+            {"url": url, "method": method, "error": str(exc)},
+        )
+
+    if status_code != 200:
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "HTTP fence endpoint returned non-200 status " + str(status_code) + " for " + url,
+            {"url": url, "method": method, "status": status_code, "body": raw_body[:256]},
+        )
+
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError as exc:
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "HTTP fence endpoint returned invalid JSON for " + url + ": " + str(exc),
+            {"url": url, "method": method, "body": raw_body[:256]},
+        )
+
+    if not isinstance(parsed, dict):
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "HTTP fence endpoint must return a JSON object for " + url,
+            {"url": url, "method": method},
+        )
+    return parsed
+
+
+class _AdmissionFence(object):
+    """Continuous service-side + SQLite BEGIN IMMEDIATE admission/claim fence.
+
+    Held from post-Stage-2 through Stage 5 restart:
+    - Service-side quiesce: stops `fence_service` (mode=quiesce_service) or pauses
+      admission via `pause_url` (mode=http_quiesce).
+    - DB-level write-claim fence: holds `BEGIN IMMEDIATE` on canonical `hubbot-rust.db`,
+      blocking any concurrent writer (`SQLITE_BUSY` / `database is locked`) while
+      allowing concurrent readers (`src_conn.backup(dst_conn)` in both DELETE and WAL).
+    - Always releases via `ROLLBACK` + close (0 bytes written to live DB) and restores
+      `fence_service` / calls `resume_url` in `finally:`.
+    """
+
+    def __init__(
+        self,
+        plan: Dict[str, Any],
+        systemctl_bin: str,
+        state: Dict[str, Any],
+        fault_hook: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.plan = plan
+        self.systemctl_bin = systemctl_bin
+        self.state = state
+        self.fault_hook = fault_hook
+        self.cfg = dict(plan["admission_fence"])
+        self.mode = str(self.cfg["mode"])
+        self.fence_service: Optional[str] = (
+            str(self.cfg["fence_service"]) if self.mode == "quiesce_service" else None
+        )
+        self.canonical_hubbot_db = str(plan["hubbot_db_path"])
+        self.canonical_identity = _identity_from_dict(plan["canonical_hubbot_identity"])
+
+        self.fence_conn: Optional[sqlite3.Connection] = None
+        self.initial_data_version: Optional[int] = None
+        self.fence_acquired = False
+        self.db_lock_released = False
+        self.fence_service_was_active = False
+        self.fence_service_stopped_by_deploy = False
+        self.fence_service_restarted_by_deploy = False
+        self.http_paused_by_deploy = False
+        self.http_resumed_by_deploy = False
+        self.assertions_passed: List[str] = []
+        self.cleanup_actions: List[Dict[str, Any]] = []
+
+    def _query_service_is_active(self, service: str) -> Tuple[int, str, str]:
+        try:
+            proc = _run_systemctl(self.systemctl_bin, ["is-active", service], timeout=30.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Failed to query systemctl is-active for " + service + ": " + str(exc),
+                {"service": service},
+            )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+    def _maybe_run_before_fence_acquire_hook(self) -> None:
+        if self.fault_hook is not None:
+            self.fault_hook(
+                "before_fence_acquire",
+                {
+                    "canonical_hubbot_db": self.canonical_hubbot_db,
+                    "mode": self.mode,
+                    "fence_service": self.fence_service,
+                },
+            )
+        env_val = os.environ.get(FAULT_INJECT_ENV, "").strip()
+        if env_val == "insert_running_job_before_fence_acquire":
+            inj_conn = sqlite3.connect(self.canonical_hubbot_db, timeout=5.0)
+            try:
+                inj_conn.execute(
+                    "INSERT INTO hubbot_jobs (title, status) VALUES ('injected-prefence-race', 'running')"
+                )
+                inj_conn.commit()
+            finally:
+                inj_conn.close()
+
+    def acquire(self) -> Dict[str, Any]:
+        """Acquire service-side fence AND SQLite BEGIN IMMEDIATE lock; verify idle inside transaction."""
+        # Step 1: Service-side admission fence
+        if self.mode == "quiesce_service":
+            assert self.fence_service is not None
+            rc_act, act_state, act_err = self._query_service_is_active(self.fence_service)
+            if not act_state and rc_act != 0:
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "systemctl is-active returned empty state for fence_service " + self.fence_service,
+                    {"fence_service": self.fence_service, "returncode": rc_act, "stderr": act_err},
+                )
+            if rc_act == 0 and act_state == "active":
+                self.fence_service_was_active = True
+                stop_timeout = float(self.cfg.get("stop_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
+                try:
+                    stop_proc = _run_systemctl(
+                        self.systemctl_bin,
+                        ["stop", self.fence_service],
+                        timeout=stop_timeout,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    self.fence_service_stopped_by_deploy = True
+                    raise DeployStageError(
+                        STAGE_ADMISSION_FENCE,
+                        EXIT_ADMISSION_FENCE,
+                        "Failed to stop fence_service " + self.fence_service + ": " + str(exc),
+                        {"fence_service": self.fence_service},
+                    )
+                self.fence_service_stopped_by_deploy = True
+                if stop_proc.returncode != 0:
+                    raise DeployStageError(
+                        STAGE_ADMISSION_FENCE,
+                        EXIT_ADMISSION_FENCE,
+                        "systemctl stop failed for fence_service "
+                        + self.fence_service
+                        + " (rc="
+                        + str(stop_proc.returncode)
+                        + ")",
+                        {
+                            "fence_service": self.fence_service,
+                            "returncode": stop_proc.returncode,
+                            "stderr": stop_proc.stderr.strip(),
+                        },
+                    )
+                rc_after, state_after, err_after = self._query_service_is_active(self.fence_service)
+                if rc_after == 0 and state_after == "active":
+                    raise DeployStageError(
+                        STAGE_ADMISSION_FENCE,
+                        EXIT_ADMISSION_FENCE,
+                        "fence_service " + self.fence_service + " is STILL active after systemctl stop",
+                        {
+                            "fence_service": self.fence_service,
+                            "state": state_after,
+                            "stderr": err_after,
+                        },
+                    )
+        elif self.mode == "http_quiesce":
+            pause_url = str(self.cfg["pause_url"])
+            http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
+            pause_resp = _http_json_request(
+                url=pause_url,
+                method="POST",
+                timeout=http_timeout,
+                stage=STAGE_ADMISSION_FENCE,
+                exit_code=EXIT_ADMISSION_FENCE,
+            )
+            self.http_paused_by_deploy = True
+            admission_paused = pause_resp.get("admission_paused")
+            in_flight_count = pause_resp.get("in_flight")
+            if (
+                admission_paused is not True
+                or isinstance(in_flight_count, bool)
+                or not isinstance(in_flight_count, int)
+                or in_flight_count != 0
+            ):
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "HTTP quiesce pause_url did not confirm admission_paused=true and in_flight=0",
+                    {
+                        "pause_url": pause_url,
+                        "response": pause_resp,
+                    },
+                )
+        else:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Unsupported admission_fence mode: " + self.mode,
+                {"mode": self.mode},
+            )
+
+        # Optional pre-fence race injection point (after service stop/pause, before BEGIN IMMEDIATE)
+        self._maybe_run_before_fence_acquire_hook()
+
+        # Step 2: Re-verify canonical DB identity right before acquiring BEGIN IMMEDIATE
+        try:
+            current_identity = _file_canonical_identity(self.canonical_hubbot_db)
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Failed to verify canonical identity before BEGIN IMMEDIATE: " + str(exc),
+                {"canonical_hubbot_db": self.canonical_hubbot_db},
+            )
+        if current_identity != self.canonical_identity:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Canonical hubbot-rust.db identity changed before BEGIN IMMEDIATE",
+                {
+                    "expected_identity": _identity_to_dict(self.canonical_identity),
+                    "actual_identity": _identity_to_dict(current_identity),
+                },
+            )
+
+        # Step 3: Acquire DB-level write-claim fence via BEGIN IMMEDIATE (RESERVED / WAL write lock)
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(
+                self.canonical_hubbot_db,
+                isolation_level=None,
+                timeout=0.1,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error as exc:
             if conn is not None:
                 try:
                     conn.close()
                 except sqlite3.Error:
                     pass
-
-        preflight_info["in_flight_jobs"] = in_flight
-        if len(in_flight) > 0:
             raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Aborting deploy: active in-flight hubbot_jobs detected (" + str(len(in_flight)) + ")",
-                {"hubbot_db_path": hubbot_db_path_str, "in_flight_jobs": in_flight},
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Failed to acquire SQLite BEGIN IMMEDIATE write-claim fence on "
+                + self.canonical_hubbot_db
+                + ": "
+                + str(exc),
+                {"canonical_hubbot_db": self.canonical_hubbot_db, "sqlite_error": str(exc)},
             )
 
-    return preflight_info
+        self.fence_conn = conn
+        self.db_lock_released = False
+
+        if not self.fence_conn.in_transaction:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "SQLite BEGIN IMMEDIATE did not enter active transaction state",
+                {"canonical_hubbot_db": self.canonical_hubbot_db},
+            )
+
+        # Step 4: Post-fence idle verification & data_version capture INSIDE BEGIN IMMEDIATE
+        try:
+            active_canonical = _query_active_hubbot_jobs_on_conn(
+                conn=self.fence_conn,
+                db_label=self.canonical_hubbot_db,
+                stage=STAGE_ADMISSION_FENCE,
+                exit_code=EXIT_ADMISSION_FENCE,
+                require_table=True,
+            )
+            other_active = _check_all_dbs_for_active_hubbot_jobs(
+                plan=self.plan,
+                stage=STAGE_ADMISSION_FENCE,
+                exit_code=EXIT_ADMISSION_FENCE,
+                skip_canonical_path=self.canonical_hubbot_db,
+            )
+            combined_active: List[Dict[str, Any]] = []
+            if active_canonical:
+                combined_active.extend(active_canonical)
+            if other_active:
+                combined_active.extend(other_active)
+
+            dv_row = self.fence_conn.execute("PRAGMA data_version").fetchone()
+            if dv_row is None:
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "PRAGMA data_version returned empty result on canonical hubbot DB",
+                    {"canonical_hubbot_db": self.canonical_hubbot_db},
+                )
+            self.initial_data_version = int(dv_row[0])
+        except DeployStageError:
+            raise
+        except sqlite3.Error as exc:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Failed post-fence verification inside BEGIN IMMEDIATE: " + str(exc),
+                {"canonical_hubbot_db": self.canonical_hubbot_db},
+            )
+
+        if len(combined_active) > 0:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Post-fence check inside BEGIN IMMEDIATE caught active hubbot_jobs ("
+                + str(len(combined_active))
+                + "); aborting fail-closed",
+                {
+                    "canonical_hubbot_db": self.canonical_hubbot_db,
+                    "in_flight_jobs": combined_active,
+                    "initial_data_version": self.initial_data_version,
+                },
+            )
+
+        self.fence_acquired = True
+        self.assertions_passed.append("post_acquire")
+        return self.summary()
+
+    def assert_held(self, checkpoint: str) -> None:
+        """Assert BOTH service-side fence and BEGIN IMMEDIATE DB fence remain unbroken."""
+        if self.fault_hook is not None:
+            self.fault_hook(
+                "before_fence_assert",
+                {
+                    "checkpoint": checkpoint,
+                    "canonical_hubbot_db": self.canonical_hubbot_db,
+                    "mode": self.mode,
+                    "fence_service": self.fence_service,
+                },
+            )
+
+        if not self.fence_acquired or self.fence_conn is None or self.db_lock_released:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Admission fence is not held at checkpoint '" + checkpoint + "'",
+                {"checkpoint": checkpoint},
+            )
+
+        if not self.fence_conn.in_transaction:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "SQLite BEGIN IMMEDIATE transaction dropped before checkpoint '" + checkpoint + "'",
+                {"checkpoint": checkpoint, "canonical_hubbot_db": self.canonical_hubbot_db},
+            )
+
+        # Verify canonical DB identity unchanged
+        try:
+            current_identity = _file_canonical_identity(self.canonical_hubbot_db)
+        except OSError as exc:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Failed to verify canonical DB identity at checkpoint '" + checkpoint + "': " + str(exc),
+                {"checkpoint": checkpoint, "canonical_hubbot_db": self.canonical_hubbot_db},
+            )
+        if current_identity != self.canonical_identity:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "Canonical hubbot-rust.db identity changed at checkpoint '" + checkpoint + "'",
+                {
+                    "checkpoint": checkpoint,
+                    "expected_identity": _identity_to_dict(self.canonical_identity),
+                    "actual_identity": _identity_to_dict(current_identity),
+                },
+            )
+
+        # Verify PRAGMA data_version unchanged & active_jobs == 0
+        try:
+            dv_row = self.fence_conn.execute("PRAGMA data_version").fetchone()
+            current_dv = int(dv_row[0]) if dv_row is not None else -1
+            if current_dv != self.initial_data_version:
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "hubbot-rust.db PRAGMA data_version changed during fenced deploy at checkpoint '"
+                    + checkpoint
+                    + "'",
+                    {
+                        "checkpoint": checkpoint,
+                        "initial_data_version": self.initial_data_version,
+                        "current_data_version": current_dv,
+                    },
+                )
+            active_canonical = _query_active_hubbot_jobs_on_conn(
+                conn=self.fence_conn,
+                db_label=self.canonical_hubbot_db,
+                stage=STAGE_ADMISSION_FENCE,
+                exit_code=EXIT_ADMISSION_FENCE,
+                require_table=True,
+            )
+            other_active = _check_all_dbs_for_active_hubbot_jobs(
+                plan=self.plan,
+                stage=STAGE_ADMISSION_FENCE,
+                exit_code=EXIT_ADMISSION_FENCE,
+                skip_canonical_path=self.canonical_hubbot_db,
+            )
+            combined_active: List[Dict[str, Any]] = []
+            if active_canonical:
+                combined_active.extend(active_canonical)
+            if other_active:
+                combined_active.extend(other_active)
+            if len(combined_active) > 0:
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "Active hubbot_jobs detected at fenced checkpoint '" + checkpoint + "'",
+                    {"checkpoint": checkpoint, "in_flight_jobs": combined_active},
+                )
+        except DeployStageError:
+            raise
+        except sqlite3.Error as exc:
+            raise DeployStageError(
+                STAGE_ADMISSION_FENCE,
+                EXIT_ADMISSION_FENCE,
+                "SQLite fence check failed at checkpoint '" + checkpoint + "': " + str(exc),
+                {"checkpoint": checkpoint, "canonical_hubbot_db": self.canonical_hubbot_db},
+            )
+
+        # Verify service-side fence is still intact
+        if self.mode == "quiesce_service":
+            assert self.fence_service is not None
+            rc_act, act_state, act_err = self._query_service_is_active(self.fence_service)
+            if rc_act == 0 and act_state == "active":
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "fence_service "
+                    + self.fence_service
+                    + " became active unexpectedly before checkpoint '"
+                    + checkpoint
+                    + "'",
+                    {
+                        "checkpoint": checkpoint,
+                        "fence_service": self.fence_service,
+                        "state": act_state,
+                        "stderr": act_err,
+                    },
+                )
+        elif self.mode == "http_quiesce":
+            status_url = str(self.cfg["status_url"])
+            http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
+            status_resp = _http_json_request(
+                url=status_url,
+                method="GET",
+                timeout=http_timeout,
+                stage=STAGE_ADMISSION_FENCE,
+                exit_code=EXIT_ADMISSION_FENCE,
+            )
+            admission_paused = status_resp.get("admission_paused")
+            in_flight_count = status_resp.get("in_flight")
+            if (
+                admission_paused is not True
+                or isinstance(in_flight_count, bool)
+                or not isinstance(in_flight_count, int)
+                or in_flight_count != 0
+            ):
+                raise DeployStageError(
+                    STAGE_ADMISSION_FENCE,
+                    EXIT_ADMISSION_FENCE,
+                    "HTTP quiesce fence breached at checkpoint '"
+                    + checkpoint
+                    + "' (expected admission_paused=true and in_flight=0)",
+                    {
+                        "checkpoint": checkpoint,
+                        "status_url": status_url,
+                        "response": status_resp,
+                    },
+                )
+
+        self.assertions_passed.append(checkpoint)
+
+    def release_db_lock(self) -> None:
+        """Idempotently ROLLBACK and close BEGIN IMMEDIATE connection (0 bytes written to live DB)."""
+        if self.fence_conn is None:
+            return
+        conn = self.fence_conn
+        self.fence_conn = None
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        self.db_lock_released = True
+
+    def resume_after_target_restart(self, target_service: str) -> None:
+        """Resume service-side admission strictly after target service restart completes."""
+        self.release_db_lock()
+
+        if self.mode == "quiesce_service":
+            assert self.fence_service is not None
+            if target_service == self.fence_service:
+                return
+            if self.fence_service_stopped_by_deploy and not self.fence_service_restarted_by_deploy:
+                start_timeout = float(self.cfg.get("start_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
+                try:
+                    start_proc = _run_systemctl(
+                        self.systemctl_bin,
+                        ["start", self.fence_service],
+                        timeout=start_timeout,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise DeployStageError(
+                        STAGE_RESTART_SERVICE,
+                        EXIT_RESTART_SERVICE,
+                        "Failed to restart fence_service " + self.fence_service + " after deploy: " + str(exc),
+                        {"fence_service": self.fence_service},
+                    )
+                if start_proc.returncode != 0:
+                    raise DeployStageError(
+                        STAGE_RESTART_SERVICE,
+                        EXIT_RESTART_SERVICE,
+                        "systemctl start failed for fence_service "
+                        + self.fence_service
+                        + " (rc="
+                        + str(start_proc.returncode)
+                        + ")",
+                        {
+                            "fence_service": self.fence_service,
+                            "returncode": start_proc.returncode,
+                            "stderr": start_proc.stderr.strip(),
+                        },
+                    )
+                rc_act, act_state, act_err = self._query_service_is_active(self.fence_service)
+                if rc_act != 0 or act_state != "active":
+                    raise DeployStageError(
+                        STAGE_RESTART_SERVICE,
+                        EXIT_RESTART_SERVICE,
+                        "fence_service " + self.fence_service + " is not active after restart (" + act_state + ")",
+                        {
+                            "fence_service": self.fence_service,
+                            "returncode": rc_act,
+                            "state": act_state,
+                            "stderr": act_err,
+                        },
+                    )
+                self.fence_service_restarted_by_deploy = True
+        elif self.mode == "http_quiesce":
+            if self.http_paused_by_deploy and not self.http_resumed_by_deploy:
+                resume_url = str(self.cfg["resume_url"])
+                http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
+                _http_json_request(
+                    url=resume_url,
+                    method="POST",
+                    timeout=http_timeout,
+                    stage=STAGE_RESTART_SERVICE,
+                    exit_code=EXIT_RESTART_SERVICE,
+                )
+                self.http_resumed_by_deploy = True
+
+    def cleanup_in_finally(self) -> None:
+        """Always rollback DB fence and restore stopped fence_service / paused HTTP admission."""
+        self.release_db_lock()
+
+        if (
+            self.mode == "quiesce_service"
+            and self.fence_service is not None
+            and self.fence_service_stopped_by_deploy
+            and not self.fence_service_restarted_by_deploy
+        ):
+            start_timeout = float(self.cfg.get("start_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
+            try:
+                proc = _run_systemctl(
+                    self.systemctl_bin,
+                    ["start", self.fence_service],
+                    timeout=start_timeout,
+                )
+                if proc.returncode == 0:
+                    self.fence_service_restarted_by_deploy = True
+                    self.cleanup_actions.append(
+                        {
+                            "action": "systemctl_start_fence_service",
+                            "fence_service": self.fence_service,
+                            "ok": True,
+                        }
+                    )
+                else:
+                    self.cleanup_actions.append(
+                        {
+                            "action": "systemctl_start_fence_service",
+                            "fence_service": self.fence_service,
+                            "ok": False,
+                            "returncode": proc.returncode,
+                            "stderr": proc.stderr.strip(),
+                        }
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.cleanup_actions.append(
+                    {
+                        "action": "systemctl_start_fence_service",
+                        "fence_service": self.fence_service,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+
+        if (
+            self.mode == "http_quiesce"
+            and self.http_paused_by_deploy
+            and not self.http_resumed_by_deploy
+        ):
+            resume_url = str(self.cfg["resume_url"])
+            http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
+            try:
+                _http_json_request(
+                    url=resume_url,
+                    method="POST",
+                    timeout=http_timeout,
+                    stage=STAGE_ADMISSION_FENCE,
+                    exit_code=EXIT_ADMISSION_FENCE,
+                )
+                self.http_resumed_by_deploy = True
+                self.cleanup_actions.append(
+                    {"action": "http_resume", "resume_url": resume_url, "ok": True}
+                )
+            except DeployStageError as exc:
+                self.cleanup_actions.append(
+                    {
+                        "action": "http_resume",
+                        "resume_url": resume_url,
+                        "ok": False,
+                        "error": exc.message,
+                    }
+                )
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "fence_service": self.fence_service,
+            "canonical_hubbot_db": self.canonical_hubbot_db,
+            "canonical_identity": _identity_to_dict(self.canonical_identity),
+            "fence_acquired": self.fence_acquired,
+            "db_lock_released": self.db_lock_released,
+            "initial_data_version": self.initial_data_version,
+            "assertions_passed": list(self.assertions_passed),
+            "fence_service_was_active": self.fence_service_was_active,
+            "fence_service_stopped_by_deploy": self.fence_service_stopped_by_deploy,
+            "fence_service_restarted_by_deploy": self.fence_service_restarted_by_deploy,
+            "http_paused_by_deploy": self.http_paused_by_deploy,
+            "http_resumed_by_deploy": self.http_resumed_by_deploy,
+            "cleanup_actions": list(self.cleanup_actions),
+        }
 
 
 def _maybe_inject_restore_open_fault(
@@ -1604,6 +2736,9 @@ def stage_backup_and_verify(
             src_conn.execute("PRAGMA query_only = ON")
             dst_conn = sqlite3.connect(str(dst_db_path), timeout=10.0)
             src_conn.backup(dst_conn)
+            # Convert backup copy to rollback journal mode (DELETE) so ?mode=ro restore-open
+            # ALWAYS succeeds even when live source DB is in WAL mode.
+            dst_conn.execute("PRAGMA journal_mode=DELETE")
             integrity_rows = dst_conn.execute("PRAGMA integrity_check").fetchall()
             integrity_vals = [str(r[0]) for r in integrity_rows]
             if integrity_vals != ["ok"]:
@@ -1921,6 +3056,7 @@ def stage_apply_files(
     plan: Dict[str, Any],
     state: Dict[str, Any],
     fault_hook: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    fence: Optional[_AdmissionFence] = None,
 ) -> List[Dict[str, Any]]:
     """Stage 4: Snapshot pre-deploy code, stage & fsync ALL temp files, then atomically replace with rollback."""
     backup_dir_str = state.get("backup_dir")
@@ -2089,7 +3225,21 @@ def stage_apply_files(
                     pass
         raise
 
-    # Phase 4C: Atomic replacement loop; on ANY mid-swap error, immediately roll back ONLY replaced code files
+    # Phase 4C: Assert admission fence STILL held immediately before ANY os.replace swap
+    if fence is not None:
+        try:
+            fence.assert_held("before_file_swap")
+        except Exception:
+            for item in staged_items:
+                t_path = item.get("tmp_path")
+                if t_path is not None:
+                    try:
+                        os.unlink(t_path)
+                    except OSError:
+                        pass
+            raise
+
+    # Atomic replacement loop; on ANY mid-swap error, immediately roll back ONLY replaced code files
     replaced_indices: List[int] = []
     applied: List[Dict[str, Any]] = []
     failed_item: Optional[Dict[str, Any]] = None
@@ -2177,6 +3327,11 @@ def stage_apply_files(
             },
         )
 
+    state["apply_rollback_ctx"] = {
+        "replaced_indices": list(replaced_indices),
+        "snapshots": snapshots,
+        "forbidden_db_paths": set(forbidden_db_paths),
+    }
     return applied
 
 
@@ -2184,9 +3339,75 @@ def stage_restart_service(
     plan: Dict[str, Any],
     systemctl_bin: str,
     state: Dict[str, Any],
+    fence: Optional[_AdmissionFence] = None,
 ) -> Dict[str, Any]:
-    """Stage 5: Restart target systemd service."""
+    """Stage 5: Restart target systemd service while preserving admission fence invariants."""
     service = plan["exec_check"]["service"]
+
+    # Re-assert admission fence immediately before restart; on breach, roll back code files & NEVER restart!
+    if fence is not None:
+        try:
+            fence.assert_held("before_restart")
+        except DeployStageError as fence_exc:
+            rollback_ctx = state.get("apply_rollback_ctx")
+            if isinstance(rollback_ctx, dict):
+                rolled_back_files, rollback_errors = _rollback_replaced_code_files(
+                    replaced_indices=rollback_ctx["replaced_indices"],
+                    snapshots=rollback_ctx["snapshots"],
+                    forbidden_db_paths=rollback_ctx["forbidden_db_paths"],
+                )
+                state["files_rolled_back"] = len(rolled_back_files)
+                fence_exc.details["code_rolled_back_before_restart"] = True
+                fence_exc.details["rolled_back_files"] = rolled_back_files
+                fence_exc.details["rollback_errors"] = rollback_errors
+                fence_exc.details["rollback_succeeded"] = len(rollback_errors) == 0
+                fence_exc.details["db_auto_restore_forbidden"] = DB_AUTO_RESTORE_FORBIDDEN
+            raise
+
+    same_as_fence_service = (
+        fence is not None
+        and fence.mode == "quiesce_service"
+        and fence.fence_service == service
+    )
+
+    if same_as_fence_service and fence is not None:
+        # Target IS the fence service (currently stopped): release BEGIN IMMEDIATE lock
+        # immediately before starting the new binary so startup hits zero lock contention.
+        fence.release_db_lock()
+        action = "start" if fence.fence_service_stopped_by_deploy else "restart"
+        state["restarts_invoked"] = int(state["restarts_invoked"]) + 1
+        try:
+            proc = _run_systemctl(systemctl_bin, [action, service], timeout=60.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DeployStageError(
+                STAGE_RESTART_SERVICE,
+                EXIT_RESTART_SERVICE,
+                "Failed to invoke systemctl " + action + " for " + service + ": " + str(exc),
+                {"service": service, "action": action, "systemctl_bin": systemctl_bin},
+            )
+        if proc.returncode != 0:
+            raise DeployStageError(
+                STAGE_RESTART_SERVICE,
+                EXIT_RESTART_SERVICE,
+                "systemctl " + action + " failed for " + service + " (rc=" + str(proc.returncode) + ")",
+                {
+                    "service": service,
+                    "action": action,
+                    "returncode": proc.returncode,
+                    "stdout": proc.stdout.strip(),
+                    "stderr": proc.stderr.strip(),
+                },
+            )
+        fence.fence_service_restarted_by_deploy = True
+        return {
+            "service": service,
+            "action": action,
+            "returncode": proc.returncode,
+            "same_as_fence_service": True,
+        }
+
+    # Target service != fence_service (or http_quiesce): restart target WHILE BEGIN IMMEDIATE is STILL held,
+    # then release BEGIN IMMEDIATE and resume fence_service / HTTP admission!
     state["restarts_invoked"] = int(state["restarts_invoked"]) + 1
     try:
         proc = _run_systemctl(systemctl_bin, ["restart", service], timeout=60.0)
@@ -2211,9 +3432,14 @@ def stage_restart_service(
             },
         )
 
+    if fence is not None:
+        fence.resume_after_target_restart(target_service=service)
+
     return {
         "service": service,
+        "action": "restart",
         "returncode": proc.returncode,
+        "same_as_fence_service": False,
     }
 
 
@@ -2503,6 +3729,9 @@ def run_deploy(
     current_stage = STAGE_ACQUIRE_LOCK
     current_exit = EXIT_LOCK_CONTENTION
     lock_fh: Any = None
+    fence: Optional[_AdmissionFence] = None
+    exit_code_out = EXIT_OK
+    report: Dict[str, Any] = {}
 
     try:
         if not str(backup_root).strip():
@@ -2530,7 +3759,7 @@ def run_deploy(
         )
         state["completed_stages"].append(STAGE_VALIDATE_MANIFEST)
 
-        # Stage 2: preflight_checks (disk + live systemd ExecStart + live DB required_tables + hubbot_jobs)
+        # Stage 2: preflight_checks (disk + live systemd ExecStart + live DB required_tables + canonical ID + hubbot_jobs)
         current_stage = STAGE_PREFLIGHT_CHECKS
         current_exit = EXIT_PREFLIGHT_CHECKS
         preflight_info = stage_preflight_checks(
@@ -2541,7 +3770,19 @@ def run_deploy(
         )
         state["completed_stages"].append(STAGE_PREFLIGHT_CHECKS)
 
-        # Stage 3: backup_and_verify (+ mandatory read-only restore_open)
+        # Acquire continuous service-side + SQLite BEGIN IMMEDIATE admission fence (skipped in --dry-run)
+        if not dry_run:
+            current_stage = STAGE_ADMISSION_FENCE
+            current_exit = EXIT_ADMISSION_FENCE
+            fence = _AdmissionFence(
+                plan=plan,
+                systemctl_bin=systemctl_bin,
+                state=state,
+                fault_hook=fault_hook,
+            )
+            fence.acquire()
+
+        # Stage 3: backup_and_verify (+ mandatory read-only restore_open) while fence is held
         current_stage = STAGE_BACKUP_AND_VERIFY
         current_exit = EXIT_BACKUP_AND_VERIFY
         backup_manifest = stage_backup_and_verify(
@@ -2566,6 +3807,7 @@ def run_deploy(
             )
 
         if dry_run:
+            exit_code_out = EXIT_OK
             report = {
                 "ok": True,
                 "exit_code": EXIT_OK,
@@ -2586,70 +3828,86 @@ def run_deploy(
                 ],
                 "backup_dir": state["backup_dir"],
                 "backup_manifest_path": state["backup_manifest_path"],
+                "admission_fence": {
+                    "mode": plan["admission_fence"]["mode"],
+                    "fence_service": plan["admission_fence"].get("fence_service"),
+                    "canonical_hubbot_db": plan["hubbot_db_path"],
+                    "canonical_identity": plan["canonical_hubbot_identity"],
+                    "fence_acquired": False,
+                    "dry_run_validated_only": True,
+                },
                 "preflight": preflight_info,
                 "backup_summary": {
                     "databases": len(backup_manifest["databases"]),
                     "files": len(backup_manifest["files"]),
                 },
             }
-            return EXIT_OK, report
+        else:
+            # Assert admission fence STILL held before Stage 4
+            assert fence is not None
+            current_stage = STAGE_ADMISSION_FENCE
+            current_exit = EXIT_ADMISSION_FENCE
+            fence.assert_held("before_apply")
 
-        # Stage 4: apply_files (atomic multi-file staging + code-only rollback on mid-swap failure)
-        current_stage = STAGE_APPLY_FILES
-        current_exit = EXIT_APPLY_FILES
-        applied_files = stage_apply_files(
-            plan=plan,
-            state=state,
-            fault_hook=fault_hook,
-        )
-        state["completed_stages"].append(STAGE_APPLY_FILES)
+            # Stage 4: apply_files (atomic multi-file staging + code-only rollback on mid-swap failure)
+            current_stage = STAGE_APPLY_FILES
+            current_exit = EXIT_APPLY_FILES
+            applied_files = stage_apply_files(
+                plan=plan,
+                state=state,
+                fault_hook=fault_hook,
+                fence=fence,
+            )
+            state["completed_stages"].append(STAGE_APPLY_FILES)
 
-        # Stage 5: restart_service
-        current_stage = STAGE_RESTART_SERVICE
-        current_exit = EXIT_RESTART_SERVICE
-        restart_info = stage_restart_service(
-            plan=plan,
-            systemctl_bin=systemctl_bin,
-            state=state,
-        )
-        state["completed_stages"].append(STAGE_RESTART_SERVICE)
+            # Stage 5: restart_service (re-asserts fence before restart; rolls back code on breach)
+            current_stage = STAGE_RESTART_SERVICE
+            current_exit = EXIT_RESTART_SERVICE
+            restart_info = stage_restart_service(
+                plan=plan,
+                systemctl_bin=systemctl_bin,
+                state=state,
+                fence=fence,
+            )
+            state["completed_stages"].append(STAGE_RESTART_SERVICE)
 
-        # Stage 6: post_verify
-        current_stage = STAGE_POST_VERIFY
-        current_exit = EXIT_POST_VERIFY
-        post_verify_info = stage_post_verify(
-            plan=plan,
-            systemctl_bin=systemctl_bin,
-            proc_root=proc_root,
-            health_timeout=health_timeout,
-            health_retries=health_retries,
-            health_retry_delay=health_retry_delay,
-        )
-        state["completed_stages"].append(STAGE_POST_VERIFY)
+            # Stage 6: post_verify
+            current_stage = STAGE_POST_VERIFY
+            current_exit = EXIT_POST_VERIFY
+            post_verify_info = stage_post_verify(
+                plan=plan,
+                systemctl_bin=systemctl_bin,
+                proc_root=proc_root,
+                health_timeout=health_timeout,
+                health_retries=health_retries,
+                health_retry_delay=health_retry_delay,
+            )
+            state["completed_stages"].append(STAGE_POST_VERIFY)
 
-        report = {
-            "ok": True,
-            "exit_code": EXIT_OK,
-            "failed_stage": None,
-            "error": None,
-            "dry_run": False,
-            "profile": plan["profile"],
-            "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
-            "lock_file": state["lock_file"],
-            "files_replaced": state["files_replaced"],
-            "files_rolled_back": state["files_rolled_back"],
-            "restarts_invoked": state["restarts_invoked"],
-            "completed_stages": list(state["completed_stages"]),
-            "backup_dir": state["backup_dir"],
-            "backup_manifest_path": state["backup_manifest_path"],
-            "preflight": preflight_info,
-            "applied_files": applied_files,
-            "restart": restart_info,
-            "post_verify": post_verify_info,
-        }
-        return EXIT_OK, report
+            exit_code_out = EXIT_OK
+            report = {
+                "ok": True,
+                "exit_code": EXIT_OK,
+                "failed_stage": None,
+                "error": None,
+                "dry_run": False,
+                "profile": plan["profile"],
+                "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
+                "lock_file": state["lock_file"],
+                "files_replaced": state["files_replaced"],
+                "files_rolled_back": state["files_rolled_back"],
+                "restarts_invoked": state["restarts_invoked"],
+                "completed_stages": list(state["completed_stages"]),
+                "backup_dir": state["backup_dir"],
+                "backup_manifest_path": state["backup_manifest_path"],
+                "preflight": preflight_info,
+                "applied_files": applied_files,
+                "restart": restart_info,
+                "post_verify": post_verify_info,
+            }
 
     except DeployStageError as exc:
+        exit_code_out = exc.exit_code
         report = {
             "ok": False,
             "exit_code": exc.exit_code,
@@ -2667,8 +3925,8 @@ def run_deploy(
             "backup_manifest_path": state["backup_manifest_path"],
             "details": exc.details,
         }
-        return exc.exit_code, report
     except Exception as exc:  # pragma: no cover - defensive fail-closed catchall
+        exit_code_out = current_exit
         report = {
             "ok": False,
             "exit_code": current_exit,
@@ -2686,9 +3944,13 @@ def run_deploy(
             "backup_manifest_path": state["backup_manifest_path"],
             "details": {"exception_type": type(exc).__name__},
         }
-        return current_exit, report
     finally:
+        if fence is not None:
+            fence.cleanup_in_finally()
+            report["admission_fence"] = fence.summary()
         _release_deploy_lock(lock_fh)
+
+    return exit_code_out, report
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2696,7 +3958,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Fail-closed A1 deployment preflight, verified backup, atomic multi-file apply, "
             "and post-verify guard. Enforces strict A1 profile, exclusive flock concurrency lock, "
-            "and pre-deploy systemd ExecStart verification."
+            "canonical hubbot_db_path identity verification, mandatory admission/claim fence "
+            "(quiesce_service / http_quiesce + SQLite BEGIN IMMEDIATE), and pre-deploy systemd "
+            "ExecStart verification."
         ),
         epilog=(
             "INVARIANT (db_auto_restore_forbidden=true): This tool NEVER auto-restores production "
@@ -2748,7 +4012,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hubbot-db",
         default=None,
-        help="Optional override path for hubbot-rust.db to check in-flight hubbot_jobs.",
+        help=(
+            "Optional path for hubbot-rust.db (must match canonical (realpath, st_dev, st_ino) "
+            "identity of the backed-up hubbot-rust.db in databases[])."
+        ),
     )
     parser.add_argument(
         "--health-timeout",
