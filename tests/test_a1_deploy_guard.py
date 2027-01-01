@@ -44,25 +44,6 @@ def _sha256_path(path: Path) -> str:
     return _sha256_bytes(path.read_bytes())
 
 
-class _HealthHandler(http.server.BaseHTTPRequestHandler):
-    status_code = 200
-    body = b'{"ok":true}'
-
-    def do_GET(self) -> None:
-        if self.path == "/health":
-            self.send_response(self.status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(self.body)))
-            self.end_headers()
-            self.wfile.write(self.body)
-            return
-        self.send_response(404)
-        self.end_headers()
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-
 class _SyntheticA1Env:
     """Self-contained synthetic A1 fixture with SQLite DBs, files, fake systemctl, and /proc."""
 
@@ -70,6 +51,7 @@ class _SyntheticA1Env:
         self,
         tmp_dir: Path,
         health_url: str = "http://127.0.0.1:18999/health",
+        fence_health_url: Optional[str] = None,
         journal_mode: str = "WAL",
     ) -> None:
         self.root = tmp_dir
@@ -85,6 +67,7 @@ class _SyntheticA1Env:
         self.fence_service = "peers-hubbot.service"
         self.main_pid = 4242
         self.health_url = health_url
+        self.fence_health_url = fence_health_url if fence_health_url is not None else health_url
         self.journal_mode = journal_mode
 
         for d in (
@@ -332,6 +315,7 @@ class _SyntheticA1Env:
             "admission_fence": {
                 "mode": "quiesce_service",
                 "fence_service": self.fence_service,
+                "fence_health_url": self.fence_health_url,
             },
             "backup_extra_files": [str(self.extra_env), str(self.unit_file)],
             "hubbot_db_path": str(self.hubbot_db),
@@ -428,15 +412,40 @@ class _SyntheticA1Env:
 
 
 class _LocalHealthServer:
-    """Context manager running an ephemeral local HTTP 200 /health server."""
+    """Context manager running an ephemeral local HTTP /health server with configurable status."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        status_code: int = 200,
+        body: bytes = b'{"ok":true}',
+    ) -> None:
+        self.status_code = status_code
+        self.body = body
+        self.requests_seen = 0
         self._server: Optional[http.server.ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.url = ""
 
     def __enter__(self) -> "_LocalHealthServer":
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+        srv_ref = self
+
+        class _PerServerHealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    srv_ref.requests_seen += 1
+                    self.send_response(srv_ref.status_code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(srv_ref.body)))
+                    self.end_headers()
+                    self.wfile.write(srv_ref.body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PerServerHealthHandler)
         port = self._server.server_address[1]
         self.url = "http://127.0.0.1:" + str(port) + "/health"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -447,91 +456,6 @@ class _LocalHealthServer:
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
-
-
-class _LocalHttpQuiesceServer:
-    """Ephemeral local HTTP server simulating http_quiesce pause/status/resume control endpoints."""
-
-    def __init__(self) -> None:
-        self.admission_paused = False
-        self.in_flight = 0
-        self.pause_calls = 0
-        self.status_calls = 0
-        self.resume_calls = 0
-        self._server: Optional[http.server.ThreadingHTTPServer] = None
-        self._thread: Optional[threading.Thread] = None
-        self.base_url = ""
-
-    def __enter__(self) -> "_LocalHttpQuiesceServer":
-        ctrl = self
-
-        class _QuiesceHandler(http.server.BaseHTTPRequestHandler):
-            def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                content_len = int(self.headers.get("Content-Length", "0"))
-                if content_len > 0:
-                    self.rfile.read(content_len)
-                if self.path == "/pause":
-                    ctrl.pause_calls += 1
-                    ctrl.admission_paused = True
-                    self._send_json(
-                        200,
-                        {"admission_paused": ctrl.admission_paused, "in_flight": ctrl.in_flight},
-                    )
-                    return
-                if self.path == "/resume":
-                    ctrl.resume_calls += 1
-                    ctrl.admission_paused = False
-                    self._send_json(
-                        200,
-                        {"admission_paused": ctrl.admission_paused, "in_flight": ctrl.in_flight},
-                    )
-                    return
-                self._send_json(404, {"error": "not found"})
-
-            def do_GET(self) -> None:
-                if self.path == "/status":
-                    ctrl.status_calls += 1
-                    self._send_json(
-                        200,
-                        {"admission_paused": ctrl.admission_paused, "in_flight": ctrl.in_flight},
-                    )
-                    return
-                self._send_json(404, {"error": "not found"})
-
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuiesceHandler)
-        port = self._server.server_address[1]
-        self.base_url = "http://127.0.0.1:" + str(port)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-
-    @property
-    def pause_url(self) -> str:
-        return self.base_url + "/pause"
-
-    @property
-    def status_url(self) -> str:
-        return self.base_url + "/status"
-
-    @property
-    def resume_url(self) -> str:
-        return self.base_url + "/resume"
 
 
 class TestA1DeployGuard(unittest.TestCase):
@@ -844,6 +768,11 @@ class TestA1DeployGuard(unittest.TestCase):
                 self.assertEqual(pv["actual_executed_sha256"], _sha256_bytes(env.v2_broker_bytes))
                 self.assertEqual(pv["health"]["status"], 200)
                 self.assertEqual([d["quick_check"] for d in pv["db_quick_checks"]], ["ok", "ok"])
+                self.assertEqual(report["fence_initial_state"], "active")
+                self.assertTrue(report["fence_recovery_ok"])
+                self.assertTrue(report["fence_readiness_ok"])
+                self.assertEqual(report["fence_service_final_state"], "active")
+                self.assertFalse(report["manual_action_required"])
 
     def test_11_post_verify_catches_proc_executing_wrong_script_after_restart(self) -> None:
         with _LocalHealthServer() as health_srv:
@@ -864,87 +793,94 @@ class TestA1DeployGuard(unittest.TestCase):
                 )
 
     def test_12_python39_ast_and_tokenize_compatibility(self) -> None:
-        source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        py_files = [
+            DEPLOY_SCRIPT,
+            REPO_ROOT / "tests" / "test_a1_deploy_guard.py",
+            REPO_ROOT / "tests" / "test_a1_deploy_guard_real_process.py",
+        ]
+        for py_path in py_files:
+            with self.subTest(file=py_path.name):
+                source = py_path.read_text(encoding="utf-8")
 
-        # 1. Must parse cleanly with Python 3.9 grammar
-        tree = ast.parse(source, filename=str(DEPLOY_SCRIPT), feature_version=(3, 9))
+                # 1. Must parse cleanly with Python 3.9 grammar
+                tree = ast.parse(source, filename=str(py_path), feature_version=(3, 9))
 
-        # 2. Must NOT use `from __future__ import annotations`
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
-                imported = [alias.name for alias in node.names]
-                self.assertNotIn(
-                    "annotations",
-                    imported,
-                    "from __future__ import annotations is forbidden for strict Python 3.9 compatibility",
-                )
-
-        # 3. Must NOT use PEP 604 `X | Y` BitOr inside any type annotation
-        def _assert_no_bitor_annotation(ann_node: Optional[ast.AST], ctx: str) -> None:
-            if ann_node is None:
-                return
-            for sub in ast.walk(ann_node):
-                if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
-                    self.fail("PEP 604 BitOr union found in annotation (" + ctx + ")")
-
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _assert_no_bitor_annotation(node.returns, "return of " + node.name)
-                all_args = (
-                    list(getattr(node.args, "posonlyargs", []))
-                    + list(node.args.args)
-                    + list(node.args.kwonlyargs)
-                )
-                if node.args.vararg is not None:
-                    all_args.append(node.args.vararg)
-                if node.args.kwarg is not None:
-                    all_args.append(node.args.kwarg)
-                for arg in all_args:
-                    _assert_no_bitor_annotation(arg.annotation, node.name + "." + arg.arg)
-            elif isinstance(node, ast.AnnAssign):
-                _assert_no_bitor_annotation(node.annotation, "AnnAssign line " + str(node.lineno))
-
-        # 4. Must NOT contain backslashes inside f-string expressions (PEP 701 / 3.12+ only)
-        lines = source.splitlines(keepends=True)
-
-        def _slice_node(n: ast.AST) -> str:
-            seg = ast.get_source_segment(source, n)
-            if seg is not None:
-                return seg
-            lineno = getattr(n, "lineno", 1) - 1
-            end_lineno = getattr(n, "end_lineno", lineno + 1) - 1
-            col = getattr(n, "col_offset", 0)
-            end_col = getattr(n, "end_col_offset", None)
-            if lineno == end_lineno:
-                return lines[lineno][col:end_col]
-            parts = [lines[lineno][col:]]
-            parts.extend(lines[lineno + 1 : end_lineno])
-            parts.append(lines[end_lineno][:end_col])
-            return "".join(parts)
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.JoinedStr):
-                for val in node.values:
-                    if isinstance(val, ast.FormattedValue):
-                        expr_src = _slice_node(val)
+                # 2. Must NOT use `from __future__ import annotations`
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                        imported = [alias.name for alias in node.names]
                         self.assertNotIn(
-                            "\\",
-                            expr_src,
-                            "Backslash inside f-string expression forbidden in Python 3.9: " + expr_src,
+                            "annotations",
+                            imported,
+                            "from __future__ import annotations is forbidden for strict Python 3.9 compatibility",
                         )
 
-        # 5. Tokenize verification (also rejects datetime.UTC which is Python 3.11+)
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-        self.assertGreater(len(tokens), 0)
-        for idx in range(len(tokens) - 2):
-            if (
-                tokens[idx].type == tokenize.NAME
-                and tokens[idx].string == "datetime"
-                and tokens[idx + 1].string == "."
-                and tokens[idx + 2].type == tokenize.NAME
-                and tokens[idx + 2].string == "UTC"
-            ):
-                self.fail("datetime.UTC is Python 3.11+ only; use datetime.timezone.utc")
+                # 3. Must NOT use PEP 604 `X | Y` BitOr inside any type annotation
+                def _assert_no_bitor_annotation(ann_node: Optional[ast.AST], ctx: str) -> None:
+                    if ann_node is None:
+                        return
+                    for sub in ast.walk(ann_node):
+                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                            self.fail("PEP 604 BitOr union found in annotation (" + ctx + ")")
+
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _assert_no_bitor_annotation(node.returns, "return of " + node.name)
+                        all_args = (
+                            list(getattr(node.args, "posonlyargs", []))
+                            + list(node.args.args)
+                            + list(node.args.kwonlyargs)
+                        )
+                        if node.args.vararg is not None:
+                            all_args.append(node.args.vararg)
+                        if node.args.kwarg is not None:
+                            all_args.append(node.args.kwarg)
+                        for arg in all_args:
+                            _assert_no_bitor_annotation(arg.annotation, node.name + "." + arg.arg)
+                    elif isinstance(node, ast.AnnAssign):
+                        _assert_no_bitor_annotation(node.annotation, "AnnAssign line " + str(node.lineno))
+
+                # 4. Must NOT contain backslashes inside f-string expressions (PEP 701 / 3.12+ only)
+                lines = source.splitlines(keepends=True)
+
+                def _slice_node(n: ast.AST) -> str:
+                    seg = ast.get_source_segment(source, n)
+                    if seg is not None:
+                        return seg
+                    lineno = getattr(n, "lineno", 1) - 1
+                    end_lineno = getattr(n, "end_lineno", lineno + 1) - 1
+                    col = getattr(n, "col_offset", 0)
+                    end_col = getattr(n, "end_col_offset", None)
+                    if lineno == end_lineno:
+                        return lines[lineno][col:end_col]
+                    parts = [lines[lineno][col:]]
+                    parts.extend(lines[lineno + 1 : end_lineno])
+                    parts.append(lines[end_lineno][:end_col])
+                    return "".join(parts)
+
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.JoinedStr):
+                        for val in node.values:
+                            if isinstance(val, ast.FormattedValue):
+                                expr_src = _slice_node(val)
+                                self.assertNotIn(
+                                    "\\",
+                                    expr_src,
+                                    "Backslash inside f-string expression forbidden in Python 3.9: " + expr_src,
+                                )
+
+                # 5. Tokenize verification (also rejects datetime.UTC which is Python 3.11+)
+                tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+                self.assertGreater(len(tokens), 0)
+                for idx in range(len(tokens) - 2):
+                    if (
+                        tokens[idx].type == tokenize.NAME
+                        and tokens[idx].string == "datetime"
+                        and tokens[idx + 1].string == "."
+                        and tokens[idx + 2].type == tokenize.NAME
+                        and tokens[idx + 2].string == "UTC"
+                    ):
+                        self.fail("datetime.UTC is Python 3.11+ only; use datetime.timezone.utc")
 
     def test_13_fault_empty_databases_list(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1363,71 +1299,79 @@ class TestA1DeployGuard(unittest.TestCase):
         """
         for jmode in ("DELETE", "WAL"):
             with self.subTest(journal_mode=jmode, variant="python_hook"):
-                with tempfile.TemporaryDirectory() as td:
-                    env = _SyntheticA1Env(Path(td), journal_mode=jmode)
-
-                    def prefence_commit_hook(event: str, ctx: Dict[str, Any]) -> None:
-                        if event == "before_fence_acquire":
-                            wconn = sqlite3.connect(str(env.hubbot_db), timeout=5.0)
-                            try:
-                                wconn.execute(
-                                    "INSERT INTO hubbot_jobs (title, status) VALUES ('stop-window-race', 'running')"
-                                )
-                                wconn.commit()
-                            finally:
-                                wconn.close()
-
-                    rc, report = env.run_python_api(fault_hook=prefence_commit_hook)
-                    self.assertEqual(rc, 21)
-                    self.assertFalse(report["ok"])
-                    self.assertEqual(report["failed_stage"], "admission_fence")
-                    self.assertEqual(report["files_replaced"], 0)
-                    self.assertEqual(report["restarts_invoked"], 0)
-                    self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
-                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
-
-                    # Live DB preserved intact (committed running job row still present, integrity ok)
-                    chk = sqlite3.connect(str(env.hubbot_db))
-                    try:
-                        self.assertEqual(
-                            [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()],
-                            ["ok"],
+                with _LocalHealthServer() as health_srv:
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(
+                            Path(td), health_url=health_srv.url, journal_mode=jmode
                         )
-                        running_rows = chk.execute(
-                            "SELECT title FROM hubbot_jobs WHERE status = 'running'"
-                        ).fetchall()
-                        self.assertEqual(running_rows, [("stop-window-race",)])
-                    finally:
-                        chk.close()
 
-                    # fence_service restarted cleanly in finally:
-                    self.assertEqual(env.service_state(env.fence_service), "active")
-                    self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
-                    self.assertTrue(report["admission_fence"]["db_lock_released"])
+                        def prefence_commit_hook(event: str, ctx: Dict[str, Any]) -> None:
+                            if event == "before_fence_acquire":
+                                wconn = sqlite3.connect(str(env.hubbot_db), timeout=5.0)
+                                try:
+                                    wconn.execute(
+                                        "INSERT INTO hubbot_jobs (title, status) VALUES ('stop-window-race', 'running')"
+                                    )
+                                    wconn.commit()
+                                finally:
+                                    wconn.close()
+
+                        rc, report = env.run_python_api(fault_hook=prefence_commit_hook)
+                        self.assertEqual(rc, 21)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "admission_fence")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+                        # Live DB preserved intact (committed running job row still present, integrity ok)
+                        chk = sqlite3.connect(str(env.hubbot_db))
+                        try:
+                            self.assertEqual(
+                                [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()],
+                                ["ok"],
+                            )
+                            running_rows = chk.execute(
+                                "SELECT title FROM hubbot_jobs WHERE status = 'running'"
+                            ).fetchall()
+                            self.assertEqual(running_rows, [("stop-window-race",)])
+                        finally:
+                            chk.close()
+
+                        # fence_service restarted cleanly in finally:
+                        self.assertEqual(env.service_state(env.fence_service), "active")
+                        self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+                        self.assertTrue(report["fence_readiness_ok"])
+                        self.assertTrue(report["admission_fence"]["db_lock_released"])
 
             with self.subTest(journal_mode=jmode, variant="cli_during_systemctl_stop"):
-                with tempfile.TemporaryDirectory() as td:
-                    env = _SyntheticA1Env(Path(td), journal_mode=jmode)
-                    insert_cmd = (
-                        sys.executable
-                        + ' -c "import sqlite3; c=sqlite3.connect(\''
-                        + str(env.hubbot_db)
-                        + "'); c.execute(\\\"INSERT INTO hubbot_jobs (title, status) "
-                        + "VALUES ('stop-cli-race', 'claimed')\\\"); c.commit(); c.close()\""
-                    )
-                    env.set_fake_systemctl(on_stop_shell=insert_cmd)
+                with _LocalHealthServer() as health_srv:
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(
+                            Path(td), health_url=health_srv.url, journal_mode=jmode
+                        )
+                        insert_cmd = (
+                            sys.executable
+                            + ' -c "import sqlite3; c=sqlite3.connect(\''
+                            + str(env.hubbot_db)
+                            + "'); c.execute(\\\"INSERT INTO hubbot_jobs (title, status) "
+                            + "VALUES ('stop-cli-race', 'claimed')\\\"); c.commit(); c.close()\""
+                        )
+                        env.set_fake_systemctl(on_stop_shell=insert_cmd)
 
-                    rc, report, _ = env.run_cli()
-                    self.assertEqual(rc, 21)
-                    self.assertFalse(report["ok"])
-                    self.assertEqual(report["failed_stage"], "admission_fence")
-                    self.assertEqual(report["files_replaced"], 0)
-                    self.assertEqual(report["restarts_invoked"], 0)
-                    self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
-                    self.assertEqual(report["details"]["in_flight_jobs"][0]["status"], "claimed")
-                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
-                    self.assertEqual(env.service_state(env.fence_service), "active")
-                    self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+                        rc, report, _ = env.run_cli()
+                        self.assertEqual(rc, 21)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "admission_fence")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
+                        self.assertEqual(report["details"]["in_flight_jobs"][0]["status"], "claimed")
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+                        self.assertEqual(env.service_state(env.fence_service), "active")
+                        self.assertTrue(report["admission_fence"]["fence_service_restarted_by_deploy"])
+                        self.assertTrue(report["fence_readiness_ok"])
 
     def test_27_regression_maradot_bypass2_hubbot_db_path_override_mismatch(self) -> None:
         """Exact Maradot Bypass #2: real hubbot-rust.db has running job, empty fake DB passed as hubbot_db_path.
@@ -1602,10 +1546,11 @@ class TestA1DeployGuard(unittest.TestCase):
                 ("mode_none", {"mode": "none"}),
                 ("mode_unknown", {"mode": "best_effort"}),
                 ("quiesce_missing_service", {"mode": "quiesce_service"}),
-                ("http_missing_resume", {
+                ("mode_http_quiesce_rejected", {
                     "mode": "http_quiesce",
                     "pause_url": "http://127.0.0.1:9999/pause",
                     "status_url": "http://127.0.0.1:9999/status",
+                    "resume_url": "http://127.0.0.1:9999/resume",
                 }),
             ]
             for label, bad_fence in bad_cases:
@@ -1678,11 +1623,12 @@ class TestA1DeployGuard(unittest.TestCase):
                 finally:
                     chk.close()
 
-            # Case B: Deploying fence_service itself (target_service == fence_service)
+            # Case B: Deploying fence_service itself (target_service == fence_service; fence_health_url optional)
             with tempfile.TemporaryDirectory() as td:
                 env = _SyntheticA1Env(Path(td), health_url=health_srv.url, journal_mode="WAL")
                 manifest = env.default_manifest()
                 manifest["exec_check"]["service"] = env.fence_service
+                del manifest["admission_fence"]["fence_health_url"]
                 env.write_manifest(manifest)
 
                 rc2, report2, _ = env.run_cli()
@@ -1693,97 +1639,32 @@ class TestA1DeployGuard(unittest.TestCase):
                 self.assertTrue(report2["restart"]["same_as_fence_service"])
                 self.assertEqual(report2["restart"]["action"], "start")
                 self.assertEqual(env.service_state(env.fence_service), "active")
+                self.assertTrue(report2["fence_readiness_ok"])
                 self.assertTrue(report2["admission_fence"]["db_lock_released"])
 
-    def test_31_http_quiesce_mode_happy_path_and_mid_deploy_breach(self) -> None:
-        """http_quiesce happy path + breach before Stage 4 (0 replaced) + breach before Stage 5 (code rolled back)."""
+    def test_31_http_quiesce_mode_is_rejected_fail_closed(self) -> None:
+        """mode='http_quiesce' is completely removed and MUST fail closed in Stage 1 (rc=10, 0 mutations)."""
         with _LocalHealthServer() as health_srv:
-            # Case A: Happy path
-            with _LocalHttpQuiesceServer() as qsrv:
-                with tempfile.TemporaryDirectory() as td:
-                    env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
-                    manifest = env.default_manifest()
-                    manifest["admission_fence"] = {
-                        "mode": "http_quiesce",
-                        "pause_url": qsrv.pause_url,
-                        "status_url": qsrv.status_url,
-                        "resume_url": qsrv.resume_url,
-                    }
-                    env.write_manifest(manifest)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                manifest = env.default_manifest()
+                manifest["admission_fence"] = {
+                    "mode": "http_quiesce",
+                    "pause_url": "http://127.0.0.1:19991/pause",
+                    "status_url": "http://127.0.0.1:19991/status",
+                    "resume_url": "http://127.0.0.1:19991/resume",
+                }
+                env.write_manifest(manifest)
 
-                    rc, report, _ = env.run_cli()
-                    self.assertEqual(rc, 0)
-                    self.assertTrue(report["ok"])
-                    self.assertEqual(report["files_replaced"], 2)
-                    self.assertEqual(report["restarts_invoked"], 1)
-                    self.assertEqual(qsrv.pause_calls, 1)
-                    self.assertGreaterEqual(qsrv.status_calls, 3)
-                    self.assertEqual(qsrv.resume_calls, 1)
-                    self.assertFalse(qsrv.admission_paused)
-                    self.assertTrue(report["admission_fence"]["http_paused_by_deploy"])
-                    self.assertTrue(report["admission_fence"]["http_resumed_by_deploy"])
-                    self.assertTrue(report["admission_fence"]["db_lock_released"])
-
-            # Case B: admission_paused drops to False BEFORE Stage 4 -> 0 replaced, 0 restarts, resume_url still called!
-            with _LocalHttpQuiesceServer() as qsrv:
-                with tempfile.TemporaryDirectory() as td:
-                    env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
-                    manifest = env.default_manifest()
-                    manifest["admission_fence"] = {
-                        "mode": "http_quiesce",
-                        "pause_url": qsrv.pause_url,
-                        "status_url": qsrv.status_url,
-                        "resume_url": qsrv.resume_url,
-                    }
-                    env.write_manifest(manifest)
-
-                    def drop_pause_before_apply(event: str, ctx: Dict[str, Any]) -> None:
-                        if event == "before_fence_assert" and ctx.get("checkpoint") == "before_apply":
-                            qsrv.admission_paused = False
-
-                    rc_b, report_b = env.run_python_api(fault_hook=drop_pause_before_apply)
-                    self.assertEqual(rc_b, 21)
-                    self.assertFalse(report_b["ok"])
-                    self.assertEqual(report_b["failed_stage"], "admission_fence")
-                    self.assertEqual(report_b["files_replaced"], 0)
-                    self.assertEqual(report_b["restarts_invoked"], 0)
-                    self.assertEqual(qsrv.pause_calls, 1)
-                    self.assertEqual(qsrv.resume_calls, 1)
-                    self.assertTrue(report_b["admission_fence"]["http_resumed_by_deploy"])
-                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
-
-            # Case C: admission_paused drops to False right BEFORE Stage 5 restart -> code rolled back, 0 restarts, resume_url called!
-            with _LocalHttpQuiesceServer() as qsrv:
-                with tempfile.TemporaryDirectory() as td:
-                    env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
-                    hubbot_sha_before = _sha256_path(env.hubbot_db)
-                    manifest = env.default_manifest()
-                    manifest["admission_fence"] = {
-                        "mode": "http_quiesce",
-                        "pause_url": qsrv.pause_url,
-                        "status_url": qsrv.status_url,
-                        "resume_url": qsrv.resume_url,
-                    }
-                    env.write_manifest(manifest)
-
-                    def drop_pause_before_restart(event: str, ctx: Dict[str, Any]) -> None:
-                        if event == "before_fence_assert" and ctx.get("checkpoint") == "before_restart":
-                            qsrv.admission_paused = False
-
-                    rc_c, report_c = env.run_python_api(fault_hook=drop_pause_before_restart)
-                    self.assertEqual(rc_c, 21)
-                    self.assertFalse(report_c["ok"])
-                    self.assertEqual(report_c["failed_stage"], "admission_fence")
-                    self.assertEqual(report_c["files_rolled_back"], 2)
-                    self.assertEqual(report_c["restarts_invoked"], 0)
-                    self.assertTrue(report_c["details"]["code_rolled_back_before_restart"])
-                    self.assertTrue(report_c["details"]["rollback_succeeded"])
-                    self.assertEqual(env.dest_broker.read_bytes(), env.v1_broker_bytes)
-                    self.assertEqual(env.dest_org.read_bytes(), env.v1_org_bytes)
-                    self.assertEqual(_sha256_path(env.hubbot_db), hubbot_sha_before)
-                    self.assertEqual(env.systemctl_restart_invocations(), [])
-                    self.assertEqual(qsrv.resume_calls, 1)
-                    self.assertTrue(report_c["admission_fence"]["http_resumed_by_deploy"])
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 10)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "validate_manifest")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertEqual(report["details"]["mode"], "http_quiesce")
+                self.assertEqual(report["details"]["allowed_modes"], ["quiesce_service"])
+                env.assert_zero_mutations(self)
 
     def test_32_fence_stop_timeout_still_active_and_degraded_recovery(self) -> None:
         """Cover fence_service stop edge cases: timeout, rc=0 still-active, and stop failure leaving service down."""
@@ -1938,52 +1819,257 @@ class TestA1DeployGuard(unittest.TestCase):
         import signal as _sig
         import time as _time
 
+        with _LocalHealthServer() as health_srv:
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                ready_file = Path(td) / "sigint_ready.json"
+                cmd = [
+                    str(WRAPPER_SCRIPT),
+                    "--manifest",
+                    str(env.manifest_path),
+                    "--backup-root",
+                    str(env.backup_root),
+                    "--systemctl-bin",
+                    str(env.fake_systemctl),
+                    "--proc-root",
+                    str(env.proc_root),
+                ]
+                run_env = os.environ.copy()
+                run_env["A1_DEPLOY_PYTHON"] = sys.executable
+                run_env["A1_DEPLOY_FAULT_INJECT"] = "pause_in_stage3_until_signal:" + str(ready_file)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                    env=run_env,
+                )
+                try:
+                    deadline = _time.monotonic() + 10.0
+                    while _time.monotonic() < deadline and not ready_file.is_file():
+                        _time.sleep(0.05)
+                    self.assertTrue(ready_file.is_file())
+                    os.kill(proc.pid, _sig.SIGINT)
+                    out, _ = proc.communicate(timeout=15)
+                    self.assertEqual(proc.returncode, 130)
+                    report = json.loads(out)
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["interrupted_by_signal"], "SIGINT")
+                    self.assertEqual(report["files_replaced"], 0)
+                    self.assertEqual(report["restarts_invoked"], 0)
+                    self.assertTrue(report["fence_recovery_ok"])
+                    self.assertTrue(report["fence_readiness_ok"])
+                    self.assertEqual(report["fence_service_final_state"], "active")
+                    self.assertTrue(report["admission_fence"]["db_lock_released"])
+                    self.assertEqual(env.service_state(env.fence_service), "active")
+                    env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+    def test_35_initial_fence_service_non_active_states_fail_closed(self) -> None:
+        """Initial fence_service in ANY non-active state fails closed rc=21 without calling systemctl stop."""
+        non_active_states = ("inactive", "deactivating", "activating", "reloading", "failed", "unknown")
+        with _LocalHealthServer() as health_srv:
+            for bad_state in non_active_states:
+                with self.subTest(fence_initial_state=bad_state):
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                        env.set_service_state(env.fence_service, bad_state)
+
+                        rc, report, _ = env.run_cli()
+                        self.assertEqual(rc, 21)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "admission_fence")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(report["fence_initial_state"], bad_state)
+                        self.assertEqual(report["fence_service_final_state"], bad_state)
+                        self.assertEqual(report["details"]["fence_initial_state"], bad_state)
+                        self.assertEqual(report["details"]["fence_service_final_state"], bad_state)
+                        self.assertFalse(report["fence_recovery_attempted"])
+                        self.assertEqual(env.systemctl_stop_invocations(), [])
+                        self.assertEqual(env.systemctl_start_invocations(), [])
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_36_initial_target_service_non_active_states_fail_closed(self) -> None:
+        """Initial target_service in ANY non-active state fails closed rc=20 before touching fence or files."""
+        non_active_states = ("activating", "deactivating", "failed", "inactive", "reloading", "unknown")
+        with _LocalHealthServer() as health_srv:
+            for bad_state in non_active_states:
+                with self.subTest(target_initial_state=bad_state):
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                        env.set_service_state(env.service, bad_state)
+
+                        rc, report, _ = env.run_cli()
+                        self.assertEqual(rc, 20)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "preflight_checks")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(report["details"]["target_initial_state"], bad_state)
+                        self.assertEqual(env.systemctl_stop_invocations(), [])
+                        self.assertEqual(env.systemctl_start_invocations(), [])
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_37_post_stop_and_intermediate_fence_non_inactive_states_fail_closed(self) -> None:
+        """Post-stop, before_apply, and before_restart strictly require fence_service == 'inactive'."""
+        non_inactive_states = ("deactivating", "activating", "reloading", "failed", "unknown")
+        with _LocalHealthServer() as health_srv:
+            for bad_state in non_inactive_states:
+                # Case A: Post-stop leaves fence_service in non-inactive state (even with stop rc=0) -> rc=21, 0 replaced
+                with self.subTest(phase="post_stop", state=bad_state):
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                        orig_ctl = Path(td) / "bin" / "orig_systemctl"
+                        env.fake_systemctl.rename(orig_ctl)
+                        bad_stop_ctl = (
+                            "#!/usr/bin/env bash\n"
+                            'if [[ "${1:-}" == "stop" && "${2:-}" == "' + env.fence_service + '" ]]; then\n'
+                            '  echo "' + bad_state + '" > "' + str(env.systemd_state_dir / (env.fence_service + ".state")) + '"\n'
+                            "  exit 0\n"
+                            "fi\n"
+                            'exec "' + str(orig_ctl) + '" "$@"\n'
+                        )
+                        env.fake_systemctl.write_text(bad_stop_ctl, encoding="utf-8")
+                        os.chmod(str(env.fake_systemctl), 0o755)
+
+                        rc, report, _ = env.run_cli()
+                        self.assertEqual(rc, 21)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "admission_fence")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(report["details"]["state"], bad_state)
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+                # Case B: Intermediate checkpoints before_apply & before_file_swap see non-inactive state -> rc=21, 0 replaced
+                for checkpoint_name in ("before_apply", "before_file_swap"):
+                    with self.subTest(phase=checkpoint_name, state=bad_state):
+                        with tempfile.TemporaryDirectory() as td:
+                            env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+
+                            def drift_at_checkpoint(
+                                event: str,
+                                ctx: Dict[str, Any],
+                                target_cp: str = checkpoint_name,
+                            ) -> None:
+                                if event == "before_fence_assert" and ctx.get("checkpoint") == target_cp:
+                                    env.set_service_state(env.fence_service, bad_state)
+
+                            rc, report = env.run_python_api(fault_hook=drift_at_checkpoint)
+                            self.assertEqual(rc, 21)
+                            self.assertFalse(report["ok"])
+                            self.assertEqual(report["failed_stage"], "admission_fence")
+                            self.assertEqual(report["files_replaced"], 0)
+                            self.assertEqual(report["restarts_invoked"], 0)
+                            self.assertEqual(report["details"]["checkpoint"], checkpoint_name)
+                            self.assertEqual(report["details"]["state"], bad_state)
+                            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+                # Case C: Intermediate checkpoint before_restart sees non-inactive state -> rolls back code, 0 restarts
+                with self.subTest(phase="before_restart", state=bad_state):
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                        hubbot_sha_before = _sha256_path(env.hubbot_db)
+
+                        def drift_before_restart(event: str, ctx: Dict[str, Any]) -> None:
+                            if event == "before_fence_assert" and ctx.get("checkpoint") == "before_restart":
+                                env.set_service_state(env.fence_service, bad_state)
+
+                        rc, report = env.run_python_api(fault_hook=drift_before_restart)
+                        self.assertEqual(rc, 21)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "admission_fence")
+                        self.assertEqual(report["files_rolled_back"], 2)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(report["details"]["checkpoint"], "before_restart")
+                        self.assertEqual(report["details"]["state"], bad_state)
+                        self.assertTrue(report["details"]["code_rolled_back_before_restart"])
+                        self.assertTrue(report["details"]["rollback_succeeded"])
+                        self.assertEqual(env.dest_broker.read_bytes(), env.v1_broker_bytes)
+                        self.assertEqual(env.dest_org.read_bytes(), env.v1_org_bytes)
+                        self.assertEqual(_sha256_path(env.hubbot_db), hubbot_sha_before)
+                        self.assertEqual(env.systemctl_restart_invocations(), [])
+
+    def test_38_omitted_or_invalid_fence_health_url_fails_closed_in_a1_profile(self) -> None:
+        """When target_service != fence_service, omitting or invalidating fence_health_url fails Stage 1 (rc=10)."""
+        bad_values: List[Tuple[str, Any]] = [
+            ("omitted", "__OMIT__"),
+            ("null", None),
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("non_http_scheme", "ftp://127.0.0.1:9000/health"),
+            ("missing_host", "http:///health"),
+        ]
         with tempfile.TemporaryDirectory() as td:
             env = _SyntheticA1Env(Path(td))
-            ready_file = Path(td) / "sigint_ready.json"
-            cmd = [
-                str(WRAPPER_SCRIPT),
-                "--manifest",
-                str(env.manifest_path),
-                "--backup-root",
-                str(env.backup_root),
-                "--systemctl-bin",
-                str(env.fake_systemctl),
-                "--proc-root",
-                str(env.proc_root),
-            ]
-            run_env = os.environ.copy()
-            run_env["A1_DEPLOY_PYTHON"] = sys.executable
-            run_env["A1_DEPLOY_FAULT_INJECT"] = "pause_in_stage3_until_signal:" + str(ready_file)
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                env=run_env,
-            )
-            try:
-                deadline = _time.monotonic() + 10.0
-                while _time.monotonic() < deadline and not ready_file.is_file():
-                    _time.sleep(0.05)
-                self.assertTrue(ready_file.is_file())
-                os.kill(proc.pid, _sig.SIGINT)
-                out, _ = proc.communicate(timeout=15)
-                self.assertEqual(proc.returncode, 130)
-                report = json.loads(out)
+            for label, bad_val in bad_values:
+                with self.subTest(case=label):
+                    manifest = env.default_manifest()
+                    if bad_val == "__OMIT__":
+                        del manifest["admission_fence"]["fence_health_url"]
+                    else:
+                        manifest["admission_fence"]["fence_health_url"] = bad_val
+                    env.write_manifest(manifest)
+
+                    rc, report, _ = env.run_cli()
+                    self.assertEqual(rc, 10)
+                    self.assertFalse(report["ok"])
+                    self.assertEqual(report["failed_stage"], "validate_manifest")
+                    self.assertEqual(report["files_replaced"], 0)
+                    self.assertEqual(report["restarts_invoked"], 0)
+                    env.assert_zero_mutations(self)
+
+    def test_39_fence_recovery_active_but_health_url_503_never_returns_zero(self) -> None:
+        """Post-recovery fence_service active BUT fence_health_url returns 503 -> rc=55, fence_readiness_ok=false."""
+        with _LocalHealthServer(status_code=200) as target_health, _LocalHealthServer(
+            status_code=503, body=b'{"ok":false,"error":"degraded"}'
+        ) as fence_health_503:
+            # Case A: After deploy success -> rc=55 (NEVER 0!)
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(
+                    Path(td),
+                    health_url=target_health.url,
+                    fence_health_url=fence_health_503.url,
+                )
+                rc, report, _ = env.run_cli(
+                    extra_args=["--health-retries", "2", "--health-retry-delay", "0.05"]
+                )
+                self.assertEqual(rc, 55)
                 self.assertFalse(report["ok"])
-                self.assertEqual(report["interrupted_by_signal"], "SIGINT")
-                self.assertEqual(report["files_replaced"], 0)
-                self.assertEqual(report["restarts_invoked"], 0)
-                self.assertTrue(report["fence_recovery_ok"])
+                self.assertEqual(report["failed_stage"], "fence_recovery")
+                self.assertTrue(report["target_service_restarted"])
+                self.assertTrue(report["fence_recovery_attempted"])
+                self.assertFalse(report["fence_recovery_ok"])
+                self.assertFalse(report["fence_readiness_ok"])
                 self.assertEqual(report["fence_service_final_state"], "active")
-                self.assertTrue(report["admission_fence"]["db_lock_released"])
-                self.assertEqual(env.service_state(env.fence_service), "active")
+                self.assertTrue(report["manual_action_required"])
+                self.assertGreaterEqual(fence_health_503.requests_seen, 2)
+
+            # Case B: On abort error path (Stage 3 restore_open failure) -> preserves rc=31 + readiness failure
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(
+                    Path(td),
+                    health_url=target_health.url,
+                    fence_health_url=fence_health_503.url,
+                )
+                rc_b, report_b, _ = env.run_cli(
+                    extra_args=["--health-retries", "2", "--health-retry-delay", "0.05"],
+                    env_overrides={"A1_DEPLOY_FAULT_INJECT": "corrupt_backup_before_restore_open"},
+                )
+                self.assertEqual(rc_b, 31)
+                self.assertFalse(report_b["ok"])
+                self.assertEqual(report_b["failed_stage"], "restore_open")
+                self.assertFalse(report_b["target_service_restarted"])
+                self.assertTrue(report_b["fence_recovery_attempted"])
+                self.assertFalse(report_b["fence_recovery_ok"])
+                self.assertFalse(report_b["fence_readiness_ok"])
+                self.assertEqual(report_b["fence_service_final_state"], "active")
+                self.assertTrue(report_b["manual_action_required"])
                 env.assert_zero_mutations(self, allow_readonly_systemctl=True)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
 
 
 if __name__ == "__main__":

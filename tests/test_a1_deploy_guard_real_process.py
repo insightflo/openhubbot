@@ -154,6 +154,7 @@ def main() -> int:
     port = int(os.environ["WORKER_PORT"])
     ignore_sigterm = os.environ.get("WORKER_IGNORE_SIGTERM", "0") == "1"
     crash_on_start = os.environ.get("WORKER_CRASH_ON_START", "0") == "1"
+    health_status = int(os.environ.get("WORKER_HEALTH_STATUS", "200"))
 
     if crash_on_start:
         sys.stderr.write("worker simulated crash on startup\n")
@@ -196,13 +197,14 @@ def main() -> int:
                     hb_count = int(row[0]) if row else 0
                 payload = json.dumps(
                     {
-                        "ok": True,
+                        "ok": health_status == 200,
                         "runtime": "synthetic-hubbot-wal-worker",
                         "pid": os.getpid(),
                         "heartbeats": hb_count,
+                        "health_status": health_status,
                     }
                 ).encode("utf-8")
-                self.send_response(200)
+                self.send_response(health_status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -364,15 +366,17 @@ def _write_proc_entry(proc_root: Path, pid: int, cmd: list, cwd: str) -> None:
 
 def _live_state(state_dir: Path, proc_root: Path, svc: str) -> tuple:
     pid = _read_pid(state_dir, svc)
+    recorded = _read_state(state_dir, svc)
     if pid > 0 and _pid_alive(pid):
+        if recorded in ("deactivating", "activating", "reloading"):
+            return recorded, pid
         return "active", pid
     if pid > 0:
         _remove_proc_entry(proc_root, pid)
         pid_file = state_dir / (svc + ".pid")
         if pid_file.exists():
             pid_file.unlink()
-    recorded = _read_state(state_dir, svc)
-    if recorded == "active":
+    if recorded in ("active", "deactivating", "activating", "reloading"):
         recorded = "failed"
         _write_state(state_dir, svc, "failed")
     return recorded, 0
@@ -382,6 +386,9 @@ def _stop_service(cfg: dict, state_dir: Path, proc_root: Path, events_path: Path
     svc_cfg = cfg["services"][svc]
     st, pid = _live_state(state_dir, proc_root, svc)
     if st != "active" or pid <= 0:
+        if st == "deactivating" and pid > 0:
+            _log_event(events_path, {"cmd": "stop", "service": svc, "still_deactivating_pid": pid, "rc": 0})
+            return 0
         _write_state(state_dir, svc, "inactive")
         _log_event(events_path, {"cmd": "stop", "service": svc, "already_stopped": True, "rc": 0})
         return 0
@@ -404,6 +411,14 @@ def _stop_service(cfg: dict, state_dir: Path, proc_root: Path, events_path: Path
             return 0
         time.sleep(0.05)
 
+    if svc_cfg.get("stuck_deactivating_on_stop"):
+        _write_state(state_dir, svc, "deactivating")
+        _log_event(
+            events_path,
+            {"cmd": "stop", "service": svc, "stuck_deactivating_pid": pid, "rc": 0},
+        )
+        return 0
+
     # Process refused SIGTERM and is still alive!
     sys.stderr.write("Failed to stop " + svc + ": PID " + str(pid) + " ignored SIGTERM\n")
     _log_event(events_path, {"cmd": "stop", "service": svc, "stuck_pid": pid, "rc": 1})
@@ -416,8 +431,12 @@ def _start_service(cfg: dict, state_dir: Path, proc_root: Path, events_path: Pat
     if st == "active" and existing_pid > 0:
         _log_event(events_path, {"cmd": "start", "service": svc, "already_active_pid": existing_pid, "rc": 0})
         return 0
+    if st in ("deactivating", "activating", "reloading") and existing_pid > 0:
+        sys.stderr.write("Cannot start " + svc + ": unit stuck in state " + st + "\n")
+        _log_event(events_path, {"cmd": "start", "service": svc, "stuck_state": st, "rc": 1})
+        return 1
 
-    # Check dynamic per-service override file (lets tests flip CRASH_ON_START after initial boot)
+    # Check dynamic per-service override file (lets tests flip CRASH_ON_START / WORKER_HEALTH_STATUS after boot)
     override_path = state_dir / (svc + ".env_override.json")
     env_overrides = {}
     if override_path.is_file():
@@ -448,6 +467,7 @@ def _start_service(cfg: dict, state_dir: Path, proc_root: Path, events_path: Pat
 
     # Wait briefly for immediate crash-on-start or HTTP /health readiness
     health_url = svc_cfg.get("health_url")
+    allow_non_200_health_on_start = str(proc_env.get("WORKER_HEALTH_STATUS", "200")) != "200"
     startup_deadline = time.monotonic() + float(svc_cfg.get("start_wait_sec", 10.0))
     ready = False
     while time.monotonic() < startup_deadline:
@@ -462,9 +482,14 @@ def _start_service(cfg: dict, state_dir: Path, proc_root: Path, events_path: Pat
         if health_url:
             try:
                 with urllib.request.urlopen(health_url, timeout=0.8) as resp:
-                    if int(resp.getcode()) == 200:
+                    if int(resp.getcode()) == 200 or allow_non_200_health_on_start:
                         ready = True
                         break
+            except urllib.error.HTTPError:
+                if allow_non_200_health_on_start:
+                    # Server is listening and actively returning HTTP 503 (mimics systemd Type=simple active unit)
+                    ready = True
+                    break
             except Exception:
                 pass
         else:
@@ -533,6 +558,8 @@ def main() -> int:
         new_st, new_pid = _live_state(state_dir, proc_root, svc)
         hubbot_db_probe = cfg.get("hubbot_db_path")
         db_locked_now = _probe_db_locked(hubbot_db_probe) if hubbot_db_probe else None
+        fence_svc_name = cfg.get("fence_service")
+        fence_st_now = _live_state(state_dir, proc_root, fence_svc_name)[0] if fence_svc_name else None
         _log_event(
             events_path,
             {
@@ -542,6 +569,7 @@ def main() -> int:
                 "new_pid": new_pid,
                 "new_state": new_st,
                 "hubbot_db_locked_during_broker_restart_and_health": db_locked_now,
+                "worker_state_during_broker_restart": fence_st_now,
                 "rc": rc_start,
             },
         )
@@ -602,7 +630,13 @@ class _RealTwoProcessTopology:
     3. REAL process-manager `systemctl` wrapper over live OS PIDs & `/proc` tree.
     """
 
-    def __init__(self, tmp_dir: Path, worker_ignore_sigterm: bool = False, worker_stop_wait_sec: float = 5.0) -> None:
+    def __init__(
+        self,
+        tmp_dir: Path,
+        worker_ignore_sigterm: bool = False,
+        worker_stop_wait_sec: float = 5.0,
+        worker_stuck_deactivating_on_stop: bool = False,
+    ) -> None:
         self.root = tmp_dir
         self.app_dir = tmp_dir / "app"
         self.stage_dir = tmp_dir / "stage"
@@ -711,6 +745,7 @@ class _RealTwoProcessTopology:
             "proc_root": str(self.proc_root),
             "events_path": str(self.events_path),
             "hubbot_db_path": str(self.hubbot_db),
+            "fence_service": self.worker_service,
             "services": {
                 self.broker_service: {
                     "cmd": broker_cmd,
@@ -755,6 +790,7 @@ class _RealTwoProcessTopology:
                     "environment_file": str(self.hubbot_env),
                     "health_url": self.worker_health_url,
                     "stop_wait_sec": worker_stop_wait_sec,
+                    "stuck_deactivating_on_stop": worker_stuck_deactivating_on_stop,
                     "start_wait_sec": 8.0,
                     "env": {
                         "HUBBOT_DB_PATH": str(self.hubbot_db),
@@ -841,6 +877,7 @@ class _RealTwoProcessTopology:
             "admission_fence": {
                 "mode": "quiesce_service",
                 "fence_service": self.worker_service,
+                "fence_health_url": self.worker_health_url,
                 "stop_timeout_seconds": 10.0,
                 "start_timeout_seconds": 10.0,
             },
@@ -861,6 +898,13 @@ class _RealTwoProcessTopology:
         override_path = self.state_dir / (self.worker_service + ".env_override.json")
         override_path.write_text(
             json.dumps({"WORKER_CRASH_ON_START": "1" if enabled else "0"}),
+            encoding="utf-8",
+        )
+
+    def set_worker_next_start_health_status(self, status_code: int) -> None:
+        override_path = self.state_dir / (self.worker_service + ".env_override.json")
+        override_path.write_text(
+            json.dumps({"WORKER_HEALTH_STATUS": str(status_code)}),
             encoding="utf-8",
         )
 
@@ -980,17 +1024,25 @@ class TestA1DeployGuardRealProcess(unittest.TestCase):
                 self.assertEqual(report["files_rolled_back"], 0)
                 self.assertEqual(report["restarts_invoked"], 1)
                 self.assertTrue(report["target_service_restarted"])
+                self.assertEqual(report["fence_initial_state"], "active")
                 self.assertTrue(report["fence_recovery_attempted"])
                 self.assertTrue(report["fence_recovery_ok"])
+                self.assertTrue(report["fence_readiness_ok"])
                 self.assertEqual(report["fence_service_final_state"], "active")
                 self.assertFalse(report["manual_action_required"])
                 self.assertIsNone(report["interrupted_by_signal"])
                 self.assertTrue(report["admission_fence"]["health_verified_under_fence"])
+                self.assertEqual(
+                    report["admission_fence"]["fence_health_url"], topo.worker_health_url
+                )
+                self.assertEqual(
+                    report["admission_fence"]["fence_health_result"]["status"], 200
+                )
                 self.assertTrue(report["admission_fence"]["db_lock_released"])
 
                 # ZERO-DEADLOCK & WRITE-FENCE PROOF:
-                # Supervisor probed hubbot-rust.db AT THE EXACT MOMENT the real new bun broker
-                # restarted AND served HTTP 200 /health -> out-of-band writer hit SQLITE_BUSY!
+                # Supervisor probed hubbot-rust.db AND worker state AT THE EXACT MOMENT the real new bun broker
+                # restarted AND served HTTP 200 /health -> out-of-band writer hit SQLITE_BUSY & worker was strictly inactive!
                 restart_events = [
                     ev for ev in topo.supervisor_events()
                     if ev.get("cmd") == "restart" and ev.get("service") == topo.broker_service
@@ -999,6 +1051,10 @@ class TestA1DeployGuardRealProcess(unittest.TestCase):
                 self.assertTrue(
                     restart_events[0]["hubbot_db_locked_during_broker_restart_and_health"],
                     "Expected BEGIN IMMEDIATE lock on hubbot-rust.db to be actively held during real bun broker restart & /health!",
+                )
+                self.assertEqual(
+                    restart_events[0]["worker_state_during_broker_restart"],
+                    "inactive",
                 )
 
                 # Verify REAL new broker PID, executed script SHA-256, and live /health 200 OK
@@ -1335,6 +1391,108 @@ class TestA1DeployGuardRealProcess(unittest.TestCase):
                 if deploy_proc is not None and deploy_proc.poll() is None:
                     deploy_proc.kill()
                     deploy_proc.wait()
+                topo.cleanup_all_processes()
+
+    def test_6_real_worker_stuck_deactivating_after_stop_fails_closed(self) -> None:
+        """Real worker stays in 'deactivating' after stop returns 0 -> fail closed (rc=21, 0 replaced, 0 restarts)."""
+        with tempfile.TemporaryDirectory() as td:
+            topo = _RealTwoProcessTopology(
+                Path(td),
+                worker_ignore_sigterm=True,
+                worker_stop_wait_sec=0.4,
+                worker_stuck_deactivating_on_stop=True,
+            )
+            try:
+                broker_pid_before, worker_pid_before = topo.start_both()
+
+                rc, report, _ = topo.run_deploy_sync()
+                self.assertEqual(rc, 21)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "admission_fence")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertFalse(report["target_service_restarted"])
+                self.assertEqual(report["fence_initial_state"], "active")
+                self.assertEqual(report["details"]["state"], "deactivating")
+                self.assertEqual(report["fence_service_final_state"], "deactivating")
+                self.assertTrue(report["manual_action_required"])
+
+                # Live bun broker completely untouched (exact original PID, v1 bytes, healthy)
+                self.assertEqual(topo.service_pid(topo.broker_service), broker_pid_before)
+                self.assertTrue(_pid_is_alive(broker_pid_before))
+                self.assertEqual(topo.dest_broker.read_bytes(), topo.v1_broker_bytes)
+                self.assertEqual(topo.dest_aux.read_bytes(), topo.v1_aux_bytes)
+                self.assertEqual(_wait_http_200(topo.broker_health_url).get("status"), "ok")
+
+                # Worker process still alive in deactivating state; DBs untouched & intact
+                self.assertTrue(_pid_is_alive(worker_pid_before))
+                self.assertFalse(_probe_sqlite_write_locked(topo.hubbot_db))
+                for db_path in (topo.peers_db, topo.hubbot_db):
+                    chk = sqlite3.connect(str(db_path))
+                    try:
+                        self.assertEqual(
+                            [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()],
+                            ["ok"],
+                        )
+                    finally:
+                        chk.close()
+            finally:
+                topo.cleanup_all_processes()
+
+    def test_7_real_worker_restarts_active_but_health_503_fails_rc_55(self) -> None:
+        """Real worker restarts (is-active=='active') but its /health returns 503 -> rc=55, fence_readiness_ok=false."""
+        with tempfile.TemporaryDirectory() as td:
+            topo = _RealTwoProcessTopology(Path(td))
+            try:
+                broker_pid_before, worker_pid_before = topo.start_both()
+                # Next start of real worker will bind localhost /health and return genuine HTTP 503
+                topo.set_worker_next_start_health_status(503)
+
+                rc, report, _ = topo.run_deploy_sync()
+                self.assertEqual(rc, 55)
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "fence_recovery")
+                self.assertEqual(report["files_replaced"], 2)
+                self.assertEqual(report["restarts_invoked"], 1)
+                self.assertTrue(report["target_service_restarted"])
+                self.assertTrue(report["fence_recovery_attempted"])
+                self.assertFalse(report["fence_recovery_ok"])
+                self.assertFalse(report["fence_readiness_ok"])
+                self.assertEqual(report["fence_service_final_state"], "active")
+                self.assertTrue(report["manual_action_required"])
+                self.assertTrue(report["admission_fence"]["db_lock_released"])
+                self.assertEqual(
+                    report["admission_fence"]["fence_health_result"]["last_status"], 503
+                )
+
+                # Real bun broker deployed cleanly to v2 and serves /health 200 OK
+                broker_pid_after = topo.service_pid(topo.broker_service)
+                self.assertNotEqual(broker_pid_after, broker_pid_before)
+                self.assertTrue(_pid_is_alive(broker_pid_after))
+                self.assertEqual(topo.dest_broker.read_bytes(), topo.v2_broker_bytes)
+                self.assertEqual(_wait_http_200(topo.broker_health_url).get("status"), "ok")
+
+                # Real worker restarted with new live OS PID (is-active=='active') yet serves HTTP 503!
+                worker_pid_after = topo.service_pid(topo.worker_service)
+                self.assertNotEqual(worker_pid_after, worker_pid_before)
+                self.assertTrue(_pid_is_alive(worker_pid_after))
+                with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                    urllib.request.urlopen(topo.worker_health_url, timeout=2.0)
+                self.assertEqual(int(http_ctx.exception.code), 503)
+
+                # BEGIN IMMEDIATE lock cleanly released & live DBs intact
+                self.assertFalse(_probe_sqlite_write_locked(topo.hubbot_db))
+                for db_path in (topo.peers_db, topo.hubbot_db):
+                    chk = sqlite3.connect(str(db_path))
+                    try:
+                        self.assertEqual(
+                            [r[0] for r in chk.execute("PRAGMA integrity_check").fetchall()],
+                            ["ok"],
+                        )
+                    finally:
+                        chk.close()
+            finally:
                 topo.cleanup_all_processes()
 
 

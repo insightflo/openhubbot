@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fail-closed A1 deployment wrapper: enforces strict A1 profile, exclusive flock lock,
 # canonical hubbot_db_path identity verification, mandatory admission/claim fence
-# (quiesce_service / http_quiesce + SQLite BEGIN IMMEDIATE held across backup/apply/restart),
+# (quiesce_service + strict systemd state allowlist + fence_health_url readiness +
+# SQLite BEGIN IMMEDIATE held across backup/apply/restart),
 # pre-deploy systemd ExecStart verification, verified DB backup + restore-open,
 # multi-file atomic staging with code-only rollback (db_auto_restore_forbidden=true).
 set -euo pipefail
