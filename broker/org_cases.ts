@@ -54,7 +54,7 @@ const SAME_ROW_MS = DAY_MS;
 export type OrgCasesMode = "off" | "record" | "act";
 export type CaseSource = "review" | "follow" | "board";
 /** The `company_*` steps belong to `broker/company.ts`, which reads with the same tools. */
-export type CaseStep = "pick" | "read" | "conclude" | "company_measure" | "company_judge_read" | "company_judge" | "company_plan_read" | "company_plan";
+export type CaseStep = "pick" | "read" | "conclude" | "company_measure" | "company_finished" | "company_judge_read" | "company_judge" | "company_plan_read" | "company_plan";
 export type ToolCall = { id: string; name: string; arguments: Record<string, unknown> };
 export type Round = { ok: boolean; text: string; toolCalls: ToolCall[]; input: number; cached: number; output: number; error?: string | null };
 export type Message = { role: "user" | "assistant" | "tool"; content: string; tool_calls?: ToolCall[]; tool_results?: Array<{ call_id: string; tool_name: string; content: string; is_error: boolean }> };
