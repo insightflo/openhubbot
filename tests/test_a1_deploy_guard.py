@@ -2,6 +2,7 @@
 """Comprehensive fault-injection, end-to-end, and Python 3.9 AST tests for A1 fail-closed deploy guard."""
 
 import ast
+import fcntl
 import hashlib
 import http.server
 import io
@@ -53,7 +54,7 @@ class _HealthHandler(http.server.BaseHTTPRequestHandler):
 class _SyntheticA1Env:
     """Self-contained synthetic A1 fixture with SQLite DBs, files, fake systemctl, and /proc."""
 
-    def __init__(self, tmp_dir: Path) -> None:
+    def __init__(self, tmp_dir: Path, health_url: str = "http://127.0.0.1:18999/health") -> None:
         self.root = tmp_dir
         self.app_dir = tmp_dir / "app"
         self.stage_dir = tmp_dir / "stage"
@@ -61,24 +62,44 @@ class _SyntheticA1Env:
         self.backup_root = tmp_dir / "backups"
         self.proc_root = tmp_dir / "proc"
         self.bin_dir = tmp_dir / "bin"
+        self.systemd_dir = tmp_dir / "systemd"
         self.service = "peers-broker.service"
         self.main_pid = 4242
+        self.health_url = health_url
 
-        for d in (self.app_dir, self.stage_dir, self.db_dir, self.backup_root, self.proc_root, self.bin_dir):
+        for d in (
+            self.app_dir,
+            self.stage_dir,
+            self.db_dir,
+            self.backup_root,
+            self.proc_root,
+            self.bin_dir,
+            self.systemd_dir,
+        ):
             d.mkdir(parents=True, exist_ok=True)
 
         # Pre-deploy live files
         self.dest_broker = self.app_dir / "broker.ts"
         self.dest_org = self.app_dir / "org_corrections.ts"
         self.extra_env = self.app_dir / "hub.env"
+        self.unit_file = self.systemd_dir / self.service
 
         self.v1_broker_bytes = b"// broker v1 live\nexport const VERSION = '1.0.0';\n"
         self.v1_org_bytes = b"// org_corrections v1 live\nexport const MODE = 'v1';\n"
         self.hub_env_bytes = b"PEERS_PORT=7899\nPEERS_MODE=prod\n"
+        self.unit_file_bytes = (
+            b"[Unit]\nDescription=Peers Broker\n[Service]\n"
+            + b"WorkingDirectory="
+            + str(self.app_dir).encode("utf-8")
+            + b"\nExecStart=/usr/local/bin/bun run broker.ts\n"
+        )
 
         self.dest_broker.write_bytes(self.v1_broker_bytes)
+        os.chmod(str(self.dest_broker), 0o640)
         self.dest_org.write_bytes(self.v1_org_bytes)
+        os.chmod(str(self.dest_org), 0o644)
         self.extra_env.write_bytes(self.hub_env_bytes)
+        self.unit_file.write_bytes(self.unit_file_bytes)
 
         # Candidate v2 staged files
         self.src_broker = self.stage_dir / "broker.ts"
@@ -100,7 +121,12 @@ class _SyntheticA1Env:
         # Fake systemctl logging EVERY call
         self.systemctl_log = tmp_dir / "systemctl.log"
         self.fake_systemctl = self.bin_dir / "systemctl"
-        self._write_fake_systemctl(active_state="active", main_pid=self.main_pid)
+        self.set_fake_systemctl(
+            active_state="active",
+            main_pid=self.main_pid,
+            exec_start="{ path=/usr/local/bin/bun ; argv[]=/usr/local/bin/bun run broker.ts ; ignore_errors=no }",
+            working_directory=str(self.app_dir),
+        )
 
         self.manifest_path = tmp_dir / "deploy-manifest.json"
         self.write_manifest(self.default_manifest())
@@ -110,8 +136,10 @@ class _SyntheticA1Env:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE peers (id TEXT PRIMARY KEY, name TEXT NOT NULL)")
         conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
         conn.execute("INSERT INTO peers (id, name) VALUES ('p1', 'hubbot')")
         conn.execute("INSERT INTO messages (id, body) VALUES (1, 'hello'), (2, 'world')")
+        conn.execute("INSERT INTO tasks (id, title) VALUES (1, 'guard-test')")
         conn.commit()
         conn.close()
 
@@ -138,20 +166,65 @@ class _SyntheticA1Env:
             cwd_link.unlink()
         os.symlink(str(cwd_dir), str(cwd_link))
 
-    def _write_fake_systemctl(self, active_state: str, main_pid: int) -> None:
+    def set_fake_systemctl(
+        self,
+        active_state: str = "active",
+        main_pid: Optional[int] = None,
+        exec_start: Optional[str] = None,
+        working_directory: Optional[str] = None,
+        on_restart_switch_proc_script: Optional[str] = None,
+    ) -> None:
+        pid_val = self.main_pid if main_pid is None else main_pid
+        exec_val = (
+            exec_start
+            if exec_start is not None
+            else "{ path=/usr/local/bin/bun ; argv[]=/usr/local/bin/bun run broker.ts ; ignore_errors=no }"
+        )
+        wd_val = str(self.app_dir) if working_directory is None else working_directory
+        restart_hook_lines = ""
+        if on_restart_switch_proc_script is not None:
+            proc_cmdline_path = str(self.proc_root / str(pid_val) / "cmdline")
+            restart_hook_lines = (
+                '  printf "/usr/local/bin/bun\\0run\\0'
+                + on_restart_switch_proc_script
+                + '\\0" > "'
+                + proc_cmdline_path
+                + '"\n'
+            )
+
         script = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
             'echo "$*" >> "' + str(self.systemctl_log) + '"\n'
             'cmd="${1:-}"\n'
             'if [[ "$cmd" == "restart" ]]; then\n'
-            "  exit 0\n"
+            + restart_hook_lines
+            + "  exit 0\n"
             'elif [[ "$cmd" == "is-active" ]]; then\n'
             '  echo "' + active_state + '"\n'
             '  if [[ "' + active_state + '" == "active" ]]; then exit 0; else exit 3; fi\n'
             'elif [[ "$cmd" == "show" ]]; then\n'
-            '  echo "MainPID=' + str(main_pid) + '"\n'
-            '  echo "ExecStart={ path=/usr/local/bin/bun ; argv[]=/usr/local/bin/bun run broker.ts ; ignore_errors=no }"\n'
+            "  prop=''\n"
+            "  value_only=0\n"
+            "  shift\n"
+            "  while [[ $# -gt 0 ]]; do\n"
+            '    case "$1" in\n'
+            '      -p) prop="${2:-}"; shift 2 ;;\n'
+            '      --value) value_only=1; shift ;;\n'
+            "      *) shift ;;\n"
+            "    esac\n"
+            "  done\n"
+            '  if [[ "$prop" == "ExecStart" && "$value_only" -eq 1 ]]; then\n'
+            '    printf "%s\\n" \'' + exec_val + "'\n"
+            '  elif [[ "$prop" == "WorkingDirectory" && "$value_only" -eq 1 ]]; then\n'
+            '    printf "%s\\n" \'' + wd_val + "'\n"
+            '  elif [[ "$prop" == "MainPID" && "$value_only" -eq 1 ]]; then\n'
+            '    echo "' + str(pid_val) + '"\n'
+            "  else\n"
+            '    echo "MainPID=' + str(pid_val) + '"\n'
+            '    printf "ExecStart=%s\\n" \'' + exec_val + "'\n"
+            '    printf "WorkingDirectory=%s\\n" \'' + wd_val + "'\n"
+            "  fi\n"
             "  exit 0\n"
             "fi\n"
             "exit 1\n"
@@ -165,7 +238,7 @@ class _SyntheticA1Env:
                 {
                     "name": "peers.db",
                     "path": str(self.peers_db),
-                    "required_tables": ["peers", "messages"],
+                    "required_tables": ["peers", "messages", "tasks"],
                 },
                 {
                     "name": "hubbot-rust.db",
@@ -192,9 +265,10 @@ class _SyntheticA1Env:
                 "expected_executed_path": str(self.dest_broker),
                 "expected_sha256": _sha256_bytes(self.v2_broker_bytes),
             },
-            "backup_extra_files": [str(self.extra_env), str(self.dest_broker)],
+            "backup_extra_files": [str(self.extra_env), str(self.unit_file)],
             "hubbot_db_path": str(self.hubbot_db),
             "min_free_bytes": 1024,
+            "health_url": self.health_url,
         }
 
     def write_manifest(self, data: Dict[str, Any]) -> None:
@@ -204,6 +278,9 @@ class _SyntheticA1Env:
         if not self.systemctl_log.exists():
             return []
         return [ln for ln in self.systemctl_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    def systemctl_restart_invocations(self) -> List[str]:
+        return [c for c in self.systemctl_invocations() if c.startswith("restart ")]
 
     def run_cli(
         self,
@@ -248,11 +325,36 @@ class _SyntheticA1Env:
         report = json.loads(proc.stdout)
         return proc.returncode, report, proc.stderr
 
-    def assert_zero_mutations(self, tc: unittest.TestCase) -> None:
+    def assert_zero_mutations(self, tc: unittest.TestCase, allow_readonly_systemctl: bool = False) -> None:
         tc.assertEqual(self.dest_broker.read_bytes(), self.v1_broker_bytes)
         tc.assertEqual(self.dest_org.read_bytes(), self.v1_org_bytes)
         tc.assertEqual(self.extra_env.read_bytes(), self.hub_env_bytes)
-        tc.assertEqual(self.systemctl_invocations(), [])
+        tc.assertEqual(self.unit_file.read_bytes(), self.unit_file_bytes)
+        tc.assertEqual(self.systemctl_restart_invocations(), [])
+        if not allow_readonly_systemctl:
+            tc.assertEqual(self.systemctl_invocations(), [])
+
+
+class _LocalHealthServer:
+    """Context manager running an ephemeral local HTTP 200 /health server."""
+
+    def __init__(self) -> None:
+        self._server: Optional[http.server.ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.url = ""
+
+    def __enter__(self) -> "_LocalHealthServer":
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+        port = self._server.server_address[1]
+        self.url = "http://127.0.0.1:" + str(port) + "/health"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
 
 
 class TestA1DeployGuard(unittest.TestCase):
@@ -269,6 +371,7 @@ class TestA1DeployGuard(unittest.TestCase):
             self.assertEqual(report["failed_stage"], "validate_manifest")
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
+            self.assertTrue(report["db_auto_restore_forbidden"])
             env.assert_zero_mutations(self)
 
     def test_2_fault_exec_target_missing_from_files(self) -> None:
@@ -290,7 +393,7 @@ class TestA1DeployGuard(unittest.TestCase):
                     "expected_sha256": _sha256_bytes(env.v2_org_bytes),
                 },
             ]
-            # exec_check still requires broker.ts
+            # exec_check still requires broker.ts and does NOT declare unchanged_entrypoint_sha256
             manifest["exec_check"]["expected_executed_path"] = str(env.dest_broker)
             env.write_manifest(manifest)
 
@@ -318,11 +421,12 @@ class TestA1DeployGuard(unittest.TestCase):
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
             self.assertEqual(len(report["details"]["in_flight_jobs"]), 1)
-            env.assert_zero_mutations(self)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
     def test_4_fault_backup_write_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = _SyntheticA1Env(Path(td))
+            ext_lock = Path(td) / "external-deploy.lock"
             if hasattr(os, "geteuid") and os.geteuid() == 0:
                 # Root bypasses 0555 dir permissions; replace backup_root with a regular file so mkdir fails
                 env.backup_root.rmdir()
@@ -333,13 +437,13 @@ class TestA1DeployGuard(unittest.TestCase):
                 restore_chmod = True
 
             try:
-                rc, report, _ = env.run_cli()
+                rc, report, _ = env.run_cli(extra_args=["--lock-file", str(ext_lock)])
                 self.assertEqual(rc, 30)
                 self.assertFalse(report["ok"])
                 self.assertEqual(report["failed_stage"], "backup_and_verify")
                 self.assertEqual(report["files_replaced"], 0)
                 self.assertEqual(report["restarts_invoked"], 0)
-                env.assert_zero_mutations(self)
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
             finally:
                 if restore_chmod:
                     os.chmod(str(env.backup_root), 0o700)
@@ -347,18 +451,18 @@ class TestA1DeployGuard(unittest.TestCase):
     def test_5a_fault_corrupt_sqlite_db_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = _SyntheticA1Env(Path(td))
-            # Overwrite peers.db with corrupt non-SQLite bytes
+            # Overwrite peers.db with corrupt non-SQLite bytes -> caught in Stage 2 live DB check
             env.peers_db.write_bytes(b"CORRUPT_DATABASE_BYTES_NOT_SQLITE" * 64)
 
             rc, report, _ = env.run_cli()
-            self.assertEqual(rc, 30)
+            self.assertEqual(rc, 20)
             self.assertFalse(report["ok"])
-            self.assertEqual(report["failed_stage"], "backup_and_verify")
+            self.assertEqual(report["failed_stage"], "preflight_checks")
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
-            env.assert_zero_mutations(self)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
-    def test_5b_fault_corrupt_sqlite_db_missing_required_table(self) -> None:
+    def test_5b_fault_live_sqlite_db_missing_required_table(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env = _SyntheticA1Env(Path(td))
             manifest = env.default_manifest()
@@ -366,12 +470,28 @@ class TestA1DeployGuard(unittest.TestCase):
             env.write_manifest(manifest)
 
             rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 20)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "preflight_checks")
+            self.assertEqual(report["details"]["missing_table"], "missing_critical_table")
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_5c_fault_restore_open_missing_required_table_in_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            # Live DB has `tasks`, but inject dropping `tasks` from backup snapshot before restore-open
+            rc, report, _ = env.run_cli(
+                env_overrides={"A1_DEPLOY_FAULT_INJECT": "drop_table_before_restore_open:peers.db:tasks"}
+            )
             self.assertEqual(rc, 31)
             self.assertFalse(report["ok"])
             self.assertEqual(report["failed_stage"], "restore_open")
+            self.assertEqual(report["details"]["missing_table"], "tasks")
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
-            env.assert_zero_mutations(self)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
     def test_6_fault_injected_restore_open_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -385,7 +505,7 @@ class TestA1DeployGuard(unittest.TestCase):
             self.assertEqual(report["failed_stage"], "restore_open")
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
-            env.assert_zero_mutations(self)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
     def test_7_fault_wrapper_bash_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -421,7 +541,7 @@ class TestA1DeployGuard(unittest.TestCase):
             self.assertEqual(report["failed_stage"], "preflight_checks")
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
-            env.assert_zero_mutations(self)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
     def test_8_fault_insufficient_disk_space(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -445,6 +565,8 @@ class TestA1DeployGuard(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(report["ok"])
             self.assertTrue(report["dry_run"])
+            self.assertEqual(report["profile"], "a1")
+            self.assertTrue(report["db_auto_restore_forbidden"])
             self.assertEqual(report["files_replaced"], 0)
             self.assertEqual(report["restarts_invoked"], 0)
             self.assertEqual(
@@ -452,26 +574,24 @@ class TestA1DeployGuard(unittest.TestCase):
                 ["validate_manifest", "preflight_checks", "backup_and_verify"],
             )
             self.assertTrue(Path(report["backup_manifest_path"]).is_file())
-            env.assert_zero_mutations(self)
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
 
     def test_10_happy_path_end_to_end(self) -> None:
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
+        with _LocalHealthServer() as health_srv:
             with tempfile.TemporaryDirectory() as td:
-                env = _SyntheticA1Env(Path(td))
-                health_url = "http://127.0.0.1:" + str(port) + "/health"
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
 
                 rc, report, _ = env.run_cli(
-                    extra_args=["--health-url", health_url, "--health-retries", "2"],
+                    extra_args=["--health-retries", "2"],
                     use_wrapper=True,
                 )
                 self.assertEqual(rc, 0)
                 self.assertTrue(report["ok"])
                 self.assertFalse(report["dry_run"])
+                self.assertEqual(report["profile"], "a1")
+                self.assertTrue(report["db_auto_restore_forbidden"])
                 self.assertEqual(report["files_replaced"], 2)
+                self.assertEqual(report["files_rolled_back"], 0)
                 self.assertEqual(report["restarts_invoked"], 1)
                 self.assertEqual(
                     report["completed_stages"],
@@ -488,16 +608,21 @@ class TestA1DeployGuard(unittest.TestCase):
                 # Verify backup directory permissions (0o700) and backup-manifest.json
                 backup_dir = Path(report["backup_dir"])
                 self.assertEqual(stat.S_IMODE(backup_dir.stat().st_mode), 0o700)
+                self.assertTrue((backup_dir / "code-pre-deploy").is_dir())
                 backup_manifest_path = Path(report["backup_manifest_path"])
                 self.assertTrue(backup_manifest_path.is_file())
                 b_manifest = json.loads(backup_manifest_path.read_text(encoding="utf-8"))
                 self.assertEqual(b_manifest["schema_version"], 1)
+                self.assertTrue(b_manifest["db_auto_restore_forbidden"])
                 self.assertEqual(len(b_manifest["databases"]), 2)
 
                 db_by_name = {d["name"]: d for d in b_manifest["databases"]}
                 self.assertTrue(db_by_name["peers.db"]["restore_open_ok"])
                 self.assertEqual(db_by_name["peers.db"]["integrity_check"], "ok")
-                self.assertEqual(db_by_name["peers.db"]["required_tables_counts"], {"peers": 1, "messages": 2})
+                self.assertEqual(
+                    db_by_name["peers.db"]["required_tables_counts"],
+                    {"peers": 1, "messages": 2, "tasks": 1},
+                )
                 self.assertEqual(
                     db_by_name["peers.db"]["sha256"],
                     _sha256_path(Path(db_by_name["peers.db"]["backup_path"])),
@@ -519,15 +644,22 @@ class TestA1DeployGuard(unittest.TestCase):
                     backed_files[str(env.extra_env.resolve())]["sha256"],
                     _sha256_bytes(env.hub_env_bytes),
                 )
+                self.assertEqual(
+                    backed_files[str(env.unit_file.resolve())]["sha256"],
+                    _sha256_bytes(env.unit_file_bytes),
+                )
+
+                # Verify code-pre-deploy copies contain exact original v1 bytes
+                for applied_entry in report["applied_files"]:
+                    snap_path = Path(applied_entry["pre_deploy_backup_path"])
+                    self.assertTrue(snap_path.is_file())
 
                 # Verify destination files replaced atomically with v2 bytes
                 self.assertEqual(env.dest_broker.read_bytes(), env.v2_broker_bytes)
                 self.assertEqual(env.dest_org.read_bytes(), env.v2_org_bytes)
 
                 # Verify systemctl restart invoked EXACTLY ONCE
-                calls = env.systemctl_invocations()
-                restart_calls = [c for c in calls if c.startswith("restart ")]
-                self.assertEqual(restart_calls, ["restart " + env.service])
+                self.assertEqual(env.systemctl_restart_invocations(), ["restart " + env.service])
 
                 # Verify post_verify executed path, SHA-256, health HTTP 200, and live DB quick_check
                 pv = report["post_verify"]
@@ -535,26 +667,24 @@ class TestA1DeployGuard(unittest.TestCase):
                 self.assertEqual(pv["actual_executed_sha256"], _sha256_bytes(env.v2_broker_bytes))
                 self.assertEqual(pv["health"]["status"], 200)
                 self.assertEqual([d["quick_check"] for d in pv["db_quick_checks"]], ["ok", "ok"])
-        finally:
-            server.shutdown()
-            server.server_close()
 
-    def test_11_post_verify_catches_proc_executing_wrong_script(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            env = _SyntheticA1Env(Path(td))
-            wrong_script = env.app_dir / "broker.remote-hub.ts"
-            wrong_script.write_bytes(b"// stale script\n")
-            # Process actually executes broker.remote-hub.ts instead of broker.ts
-            env.set_proc_cmdline([b"/usr/local/bin/bun", b"run", b"broker.remote-hub.ts"], env.app_dir)
+    def test_11_post_verify_catches_proc_executing_wrong_script_after_restart(self) -> None:
+        with _LocalHealthServer() as health_srv:
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                wrong_script = env.app_dir / "broker.remote-hub.ts"
+                wrong_script.write_bytes(b"// stale script\n")
+                # Pre-deploy /proc matches broker.ts, but after restart process runs broker.remote-hub.ts
+                env.set_fake_systemctl(on_restart_switch_proc_script="broker.remote-hub.ts")
 
-            rc, report, _ = env.run_cli()
-            self.assertEqual(rc, 60)
-            self.assertFalse(report["ok"])
-            self.assertEqual(report["failed_stage"], "post_verify")
-            self.assertEqual(
-                report["details"]["actual_executed_path"],
-                os.path.realpath(str(wrong_script)),
-            )
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 60)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "post_verify")
+                self.assertEqual(
+                    report["details"]["actual_executed_path"],
+                    os.path.realpath(str(wrong_script)),
+                )
 
     def test_12_python39_ast_and_tokenize_compatibility(self) -> None:
         source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
@@ -638,6 +768,338 @@ class TestA1DeployGuard(unittest.TestCase):
                 and tokens[idx + 2].string == "UTC"
             ):
                 self.fail("datetime.UTC is Python 3.11+ only; use datetime.timezone.utc")
+
+    def test_13_fault_empty_databases_list(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            manifest = env.default_manifest()
+            manifest["databases"] = []
+            env.write_manifest(manifest)
+
+            rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 10)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "validate_manifest")
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+    def test_14_fault_missing_second_required_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            # Only peers.db included, hubbot-rust.db omitted -> must fail closed!
+            manifest = env.default_manifest()
+            manifest["databases"] = [manifest["databases"][0]]
+            env.write_manifest(manifest)
+
+            rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 10)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "validate_manifest")
+            self.assertIn("hubbot-rust.db", report["details"]["missing_required_dbs"])
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+            # Empty required_db_names override -> must ALSO fail closed!
+            manifest_empty_req = env.default_manifest()
+            manifest_empty_req["required_db_names"] = []
+            env.write_manifest(manifest_empty_req)
+
+            rc2, report2, _ = env.run_cli()
+            self.assertEqual(rc2, 10)
+            self.assertFalse(report2["ok"])
+            self.assertEqual(report2["failed_stage"], "validate_manifest")
+            self.assertEqual(report2["files_replaced"], 0)
+            self.assertEqual(report2["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+    def test_15_fault_missing_or_empty_required_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            # Case A: omitted required_tables
+            manifest = env.default_manifest()
+            del manifest["databases"][0]["required_tables"]
+            env.write_manifest(manifest)
+
+            rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 10)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "validate_manifest")
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+            # Case B: empty required_tables: []
+            manifest_empty = env.default_manifest()
+            manifest_empty["databases"][1]["required_tables"] = []
+            env.write_manifest(manifest_empty)
+
+            rc2, report2, _ = env.run_cli()
+            self.assertEqual(rc2, 10)
+            self.assertFalse(report2["ok"])
+            self.assertEqual(report2["failed_stage"], "validate_manifest")
+            self.assertEqual(report2["files_replaced"], 0)
+            self.assertEqual(report2["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+    def test_16_fault_omitted_health_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            # Case A: omitted
+            manifest = env.default_manifest()
+            del manifest["health_url"]
+            env.write_manifest(manifest)
+
+            rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 10)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "validate_manifest")
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+            # Case B: empty string
+            manifest_empty = env.default_manifest()
+            manifest_empty["health_url"] = "   "
+            env.write_manifest(manifest_empty)
+
+            rc2, report2, _ = env.run_cli()
+            self.assertEqual(rc2, 10)
+            self.assertFalse(report2["ok"])
+            self.assertEqual(report2["failed_stage"], "validate_manifest")
+            self.assertEqual(report2["files_replaced"], 0)
+            self.assertEqual(report2["restarts_invoked"], 0)
+            env.assert_zero_mutations(self)
+
+    def test_17_fault_omitted_or_nonpositive_min_free_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            for bad_case in ("omit", 0, -512):
+                manifest = env.default_manifest()
+                if bad_case == "omit":
+                    del manifest["min_free_bytes"]
+                else:
+                    manifest["min_free_bytes"] = bad_case
+                env.write_manifest(manifest)
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 10, "Expected exit 10 for min_free_bytes=" + str(bad_case))
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "validate_manifest")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                env.assert_zero_mutations(self)
+
+    def test_18_fault_omitted_or_empty_backup_extra_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            for bad_case in ("omit", []):
+                manifest = env.default_manifest()
+                if bad_case == "omit":
+                    del manifest["backup_extra_files"]
+                else:
+                    manifest["backup_extra_files"] = []
+                env.write_manifest(manifest)
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 10, "Expected exit 10 for backup_extra_files=" + str(bad_case))
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "validate_manifest")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                env.assert_zero_mutations(self)
+
+    def test_19_fault_predeploy_systemd_execstart_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            # Service ExecStart runs broker.ts, but manifest tries to deploy broker.remote-hub.ts
+            dest_remote = env.app_dir / "broker.remote-hub.ts"
+            dest_remote.write_bytes(b"// remote hub v1\n")
+            manifest = env.default_manifest()
+            manifest["files"] = [
+                {
+                    "src": str(env.src_broker),
+                    "dest": str(dest_remote),
+                    "expected_sha256": _sha256_bytes(env.v2_broker_bytes),
+                    "mode": "0644",
+                },
+            ]
+            manifest["exec_check"] = {
+                "service": env.service,
+                "expected_executed_path": str(dest_remote),
+                "expected_sha256": _sha256_bytes(env.v2_broker_bytes),
+            }
+            env.write_manifest(manifest)
+
+            rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 20)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "preflight_checks")
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            self.assertEqual(
+                report["details"]["actual_systemd_executed_path"],
+                os.path.realpath(str(env.dest_broker)),
+            )
+            self.assertEqual(
+                report["details"]["expected_executed_path"],
+                os.path.realpath(str(dest_remote)),
+            )
+            self.assertEqual(dest_remote.read_bytes(), b"// remote hub v1\n")
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_20_fault_predeploy_active_proc_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            wrong_script = env.app_dir / "broker.remote-hub.ts"
+            wrong_script.write_bytes(b"// stale active script\n")
+            # Systemd ExecStart says broker.ts, but currently running /proc/<MainPID> executes broker.remote-hub.ts
+            env.set_proc_cmdline([b"/usr/local/bin/bun", b"run", b"broker.remote-hub.ts"], env.app_dir)
+
+            rc, report, _ = env.run_cli()
+            self.assertEqual(rc, 20)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "preflight_checks")
+            self.assertEqual(report["files_replaced"], 0)
+            self.assertEqual(report["restarts_invoked"], 0)
+            self.assertEqual(
+                report["details"]["actual_proc_executed_path"],
+                os.path.realpath(str(wrong_script)),
+            )
+            env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_21_auxiliary_module_deploy_requires_verified_unchanged_entrypoint_sha256(self) -> None:
+        with _LocalHealthServer() as health_srv:
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                v1_broker_sha = _sha256_bytes(env.v1_broker_bytes)
+
+                # Case A: mismatched unchanged_entrypoint_sha256 -> fail closed rc=10
+                manifest_bad = env.default_manifest()
+                manifest_bad["files"] = [manifest_bad["files"][1]]  # only org_corrections.ts
+                manifest_bad["exec_check"] = {
+                    "service": env.service,
+                    "expected_executed_path": str(env.dest_broker),
+                    "expected_sha256": "f" * 64,
+                    "unchanged_entrypoint_sha256": "f" * 64,
+                }
+                env.write_manifest(manifest_bad)
+                rc_bad, report_bad, _ = env.run_cli()
+                self.assertEqual(rc_bad, 10)
+                self.assertFalse(report_bad["ok"])
+                self.assertEqual(report_bad["failed_stage"], "validate_manifest")
+                self.assertEqual(report_bad["files_replaced"], 0)
+                self.assertEqual(report_bad["restarts_invoked"], 0)
+                env.assert_zero_mutations(self)
+
+                # Case B: exact on-disk unchanged_entrypoint_sha256 matching systemd ExecStart -> succeeds cleanly
+                manifest_ok = env.default_manifest()
+                manifest_ok["files"] = [manifest_ok["files"][1]]  # only org_corrections.ts
+                manifest_ok["exec_check"] = {
+                    "service": env.service,
+                    "expected_executed_path": str(env.dest_broker),
+                    "expected_sha256": v1_broker_sha,
+                    "unchanged_entrypoint_sha256": v1_broker_sha,
+                }
+                env.write_manifest(manifest_ok)
+                rc_ok, report_ok, _ = env.run_cli()
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(report_ok["ok"])
+                self.assertEqual(report_ok["files_replaced"], 1)
+                self.assertEqual(report_ok["restarts_invoked"], 1)
+                self.assertEqual(env.dest_broker.read_bytes(), env.v1_broker_bytes)
+                self.assertEqual(env.dest_org.read_bytes(), env.v2_org_bytes)
+
+    def test_22_fault_concurrent_flock_contention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            lock_path = env.backup_root / ".a1-safe-deploy.lock"
+            lock_fh = lock_path.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 11)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "acquire_lock")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertTrue(report["db_auto_restore_forbidden"])
+                env.assert_zero_mutations(self)
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+
+    def test_23_fault_mid_multifile_swap_failure_rolls_back_code_only_never_touches_dbs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+
+            # Record exact pre-deploy DB mtime_ns + SHA-256 to prove ZERO DB touches or auto-restore
+            peers_db_stat_before = env.peers_db.stat()
+            peers_db_sha_before = _sha256_path(env.peers_db)
+            hubbot_db_stat_before = env.hubbot_db.stat()
+            hubbot_db_sha_before = _sha256_path(env.hubbot_db)
+
+            # Inject OSError when replacing file index 1 (org_corrections.ts) AFTER file index 0 (broker.ts) succeeded
+            rc, report, _ = env.run_cli(
+                env_overrides={"A1_DEPLOY_FAULT_INJECT": "fail_apply_replace_index:1"}
+            )
+            self.assertEqual(rc, 40)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["failed_stage"], "apply_files")
+            self.assertTrue(report["db_auto_restore_forbidden"])
+            self.assertEqual(report["restarts_invoked"], 0)
+            self.assertEqual(report["files_replaced"], 1)
+            self.assertEqual(report["files_rolled_back"], 1)
+            self.assertEqual(env.systemctl_restart_invocations(), [])
+
+            details = report["details"]
+            self.assertEqual(details["failed_index"], 1)
+            self.assertEqual(details["failed_dest"], os.path.realpath(str(env.dest_org)))
+            self.assertTrue(details["rollback_succeeded"])
+            self.assertEqual(details["rollback_errors"], [])
+            self.assertTrue(details["db_auto_restore_forbidden"])
+            self.assertEqual(details["databases_touched"], [])
+            self.assertEqual(len(details["rolled_back_files"]), 1)
+            self.assertEqual(
+                details["rolled_back_files"][0]["dest"],
+                os.path.realpath(str(env.dest_broker)),
+            )
+            self.assertEqual(
+                details["rolled_back_files"][0]["restored_sha256"],
+                _sha256_bytes(env.v1_broker_bytes),
+            )
+
+            # File 0 (broker.ts) MUST be restored to exact original v1 bytes AND original mode (0o640)
+            self.assertEqual(env.dest_broker.read_bytes(), env.v1_broker_bytes)
+            self.assertEqual(stat.S_IMODE(env.dest_broker.stat().st_mode), 0o640)
+            # File 1 (org_corrections.ts) MUST still have original v1 bytes
+            self.assertEqual(env.dest_org.read_bytes(), env.v1_org_bytes)
+
+            # No leftover staging temp files in app_dir
+            leftover_tmps = [
+                p.name for p in env.app_dir.iterdir() if p.name.startswith(".a1deploy.") or p.name.startswith(".a1rollback.")
+            ]
+            self.assertEqual(leftover_tmps, [])
+
+            # Production SQLite databases MUST be completely untouched (exact same mtime_ns + sha256)
+            self.assertEqual(env.peers_db.stat().st_mtime_ns, peers_db_stat_before.st_mtime_ns)
+            self.assertEqual(_sha256_path(env.peers_db), peers_db_sha_before)
+            self.assertEqual(env.hubbot_db.stat().st_mtime_ns, hubbot_db_stat_before.st_mtime_ns)
+            self.assertEqual(_sha256_path(env.hubbot_db), hubbot_db_sha_before)
+
+    def test_24_cli_help_documents_hardened_invariants(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(DEPLOY_SCRIPT), "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("db_auto_restore_forbidden=true", proc.stdout)
+        self.assertIn("--lock-file", proc.stdout)
+        self.assertIn("--profile", proc.stdout)
 
 
 if __name__ == "__main__":
