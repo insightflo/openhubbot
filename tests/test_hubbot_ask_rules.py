@@ -278,7 +278,7 @@ class HubBotAskRulesTogetherTests(HubBotOpsTestCase):
         model = AskRuleModel(alpha, [], {
             "같은 종류의 요청이": {"same": [1, 2, 3], "offer": True, "words": words},
             "봇이 올린 승인 요청(request)이": {
-                "choice": "완료로 바꾸기", "acts": ["업무를 완료로 바꾸기"], "beyond": [], "rule": 1, "always_asks": False},
+                "choice": "완료로 바꾸기", "acts": ["업무를 완료로 바꾸기"], "things": ["조사 업무"], "later": False, "beyond": [], "rule": 1, "always_asks": False},
         })
         self.addCleanup(model.close)
         status, payload = self.put_config({"provider": "openai", "auth_type": "api_key", "api_key": "k", "model": "m", "base_url": model.base_url})

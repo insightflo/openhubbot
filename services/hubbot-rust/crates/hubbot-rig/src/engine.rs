@@ -8825,12 +8825,16 @@ impl HubBotEngine {
             Err(error) => return RuleForRequestResponse::failed(error),
         };
         let started = Instant::now();
-        let messages = [
-            LlmMessage::system(approval_rules::RULE_PROMPT),
-            LlmMessage::user(approval_rules::rule_facts(&request, &rules)),
-        ];
-        let read = || llm.complete(&messages, &[], None, CancellationToken::new());
-        let mut answer = match tokio::try_join!(read(), read()) {
+        let facts = approval_rules::rule_facts(&request, &rules);
+        let messages = |prompt: String| [LlmMessage::system(prompt), LlmMessage::user(&facts)];
+        let plain = messages(approval_rules::RULE_PROMPT.to_owned());
+        let doubting = messages(format!(
+            "{}{}",
+            approval_rules::DOUBT,
+            approval_rules::RULE_PROMPT
+        ));
+        let read = |messages| llm.complete(messages, &[], None, CancellationToken::new());
+        let mut answer = match tokio::try_join!(read(&plain), read(&doubting)) {
             Ok((first, second)) => {
                 approval_rules::verdict(&first.text, &second.text, &request, &rules)
             }

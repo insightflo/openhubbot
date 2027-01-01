@@ -163,7 +163,7 @@ async fn a_card_that_just_came_only_puts_a_proposal_off() {
 
 #[tokio::test]
 async fn a_rule_answers_a_request_only_for_plain_work() {
-    let fits = r#"{"choice": "", "acts": ["업무를 완료로 바꾸기"], "beyond": [], "rule": 3, "always_asks": false}"#;
+    let fits = r#"{"choice": "", "acts": ["업무를 완료로 바꾸기"], "things": ["조사 업무"], "later": false, "beyond": [], "rule": 3, "always_asks": false}"#;
     let llm = MockHttpServer::start(move |_| (200, openai_response_text(fits))).await;
     let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
