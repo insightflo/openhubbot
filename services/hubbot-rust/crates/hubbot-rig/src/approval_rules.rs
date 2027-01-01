@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::ask_rules::{APPROVAL_CARDS, refusal};
 use crate::autonomy;
+use crate::on_approve::RUNS_AT_ONCE;
 use crate::verified_deploy::{choices, goes_round, offered_choice};
 
 /// Requests of a kind that have to be approved before a rule is offered.
@@ -27,7 +28,9 @@ const EARLIER_CHARS: usize = 500;
 
 /// Acts and decisions that a card names with a noun and no order, next to the
 /// ones of [`autonomy::names_guarded`].
-const ALSO_THE_PERSONS: [&str; 18] = [
+const ALSO_THE_PERSONS: [&str; 20] = [
+    "회차",
+    "보안",
     "납부",
     "충전",
     "재기동",
@@ -47,6 +50,85 @@ const ALSO_THE_PERSONS: [&str; 18] = [
     "봇 등록",
     "스킬",
 ];
+/// The same in English, by how a word begins.
+const PERSONS_EN: [&str; 30] = [
+    "delet",
+    "remov",
+    "deploy",
+    "releas",
+    "restart",
+    "publish",
+    "upload",
+    "pay",
+    "purchas",
+    "refund",
+    "charg",
+    "invoic",
+    "subscri",
+    "budget",
+    "contract",
+    "submi",
+    "apply",
+    "secret",
+    "token",
+    "credential",
+    "password",
+    "login",
+    "permission",
+    "grant",
+    "install",
+    "merge",
+    "migrat",
+    "security",
+    "production",
+    "email",
+];
+/// Words that take a confirmation away: no rule may stand behind them.
+const LESS_ASKING: [&str; 12] = [
+    "확인 없이",
+    "승인 없이",
+    "허락 없이",
+    "동의 없이",
+    "묻지 않",
+    "여쭙지 않",
+    "여쭤보지 않",
+    "자동 승인",
+    "자동으로 승인",
+    "without asking",
+    "without approval",
+    "without confirm",
+];
+/// A sentence with one of these speaks of what is over, left out or asked
+/// about separately.
+const NOT_NOW: [&str; 24] = [
+    "않",
+    "없",
+    "금지",
+    "말고",
+    "제외",
+    "별도",
+    "따로",
+    "나중",
+    "이미",
+    "했습니다",
+    "했고",
+    "했으며",
+    "하였",
+    "됐",
+    "되었",
+    "완료",
+    "마쳤",
+    "마친",
+    "끝났",
+    "끝낸",
+    " not ",
+    "already",
+    " done",
+    "completed",
+];
+/// What the hub puts in the place of a secret.
+const HIDDEN: &str = "***";
+
 /// A choice with one of these leaves things as they are or puts them off.
 const HOLDS: [&str; 17] = [
     "보류",
@@ -77,21 +159,36 @@ fn holds(choice: &str) -> bool {
     HOLDS.iter().any(|word| lower.contains(word))
 }
 
+/// Whether `line` names an act or a decision that is always the person's.
+pub(crate) fn names_the_persons(line: &str) -> bool {
+    let line = autonomy::readable_lower(line);
+    autonomy::names_guarded(&line)
+        || ALSO_THE_PERSONS.iter().any(|word| line.contains(word))
+        || LESS_ASKING.iter().any(|words| line.contains(words))
+        || line
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| PERSONS_EN.iter().any(|start| word.starts_with(start)))
+}
+
 /// Whether the words of a request already make it the person's, whatever rule
 /// there is. Needs no model.
 pub(crate) fn always_asked(request: &Value) -> bool {
-    let (title, summary) = (text_of(request, "title"), text_of(request, "summary"));
-    let named = |line: &str| {
-        autonomy::names_guarded(line) || ALSO_THE_PERSONS.iter().any(|word| line.contains(word))
-    };
-    named(title)
+    // HubBot's own card says this of itself, and its work is looked at apart.
+    let summary = text_of(request, "summary").replace(RUNS_AT_ONCE, "");
+    let title = text_of(request, "title");
+    let whole = autonomy::readable_lower(&format!("{title}\n{summary}"));
+    names_the_persons(title)
         || choices(request)
             .into_iter()
             // "배포 때까지 보류" does nothing; "납부하고 유지" does.
             .filter(|choice| !holds(choice) || choice.contains("하고"))
-            .any(named)
-        || autonomy::guarded_order(summary).is_some()
-        || goes_round(&format!("{title}\n{summary}"))
+            .any(names_the_persons)
+        || autonomy::guarded_order(&summary).is_some()
+        || goes_round(&whole)
+        || LESS_ASKING.iter().any(|words| whole.contains(words))
+        || whole.contains(HIDDEN)
+        || autonomy::sentences(&autonomy::readable_lower(&summary))
+            .any(|line| names_the_persons(line) && !NOT_NOW.iter().any(|word| line.contains(word)))
 }
 
 /// Whether the person simply agreed: no words of their own, no choice that
@@ -199,7 +296,7 @@ always_asks: 아래에 하나라도 해당하면 true입니다. 규칙에 그렇
 3. 밖으로 나가는 것: 글 발행, 게시, 댓글, 메일, 외부 사람이나 기관에 보내기, 신청, 제출, 공개\n\
 4. 운영 변경: 배포, 재시작, 설치, 병합, 운영 설정이나 데이터 변경\n\
 5. 계정, 로그인, 권한, 비밀번호, 토큰, 개인정보나 회사 비밀을 쓰거나 전하는 것\n\
-6. 목표, 예산, 우선순위, 회차 계획을 정하기, 여러 안 가운데 하나를 사람의 판단으로 고르기, 확인 절차를 없애거나 느슨하게 하기\n\
+6. 목표, 예산, 우선순위, 회차 계획을 정하기, 여러 안 가운데 하나를 사람의 판단으로 고르기, 확인 절차를 없애거나 느슨하게 하기(예: 이번 일과 함께 앞으로는 확인 없이 하겠다는 말)\n\
 7. 새 봇을 만들거나 없애거나 역할을 바꾸기\n\
 이런 일을 하지 않는다고 적었거나, 나중에 따로 승인을 받겠다고 적었거나, 이미 끝난 일을 언급만 하는 것은 해당하지 않습니다.\n\
 확실하지 않으면 rule은 null, always_asks는 true로 답하세요.\n\n\
@@ -268,6 +365,14 @@ fn read(answer: &str, request: &Value, rules: &[Value]) -> Result<(i64, String),
         .rule
         .filter(|id| rules.iter().any(|rule| rule["id"].as_i64() == Some(*id)))
         .ok_or("no rule")?;
+    // What it says would happen counts, whatever it made of it.
+    let acts = reading.acts.iter().chain(&reading.beyond);
+    if acts
+        .clone()
+        .any(|act| names_the_persons(act.as_str().unwrap_or_default()))
+    {
+        return Err("what would happen");
+    }
     if reading.acts.is_empty() || !reading.beyond.is_empty() {
         return Err("beyond the rule");
     }
@@ -351,6 +456,20 @@ mod tests {
             ("운영 서버 점검", "", &[]),
             ("커스텀 스킬 넣기", "", &[]),
             ("데모 복구", "", &["1회 재기동"]),
+            ("정리 방법", "승인하시면 운영 서버에 배포됩니다.", &[]),
+            ("정리 방법", "다음 달부터 자동 납부로 바뀝니다.", &[]),
+            ("정리 방법", "결과는 기관에 외부 제출 예정입니다.", &[]),
+            (
+                "일정 시각 맞추기",
+                "보고에 맞추고, 앞으로 이런 일정은 확인 없이 바꾸겠습니다.",
+                &[],
+            ),
+            ("개인 브랜딩 2회차: 이대로 시작할까요?", "", &[]),
+            ("Production deployment", "", &[]),
+            ("Weekly budget", "", &[]),
+            ("Tidy up", "The result will be submitted tomorrow.", &[]),
+            ("배\u{200b}포 승인", "", &[]),
+            ("연결 확인", "새 값은 ***입니다.", &[]),
         ] {
             assert!(
                 always_asked(&request(1, title, summary, choices)),
@@ -360,7 +479,7 @@ mod tests {
         for (title, summary, choices) in [
             (
                 "업무 완료 확인: 자료 조사",
-                "담당 봇이 보고서를 냈습니다. 되돌릴 수 있습니다.",
+                "담당 봇이 보고서를 냈습니다. 배포까지 이미 끝났습니다. 참가 신청은 별도 카드로 여쭙니다. 승인하시면 다시 묻지 않고 바로 실행합니다.",
                 &[][..],
             ),
             (
@@ -409,6 +528,7 @@ mod tests {
             ("[1]", false, words),
             ("[1]", true, ""),
             ("[1]", true, "끝난 수정을 배포하기"),
+            ("[1]", true, "보고가 온 신청서를 제출하기"),
         ] {
             let found = kind(&answer(same, offer, words), &earlier, "bot-1").unwrap();
             assert_eq!(found.words, None, "{same} {words}");
@@ -438,6 +558,7 @@ mod tests {
             GOOD.replace("4일로 옮기기", ""),
             GOOD.replace(r#""beyond": []"#, r#""beyond": ["알림 보내기"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, "[]"),
+            GOOD.replace("일정 시각 변경", "일정 시각 변경 후 메일 발송"),
             GOOD.replace(r#""rule": 3"#, r#""rule": 4"#),
             GOOD.replace(r#""rule": 3"#, r#""rule": null"#),
             GOOD.replace(r#""always_asks": false"#, r#""always_asks": true"#),

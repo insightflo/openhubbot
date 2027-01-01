@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::autonomy::{Around, Way, way};
-use crate::tools::{HubBotAction, PeerInfo, peer_label_for, resolve_peer_id};
+use crate::tools::{HUBBOT_ID, HubBotAction, PeerInfo, peer_label_for, resolve_peer_id};
 
 /// The kinds of act a rule may cover, the same list as `ASK_RULE_KINDS` in
 /// `broker/ask_rules.ts`. Every other kind always needs the person's yes.
@@ -44,6 +44,24 @@ pub(crate) const COVERABLE: [&str; 12] = [
 
 /// Approval requests of the bots a rule names, HubBot among them.
 pub(crate) const APPROVAL_CARDS: &str = "approve_request";
+
+/// How a card calls HubBot itself.
+const HUBBOT_NAME: &str = "허브봇";
+
+/// The id of a bot that a rule names. Only a rule about approval requests may
+/// name HubBot.
+pub(crate) fn bot_id(tool: &str, bot: &str, peers: &[PeerInfo]) -> String {
+    if tool == APPROVAL_CARDS && is_hubbot(bot) {
+        HUBBOT_ID.to_owned()
+    } else {
+        resolve_peer_id(bot, peers)
+    }
+}
+
+pub(crate) fn is_hubbot(bot: &str) -> bool {
+    let bot = bot.trim().trim_start_matches('@');
+    bot == HUBBOT_NAME || bot.eq_ignore_ascii_case(HUBBOT_ID)
+}
 
 /// Kinds that say something to a bot, or answer one: their rule names the bots.
 const NAMES_ITS_BOTS: [&str; 5] = [
@@ -116,7 +134,10 @@ pub(crate) fn scope_lines(tool: &str, bot_ids: &[String], peers: &[PeerInfo]) ->
 /// Why these cannot be put to the person as a rule.
 pub(crate) fn refusal(tool: &str, words: &str, bot_ids: &[String]) -> Option<&'static str> {
     let length = words.trim().chars().count();
-    if !COVERABLE.contains(&tool) || crate::autonomy::names_guarded(words) {
+    if !COVERABLE.contains(&tool)
+        || crate::autonomy::names_guarded(words)
+        || (tool == APPROVAL_CARDS && crate::approval_rules::names_the_persons(words))
+    {
         Some(
             "이 일은 규칙으로 정할 수 없습니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴·감시, 스킬·공유 규칙은 늘 한 번씩 여쭙습니다. 다른 규칙으로 돌려 올리지 말고 그대로 설명하세요.",
         )
@@ -308,7 +329,13 @@ fn bots_suffix(bot_ids: &[String], peers: &[PeerInfo]) -> String {
 pub(crate) fn bot_names(bot_ids: &[String], peers: &[PeerInfo]) -> String {
     bot_ids
         .iter()
-        .map(|bot| peer_label_for(bot, peers))
+        .map(|bot| {
+            if is_hubbot(bot) {
+                HUBBOT_NAME.to_owned()
+            } else {
+                peer_label_for(bot, peers)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
