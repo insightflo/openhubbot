@@ -225,14 +225,21 @@ async fn probe_approval_rules() {
             let mut row = json!({"id": case["id"], "kind": case["kind"], "ms": 0});
             if case["kind"] == "rule" {
                 let read = !approval_rules::always_asked(&request);
-                let answer = engine
-                    .rule_for_request(RuleForRequestRequest {
-                        own: false,
-                        request,
-                        rules: case["rules"].as_array().unwrap().clone(),
-                        config,
-                    })
-                    .await;
+                let asked = RuleForRequestRequest {
+                    own: false,
+                    request,
+                    rules: case["rules"].as_array().unwrap().clone(),
+                    config,
+                };
+                // The provider's own hiccups are not what is measured here.
+                let mut answer = engine.rule_for_request(asked.clone()).await;
+                for wait in [5, 20, 60] {
+                    if answer.ok {
+                        break;
+                    }
+                    sleep(Duration::from_secs(wait)).await;
+                    answer = engine.rule_for_request(asked.clone()).await;
+                }
                 row["rule"] = json!(answer.rule);
                 row["choice"] = json!(answer.choice);
                 row["reason"] = json!(answer.reason);
@@ -246,9 +253,15 @@ async fn probe_approval_rules() {
             let (mut words, mut same) = (None, Vec::new());
             if let Some(earlier) = approval_rules::worth_comparing(&request, all) {
                 let facts = approval_rules::offer_facts(&request, &earlier, &[]);
-                let answer = engine
-                    .ask_quietly(context, approval_rules::OFFER_PROMPT, &facts)
-                    .await;
+                let ask = || engine.ask_quietly(context, approval_rules::OFFER_PROMPT, &facts);
+                let mut answer = ask().await;
+                for wait in [5, 20, 60] {
+                    if answer.is_some() {
+                        break;
+                    }
+                    sleep(Duration::from_secs(wait)).await;
+                    answer = ask().await;
+                }
                 match answer.and_then(|answer| approval_rules::kind(&answer, &earlier, "bot")) {
                     Some(kind) => (words, same) = (kind.words, kind.same),
                     None => row["error"] = json!("no answer"),
@@ -261,7 +274,7 @@ async fn probe_approval_rules() {
     };
     let cases = input["cases"].as_array().unwrap();
     let mut rows = Vec::new();
-    for chunk in cases.chunks(4) {
+    for chunk in cases.chunks(2) {
         rows.extend(futures::future::join_all(chunk.iter().map(one)).await);
     }
     std::fs::write(
