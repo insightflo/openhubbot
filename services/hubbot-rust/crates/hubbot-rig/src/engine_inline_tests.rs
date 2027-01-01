@@ -3022,6 +3022,8 @@ async fn duplicate_read_only_tool_breaks_loop_early_and_synthesizes_real_answer(
 /// delay, so wall-clock timing proves concurrent read-only execution.
 struct DelayedRouteServer {
     base_url: String,
+    /// The most requests that were waiting for their answer at one time.
+    most_at_once: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -3037,6 +3039,9 @@ impl DelayedRouteServer {
             .await
             .expect("bind delayed route listener");
         let addr = listener.local_addr().expect("delayed route addr");
+        let (waiting, most_at_once) =
+            (Arc::new(AtomicUsize::new(0)), Arc::<AtomicUsize>::default());
+        let most = Arc::clone(&most_at_once);
         let route = Arc::new(route);
         let task = tokio::spawn(async move {
             loop {
@@ -3044,6 +3049,7 @@ impl DelayedRouteServer {
                     continue;
                 };
                 let route = Arc::clone(&route);
+                let (waiting, most) = (Arc::clone(&waiting), Arc::clone(&most));
                 tokio::spawn(async move {
                     let mut buf = [0_u8; 4096];
                     let mut raw = Vec::new();
@@ -3086,7 +3092,10 @@ impl DelayedRouteServer {
                         .map(|target| target.split('?').next().unwrap_or(target).to_owned())
                         .unwrap_or_default();
                     if path != "/api/hubbot/internal/context" {
+                        let now = waiting.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
                         tokio::time::sleep(delay).await;
+                        waiting.fetch_sub(1, Ordering::SeqCst);
                     }
                     let body = serde_json::to_string(&route(&path)).expect("route body");
                     let response = format!(
@@ -3100,6 +3109,7 @@ impl DelayedRouteServer {
         });
         Self {
             base_url: format!("http://{addr}"),
+            most_at_once,
             task,
         }
     }
@@ -3113,8 +3123,8 @@ impl Drop for DelayedRouteServer {
 
 #[tokio::test]
 async fn concurrent_read_only_round_runs_in_parallel_and_preserves_call_order() {
-    // Three 300ms broker reads in one round: sequential execution would
-    // need >=900ms of broker time alone, concurrent execution ~300ms.
+    // Three broker reads in one round: the hub sees all of them waiting at one
+    // time. How long the whole turn takes depends on the machine.
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
@@ -3151,20 +3161,18 @@ async fn concurrent_read_only_round_runs_in_parallel_and_preserves_call_order() 
     })
     .await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-    let started = tokio::time::Instant::now();
     let response = engine
         .handle_turn(turn_request(
             "전체 현황 한 번에 확인해줘",
             test_config(&llm.url("/v1")),
         ))
         .await;
-    let elapsed = started.elapsed();
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(response.text.contains("정리한 답변"));
     assert_eq!(llm.requests().len(), 2);
     assert!(
-        elapsed < Duration::from_millis(700),
-        "three 300ms read-only calls must run concurrently, took {elapsed:?}"
+        broker.most_at_once.load(Ordering::SeqCst) >= 3,
+        "three read-only calls must run concurrently"
     );
     let round1 = &llm.requests()[1];
     let positions: Vec<usize> = ["call_0", "call_1", "call_2"]
