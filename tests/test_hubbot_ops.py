@@ -294,7 +294,12 @@ class HubBotOpsTestCase(unittest.TestCase):
         if HUBBOT_BIN is not None and not self.env.get("HUBBOT_RUST_URL"):
             # Spawn the real Rust sidecar for the Rust-only runtime. Classes
             # that set HUBBOT_RUST_URL themselves (mock sidecars) keep theirs.
-            self.rust_port = _free_port()
+            # Kept until the sidecar starts. Otherwise any connection made while the
+            # broker starts may be given this port, and the sidecar cannot listen.
+            self.rust_port_hold = socket.socket()
+            self.addCleanup(self.rust_port_hold.close)
+            self.rust_port_hold.bind(("127.0.0.1", 0))
+            self.rust_port = int(self.rust_port_hold.getsockname()[1])
             self.env["HUBBOT_RUST_URL"] = f"http://127.0.0.1:{self.rust_port}"
             self.env.setdefault("HUBBOT_RUST_TIMEOUT_MS", "30000")
         try:
@@ -346,6 +351,7 @@ class HubBotOpsTestCase(unittest.TestCase):
                 "HUBBOT_MAX_CONCURRENT_JOBS": "3",
             }
         )
+        self.rust_port_hold.close()
         self.rust_sidecar = subprocess.Popen(
             [str(HUBBOT_BIN)],
             cwd=REPO_ROOT,
