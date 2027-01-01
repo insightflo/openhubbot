@@ -187,6 +187,54 @@ class RoundTests(CompanyCase):
         [(title, kind)] = _wait_for(lambda: self.sqlite_all("SELECT title, kind FROM hubbot_briefing_items WHERE dedup_key LIKE 'company:unread%'") or None, description="the question")
         self.assertEqual((title, kind), ("단골 관리의 \"다시 온 손님\"을(를) 재지 못함", "approval_mention"))
 
+    def finished_round(self, quote: str, words: str = "다섯 명의 글을 모두 준비했습니다. 답이 오는지는 금요일에 봅니다.", by: str = "") -> tuple[dict[str, Any], list[str]]:
+        """A round that is due while its task is still open, because a check is booked for later."""
+        self.alone()
+        self.unit()
+        self.bets = [self.bet(expect=0, shows_by=self.day(30))]
+        self.begin()
+        self.answer("10")
+        task = self.cycle(no=1, state="running")["bets"][0]["task_id"]
+        self.say(by or self.worker, "hubbot", words, ago(), f"task:{task}")
+        asked: list[str] = []
+        before = self.engine.step
+
+        def step(kind: str, talk: list[dict[str, Any]]) -> dict[str, Any]:
+            if kind == "company_finished":
+                works = json.loads(talk[0]["content"])["works"]
+                asked.append(talk[0]["content"])
+                return {"text": json.dumps({"finished": [{"task": works[0]["task"], "n": len(works[0]["words"]), "quote": quote}]}, ensure_ascii=False)}
+            if kind.startswith("company_judge"):
+                asked.append(talk[0]["content"])
+                return judge("keep")
+            return before(kind, talk)
+        self.engine.step = step
+        with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE messages SET sent_at = ? WHERE room_id = ?", (ago(days=1), f"task:{task}"))
+            db.execute("UPDATE company_readings SET read_at = ?", (ago(days=7, minutes=5),))
+            db.execute("UPDATE company_cycles SET started_at = ?, review_at = ?", (ago(days=7), ago(minutes=5)))
+        self.answer("10", 2)
+        done = self.cycle(no=1, state="done")
+        self.assertNotIn(self.sqlite_all("SELECT status FROM tasks WHERE id = ?", (task,))[0][0], ("done", "review"), "the task itself is left alone")
+        return done["bets"][0], asked
+
+    def test_work_its_bot_finished_counts_while_a_later_check_keeps_the_task_open(self) -> None:
+        bet, asked = self.finished_round("글을 모두 준비했습니다")
+        self.assertEqual((bet["outcome"], bet["finished"]["quote"]), ("answered", "글을 모두 준비했습니다"))
+        self.assertIn("다섯 명의 글이 준비됨", asked[0], "it is held against what was to be done")
+        self.assertIn('담당이 끝냈다고 함: "글을 모두 준비했습니다"', asked[1])
+
+    def test_words_the_bot_never_wrote_finish_nothing(self) -> None:
+        bet, _ = self.finished_round("모두 끝났습니다")
+        self.assertEqual(bet["outcome"], "not_done")
+        self.assertNotIn("finished", bet)
+
+    def test_another_bots_words_are_not_asked_about(self) -> None:
+        bet, asked = self.finished_round("글을 모두 준비했습니다", by=self.other)
+        self.assertEqual(bet["outcome"], "not_done")
+        self.assertEqual(len(asked), 1, "only the judging")
+
     def test_what_the_person_must_decide_waits_on_one_card(self) -> None:
         self.alone()
         self.unit()

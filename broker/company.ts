@@ -107,6 +107,8 @@ export interface Bet {
   approved?: boolean;
   /** How often it could not be handed out. */
   tries?: number;
+  /** The bot's own words that it is finished, for work whose task is still open. */
+  finished?: { quote: string; ref: string };
   outcome?: Outcome; before?: number | null; after?: number | null;
 }
 export interface CycleRow {
@@ -562,6 +564,41 @@ export function createCompanyModule(deps: CompanyDeps) {
 
   // -- Judge ---------------------------------------------------------------
 
+  const isClosed = (bet: Bet): boolean => ["done", "review"].includes(String(one("SELECT status FROM tasks WHERE id = ?", bet.task_id ?? 0)?.status ?? ""));
+
+  /** What the bots on this work wrote about it in this round, oldest first. */
+  function wordsOn(bet: Bet, since: string): Array<{ ref: string; text: string }> {
+    const task = one("SELECT assignees_json, updates_json FROM tasks WHERE id = ?", bet.task_id ?? 0);
+    if (!task) return [];
+    const bots = [...new Set([bet.bot_id, ...parse<string[]>(task.assignees_json, [])])].filter((id) => id !== deps.hubBotId);
+    const room = all("SELECT id, text, sent_at AS at FROM messages WHERE room_id = ? AND sent_at >= ? AND from_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 10", `task:${bet.task_id}`, since, JSON.stringify(bots)).map((row) => ({ ref: `message:${row.id}`, text: row.text, at: String(row.at) }));
+    // The task's log holds a short cut of the same messages, so it is only read where there is no room.
+    const log = room.length ? [] : parse<Row[]>(task.updates_json, []).filter((entry) => entry.kind === "reply" && bots.includes(entry.by) && entry.at >= since).slice(-6).map((entry) => ({ ref: `task:${bet.task_id}`, text: entry.text, at: String(entry.at) }));
+    const ledger = all("SELECT id, summary, updated_at AS at FROM shared_states WHERE task_id = ? AND updated_at >= ? AND superseded_by IS NULL AND poison_flagged = 0 AND bot_id IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC LIMIT 3", bet.task_id, since, JSON.stringify(bots)).map((row) => ({ ref: `state:${row.id}`, text: row.summary, at: String(row.at) }));
+    return [...room, ...log, ...ledger].sort((a, b) => a.at.localeCompare(b.at)).map((row) => ({ ref: row.ref, text: clip(row.text, 1500) })).filter((row) => row.text);
+  }
+
+  /**
+   * A check that is booked for later keeps a task open although its work is done.
+   * HubBot finds the bot's words for it, and code checks that they stand there.
+   * Without an answer the work counts as unfinished, as its task says.
+   */
+  async function hearFinished(unit: UnitRow, cycle: CycleRow): Promise<void> {
+    const bets = betsOf(cycle);
+    const open_ = bets.filter((bet) => bet.task_id !== undefined && !bet.held && !bet.finished && bet.outcome !== "dropped" && !isClosed(bet)).map((bet) => ({ bet, words: wordsOn(bet, cycle.started_at) })).filter((item) => item.words.length);
+    if (!open_.length) return;
+    const answer = await deps.ask("company_finished", JSON.stringify({ works: open_.map(({ bet, words }) => ({ task: bet.task_id, title: bet.title, done_when: bet.done_when, words: words.map((row, index) => ({ n: index + 1, text: row.text })) })) })).catch(() => null);
+    talked(unit, "finished", answer?.tokens ?? 0, answer ? "" : "no answer");
+    const rows = answer ? jsonIn(answer.text).finished : null;
+    for (const row of Array.isArray(rows) ? rows as Row[] : []) {
+      const item = open_.find((one_) => one_.bet.task_id === row?.task);
+      const from = item?.words[Number(row?.n) - 1];
+      const quote = flat(row?.quote);
+      if (item && from && quote.length >= 4 && flat(from.text).includes(quote)) item.bet.finished = { quote: clip(quote, 160), ref: from.ref };
+    }
+    if (bets.some((bet) => bet.finished)) saveBets(cycle, bets);
+  }
+
   /** What each piece of work did to its measure. Plain arithmetic. */
   function weigh(cycle: CycleRow): Bet[] {
     return betsOf(cycle).map((bet) => {
@@ -576,7 +613,7 @@ export function createCompanyModule(deps: CompanyDeps) {
       const before = Date.parse(start.at) >= Date.parse(cycle.started_at) - Math.max(FRESH_MS, (measure.read_days + 1) * DAY_MS) ? start.value : null;
       const change = before === null || after === null ? null : (after - before) * (measure.better === "down" ? -1 : 1);
       const enough = Math.abs(bet.expect) * MOVED_SHARE;
-      const outcome: Outcome = bet.held || !["done", "review"].includes(String(task?.status ?? "")) ? "not_done" : bet.expect === 0 ? "answered" : change === null ? "unread" : change >= enough ? "moved" : change <= -enough ? "worse" : "flat";
+      const outcome: Outcome = bet.held || !(bet.finished || ["done", "review"].includes(String(task?.status ?? ""))) ? "not_done" : bet.expect === 0 ? "answered" : change === null ? "unread" : change >= enough ? "moved" : change <= -enough ? "worse" : "flat";
       return { ...bet, before, after, outcome };
     });
   }
@@ -586,7 +623,7 @@ export function createCompanyModule(deps: CompanyDeps) {
   const outcomeLabel = (bet: Bet): string => !bet.outcome ? "" : bet.outcome === "answered" && bet.shows_by ? `끝냄, 결과는 ${bet.shows_by}에 보임` : OUTCOME_LABEL[bet.outcome];
   const betLine = (bet: Bet): string => {
     const measure = measureOf(bet.measure_id);
-    return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.shows_by && !bet.outcome ? ` (결과는 ${bet.shows_by}에 보임)` : ""}${bet.outcome ? `, 결과 ${outcomeLabel(bet)}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}`;
+    return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.shows_by && !bet.outcome ? ` (결과는 ${bet.shows_by}에 보임)` : ""}${bet.outcome ? `, 결과 ${outcomeLabel(bet)}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}${bet.finished ? `, 업무는 열려 있지만 담당이 끝냈다고 함: "${bet.finished.quote}"` : ""}`;
   };
   /** A window longer than the round still holds days from before it, so a change shows late. */
   const windowLine = (measure: MeasureRow): string => measure.window === "28d" ? ", 최근 28일 합계라 회차보다 앞선 날도 섞여 있음" : measure.window === "7d" ? ", 최근 7일" : measure.window === "day" ? ", 하루" : "";
@@ -628,6 +665,7 @@ export function createCompanyModule(deps: CompanyDeps) {
   }
 
   async function judge(unit: UnitRow, cycle: CycleRow): Promise<boolean> {
+    await hearFinished(unit, cycle);
     const bets = weigh(cycle);
     const parts = [...setting(unit), `[이번 회차] ${cycle.no}회차, ${day(cycle.started_at)} 시작\n상황: ${cycle.situation}\n왜 이렇게 했나: ${cycle.because}`, `[코드가 센 결과]\n${bets.map(betLine).join("\n") || "한 일이 없음"}`, past(unit, 4) ? `[지난 회차]\n${past(unit, 4)}` : "", awaited(unit)].filter(Boolean);
     const read = grounds(parts);
