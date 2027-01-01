@@ -2582,9 +2582,14 @@ async function callRustHubBot<T>(method: string, path: string, body?: unknown, o
     }
     return { ok: true, status: response.status, data: data as T };
   } catch (error) {
+    const rawCode = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : "";
+    const baseMsg = error instanceof Error ? error.message : String(error);
+    const combined = rawCode && !baseMsg.includes(rawCode) ? `${rawCode}: ${baseMsg}` : baseMsg;
     const message = timedOut
       ? `timeout after ${timeoutMs}ms`
-      : redactHubBotRustError(error instanceof Error ? error.message : String(error));
+      : redactHubBotRustError(combined);
     return { ok: false, status: 0, error: message };
   } finally {
     clearTimeout(timer);
@@ -5075,15 +5080,24 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
         markBotReportDeliveryConfirmed(input.reportMessageId, verdict.state);
         return;
       }
-      // Transport timeout / connection error (status === 0): delivery state is
-      // UNKNOWN — Rust may ALREADY have committed the durable inbox row before
-      // the response timed out (even across repeated proxy/network stalls).
-      // NEVER emit an immediate raw fallback on unknown delivery; persist to
-      // `hubbot_bot_report_deliveries` (`state='unknown'`) so the bounded
-      // reconciler queries `GET /internal/bot-report/:id/status` and only falls
-      // back when confirmed unstaged/unapplied (or emits a bounded non-duplicate
-      // terminal alarm after max attempts).
-      if (!rustResult.ok && rustResult.status === 0 && input.reportMessageId > 0) {
+      // Transport timeout / mid-stream connection drop (status === 0, NOT a
+      // pre-connect refusal): delivery state is UNKNOWN — Rust may ALREADY have
+      // committed the durable inbox row before the response timed out (even
+      // across repeated proxy/network stalls). NEVER emit an immediate raw
+      // fallback on unknown delivery; persist to `hubbot_bot_report_deliveries`
+      // (`state='unknown'`) so the bounded reconciler queries
+      // `GET /internal/bot-report/:id/status` and only falls back when
+      // confirmed unstaged/unapplied (or emits a bounded non-duplicate terminal
+      // alarm after max attempts). By contrast, a TCP refusal
+      // (`isHubBotRuntimeRefusal`, e.g. ECONNREFUSED when peers-hubbot is down)
+      // proves zero bytes reached the sidecar, so immediate atomic once-only
+      // raw fallback is safe with zero duplicate risk.
+      if (
+        !rustResult.ok
+        && rustResult.status === 0
+        && !isHubBotRuntimeRefusal(rustResult)
+        && input.reportMessageId > 0
+      ) {
         stageUnknownBotReportDelivery(
           input,
           report,
