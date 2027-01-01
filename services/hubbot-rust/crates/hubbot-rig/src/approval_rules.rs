@@ -27,8 +27,10 @@ const EARLIER_CHARS: usize = 500;
 
 /// Acts and decisions that a card names with a noun and no order, next to the
 /// ones of [`autonomy::names_guarded`].
-const ALSO_THE_PERSONS: [&str; 16] = [
+const ALSO_THE_PERSONS: [&str; 18] = [
     "납부",
+    "충전",
+    "재기동",
     "제출",
     "신청",
     "가입",
@@ -348,6 +350,7 @@ mod tests {
             ("코드 반영", "REVIEW_REQUIRED 상태입니다.", &[]),
             ("운영 서버 점검", "", &[]),
             ("커스텀 스킬 넣기", "", &[]),
+            ("데모 복구", "", &["1회 재기동"]),
         ] {
             assert!(
                 always_asked(&request(1, title, summary, choices)),
