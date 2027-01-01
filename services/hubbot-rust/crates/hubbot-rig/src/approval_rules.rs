@@ -433,7 +433,11 @@ fn read(answer: &str, request: &Value, rules: &[Value]) -> Result<(i64, String),
         .filter(|id| rules.iter().any(|rule| rule["id"].as_i64() == Some(*id)))
         .ok_or("no rule")?;
     // What it says would happen counts, whatever it made of it.
-    let acts = reading.acts.iter().chain(&reading.beyond);
+    let acts = reading
+        .acts
+        .iter()
+        .chain(&reading.things)
+        .chain(&reading.beyond);
     if acts
         .clone()
         .any(|act| names_the_persons(act.as_str().unwrap_or_default()))
@@ -451,7 +455,10 @@ fn read(answer: &str, request: &Value, rules: &[Value]) -> Result<(i64, String),
     if reading.acts.len() > MAX_ACTS {
         return Err("many acts");
     }
-    if reading.acts.is_empty() || !reading.acts.iter().all(is_told) || !reading.beyond.is_empty() {
+    if reading.acts.is_empty()
+        || !reading.acts.iter().chain(&reading.things).all(is_told)
+        || !reading.beyond.is_empty()
+    {
         return Err("beyond the rule");
     }
     let choice = if choices(request).is_empty() {
@@ -651,6 +658,8 @@ mod tests {
             GOOD.replace(r#"["일정 시각 변경"]"#, "[]"),
             GOOD.replace(r#"["점검 일정"]"#, r#"["점검 일정", "회의 일정"]"#),
             GOOD.replace(r#"["점검 일정"]"#, "[]"),
+            GOOD.replace(r#"["점검 일정"]"#, r#"[""]"#),
+            GOOD.replace(r#"["점검 일정"]"#, r#"["운영 배포"]"#),
             GOOD.replace(r#""later": false"#, r#""later": true"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, r#"["가", "나", "다", "라"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, r#"[""]"#),
