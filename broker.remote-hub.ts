@@ -314,6 +314,7 @@ interface SendMessageRequest {
   voice_call?: boolean;
   from_pid?: number;
   trace?: Record<string, unknown> | null;
+  idempotency_key?: string;
 }
 
 interface PollMessagesRequest {
@@ -21589,6 +21590,7 @@ function applyHeartbeatRemoteUpdate(peer: PeerWithAlias, parentHost: PeerWithAli
 function heartbeatResponseForPeer(peer: PeerWithAlias, body: Record<string, unknown>): {
   ok: boolean;
   bundle_version: string;
+  send_idempotency: boolean;
   update_requested?: boolean;
   served_peers?: { id: string; alias: string | null; agent_id: string | null }[];
   desired_cli_bots?: DesiredCliBot[];
@@ -21602,6 +21604,7 @@ function heartbeatResponseForPeer(peer: PeerWithAlias, body: Record<string, unkn
   const response: {
     ok: boolean;
     bundle_version: string;
+    send_idempotency: boolean;
     update_requested?: boolean;
     served_peers?: { id: string; alias: string | null; agent_id: string | null }[];
     desired_cli_bots?: DesiredCliBot[];
@@ -21609,7 +21612,7 @@ function heartbeatResponseForPeer(peer: PeerWithAlias, body: Record<string, unkn
     reconnect_mode?: PeerReconnectMode;
     reconnect_seq?: number;
     reconnect_requested_at?: string;
-  } = { ok: true, bundle_version: HUB_VERSION };
+  } = { ok: true, bundle_version: HUB_VERSION, send_idempotency: true };
   const entry = remoteUpdateEntryForPeer(peer);
   if (entry?.status === "queued" && !isPeerBundleUpToDate(peer, parentHost)) {
     response.update_requested = true;
@@ -22461,10 +22464,201 @@ function canonicalizeBotToBotDirectRoom(input: {
   return { roomId: nextRoomId, replyToId: nextReplyToId, canonicalized: true };
 }
 
+interface SendMessageResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  message?: string;
+  duplicate?: boolean;
+  idempotency_applied?: boolean;
+  message_id?: number;
+  to_id?: string;
+  to_alias?: string | null;
+  room_id?: string | null;
+  accepted_as?: string;
+}
+
+class SendMessageTxAbortError extends Error {
+  result: SendMessageResult;
+  constructor(result: SendMessageResult) {
+    super(result.error ?? "send_message_aborted");
+    this.result = result;
+  }
+}
+
+const SEND_MESSAGE_IDEM_FINGERPRINT_VERSION = "ohb-send-idem-v1";
+
+function computeSendMessageIdempotencyFingerprint(body: SendMessageRequest): {
+  fromId: string;
+  resolvedToId: string;
+  roomId: string | null;
+  replyToId: number | null;
+  fingerprint: string;
+} {
+  const rawBody = body as unknown as Record<string, unknown>;
+  const fromId = typeof body.from_id === "string" ? body.from_id.trim() : "";
+  const rawToId = (typeof body.to_id === "string" && body.to_id.trim())
+    ? body.to_id.trim()
+    : (typeof rawBody.to === "string" ? rawBody.to.trim() : "");
+  const explicitRoomId = normalizeRoomId(rawBody.room_id);
+  const replyToId = normalizeReplyToId(rawBody.reply_to_id);
+  const proactive = rawBody.proactive === true || rawBody.proactive === 1 || rawBody.proactive === "true";
+
+  let effectiveToId = rawToId;
+  let effectiveRoomId = explicitRoomId;
+  const needsReplyFallback = !rawToId || (explicitRoomId !== null && rawToId === explicitRoomId);
+  if (needsReplyFallback && replyToId) {
+    const replyFallback = resolveReplyFallbackRecipient(replyToId, explicitRoomId, fromId);
+    if (replyFallback) {
+      effectiveToId = replyFallback.targetId;
+      if (!effectiveRoomId && replyFallback.roomId) {
+        effectiveRoomId = replyFallback.roomId;
+      }
+    }
+  }
+  if (!effectiveRoomId && replyToId && !proactive) {
+    const orig = db.query("SELECT room_id FROM messages WHERE id = ?").get(replyToId) as { room_id: string | null } | null;
+    if (orig?.room_id) effectiveRoomId = normalizeRoomId(orig.room_id);
+  }
+
+  let resolvedToId = effectiveToId;
+  if (effectiveToId) {
+    if (isHubBotTargetAddress(effectiveToId, effectiveRoomId)) {
+      resolvedToId = HUBBOT_ID;
+    } else {
+      try {
+        resolvedToId = resolveRecipient(effectiveToId)?.id ?? resolvePeer(effectiveToId)?.id ?? effectiveToId;
+      } catch {
+        resolvedToId = resolvePeer(effectiveToId)?.id ?? effectiveToId;
+      }
+    }
+  }
+
+  const normAttachments = Array.isArray(body.attachments)
+    ? body.attachments.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean)
+    : [];
+  const text = typeof body.text === "string" ? body.text : "";
+
+  const fingerprint = createHash("sha256")
+    .update(
+      SEND_MESSAGE_IDEM_FINGERPRINT_VERSION + ":" + JSON.stringify({
+        from_id: fromId,
+        to_id: resolvedToId,
+        room_id: effectiveRoomId ?? "",
+        reply_to_id: replyToId ?? 0,
+        text,
+        attachments: normAttachments,
+        proactive,
+      }),
+      "utf8",
+    )
+    .digest("hex");
+
+  return { fromId, resolvedToId, roomId: effectiveRoomId, replyToId, fingerprint };
+}
+
 function handleSendMessage(
   body: SendMessageRequest,
   opts?: { includeMessageMeta?: boolean },
-): { ok: boolean; error?: string; message_id?: number; to_id?: string; to_alias?: string | null; room_id?: string | null; accepted_as?: string } {
+): SendMessageResult {
+  const rawBody = body as unknown as Record<string, unknown>;
+  const hasIdempotencyKey = rawBody.idempotency_key !== undefined && rawBody.idempotency_key !== null;
+  if (hasIdempotencyKey) {
+    const idempotencyKey = typeof rawBody.idempotency_key === "string" ? rawBody.idempotency_key.trim() : "";
+    if (!idempotencyKey || idempotencyKey.length > 128) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_idempotency_key",
+        message: "idempotency_key must be 1..128 chars",
+      };
+    }
+    const rawFromId = typeof body.from_id === "string" ? body.from_id.trim() : "";
+    if (!rawFromId) {
+      return { ok: false, status: 400, error: "from_id is required" };
+    }
+    const { idempotency_key: _dropIdempotencyKey, ...innerBody } = body;
+    try {
+      return runWithDeferredSideEffects(() =>
+        db.transaction((): SendMessageResult => {
+          const fp = computeSendMessageIdempotencyFingerprint(body);
+          const existing = db.query(
+            `SELECT message_id, room_id, reply_to_id, request_fingerprint
+               FROM pairing_respond_idempotency
+              WHERE hub_id = 'default' AND peer_id = ? AND idempotency_key = ?`,
+          ).get(rawFromId, idempotencyKey) as {
+            message_id: number;
+            room_id: string | null;
+            reply_to_id: number | null;
+            request_fingerprint: string | null;
+          } | null;
+
+          if (existing) {
+            if (existing.request_fingerprint && existing.request_fingerprint === fp.fingerprint) {
+              const storedMsg = db.query("SELECT to_id, room_id FROM messages WHERE id = ?").get(existing.message_id) as {
+                to_id: string | null;
+                room_id: string | null;
+              } | null;
+              const replayToId = storedMsg?.to_id ?? (fp.resolvedToId || undefined);
+              const replayPeer = replayToId && replayToId !== "dashboard" ? getPeer(replayToId) : null;
+              const replayToAlias = replayPeer?.alias ?? (replayToId === "dashboard" ? "Dashboard" : null);
+              return {
+                ok: true,
+                duplicate: true,
+                idempotency_applied: true,
+                message_id: existing.message_id,
+                to_id: replayToId,
+                to_alias: replayToAlias,
+                room_id: storedMsg?.room_id ?? existing.room_id ?? null,
+              };
+            }
+            throw new SendMessageTxAbortError({
+              ok: false,
+              status: 409,
+              error: "idempotency_key_conflict",
+            });
+          }
+
+          const sent = handleSendMessageUnwrapped(innerBody, { includeMessageMeta: true });
+          if (!sent.ok || !sent.message_id) {
+            throw new SendMessageTxAbortError(sent);
+          }
+
+          db.query(
+            `INSERT INTO pairing_respond_idempotency
+               (hub_id, peer_id, idempotency_key, message_id, room_id, reply_to_id, created_at, request_fingerprint)
+             VALUES ('default', ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            rawFromId,
+            idempotencyKey,
+            sent.message_id,
+            sent.room_id ?? null,
+            fp.replyToId ?? null,
+            new Date().toISOString(),
+            fp.fingerprint,
+          );
+
+          return {
+            ...sent,
+            duplicate: false,
+            idempotency_applied: true,
+          };
+        }).immediate(),
+      );
+    } catch (err) {
+      if (err instanceof SendMessageTxAbortError) {
+        return err.result;
+      }
+      throw err;
+    }
+  }
+  return handleSendMessageUnwrapped(body, opts);
+}
+
+function handleSendMessageUnwrapped(
+  body: SendMessageRequest,
+  opts?: { includeMessageMeta?: boolean },
+): SendMessageResult {
   const sender = db.query("SELECT id, alias, kind, role, status, host_id FROM peers WHERE id = ?").get(body.from_id) as {
     id: string;
     alias: string | null;
@@ -22551,7 +22745,7 @@ function handleSendMessage(
     }
   }
   if (!hubBotRoomCandidate && roomId && parseObjectThreadRoomId(roomId)) {
-    return handleSendMessage({ ...body, to_id: effectiveToId, room_id: roomId });
+    return handleSendMessageUnwrapped({ ...body, to_id: effectiveToId, room_id: roomId }, opts);
   }
   if (!effectiveToId) {
     return { ok: false, error: "to_id is required" };
@@ -25240,6 +25434,10 @@ function notifyMessage(peerId: string, messageId: number) {
 }
 
 function broadcastDashboardMessage(messageId: number): void {
+  if (deferredPostCommitEffects) {
+    deferredPostCommitEffects.push(() => broadcastDashboardMessage(messageId));
+    return;
+  }
   const row = selectMessageById.get(messageId) as MessageRow | null;
   const message = row ? toMessage(row) : null;
   emitDelta("message", message);
@@ -31481,7 +31679,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           // schedules the offline auto-hold parked for it.
           rearmOfflineHeldSchedulesForBot(registered.id);
           const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
-          const payload: Record<string, unknown> = { ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } };
+          const payload: Record<string, unknown> = { ...registered, send_idempotency: true, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } };
           // A temporary bot that can keep a secret gets the key that lets it
           // return as itself after a restart. It keeps a key that still works.
           const noStore = { headers: { "Cache-Control": "no-store" } };
@@ -31529,10 +31727,16 @@ async function route(req: Request, url: URL): Promise<Response> {
         }
         case "/list-peers":
           return Response.json(handleListPeers(body));
-        case "/send-message":
+        case "/send-message": {
           // Sender is the token's peer; to_id stays free for bot-to-bot messaging.
           bindPeerIdentity(req, body, SENDER_KEYS);
-          return Response.json(handleSendMessage(body));
+          const sendRes = handleSendMessage(body);
+          if (typeof sendRes.status === "number" && sendRes.status !== 200) {
+            const { status, ...payload } = sendRes;
+            return Response.json(payload, { status });
+          }
+          return Response.json(sendRes);
+        }
         case "/api/proactive": {
           // peer_id / reply_to_peer_id are sender hints here, not targets.
           bindPeerIdentity(req, body, ["from_id", "peer_id", "reply_to_peer_id"]);
