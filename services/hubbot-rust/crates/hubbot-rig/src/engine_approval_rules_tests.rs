@@ -14,7 +14,7 @@ fn asked_to_close(id: i64, yes: bool) -> Value {
 fn answered_request(id: i64, earlier: Vec<Value>, config: &HubBotConfig) -> AnsweredApprovalRequest {
     AnsweredApprovalRequest {
         person: "human".to_owned(),
-        bot: "bot-1".to_owned(),
+        bot: "hubbot".to_owned(),
         request: asked_to_close(id, true),
         earlier,
         config: config.clone(),
@@ -29,6 +29,21 @@ fn old_card(id: &str, minutes: u64) -> PendingBatch {
         room_id: HUBBOT_ROOM_ID.to_owned(),
         created_at_ms: now_ms() - minutes * 60_000,
         ..PendingBatch::default()
+    }
+}
+
+/// Store what approving this card runs, as raising it does.
+fn binds(engine: &HubBotEngine, id: i64, tool: &str, args: Value) {
+    let bound = PendingBatch {
+        actions: vec![crate::tools::parse_tool_call(tool, &args).expect("known act")],
+        ..old_card(&format!("bound-{id}"), 0)
+    };
+    Cards(&engine.pool).bind(id, &[bound]).unwrap();
+}
+
+fn closes_a_task(engine: &HubBotEngine, ids: impl IntoIterator<Item = i64>) {
+    for id in ids {
+        binds(engine, id, "update_task", json!({"task_id": id, "status": "done"}));
     }
 }
 
@@ -49,12 +64,21 @@ async fn a_second_approved_request_brings_a_rule_card_and_a_no_is_the_last_word(
     let engine = proposing(engine);
     let config = test_config(&llm.url("/v1"));
 
+    closes_a_task(&engine, 1..=7);
     // One yes, a no among them, and what is always asked come to nothing.
     engine.propose_after_approval(answered_request(1, Vec::new(), &config));
     engine.propose_after_approval(answered_request(2, vec![asked_to_close(1, true), asked_to_close(3, false)], &config));
     let mut deploy = answered_request(2, vec![asked_to_close(1, true)], &config);
     deploy.request["title"] = json!("운영 배포 승인");
     engine.propose_after_approval(deploy);
+    // Nor do the cards of another bot, and those that run nothing by themselves.
+    engine.propose_after_approval(AnsweredApprovalRequest {
+        bot: "bot-1".to_owned(),
+        ..answered_request(4, vec![asked_to_close(1, true)], &config)
+    });
+    engine.propose_after_approval(answered_request(8, vec![asked_to_close(1, true)], &config));
+    binds(&engine, 9, "reconnect_bot", json!({"bot_id": "알파"}));
+    engine.propose_after_approval(answered_request(4, vec![asked_to_close(9, true)], &config));
     sleep(Duration::from_millis(200)).await;
     assert!(proposals(&broker).is_empty());
     assert_eq!(side_questions(&llm), 1);
@@ -64,7 +88,7 @@ async fn a_second_approved_request_brings_a_rule_card_and_a_no_is_the_last_word(
     engine.propose_after_approval(answered_request(4, vec![asked_to_close(1, true)], &config));
     eventually("a rule is proposed", || proposals(&broker).len() == 1).await;
     let card = proposals(&broker).remove(0);
-    for part in [DONE_TASKS, "승인 카드 승인하기", "알파", "2번 승인하셔서", "#1, #4", "일일 브리핑"] {
+    for part in [DONE_TASKS, "승인 카드 승인하기", "허브봇", "2번 승인하셔서", "#1, #4", "일일 브리핑"] {
         assert!(card.contains(part), "{part}: {card}");
     }
 
@@ -92,6 +116,7 @@ async fn an_accepted_card_stores_the_rule_for_that_bots_requests() {
     let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let engine = proposing(engine);
+    closes_a_task(&engine, 1..=2);
     let config = test_config(&llm.url("/v1"));
     engine.propose_after_approval(answered_request(2, vec![asked_to_close(1, true)], &config));
     eventually("a rule is proposed", || proposals(&broker).len() == 1).await;
@@ -105,7 +130,7 @@ async fn an_accepted_card_stores_the_rule_for_that_bots_requests() {
     assert_eq!(stored.len(), 1);
     assert_eq!(
         (&stored[0]["tool"], &stored[0]["bot_ids"], &stored[0]["words"]),
-        (&json!("approve_request"), &json!(["bot-1"]), &json!(DONE_TASKS))
+        (&json!("approve_request"), &json!(["hubbot"]), &json!(DONE_TASKS))
     );
 }
 
@@ -115,11 +140,9 @@ async fn a_rule_about_hubbots_own_cards_can_be_accepted() {
     let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let engine = proposing(engine);
+    closes_a_task(&engine, 1..=2);
     let config = test_config(&llm.url("/v1"));
-    engine.propose_after_approval(AnsweredApprovalRequest {
-        bot: "hubbot".to_owned(),
-        ..answered_request(2, vec![asked_to_close(1, true)], &config)
-    });
+    engine.propose_after_approval(answered_request(2, vec![asked_to_close(1, true)], &config));
     eventually("a rule is proposed", || proposals(&broker).len() == 1).await;
     let card = proposals(&broker).remove(0);
     assert!(card.contains("대상 봇: 허브봇"), "{card}");
@@ -133,15 +156,19 @@ async fn a_rule_about_hubbots_own_cards_can_be_accepted() {
     assert_eq!(stored[0]["bot_ids"], json!(["hubbot"]));
 
     // Asked for in words, with the name a person uses. Other kinds may not.
-    for (tool, goes) in [("approve_request", true), ("send_message_to_bot", false)] {
+    for (tool, bot, goes) in [
+        ("approve_request", "허브봇", true),
+        ("approve_request", "알파", false),
+        ("send_message_to_bot", "허브봇", false),
+    ] {
         let action = crate::tools::parse_tool_call(
             "propose_no_ask_rule",
-            &json!({"tool": tool, "words": DONE_TASKS, "bot_ids": ["허브봇"]}),
+            &json!({"tool": tool, "words": DONE_TASKS, "bot_ids": [bot]}),
         )
         .unwrap();
         let context = engine.broker.fetch_context().await.unwrap();
         let refused = crate::tools::action_preflight_error(&action, &context, "human");
-        assert_eq!(refused.is_none(), goes, "{tool}: {refused:?}");
+        assert_eq!(refused.is_none(), goes, "{tool} {bot}: {refused:?}");
     }
 }
 
@@ -151,6 +178,7 @@ async fn a_card_that_just_came_only_puts_a_proposal_off() {
     let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let engine = proposing(engine);
+    closes_a_task(&engine, 1..=2);
     let config = test_config(&llm.url("/v1"));
     Cards(&engine.pool).stage(&old_card("now", 1)).unwrap();
     engine.propose_after_approval(answered_request(2, vec![asked_to_close(1, true)], &config));
@@ -162,44 +190,49 @@ async fn a_card_that_just_came_only_puts_a_proposal_off() {
 }
 
 #[tokio::test]
-async fn a_rule_answers_a_request_only_for_plain_work() {
+async fn a_rule_answers_only_a_card_that_runs_one_plain_act() {
     let fits = r#"{"choice": "", "acts": ["업무를 완료로 바꾸기"], "things": ["조사 업무"], "later": false, "beyond": [], "rule": 3, "always_asks": false}"#;
     let llm = MockHttpServer::start(move |_| (200, openai_response_text(fits))).await;
     let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-    let asks = |own: bool, request: Value| RuleForRequestRequest {
-        own,
+    let asks = |request: Value| RuleForRequestRequest {
         request,
         rules: vec![json!({"id": 3, "words": DONE_TASKS})],
         config: test_config(&llm.url("/v1")),
     };
-    let answer = engine.rule_for_request(asks(false, asked_to_close(4, true))).await;
+    closes_a_task(&engine, [4]);
+    let answer = engine.rule_for_request(asks(asked_to_close(4, true))).await;
     assert_eq!((answer.ok, answer.rule), (true, Some(3)), "{answer:?}");
+    // The model sees the act itself, next to what the card says of it.
+    let asked = llm.requests().remove(0).body;
+    assert!(asked.contains("runs") && asked.contains("#4"), "{asked}");
 
-    // Words that are the person's, or that were cut, are not even read.
+    // Words that are the person's, or that were cut, and a card that runs
+    // nothing by itself are not even read.
     let read = side_questions(&llm);
-    for (key, value) in [("title", json!("운영 배포 승인")), ("summary_is_cut", json!(true))] {
-        let mut request = asked_to_close(4, true);
+    for (id, key, value) in [
+        (4, "title", json!("운영 배포 승인")),
+        (4, "summary_is_cut", json!(true)),
+        (5, "yes", json!(true)),
+    ] {
+        let mut request = asked_to_close(id, true);
         request[key] = value;
-        let answer = engine.rule_for_request(asks(false, request)).await;
+        let answer = engine.rule_for_request(asks(request)).await;
         assert_eq!((answer.ok, answer.rule), (true, None), "{key}");
     }
     assert_eq!(side_questions(&llm), read);
 
-    // HubBot's own card runs something: its kind counts, not only its words.
-    let update = |id: i64| crate::tools::parse_tool_call("update_task", &json!({"task_id": id, "status": "done"}));
-    let decide = crate::tools::parse_tool_call("decide_approval", &json!({"approval_id": 3, "decision": "approve"}));
-    for (id, action, rule) in [(11, update(8), Some(3)), (12, decide, None)] {
-        let bound = PendingBatch {
-            actions: vec![action.expect("known act")],
-            ..old_card(&format!("bound-{id}"), 0)
-        };
-        Cards(&engine.pool).bind(id, &[bound]).unwrap();
-        let answer = engine.rule_for_request(asks(true, asked_to_close(id, true))).await;
-        assert_eq!(answer.rule, rule, "#{id}: {answer:?}");
+    // The words fit, and the act does not: another kind, an order to deploy, two at once.
+    binds(&engine, 11, "decide_approval", json!({"approval_id": 3, "decision": "approve"}));
+    binds(&engine, 12, "send_message_to_bot", json!({"bot_id": "알파", "text": "새 버전을 배포해 주세요"}));
+    closes_a_task(&engine, [13]);
+    let second = PendingBatch {
+        actions: vec![crate::tools::parse_tool_call("update_task", &json!({"task_id": 9, "status": "done"})).unwrap()],
+        ..old_card("bound-13-more", 0)
+    };
+    Cards(&engine.pool).bind(13, &[second]).unwrap();
+    for id in [11, 12, 13] {
+        let answer = engine.rule_for_request(asks(asked_to_close(id, true))).await;
+        assert_eq!((answer.ok, answer.rule), (true, None), "#{id}: {answer:?}");
     }
-    // It says that it runs something, and that is not to be found.
-    let mut promised = asked_to_close(13, true);
-    promised["summary"] = json!(on_approve::RUNS_AT_ONCE);
-    assert_eq!(engine.rule_for_request(asks(true, promised)).await.rule, None);
 }

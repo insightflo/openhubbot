@@ -30,7 +30,7 @@ export const ASK_RULE_KINDS: Readonly<Record<string, string>> = {
   approve_request: "승인 카드 승인하기",
 };
 
-/** The kind that answers approval requests (broker/approval_rules.ts). Its rules name the bots that ask, HubBot among them. */
+/** The kind that answers HubBot's own approval cards (broker/approval_rules.ts). Its rules name HubBot and no other bot. */
 export const APPROVAL_CARDS = "approve_request";
 /** What the card calls HubBot itself. */
 const HUBBOT_NAMES = ["허브봇", "HubBot"];
@@ -189,12 +189,15 @@ export function createAskRules(deps: AskRulesDeps) {
     const rawBots = Array.isArray(body.bot_ids) ? body.bot_ids : [];
     if (rawBots.length > BOTS_MAX) throw invalid(`at most ${BOTS_MAX} bots`);
     const botIds = [...new Set(rawBots.map((raw) => {
-      if (tool === APPROVAL_CARDS && typeof raw === "string" && isHubBot(raw)) return deps.hubBotId;
+      if (tool === APPROVAL_CARDS) {
+        if (typeof raw === "string" && isHubBot(raw)) return deps.hubBotId;
+        throw invalid("a rule about approval cards is only for HubBot's own");
+      }
       const peer = typeof raw === "string" ? deps.peer(raw.trim()) : null;
       if (!peer?.isOwnBot) throw invalid(`not a bot of this hub: ${String(raw)}`);
       return peer.id;
     }))].sort();
-    if (tool === APPROVAL_CARDS && !botIds.length) throw invalid("name the bots whose requests this is about");
+    if (tool === APPROVAL_CARDS && !botIds.length) throw invalid("a rule about approval cards names HubBot");
     if (!wasShown({ tool, words, botIds }, confirmation.messageId)) {
       throw new AskRuleError("the owner has not seen these words on a card", 403, "human_only");
     }

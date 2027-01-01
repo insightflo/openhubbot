@@ -1,19 +1,20 @@
 /**
  * Approval requests under a rule of the owner ("do not ask me about this again").
  *
- * Most of what the owner presses are approval cards. So:
- *   - every answer to one goes to HubBot with what the same bot asked lately
- *     (Rust `/internal/approval-answered`). When the same kind of request was
- *     approved again and again, HubBot offers a rule on a card of its own;
+ * HubBot raises approval cards that run one act by themselves once approved.
+ *   - every answer to one goes to HubBot with what it asked lately (Rust
+ *     `/internal/approval-answered`). When the same kind of request was approved
+ *     again and again, HubBot offers a rule on a card of its own;
  *   - once the owner accepted such a rule (`approve_request` in ask_rules.ts), a
- *     new request of that bot is read against it before it rings (Rust
- *     `/internal/rule-for-request`, no tools, two readings). A clear match is
- *     approved under the rule. Everything else, and any doubt, failure or late
- *     answer, goes to the owner as before.
+ *     new card is read against it before it rings (Rust
+ *     `/internal/rule-for-request`, no tools, two readings, and the stored act
+ *     has to be of a plain kind). A clear match is approved under the rule.
+ *     Everything else, and any doubt, failure or late answer, goes to the owner.
  *
- * Money, deletion, publishing, deploys, accounts and secrets never go by a rule;
- * HubBot checks that (`approval_rules.rs`). Forms, keys, choices of several and
- * a round of the company's plan are not even read.
+ * Approval requests of other bots always ask: what they do after a yes is not on
+ * record here. Money, deletion, publishing, deploys, accounts and secrets never
+ * go by a rule; HubBot checks that (`approval_rules.rs`). Forms, keys, choices of
+ * several and a round of the company's plan are not even read.
  *
  * Runtime dependencies are injected, so this module never imports the broker.
  * Licensed under AGPL-3.0 (see LICENSE).
@@ -25,7 +26,7 @@ import { type Row, factsOf, saysWhyAgain } from "./approval_merge";
 const DAY_MS = 24 * 60 * 60_000;
 /** The owner waits no longer than this for the reading. */
 const MAX_MS = 90_000;
-/** Of one bot within a day. More than this looks like a loop, so the owner sees it. */
+/** Within a day. More than this looks like a loop, so the owner sees it. */
 const MAX_A_DAY = 10;
 /** How far back an answer counts for a habit, and how many go along. */
 const HABIT_MS = 14 * DAY_MS;
@@ -39,17 +40,15 @@ export interface ApprovalRulesDeps {
   db: Database;
   /** A HubBot that can read. */
   isReady: () => boolean;
-  /** The rules that are on for the requests of this bot. */
-  rulesFor: (requesterId: string) => Array<{ id: number; words: string }>;
+  /** The rules about these cards that are on. */
+  rules: () => Array<{ id: number; words: string }>;
   used: (ruleId: number) => void;
-  askHubBot: (request: Record<string, unknown>, rules: Array<{ id: number; words: string }>, own: boolean) => Promise<{ rule: number; choice: string } | null>;
+  askHubBot: (request: Record<string, unknown>, rules: Array<{ id: number; words: string }>) => Promise<{ rule: number; choice: string } | null>;
   tellHubBot: (answered: { person: string; bot: string; request: Record<string, unknown>; earlier: Array<Record<string, unknown>> }) => Promise<void>;
   /** Until it is clear whether this request repeats another one. */
   compared: (id: number) => Promise<void>;
   /** Approve a pending card. False when it was answered meanwhile. */
   approve: (id: number, choice: string, bySetting: string, note: string) => boolean;
-  /** HubBot itself or a bot of the owner's, not one at an outside provider. */
-  isOwnBot: (requesterId: string) => boolean;
   isHubBot: (requesterId: string) => boolean;
   redact: (text: string) => string;
   localTime: (iso: string) => string;
@@ -66,30 +65,30 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
 
   /** What a rule could be about at all. */
   const isPlain = (card: Row) => !card.vault_lease_meta_json && !card.multi_select && (!card.fields_json || card.fields_json === "[]")
-    && deps.isOwnBot(card.requester_id) && !isPlanOfARound(card.id);
+    && deps.isHubBot(card.requester_id) && !isPlanOfARound(card.id);
 
   /** Goals and plans are the owner's to decide every time (broker/company.ts). */
   function isPlanOfARound(id: number): boolean {
     return db.query("SELECT 1 FROM company_cycles WHERE card_json <> '' AND json_extract(card_json, '$.id') = ? LIMIT 1").get(id) !== null;
   }
 
-  const wentToday = (bot: string) => (db.query(
-    "SELECT COUNT(*) AS n FROM human_approvals WHERE by_setting GLOB ? AND status = 'approved' AND requester_id = ? AND decided_at > ?",
-  ).get(`${SETTING}*`, bot, ago(DAY_MS)) as { n: number }).n;
+  const wentToday = () => (db.query(
+    "SELECT COUNT(*) AS n FROM human_approvals WHERE by_setting GLOB ? AND status = 'approved' AND decided_at > ?",
+  ).get(`${SETTING}*`, ago(DAY_MS)) as { n: number }).n;
 
   // The bot that says why it asks again has a reason to ask the person.
-  const concerns = (card: Row) => card.status === "pending" && isPlain(card) && !saysWhyAgain(card.summary) && deps.rulesFor(card.requester_id).length > 0;
+  const concerns = (card: Row) => card.status === "pending" && isPlain(card) && !saysWhyAgain(card.summary) && deps.rules().length > 0;
 
   async function look(id: number, isLate: () => boolean): Promise<void> {
     await deps.compared(id);
     const card = read(id);
-    if (!card || !concerns(card) || !deps.isReady() || wentToday(card.requester_id) >= MAX_A_DAY) return;
-    const verdict = await deps.askHubBot(factsOf(card, deps.redact), deps.rulesFor(card.requester_id), deps.isHubBot(card.requester_id));
+    if (!card || !concerns(card) || !deps.isReady() || wentToday() >= MAX_A_DAY) return;
+    const verdict = await deps.askHubBot(factsOf(card, deps.redact), deps.rules());
     // While HubBot was reading, the owner may have switched the rule off, and a
     // plan learns the number of its card only after the card was made.
-    const rule = verdict && deps.rulesFor(card.requester_id).find(({ id: known }) => known === verdict.rule);
+    const rule = verdict && deps.rules().find(({ id: known }) => known === verdict.rule);
     // By then the owner may also hold the card, and others may have gone.
-    if (!verdict || !rule || isLate() || !deps.isReady() || !isPlain(card) || wentToday(card.requester_id) >= MAX_A_DAY) return;
+    if (!verdict || !rule || isLate() || !deps.isReady() || !isPlain(card) || wentToday() >= MAX_A_DAY) return;
     if (deps.approve(id, verdict.choice, `${SETTING}${rule.id}`, noteFor(rule))) deps.used(rule.id);
   }
 

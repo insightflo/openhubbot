@@ -1,4 +1,4 @@
-"""Approval requests under a rule of the owner (broker/approval_rules.ts).
+"""HubBot's own approval cards under a rule of the owner (broker/approval_rules.ts).
 
 A real broker with a mock engine: `/internal/rule-for-request` says which rule
 covers a request, `/internal/approval-answered` is told what the owner answered.
@@ -83,13 +83,13 @@ class ApprovalRulesTest(OneCardTestCase):
             "actor": "hubbot", "by": "hubbot", "tool": "approve_request", "words": words, "bot_ids": bots,
             "ceo_confirm_message_id": press})
 
-    def accept(self, names: str = "Lead", bots: list[str] | None = None) -> int:
-        status, payload = self.store(names, bots or [self.lead])
+    def accept(self) -> int:
+        status, payload = self.store("허브봇", ["hubbot"])
         self.assertEqual(status, 201, payload)
         return payload["rule"]["id"]
 
     def ask(self, bot: str | None = None, title: str = TITLE, summary: str = SUMMARY, **extra: Any) -> dict[str, Any]:
-        return self.raise_card(bot or self.lead, title, summary, **extra)
+        return self.raise_card(bot or "hubbot", title, summary, **extra)
 
     def settled(self, card: dict[str, Any], status: str = "approved") -> dict[str, Any]:
         return _wait_for(lambda: (row := self.approval(card))["status"] == status and row, description=f"the card to be {status}")
@@ -101,14 +101,15 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual((row["selected_option"], row["decided_by"]), ("진행", "hubbot"))
         self.assertEqual(self.pending(), [])
         self.assertEqual(self.engine.read[0]["rules"], [{"id": rule, "words": WORDS}])
-        self.assertEqual((self.engine.read[0]["own"], self.engine.read[0]["request"]["title"]), (False, TITLE))
-        # The bot hears on whose word, the card says which rule.
-        told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the bot to hear it")
+        self.assertEqual(self.engine.read[0]["request"]["title"], TITLE)
+        # HubBot hears that a rule answered, so it stands for nothing beyond the card.
+        turn = _wait_for(lambda: self.engine.turns, description="HubBot's turn")[0]
+        self.assertEqual((turn["approval_decision"]["id"], turn["approval_decision"]["by_rule"]), (card["id"], True))
         for part in (f"승인 완료 #{card['id']}", "선택: 진행", f"규칙 {rule}번", WORDS):
-            self.assertIn(part, told[0])
+            self.assertIn(part, turn["text"])
         self.assertIn(f"규칙 {rule}번", self.shown(card["relay_message_id"]))
         lately = self.request("GET", "/api/hubbot/internal/context")[1]["ruled_approvals"]
-        self.assertEqual([(entry["id"], entry["title"], entry["bot"], entry["rule"]) for entry in lately], [(card["id"], TITLE, "Lead", rule)])
+        self.assertEqual([(entry["id"], entry["title"], entry["bot"], entry["rule"]) for entry in lately], [(card["id"], TITLE, "허브봇", rule)])
         listed = self.request("GET", "/api/hubbot/rules")[1]["rules"][0]
         self.assertEqual((listed["kind"], listed["used_count"]), ("승인 카드 승인하기", 1))
         # An answer by a rule is no habit of the owner's.
@@ -210,10 +211,10 @@ for (const id of [1, 2]) db.run("INSERT INTO human_approvals (id, requester_id, 
 const approved = [];
 let ready = true;
 const rules = createApprovalRules({
-  db, isReady: () => ready, rulesFor: () => [{ id: 3, words: "w" }], used: () => {},
+  db, isReady: () => ready, rules: () => [{ id: 3, words: "w" }], used: () => {},
   askHubBot: async () => { await Bun.sleep(60); return { rule: 3, choice: "" }; },
   tellHubBot: async () => {}, compared: async () => {}, approve: (id) => { approved.push(id); return true; },
-  isOwnBot: () => true, isHubBot: () => false, redact: (text) => text, localTime: (at) => at,
+  isHubBot: () => true, redact: (text) => text, localTime: (at) => at,
 });
 await rules.reading(1, 10);
 await Bun.sleep(120);
@@ -235,18 +236,13 @@ console.log(JSON.stringify(approved));
             handle.write(source.replace("./broker/", f"{REPO_ROOT}/broker/"))
         return Path(handle.name)
 
-    def test_hubbots_own_requests_can_have_a_rule(self) -> None:
-        for names, bots in (("Lead", ["hubbot"]), ("정하지 않음", []), ("허브봇", [self.human])):
+    def test_only_hubbots_own_cards_can_have_a_rule(self) -> None:
+        for names, bots in (("Lead", [self.lead]), ("Lead", ["hubbot"]), ("정하지 않음", []), ("허브봇, Lead", ["hubbot", self.lead])):
             self.assertEqual(self.store(names, bots)[0] // 100, 4, names)
-        self.accept("허브봇", ["hubbot"])
+        self.accept()
         listed = self.request("GET", "/api/hubbot/rules")[1]["rules"][0]
         self.assertEqual(listed["bots"], [{"id": "hubbot", "name": "허브봇"}])
-        self.settled(self.ask("hubbot"))
-        self.assertTrue(self.engine.read[0]["own"])
-        # HubBot hears that a rule answered, so it stands for nothing beyond the card.
-        turn = _wait_for(lambda: [t for t in self.engine.turns if t.get("approval_decision")], description="HubBot's turn")[0]
-        self.assertTrue(turn["approval_decision"]["by_rule"])
-        # Only this kind of rule may name HubBot.
+        # And no other kind of rule may name HubBot.
         press = self.message(self.human, "hubbot", "✅ 확인 · 바로 실행", 0)
         status, payload = self.request("POST", "/api/hubbot/rules", {
             "actor": "hubbot", "by": "hubbot", "tool": "send_message_to_bot", "words": WORDS, "bot_ids": ["hubbot"], "ceo_confirm_message_id": press})
@@ -258,6 +254,8 @@ console.log(JSON.stringify(approved));
         no = self.ask(title="조사 업무 2번 완료 확인")
         self.request("POST", f"/api/approvals/{no['id']}/decide", {"decision": "rejected", "decided_by": self.human})
         self.decide(self.ask(self.chief, title="다른 봇의 일"))
+        time.sleep(0.3)
+        self.assertEqual(self.engine.told, [])
         old = self.ask(title="조사 업무 3번 완료 확인")
         self.decide(old)
         _wait_for(lambda: self.engine.told, description="HubBot to hear of the third")
@@ -267,7 +265,7 @@ console.log(JSON.stringify(approved));
         self.decide(last)
         told = _wait_for(lambda: self.engine.told, description="HubBot to hear of the last")[0]
         self.assertEqual((told["person"], told["bot"], told["request"]["id"], told["request"]["yes"], told["request"]["picked"]),
-                         (self.human, self.lead, last["id"], True, "진행"))
+                         (self.human, "hubbot", last["id"], True, "진행"))
         self.assertEqual([(row["id"], row["yes"]) for row in told["earlier"]], [(no["id"], False), (first["id"], True)])
         # The web board presses without a name; the owner's own cards carry one.
         self.engine.told.clear()

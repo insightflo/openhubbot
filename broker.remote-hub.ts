@@ -28848,13 +28848,13 @@ const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
 const approvalRules: ApprovalRules = createApprovalRules({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
-  rulesFor: (requesterId) => askRules.list()
-    .filter((rule) => rule.enabled && rule.tool === APPROVAL_CARDS && rule.bots.some((bot) => bot.id === requesterId))
+  rules: () => askRules.list()
+    .filter((rule) => rule.enabled && rule.tool === APPROVAL_CARDS)
     .map(({ id, words }) => ({ id, words })),
   used: (ruleId) => askRules.used(ruleId),
-  askHubBot: async (request, rules, own) => {
+  askHubBot: async (request, rules) => {
     const { ok, status, data } = await callRustHubBot<{ ok?: unknown; rule?: unknown; choice?: unknown }>("POST", "/internal/rule-for-request", {
-      request, rules, own, config: loadHubBotConfig(hubBotSettingStore),
+      request, rules, config: loadHubBotConfig(hubBotSettingStore),
     }, { timeoutMs: Math.min(hubBotRustTimeoutMs(75_000), 75_000) });
     if (!ok || status < 200 || status >= 300 || data?.ok !== true || typeof data.rule !== "number") return null;
     return { rule: data.rule, choice: typeof data.choice === "string" ? data.choice : "" };
@@ -28866,11 +28866,6 @@ const approvalRules: ApprovalRules = createApprovalRules({
   },
   compared: (id) => approvalMerge.compared(id),
   approve: (id, choice, bySetting, note) => approveBySetting(id, choice, bySetting, note),
-  isOwnBot: (id) => {
-    if (isHubBotTargetId(id)) return true;
-    const peer = getPeer(id);
-    return Boolean(peer) && ![peer!.kind, peer!.role].some((value) => ["human", "external", "service"].includes((value ?? "").toLowerCase()));
-  },
   isHubBot: isHubBotTargetId,
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
