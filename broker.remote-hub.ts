@@ -15327,7 +15327,12 @@ function insertBotSchedule(body: Record<string, unknown>, headerActorId?: string
   return row;
 }
 
-function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unknown>, headerActorId?: string | null): BotScheduleRow {
+function updateBotScheduleRow(
+  existing: BotScheduleRow,
+  body: Record<string, unknown>,
+  headerActorId?: string | null,
+  onBeforeCommit?: () => void,
+): BotScheduleRow {
   let botId = existing.bot_id;
   if (hasOwnKey(body, "bot_id")) botId = resolveBotScheduleBot(body.bot_id).id;
   let theme = existing.theme;
@@ -15440,6 +15445,7 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
     if (previousTaskId !== null && previousTaskId !== effectiveTaskId) {
       syncTaskFromLinkedItems(previousTaskId, now, syncActor, wasOpen);
     }
+    if (onBeforeCommit) onBeforeCommit();
   })();
   const row = getBotScheduleRow(existing.id);
   if (!row) throw new Error("failed to update bot schedule");
@@ -28900,11 +28906,11 @@ const orgCorrections = createOrgCorrections({
     }
     return true;
   }),
-  setSlot: (slotId, patch) => correctedOr(false, () => {
+  setSlot: (slotId, patch, onBeforeCommit) => correctedOr(false, () => {
     const slot = getBotScheduleRow(slotId);
     if (!slot) return false;
-    updateBotScheduleRow(slot, { status: patch.status, scheduled_at: patch.scheduled_at, defer_reason: patch.note, re_arm: true, updated_by: HUBBOT_ID }, HUBBOT_ID);
-    emitBotScheduleDeltaForRows([slotId]);
+    updateBotScheduleRow(slot, { status: patch.status, scheduled_at: patch.scheduled_at, defer_reason: patch.note, re_arm: true, updated_by: HUBBOT_ID }, HUBBOT_ID, onBeforeCommit);
+    correctedOr(undefined, () => { emitBotScheduleDeltaForRows([slotId]); });
     return true;
   }),
   bookSlot: (slot) => correctedOr<number | null>(null, () => {
