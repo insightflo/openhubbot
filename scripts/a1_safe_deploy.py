@@ -580,6 +580,140 @@ def _check_all_dbs_for_active_hubbot_jobs(
     return all_active
 
 
+def _snapshot_hubbot_continuity(
+    hubbot_db_path: str,
+    stage: str = STAGE_PREFLIGHT_CHECKS,
+    exit_code: int = EXIT_PREFLIGHT_CHECKS,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Dict[str, Any]:
+    """Read-only continuity snapshot of waiting hubbot_jobs and hubbot_pending_report_inbox."""
+    owns_conn = conn is None
+    active_conn: Optional[sqlite3.Connection] = conn
+    try:
+        if active_conn is None:
+            active_conn = _open_sqlite_readonly(Path(hubbot_db_path))
+
+        table_row = active_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hubbot_jobs'"
+        ).fetchone()
+        if table_row is None:
+            raise DeployStageError(
+                stage,
+                exit_code,
+                "hubbot_jobs table missing in " + hubbot_db_path,
+                {"db_path": hubbot_db_path},
+            )
+
+        cols = [
+            str(r[1])
+            for r in active_conn.execute("PRAGMA table_info(hubbot_jobs)").fetchall()
+        ]
+        if "status" not in cols:
+            raise DeployStageError(
+                stage,
+                exit_code,
+                "hubbot_jobs table missing 'status' column in " + hubbot_db_path,
+                {"db_path": hubbot_db_path, "columns": cols},
+            )
+        if "id" in cols:
+            id_col = "id"
+        elif "job_id" in cols:
+            id_col = "job_id"
+        else:
+            id_col = "rowid"
+        has_kind = "kind" in cols
+
+        if has_kind:
+            query = (
+                "SELECT "
+                + id_col
+                + " AS id, status, kind FROM hubbot_jobs "
+                + "WHERE LOWER(COALESCE(status, '')) = 'waiting' "
+                + "ORDER BY "
+                + id_col
+            )
+        else:
+            query = (
+                "SELECT "
+                + id_col
+                + " AS id, status FROM hubbot_jobs "
+                + "WHERE LOWER(COALESCE(status, '')) = 'waiting' "
+                + "ORDER BY "
+                + id_col
+            )
+        waiting_rows = active_conn.execute(query).fetchall()
+        waiting_jobs: List[Dict[str, Any]] = []
+        for row in waiting_rows:
+            entry: Dict[str, Any] = {
+                "id": row[0],
+                "status": str(row[1]),
+            }
+            if has_kind:
+                entry["kind"] = row[2]
+            waiting_jobs.append(entry)
+
+        inbox_table_row = active_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hubbot_pending_report_inbox'"
+        ).fetchone()
+        if inbox_table_row is None:
+            pending_report_inbox: Dict[str, Any] = {"table_present": False}
+        else:
+            inbox_cols = [
+                str(r[1])
+                for r in active_conn.execute(
+                    "PRAGMA table_info(hubbot_pending_report_inbox)"
+                ).fetchall()
+            ]
+            inbox_id_col = "id" if "id" in inbox_cols else "rowid"
+            inbox_rows = active_conn.execute(
+                "SELECT " + inbox_id_col + " FROM hubbot_pending_report_inbox ORDER BY " + inbox_id_col
+            ).fetchall()
+            inbox_ids = [r[0] for r in inbox_rows]
+            pending_report_inbox = {
+                "table_present": True,
+                "count": len(inbox_ids),
+                "ids": inbox_ids,
+            }
+
+        return {
+            "hubbot_db_path": hubbot_db_path,
+            "waiting_jobs_count": len(waiting_jobs),
+            "waiting_jobs": waiting_jobs,
+            "pending_report_inbox": pending_report_inbox,
+        }
+    except DeployStageError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise DeployStageError(
+            stage,
+            exit_code,
+            "Failed to snapshot hubbot continuity in " + hubbot_db_path + ": " + str(exc),
+            {"hubbot_db_path": hubbot_db_path},
+        )
+    finally:
+        if owns_conn and active_conn is not None:
+            try:
+                active_conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _waiting_jobs_preserved(
+    pre_snapshot: Dict[str, Any],
+    post_snapshot: Dict[str, Any],
+) -> bool:
+    """Compare pre vs post waiting_jobs by (id, status) order."""
+    pre_pairs = [
+        (item["id"], item["status"])
+        for item in pre_snapshot.get("waiting_jobs", [])
+    ]
+    post_pairs = [
+        (item["id"], item["status"])
+        for item in post_snapshot.get("waiting_jobs", [])
+    ]
+    return pre_pairs == post_pairs
+
+
 def _fsync_directory(dir_path: Path) -> None:
     """Best-effort directory fsync after atomic os.replace."""
     dir_fd = -1
@@ -1968,6 +2102,8 @@ def stage_preflight_checks(
         )
 
     fence_cfg = plan["admission_fence"]
+    profile_name = str(plan.get("profile", DEFAULT_PROFILE))
+    require_resolved_live_env = profile_name == "a1"
     live_service_db_check: Dict[str, Any] = {
         "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
         "environment_checked": False,
@@ -2003,18 +2139,40 @@ def stage_preflight_checks(
                 },
             )
 
+    fence_service = str(fence_cfg.get("fence_service") or "")
+    fence_env_hubbot_db_val: Optional[str] = None
+    fence_env_meta: Optional[Dict[str, Any]] = None
+    fence_resolved_identity: Optional[Dict[str, Any]] = None
+
     if fence_cfg["mode"] == "quiesce_service":
-        fence_service = str(fence_cfg["fence_service"])
         env_hubbot_db_val, fence_env_meta = _resolve_systemd_unit_env_var(
             systemctl_bin=systemctl_bin,
             service=fence_service,
             var_name="HUBBOT_DB_PATH",
         )
+        fence_env_hubbot_db_val = env_hubbot_db_val
         live_service_db_check["environment_checked"] = True
         live_service_db_check["environment_file_checked"] = True
         live_service_db_check["fence_service_env"] = fence_env_meta
 
-        if env_hubbot_db_val is not None:
+        if env_hubbot_db_val is None or not env_hubbot_db_val.strip():
+            if require_resolved_live_env:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live fence_service "
+                    + fence_service
+                    + " HUBBOT_DB_PATH is unresolved/empty in systemd Environment and EnvironmentFiles (required in --profile a1)",
+                    {
+                        "profile": profile_name,
+                        "fence_service": fence_service,
+                        "env_var": "HUBBOT_DB_PATH",
+                        "resolved_hubbot_db_path": env_hubbot_db_val,
+                        "resolved_source": fence_env_meta["resolved_source"],
+                        "environment_files": fence_env_meta["environment_files"],
+                    },
+                )
+        else:
             live_service_db_check["environment_file_hubbot_db_path"] = env_hubbot_db_val
             live_service_db_check["resolved_hubbot_db_path"] = env_hubbot_db_val
             live_service_db_check["resolved_hubbot_db_source"] = fence_env_meta["resolved_source"]
@@ -2059,106 +2217,197 @@ def stage_preflight_checks(
                         "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
                     },
                 )
+            fence_resolved_identity = {
+                "service": fence_service,
+                "env_var": "HUBBOT_DB_PATH",
+                "resolved_path": env_hubbot_db_val,
+                "identity": _identity_to_dict(env_db_id),
+            }
 
     target_service = str(plan["exec_check"]["service"])
-    peers_db_spec: Optional[Dict[str, Any]] = None
-    for db_spec in plan["databases"]:
-        if db_spec["name"] == "peers.db":
-            peers_db_spec = db_spec
-            break
+    target_equals_fence = bool(fence_service) and (target_service == fence_service)
+    target_resolved_identity: Optional[Dict[str, Any]] = None
 
-    env_peers_db_val, target_env_meta = _resolve_systemd_unit_env_var(
-        systemctl_bin=systemctl_bin,
-        service=target_service,
-        var_name="CLAUDE_PEERS_DB",
-    )
-    target_service_db_check: Dict[str, Any] = {
-        "target_service": target_service,
-        "environment_checked": True,
-        "environment_file_checked": True,
-        "target_service_env": target_env_meta,
-        "resolved_peers_db_path": env_peers_db_val,
-        "resolved_peers_db_source": target_env_meta["resolved_source"],
-        "canonical_identity": (
-            peers_db_spec["identity"] if peers_db_spec is not None else None
-        ),
+    if target_equals_fence:
+        target_service_db_check: Dict[str, Any] = {
+            "target_service": target_service,
+            "same_as_fence_service": True,
+            "env_var": "HUBBOT_DB_PATH",
+            "environment_checked": True,
+            "environment_file_checked": True,
+            "target_service_env": fence_env_meta,
+            "resolved_hubbot_db_path": fence_env_hubbot_db_val,
+            "resolved_hubbot_db_source": (
+                fence_env_meta["resolved_source"] if fence_env_meta is not None else None
+            ),
+            "resolved_peers_db_path": None,
+            "resolved_peers_db_source": None,
+            "canonical_identity": _identity_to_dict(canonical_hubbot_identity),
+        }
+        if fence_resolved_identity is not None:
+            target_resolved_identity = {
+                "service": target_service,
+                "env_var": "HUBBOT_DB_PATH",
+                "resolved_path": fence_resolved_identity["resolved_path"],
+                "identity": dict(fence_resolved_identity["identity"]),
+            }
+    else:
+        peers_db_spec: Optional[Dict[str, Any]] = None
+        for db_spec in plan["databases"]:
+            if db_spec["name"] == "peers.db":
+                peers_db_spec = db_spec
+                break
+
+        env_peers_db_val, target_env_meta = _resolve_systemd_unit_env_var(
+            systemctl_bin=systemctl_bin,
+            service=target_service,
+            var_name="CLAUDE_PEERS_DB",
+        )
+        target_service_db_check = {
+            "target_service": target_service,
+            "same_as_fence_service": False,
+            "env_var": "CLAUDE_PEERS_DB",
+            "environment_checked": True,
+            "environment_file_checked": True,
+            "target_service_env": target_env_meta,
+            "resolved_peers_db_path": env_peers_db_val,
+            "resolved_peers_db_source": target_env_meta["resolved_source"],
+            "canonical_identity": (
+                peers_db_spec["identity"] if peers_db_spec is not None else None
+            ),
+        }
+        if env_peers_db_val is None or not env_peers_db_val.strip():
+            if require_resolved_live_env:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live target_service "
+                    + target_service
+                    + " CLAUDE_PEERS_DB is unresolved/empty in systemd Environment and EnvironmentFiles (required in --profile a1)",
+                    {
+                        "profile": profile_name,
+                        "target_service": target_service,
+                        "env_var": "CLAUDE_PEERS_DB",
+                        "resolved_peers_db_path": env_peers_db_val,
+                        "resolved_source": target_env_meta["resolved_source"],
+                        "environment_files": target_env_meta["environment_files"],
+                    },
+                )
+        else:
+            if peers_db_spec is None:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live target_service defines CLAUDE_PEERS_DB but peers.db is not in manifest databases[]",
+                    {
+                        "target_service": target_service,
+                        "resolved_peers_db_path": env_peers_db_val,
+                        "resolved_source": target_env_meta["resolved_source"],
+                    },
+                )
+            canonical_peers_identity = _identity_from_dict(peers_db_spec["identity"])
+            try:
+                live_peers_identity = _file_canonical_identity(str(peers_db_spec["path"]))
+            except OSError as exc:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Failed to re-verify canonical identity of peers DB "
+                    + str(peers_db_spec["path"])
+                    + ": "
+                    + str(exc),
+                    {"peers_db_path": str(peers_db_spec["path"])},
+                )
+            if live_peers_identity != canonical_peers_identity:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Canonical peers DB identity changed between Stage 1 and Stage 2",
+                    {
+                        "expected_identity": _identity_to_dict(canonical_peers_identity),
+                        "actual_identity": _identity_to_dict(live_peers_identity),
+                    },
+                )
+            if not Path(env_peers_db_val).is_file():
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live target_service CLAUDE_PEERS_DB does not exist: " + env_peers_db_val,
+                    {
+                        "target_service": target_service,
+                        "resolved_peers_db_path": env_peers_db_val,
+                        "resolved_source": target_env_meta["resolved_source"],
+                    },
+                )
+            try:
+                env_peers_id = _file_canonical_identity(env_peers_db_val)
+            except OSError as exc:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Failed to resolve canonical identity for live target_service CLAUDE_PEERS_DB: " + str(exc),
+                    {
+                        "target_service": target_service,
+                        "resolved_peers_db_path": env_peers_db_val,
+                        "resolved_source": target_env_meta["resolved_source"],
+                    },
+                )
+            if env_peers_id != canonical_peers_identity:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Live target_service CLAUDE_PEERS_DB canonical identity mismatch with backed-up "
+                    + str(peers_db_spec["name"]),
+                    {
+                        "target_service": target_service,
+                        "resolved_peers_db_path": env_peers_db_val,
+                        "resolved_source": target_env_meta["resolved_source"],
+                        "live_service_identity": _identity_to_dict(env_peers_id),
+                        "canonical_identity": _identity_to_dict(canonical_peers_identity),
+                    },
+                )
+            target_resolved_identity = {
+                "service": target_service,
+                "env_var": "CLAUDE_PEERS_DB",
+                "resolved_path": env_peers_db_val,
+                "identity": _identity_to_dict(env_peers_id),
+            }
+
+    resolved_live_db_identities: Dict[str, Any] = {
+        "fence_service": fence_resolved_identity,
+        "target_service": target_resolved_identity,
     }
-    if env_peers_db_val is not None:
-        if peers_db_spec is None:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Live target_service defines CLAUDE_PEERS_DB but peers.db is not in manifest databases[]",
-                {
-                    "target_service": target_service,
-                    "resolved_peers_db_path": env_peers_db_val,
-                    "resolved_source": target_env_meta["resolved_source"],
-                },
-            )
-        canonical_peers_identity = _identity_from_dict(peers_db_spec["identity"])
-        try:
-            live_peers_identity = _file_canonical_identity(str(peers_db_spec["path"]))
-        except OSError as exc:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Failed to re-verify canonical identity of peers DB "
-                + str(peers_db_spec["path"])
-                + ": "
-                + str(exc),
-                {"peers_db_path": str(peers_db_spec["path"])},
-            )
-        if live_peers_identity != canonical_peers_identity:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Canonical peers DB identity changed between Stage 1 and Stage 2",
-                {
-                    "expected_identity": _identity_to_dict(canonical_peers_identity),
-                    "actual_identity": _identity_to_dict(live_peers_identity),
-                },
-            )
-        if not Path(env_peers_db_val).is_file():
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Live target_service CLAUDE_PEERS_DB does not exist: " + env_peers_db_val,
-                {
-                    "target_service": target_service,
-                    "resolved_peers_db_path": env_peers_db_val,
-                    "resolved_source": target_env_meta["resolved_source"],
-                },
-            )
-        try:
-            env_peers_id = _file_canonical_identity(env_peers_db_val)
-        except OSError as exc:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Failed to resolve canonical identity for live target_service CLAUDE_PEERS_DB: " + str(exc),
-                {
-                    "target_service": target_service,
-                    "resolved_peers_db_path": env_peers_db_val,
-                    "resolved_source": target_env_meta["resolved_source"],
-                },
-            )
-        if env_peers_id != canonical_peers_identity:
-            raise DeployStageError(
-                STAGE_PREFLIGHT_CHECKS,
-                EXIT_PREFLIGHT_CHECKS,
-                "Live target_service CLAUDE_PEERS_DB canonical identity mismatch with backed-up "
-                + str(peers_db_spec["name"]),
-                {
-                    "target_service": target_service,
-                    "resolved_peers_db_path": env_peers_db_val,
-                    "resolved_source": target_env_meta["resolved_source"],
-                    "live_service_identity": _identity_to_dict(env_peers_id),
-                    "canonical_identity": _identity_to_dict(canonical_peers_identity),
-                },
-            )
-
     live_service_db_check["target_service_db_check"] = target_service_db_check
+    live_service_db_check["resolved_live_db_identities"] = resolved_live_db_identities
     preflight_info["live_service_db_check"] = live_service_db_check
+    preflight_info["resolved_live_db_identities"] = resolved_live_db_identities
+
+    # 4b. Pre-deploy existing SHA-256 of each files[].dest on disk
+    pre_deploy_target_file_hashes: Dict[str, Optional[str]] = {}
+    for f_spec in plan["files"]:
+        dest_str = str(f_spec["dest"])
+        dest_path = Path(dest_str)
+        if dest_path.exists():
+            if not dest_path.is_file():
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Pre-deploy target path exists but is not a regular file: " + dest_str,
+                    {"dest": dest_str},
+                )
+            try:
+                dest_sha, _ = _sha256_file(dest_path)
+            except OSError as exc:
+                raise DeployStageError(
+                    STAGE_PREFLIGHT_CHECKS,
+                    EXIT_PREFLIGHT_CHECKS,
+                    "Failed to hash pre-deploy target file " + dest_str + ": " + str(exc),
+                    {"dest": dest_str},
+                )
+            pre_deploy_target_file_hashes[dest_str] = dest_sha
+        else:
+            pre_deploy_target_file_hashes[dest_str] = None
+    preflight_info["pre_deploy_target_file_hashes"] = pre_deploy_target_file_hashes
 
     # 5. Pre-fence active hubbot_jobs check across EVERY DB in databases[] containing hubbot_jobs
     in_flight = _check_all_dbs_for_active_hubbot_jobs(
@@ -2174,6 +2423,13 @@ def stage_preflight_checks(
             "Aborting deploy: active in-flight hubbot_jobs detected (" + str(len(in_flight)) + ")",
             {"hubbot_db_path": hubbot_db_path_str, "in_flight_jobs": in_flight},
         )
+
+    # 6. Pre-deploy read-only continuity snapshot (waiting_jobs + hubbot_pending_report_inbox)
+    preflight_info["hubbot_continuity_pre"] = _snapshot_hubbot_continuity(
+        hubbot_db_path=hubbot_db_path_str,
+        stage=STAGE_PREFLIGHT_CHECKS,
+        exit_code=EXIT_PREFLIGHT_CHECKS,
+    )
 
     return preflight_info
 
@@ -4215,6 +4471,7 @@ def run_deploy(
     current_exit = EXIT_LOCK_CONTENTION
     lock_fh: Any = None
     fence: Optional[_AdmissionFence] = None
+    preflight_info: Optional[Dict[str, Any]] = None
     exit_code_out = EXIT_OK
     report: Dict[str, Any] = {}
 
@@ -4352,6 +4609,11 @@ def run_deploy(
                     "dry_run_validated_only": True,
                 },
                 "preflight": preflight_info,
+                "resolved_live_db_identities": preflight_info["resolved_live_db_identities"],
+                "pre_deploy_target_file_hashes": preflight_info["pre_deploy_target_file_hashes"],
+                "hubbot_continuity_pre": preflight_info["hubbot_continuity_pre"],
+                "hubbot_continuity_post": None,
+                "waiting_jobs_preserved": None,
                 "backup_summary": {
                     "databases": len(backup_manifest["databases"]),
                     "files": len(backup_manifest["files"]),
@@ -4438,6 +4700,21 @@ def run_deploy(
                 current_exit = EXIT_FENCE_RECOVERY_FAILED
                 fence.resume_after_target_restart(target_service=plan["exec_check"]["service"])
 
+            # Post-recovery read-only hubbot continuity snapshot (waiting_jobs + hubbot_pending_report_inbox)
+            current_stage = STAGE_POST_VERIFY
+            current_exit = EXIT_POST_VERIFY
+            hubbot_continuity_post = _snapshot_hubbot_continuity(
+                hubbot_db_path=str(plan["hubbot_db_path"]),
+                stage=STAGE_POST_VERIFY,
+                exit_code=EXIT_POST_VERIFY,
+            )
+            waiting_jobs_preserved = _waiting_jobs_preserved(
+                preflight_info["hubbot_continuity_pre"],
+                hubbot_continuity_post,
+            )
+            post_verify_info["hubbot_continuity_post"] = hubbot_continuity_post
+            post_verify_info["waiting_jobs_preserved"] = waiting_jobs_preserved
+
             exit_code_out = EXIT_OK
             report = {
                 "ok": True,
@@ -4456,6 +4733,11 @@ def run_deploy(
                 "backup_dir": state["backup_dir"],
                 "backup_manifest_path": state["backup_manifest_path"],
                 "preflight": preflight_info,
+                "resolved_live_db_identities": preflight_info["resolved_live_db_identities"],
+                "pre_deploy_target_file_hashes": preflight_info["pre_deploy_target_file_hashes"],
+                "hubbot_continuity_pre": preflight_info["hubbot_continuity_pre"],
+                "hubbot_continuity_post": hubbot_continuity_post,
+                "waiting_jobs_preserved": waiting_jobs_preserved,
                 "applied_files": applied_files,
                 "restart": restart_info,
                 "post_verify": post_verify_info,
@@ -4558,6 +4840,19 @@ def run_deploy(
         signal_guard["in_cleanup"] = True
         if "interrupted_by_signal" not in report:
             report["interrupted_by_signal"] = None
+        if preflight_info is not None:
+            if "resolved_live_db_identities" not in report:
+                report["resolved_live_db_identities"] = preflight_info.get(
+                    "resolved_live_db_identities"
+                )
+            if "pre_deploy_target_file_hashes" not in report:
+                report["pre_deploy_target_file_hashes"] = preflight_info.get(
+                    "pre_deploy_target_file_hashes"
+                )
+            if "hubbot_continuity_pre" not in report:
+                report["hubbot_continuity_pre"] = preflight_info.get(
+                    "hubbot_continuity_pre"
+                )
         if fence is not None:
             fence.cleanup_in_finally()
             report["admission_fence"] = fence.summary()

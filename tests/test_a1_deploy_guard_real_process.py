@@ -1033,6 +1033,16 @@ class TestA1DeployGuardRealProcess(unittest.TestCase):
                 self.assertEqual(broker_health_v1.get("status"), "ok")
                 self.assertIn("broker.remote-hub.ts", _ps_args(broker_pid_before))
 
+                # Seed a waiting hubbot_jobs row to verify continuity snapshot across live real-process deploy
+                wconn = sqlite3.connect(str(topo.hubbot_db), timeout=5.0)
+                try:
+                    wconn.execute(
+                        "INSERT INTO hubbot_jobs (id, title, status) VALUES (77, 'realproc-waiting', 'waiting')"
+                    )
+                    wconn.commit()
+                finally:
+                    wconn.close()
+
                 # Run scripts/a1_safe_deploy.sh end-to-end against real 2-process topology
                 rc, report, stderr = topo.run_deploy_sync()
                 self.assertEqual(rc, 0, "Deploy failed: " + json.dumps(report) + "\nSTDERR: " + stderr)
@@ -1048,6 +1058,34 @@ class TestA1DeployGuardRealProcess(unittest.TestCase):
                 self.assertEqual(report["fence_service_final_state"], "active")
                 self.assertFalse(report["manual_action_required"])
                 self.assertIsNone(report["interrupted_by_signal"])
+                self.assertEqual(
+                    report["resolved_live_db_identities"]["fence_service"]["env_var"],
+                    "HUBBOT_DB_PATH",
+                )
+                self.assertEqual(
+                    report["resolved_live_db_identities"]["target_service"]["env_var"],
+                    "CLAUDE_PEERS_DB",
+                )
+                self.assertEqual(
+                    report["pre_deploy_target_file_hashes"],
+                    {
+                        os.path.realpath(str(topo.dest_broker)): _sha256_bytes(topo.v1_broker_bytes),
+                        os.path.realpath(str(topo.dest_aux)): _sha256_bytes(topo.v1_aux_bytes),
+                    },
+                )
+                self.assertEqual(
+                    report["hubbot_continuity_pre"]["waiting_jobs"],
+                    [{"id": 77, "status": "waiting"}],
+                )
+                self.assertEqual(
+                    report["hubbot_continuity_post"]["waiting_jobs"],
+                    [{"id": 77, "status": "waiting"}],
+                )
+                self.assertEqual(
+                    report["hubbot_continuity_pre"]["pending_report_inbox"],
+                    {"table_present": False},
+                )
+                self.assertTrue(report["waiting_jobs_preserved"])
                 self.assertTrue(report["admission_fence"]["health_verified_under_fence"])
                 self.assertEqual(
                     report["admission_fence"]["fence_health_url"], topo.worker_health_url

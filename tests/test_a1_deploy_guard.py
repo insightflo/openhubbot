@@ -222,9 +222,20 @@ class _SyntheticA1Env:
             return "\n".join(formatted)
 
         fence_env_files_val = _format_env_files(fence_environment_file, fence_environment_files)
-        fence_env_inline_val = fence_environment if fence_environment is not None else ""
+        if fence_environment is not None:
+            fence_env_inline_val = fence_environment
+        elif fence_environment_file is None and fence_environment_files is None:
+            fence_env_inline_val = "HUBBOT_DB_PATH=" + str(self.hubbot_db)
+        else:
+            fence_env_inline_val = ""
+
         target_env_files_val = _format_env_files(None, target_environment_files)
-        target_env_inline_val = target_environment if target_environment is not None else ""
+        if target_environment is not None:
+            target_env_inline_val = target_environment
+        elif target_environment_files is None:
+            target_env_inline_val = "CLAUDE_PEERS_DB=" + str(self.peers_db)
+        else:
+            target_env_inline_val = ""
 
         restart_hook_lines = ""
         if on_restart_switch_proc_script is not None:
@@ -2300,6 +2311,221 @@ class TestA1DeployGuard(unittest.TestCase):
                     "EnvironmentFiles:" + str(bad_broker_env),
                 )
                 env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_43_unresolved_hubbot_db_env_fails_closed_dry_run_and_live(self) -> None:
+        """Unresolved/empty HUBBOT_DB_PATH on fence_service fails closed (rc=20) on BOTH --dry-run and live."""
+        with _LocalHealthServer() as health_srv:
+            for extra_args, mode_label in ((["--dry-run"], "dry_run"), ([], "live")):
+                with self.subTest(mode=mode_label):
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                        env.set_fake_systemctl(
+                            fence_environment="",
+                            fence_environment_files=[],
+                        )
+
+                        rc, report, _ = env.run_cli(extra_args=extra_args)
+                        self.assertEqual(rc, 20)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "preflight_checks")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(report["details"]["fence_service"], env.fence_service)
+                        self.assertEqual(report["details"]["env_var"], "HUBBOT_DB_PATH")
+                        self.assertEqual(env.systemctl_stop_invocations(), [])
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_44_unresolved_claude_peers_db_env_fails_closed_dry_run_and_live(self) -> None:
+        """Unresolved/empty CLAUDE_PEERS_DB on target_service (target != fence) fails closed (rc=20) on BOTH --dry-run and live."""
+        with _LocalHealthServer() as health_srv:
+            for extra_args, mode_label in ((["--dry-run"], "dry_run"), ([], "live")):
+                with self.subTest(mode=mode_label):
+                    with tempfile.TemporaryDirectory() as td:
+                        env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                        env.set_fake_systemctl(
+                            target_environment="",
+                            target_environment_files=[],
+                        )
+
+                        rc, report, _ = env.run_cli(extra_args=extra_args)
+                        self.assertEqual(rc, 20)
+                        self.assertFalse(report["ok"])
+                        self.assertEqual(report["failed_stage"], "preflight_checks")
+                        self.assertEqual(report["files_replaced"], 0)
+                        self.assertEqual(report["restarts_invoked"], 0)
+                        self.assertEqual(report["details"]["target_service"], env.service)
+                        self.assertEqual(report["details"]["env_var"], "CLAUDE_PEERS_DB")
+                        self.assertEqual(env.systemctl_stop_invocations(), [])
+                        env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_45_target_equals_fence_hubbot_uses_hubbot_db_path_not_claude_peers_db(self) -> None:
+        """When target_service == fence_service, require HUBBOT_DB_PATH (NOT CLAUDE_PEERS_DB) and fail closed rc=20 if missing."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: target_service == fence_service with ONLY HUBBOT_DB_PATH (no CLAUDE_PEERS_DB anywhere) -> PASSES
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                manifest = env.default_manifest()
+                manifest["exec_check"]["service"] = env.fence_service
+                del manifest["admission_fence"]["fence_health_url"]
+                env.write_manifest(manifest)
+
+                env.set_fake_systemctl(
+                    fence_environment="HUBBOT_DB_PATH=" + str(env.hubbot_db),
+                    target_environment="",
+                    target_environment_files=[],
+                )
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 0)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["files_replaced"], 2)
+                self.assertEqual(report["restarts_invoked"], 1)
+                resolved_ids = report["resolved_live_db_identities"]
+                self.assertEqual(resolved_ids["fence_service"]["service"], env.fence_service)
+                self.assertEqual(resolved_ids["fence_service"]["env_var"], "HUBBOT_DB_PATH")
+                self.assertEqual(resolved_ids["fence_service"]["resolved_path"], str(env.hubbot_db))
+                self.assertEqual(resolved_ids["target_service"]["service"], env.fence_service)
+                self.assertEqual(resolved_ids["target_service"]["env_var"], "HUBBOT_DB_PATH")
+                self.assertEqual(resolved_ids["target_service"]["resolved_path"], str(env.hubbot_db))
+                self.assertEqual(
+                    resolved_ids["target_service"]["identity"]["realpath"],
+                    os.path.realpath(str(env.hubbot_db)),
+                )
+
+            # Case B: target_service == fence_service with HUBBOT_DB_PATH missing (even if CLAUDE_PEERS_DB exists) -> FAIL CLOSED rc=20
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                manifest = env.default_manifest()
+                manifest["exec_check"]["service"] = env.fence_service
+                del manifest["admission_fence"]["fence_health_url"]
+                env.write_manifest(manifest)
+
+                env.set_fake_systemctl(
+                    fence_environment="CLAUDE_PEERS_DB=" + str(env.peers_db),
+                    fence_environment_files=[],
+                )
+
+                rc_fail, report_fail, _ = env.run_cli()
+                self.assertEqual(rc_fail, 20)
+                self.assertFalse(report_fail["ok"])
+                self.assertEqual(report_fail["failed_stage"], "preflight_checks")
+                self.assertEqual(report_fail["files_replaced"], 0)
+                self.assertEqual(report_fail["restarts_invoked"], 0)
+                self.assertEqual(report_fail["details"]["env_var"], "HUBBOT_DB_PATH")
+                self.assertEqual(env.systemctl_stop_invocations(), [])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_46_dry_run_and_live_emit_resolved_identities_and_waiting_jobs_continuity(self) -> None:
+        """Dry-run and live emit resolved_live_db_identities, pre_deploy_target_file_hashes, and hubbot_continuity pre/post."""
+        with _LocalHealthServer() as health_srv:
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                # Add optional kind column, seed 'waiting' jobs, and create hubbot_pending_report_inbox rows
+                conn = sqlite3.connect(str(env.hubbot_db))
+                try:
+                    conn.execute("ALTER TABLE hubbot_jobs ADD COLUMN kind TEXT")
+                    conn.execute(
+                        "INSERT INTO hubbot_jobs (id, title, status, kind) VALUES (10, 'wait-a', 'waiting', 'delegate')"
+                    )
+                    conn.execute(
+                        "INSERT INTO hubbot_jobs (id, title, status, kind) VALUES (20, 'wait-b', 'waiting', 'watch')"
+                    )
+                    conn.execute(
+                        "CREATE TABLE hubbot_pending_report_inbox ("
+                        "id INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
+                    )
+                    conn.execute(
+                        "INSERT INTO hubbot_pending_report_inbox (id, payload) VALUES (101, 'r1'), (102, 'r2')"
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                expected_waiting = [
+                    {"id": 10, "status": "waiting", "kind": "delegate"},
+                    {"id": 20, "status": "waiting", "kind": "watch"},
+                ]
+                expected_inbox = {
+                    "table_present": True,
+                    "count": 2,
+                    "ids": [101, 102],
+                }
+                expected_pre_hashes = {
+                    os.path.realpath(str(env.dest_broker)): _sha256_bytes(env.v1_broker_bytes),
+                    os.path.realpath(str(env.dest_org)): _sha256_bytes(env.v1_org_bytes),
+                }
+
+                # 1. --dry-run check
+                rc_dry, report_dry, _ = env.run_cli(extra_args=["--dry-run"])
+                self.assertEqual(rc_dry, 0)
+                self.assertTrue(report_dry["ok"])
+                self.assertTrue(report_dry["dry_run"])
+                self.assertEqual(report_dry["files_replaced"], 0)
+                self.assertEqual(report_dry["restarts_invoked"], 0)
+
+                dry_ids = report_dry["resolved_live_db_identities"]
+                self.assertEqual(dry_ids, report_dry["preflight"]["resolved_live_db_identities"])
+                self.assertIsNotNone(dry_ids["fence_service"])
+                self.assertIsNotNone(dry_ids["target_service"])
+                self.assertEqual(dry_ids["fence_service"]["service"], env.fence_service)
+                self.assertEqual(dry_ids["fence_service"]["env_var"], "HUBBOT_DB_PATH")
+                self.assertEqual(
+                    dry_ids["fence_service"]["identity"]["realpath"],
+                    os.path.realpath(str(env.hubbot_db)),
+                )
+                self.assertEqual(dry_ids["target_service"]["service"], env.service)
+                self.assertEqual(dry_ids["target_service"]["env_var"], "CLAUDE_PEERS_DB")
+                self.assertEqual(
+                    dry_ids["target_service"]["identity"]["realpath"],
+                    os.path.realpath(str(env.peers_db)),
+                )
+                self.assertEqual(report_dry["pre_deploy_target_file_hashes"], expected_pre_hashes)
+                self.assertEqual(
+                    report_dry["preflight"]["pre_deploy_target_file_hashes"],
+                    expected_pre_hashes,
+                )
+                self.assertEqual(
+                    report_dry["hubbot_continuity_pre"]["waiting_jobs"], expected_waiting
+                )
+                self.assertEqual(
+                    report_dry["hubbot_continuity_pre"]["pending_report_inbox"], expected_inbox
+                )
+                self.assertEqual(
+                    report_dry["preflight"]["hubbot_continuity_pre"],
+                    report_dry["hubbot_continuity_pre"],
+                )
+                self.assertIsNone(report_dry["hubbot_continuity_post"])
+                self.assertIsNone(report_dry["waiting_jobs_preserved"])
+
+                # 2. Live apply check
+                rc_live, report_live, _ = env.run_cli()
+                self.assertEqual(rc_live, 0)
+                self.assertTrue(report_live["ok"])
+                self.assertFalse(report_live["dry_run"])
+                self.assertEqual(report_live["files_replaced"], 2)
+                self.assertEqual(report_live["restarts_invoked"], 1)
+
+                live_ids = report_live["resolved_live_db_identities"]
+                self.assertEqual(live_ids, dry_ids)
+                self.assertEqual(report_live["pre_deploy_target_file_hashes"], expected_pre_hashes)
+                self.assertEqual(
+                    report_live["hubbot_continuity_pre"]["waiting_jobs"], expected_waiting
+                )
+                self.assertEqual(
+                    report_live["hubbot_continuity_pre"]["pending_report_inbox"], expected_inbox
+                )
+                self.assertEqual(
+                    report_live["hubbot_continuity_post"]["waiting_jobs"], expected_waiting
+                )
+                self.assertEqual(
+                    report_live["hubbot_continuity_post"]["pending_report_inbox"], expected_inbox
+                )
+                self.assertEqual(
+                    report_live["post_verify"]["hubbot_continuity_post"],
+                    report_live["hubbot_continuity_post"],
+                )
+                self.assertTrue(report_live["waiting_jobs_preserved"])
+                self.assertTrue(report_live["post_verify"]["waiting_jobs_preserved"])
 
 
 if __name__ == "__main__":
