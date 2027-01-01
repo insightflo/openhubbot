@@ -377,8 +377,14 @@ pub(crate) fn rule_facts(request: &Value, runs: Option<&[Value]>, rules: &[Value
         .map(|rule| json!({"id": rule["id"], "words": rule["words"]}))
         .collect();
     let mut facts = json!({"rules": rules, "request": request});
-    if let Some(runs) = runs {
-        facts["runs"] = json!(runs);
+    match runs {
+        Some(runs) => facts["runs"] = json!(runs),
+        // The card ends with what it runs: that goes as well.
+        None => {
+            let summary = text_of(request, "summary");
+            let own_words = summary.split(RUNS_AT_ONCE).next().unwrap_or_default();
+            facts["request"]["summary"] = json!(own_words.trim_end());
+        }
     }
     facts.to_string()
 }

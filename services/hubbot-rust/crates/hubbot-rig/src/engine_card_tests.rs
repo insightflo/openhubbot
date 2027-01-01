@@ -230,7 +230,7 @@ fn tidy_card(on_approve: Value) -> Value {
 fn decided(option: &str, note: bool, config: HubBotConfig) -> HubBotTurnRequest {
     HubBotTurnRequest {
         approval_decision: Some(ApprovalDecision {
-            by_rule: false,
+            by_rule: None,
             id: 96,
             approved: true,
             options: vec![option.to_owned()],

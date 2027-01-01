@@ -92,7 +92,7 @@ impl HubBotEngine {
         let by_rule = request
             .approval_decision
             .as_ref()
-            .is_some_and(|d| d.by_rule);
+            .is_some_and(|d| d.by_rule.is_some());
         if request.voice_call || by_rule || !request.message_id.is_some_and(|id| id > 0) {
             return;
         }

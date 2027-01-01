@@ -212,7 +212,7 @@ const MORE: &str = r#"{"asks": ["배포"], "beyond": ["다른 서버"], "matches
 fn deploy_card(approved: bool, note: bool, config: HubBotConfig) -> HubBotTurnRequest {
     HubBotTurnRequest {
         approval_decision: Some(ApprovalDecision {
-            by_rule: false,
+            by_rule: None,
             id: 167,
             approved,
             options: Vec::new(),

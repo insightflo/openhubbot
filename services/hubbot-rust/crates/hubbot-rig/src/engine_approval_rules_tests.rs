@@ -206,6 +206,10 @@ async fn a_rule_answers_only_a_card_that_runs_one_plain_act() {
     // One reading sees the act itself, the doubting one the card alone.
     let seen: Vec<bool> = llm.requests().iter().map(|asked| asked.body.contains("\\\"runs\\\"")).collect();
     assert_eq!(seen.iter().filter(|seen| **seen).count(), 1, "{seen:?}");
+    for asked in llm.requests() {
+        let ends_with_its_act = asked.body.contains(on_approve::RUNS_AT_ONCE);
+        assert_eq!(ends_with_its_act, asked.body.contains("\\\"runs\\\""));
+    }
 
     // Words that are the person's, or that were cut, and a card that runs
     // nothing by itself are not even read.
@@ -242,7 +246,7 @@ async fn a_rule_answers_only_a_card_that_runs_one_plain_act() {
 #[tokio::test]
 async fn a_turn_by_a_rule_ends_with_the_act_and_is_no_yes_of_the_person() {
     let llm = rule_model(vec![tell_alpha("다음 일도 시작해 주세요")], WORTH_IT).await;
-    let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
+    let broker = rule_hub(card_rule(5), Vec::new(), Some(&llm)).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let engine = proposing(engine);
     let config = test_config(&llm.url("/v1"));
@@ -254,7 +258,7 @@ async fn a_turn_by_a_rule_ends_with_the_act_and_is_no_yes_of_the_person() {
                     id,
                     approved: true,
                     card: "표 고치기".to_owned(),
-                    by_rule: true,
+                    by_rule: Some(5),
                     ..ApprovalDecision::default()
                 }),
                 ..turn_request("✅ [승인 완료]", config.clone())
@@ -271,11 +275,51 @@ async fn a_turn_by_a_rule_ends_with_the_act_and_is_no_yes_of_the_person() {
 
     // Nothing bound: nothing happens either.
     let nothing = HubBotTurnRequest {
-        approval_decision: Some(ApprovalDecision { id: 99, approved: true, by_rule: true, ..ApprovalDecision::default() }),
+        approval_decision: Some(ApprovalDecision { id: 99, approved: true, by_rule: Some(5), ..ApprovalDecision::default() }),
         ..turn_request("✅ [승인 완료]", config)
     };
-    assert!(engine.handle_turn(nothing).await.text.contains("아무것도 하지 않았습니다"));
+    assert!(engine.handle_turn(nothing).await.text.contains("실행하지 않았습니다"));
     assert!(llm.requests().is_empty());
+}
+
+fn card_rule(id: i64) -> Value {
+    json!([{"id": id, "tool": "approve_request", "words": DONE_TASKS, "bot_ids": ["hubbot"]}])
+}
+
+#[tokio::test]
+async fn a_rule_or_a_target_that_changed_before_the_act_stops_it() {
+    let another_kind = json!([{"id": 5, "tool": "send_message_to_bot", "words": DONE_TASKS, "bot_ids": ["bot-1"]}]);
+    for (rules, bot, options) in [
+        // Switched off, another rule, a rule about something else.
+        (json!([]), "알파", vec![]),
+        (card_rule(6), "알파", vec![]),
+        (another_kind, "알파", vec![]),
+        // The bot is now one at an outside provider, or the answer names two choices.
+        (card_rule(5), "바깥봇", vec![]),
+        (card_rule(5), "알파", vec!["가".to_owned(), "나".to_owned()]),
+    ] {
+        let llm = rule_model(vec![tell_alpha("다음 일도 시작해 주세요")], WORTH_IT).await;
+        let broker = rule_hub(rules, Vec::new(), Some(&llm)).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        binds(&engine, 21, "send_message_to_bot", json!({"bot_id": bot, "text": "조사의 표를 고쳐 주세요"}));
+        let turn = engine
+            .handle_turn(HubBotTurnRequest {
+                approval_decision: Some(ApprovalDecision {
+                    id: 21,
+                    approved: true,
+                    options,
+                    by_rule: Some(5),
+                    ..ApprovalDecision::default()
+                }),
+                ..turn_request("✅ [승인 완료]", test_config(&llm.url("/v1")))
+            })
+            .await;
+        assert!(turn.text.contains("실행하지 않았습니다"), "{turn:?}");
+        assert!(posted(&broker, "/api/messages").is_empty());
+        assert!(llm.requests().is_empty());
+        // And it cannot run later either.
+        assert!(Cards(&engine.pool).approve(21, &[], true).is_empty());
+    }
 }
 
 /// Real answers of the production model; run by scripts/hubbot_approval_rules_probe.py.
