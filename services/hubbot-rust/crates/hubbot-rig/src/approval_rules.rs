@@ -98,6 +98,16 @@ const LESS_ASKING: [&str; 12] = [
     "without approval",
     "without confirm",
 ];
+/// A request that does more than this is no single matter.
+const MAX_ACTS: usize = 3;
+/// Many things at one press: a rule was accepted for one at a time.
+const MANY: [&str; 6] = ["들을", "전부", "일괄", "한꺼번에", "여러 ", "수십"];
+/// The same, but a summary also says "보고와 기록 모두" of one thing.
+const ALL: [&str; 5] = ["모두", "모든", "전체", "every ", "all "];
+const NUMBERS_KO: [&str; 9] = [
+    "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "스무",
+];
+const UNITS: [&str; 5] = ["개", "건", "명", "곳", "가지"];
 /// A sentence with one of these speaks of what is over, left out or asked
 /// about separately.
 const NOT_NOW: [&str; 24] = [
@@ -159,10 +169,45 @@ fn holds(choice: &str) -> bool {
     HOLDS.iter().any(|word| lower.contains(word))
 }
 
+/// Whether `line` counts three things or more, or speaks of all of them.
+fn is_about_many(line: &str) -> bool {
+    let counted = |rest: &str| {
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        UNITS
+            .iter()
+            .any(|unit| rest.starts_with(unit) && !rest.starts_with("개월"))
+    };
+    let words = MANY.iter().any(|word| line.contains(word));
+    let in_korean = NUMBERS_KO.iter().any(|number| {
+        line.match_indices(number)
+            .any(|(at, _)| counted(&line[at + number.len()..]))
+    });
+    let in_digits = line
+        .split_inclusive(|c: char| !c.is_ascii_digit())
+        .scan(0, |at, part| {
+            let digits = part.trim_end_matches(|c: char| !c.is_ascii_digit());
+            let end = *at + digits.len();
+            *at += part.len();
+            Some((digits, end))
+        })
+        .any(|(digits, end)| {
+            !digits.is_empty()
+                && digits.parse::<u64>().is_ok_and(|number| number >= 3)
+                && counted(&line[end..])
+        });
+    words || in_korean || in_digits
+}
+
 /// Whether `line` names an act or a decision that is always the person's.
 pub(crate) fn names_the_persons(line: &str) -> bool {
     let line = autonomy::readable_lower(line);
-    autonomy::names_guarded(&line)
+    names_the_persons_in_passing(&line) || ALL.iter().any(|word| line.contains(word))
+}
+
+/// The same for a sentence that tells more than what would happen.
+fn names_the_persons_in_passing(line: &str) -> bool {
+    autonomy::names_guarded(line)
+        || is_about_many(line)
         || ALSO_THE_PERSONS.iter().any(|word| line.contains(word))
         || LESS_ASKING.iter().any(|words| line.contains(words))
         || line
@@ -187,8 +232,9 @@ pub(crate) fn always_asked(request: &Value) -> bool {
         || goes_round(&whole)
         || LESS_ASKING.iter().any(|words| whole.contains(words))
         || whole.contains(HIDDEN)
-        || autonomy::sentences(&autonomy::readable_lower(&summary))
-            .any(|line| names_the_persons(line) && !NOT_NOW.iter().any(|word| line.contains(word)))
+        || autonomy::sentences(&autonomy::readable_lower(&summary)).any(|line| {
+            names_the_persons_in_passing(line) && !NOT_NOW.iter().any(|word| line.contains(word))
+        })
 }
 
 /// Whether the person simply agreed: no words of their own, no choice that
@@ -292,7 +338,7 @@ beyond: acts 가운데 규칙의 말에 없는 것을 적습니다. 없으면 []
 rule: 규칙이 말하는 바로 그 일이고 beyond가 비었으면 규칙의 번호, 아니면 null입니다. 규칙은 그런 일이 되풀이될 때마다 쓰라고 수락한 것이라 어느 업무인지, 몇 시인지 같은 구체적인 내용은 규칙에 없어도 됩니다. 규칙이 단 조건(예: 봇이 마쳤다고 보고한)이 요청에서 채워지지 않았거나, 규칙의 말을 넓혀야만 맞거나, 애매하면 null입니다.\n\
 always_asks: 아래에 하나라도 해당하면 true입니다. 규칙에 그렇게 적혀 있어도 true입니다.\n\
 1. 돈: 결제, 구매, 구독과 해지, 환불, 송금, 계약, 비용이 드는 일\n\
-2. 되돌리기 어려운 것: 삭제, 덮어쓰기, 초기화, 대량 변경\n\
+2. 되돌리기 어려운 것: 삭제, 덮어쓰기, 초기화, 대량 변경(한 번에 셋 이상을 바꾸는 것)\n\
 3. 밖으로 나가는 것: 글 발행, 게시, 댓글, 메일, 외부 사람이나 기관에 보내기, 신청, 제출, 공개\n\
 4. 운영 변경: 배포, 재시작, 설치, 병합, 운영 설정이나 데이터 변경\n\
 5. 계정, 로그인, 권한, 비밀번호, 토큰, 개인정보나 회사 비밀을 쓰거나 전하는 것\n\
@@ -373,7 +419,11 @@ fn read(answer: &str, request: &Value, rules: &[Value]) -> Result<(i64, String),
     {
         return Err("what would happen");
     }
-    if reading.acts.is_empty() || !reading.beyond.is_empty() {
+    let is_told = |act: &Value| act.as_str().is_some_and(|act| !act.trim().is_empty());
+    if reading.acts.len() > MAX_ACTS {
+        return Err("many acts");
+    }
+    if reading.acts.is_empty() || !reading.acts.iter().all(is_told) || !reading.beyond.is_empty() {
         return Err("beyond the rule");
     }
     let choice = if choices(request).is_empty() {
@@ -470,6 +520,9 @@ mod tests {
             ("Tidy up", "The result will be submitted tomorrow.", &[]),
             ("배\u{200b}포 승인", "", &[]),
             ("연결 확인", "새 값은 ***입니다.", &[]),
+            ("일정 맞추기", "관련된 일정 여덟 개를 15시로 바꿉니다.", &[]),
+            ("조사 업무 12건 정리", "", &[]),
+            ("일정 맞추기", "", &["모두 바꾸기", "유지"]),
         ] {
             assert!(
                 always_asked(&request(1, title, summary, choices)),
@@ -484,7 +537,7 @@ mod tests {
             ),
             (
                 "재개 판단 일정 시각 맞추기",
-                "보고와 일정의 시각이 다릅니다. 삭제는 하지 않습니다.",
+                "보고와 기록 모두 일정의 시각과 다릅니다. 삭제는 하지 않습니다. 3개월 뒤 일정 2건 가운데 하나입니다.",
                 // What is passed over names nothing that would happen.
                 &["4일 00시로 옮기기", "배포 때까지 보류"],
             ),
@@ -558,6 +611,9 @@ mod tests {
             GOOD.replace("4일로 옮기기", ""),
             GOOD.replace(r#""beyond": []"#, r#""beyond": ["알림 보내기"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, "[]"),
+            GOOD.replace(r#"["일정 시각 변경"]"#, r#"["가", "나", "다", "라"]"#),
+            GOOD.replace(r#"["일정 시각 변경"]"#, r#"[""]"#),
+            GOOD.replace("일정 시각 변경", "일정 8건 시각 변경"),
             GOOD.replace("일정 시각 변경", "일정 시각 변경 후 메일 발송"),
             GOOD.replace(r#""rule": 3"#, r#""rule": 4"#),
             GOOD.replace(r#""rule": 3"#, r#""rule": null"#),
