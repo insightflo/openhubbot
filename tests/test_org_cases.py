@@ -493,6 +493,8 @@ class BrokenReadingTests(OrgCasesCase):
         self.begin()
         self.note(key)
         _wait_for(lambda: self.sent() or None, description="the question")
+        # The question goes out a moment before its case is written down.
+        _wait_for(lambda: self.row(key)["next_at"] > ago() or None, description="the case to be written")
         self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else None
         for count, hours in ((2, 1), (3, 4), (4, 16), (5, 16)):
             self.make_due(key)
