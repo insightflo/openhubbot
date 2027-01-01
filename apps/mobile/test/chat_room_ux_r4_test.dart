@@ -828,6 +828,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // 3) >= 300-char message: Read Fullscreen IS shown and renders full text.
+        await tester.ensureVisible(find.byKey(const ValueKey('msg-bubble-32')));
+        await tester.pumpAndSettle();
         await tester.longPress(find.byKey(const ValueKey('msg-bubble-32')));
         await tester.pumpAndSettle();
         expect(

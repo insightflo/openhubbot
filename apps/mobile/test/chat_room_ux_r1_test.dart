@@ -636,7 +636,10 @@ void main() {
           find.byKey(const ValueKey('msg-bubble-10')),
         );
         final beforeDeco = beforeBubble.decoration! as BoxDecoration;
-        expect(beforeDeco.border, isNull);
+        expect(
+          beforeDeco.border,
+          Border.all(color: AppColors.peerBubbleDarkBorder, width: 1),
+        );
 
         await tester.tap(find.byKey(const ValueKey('msg-quote-jump-20')));
         await tester.pump(const Duration(milliseconds: 250));
@@ -645,15 +648,21 @@ void main() {
           find.byKey(const ValueKey('msg-bubble-10')),
         );
         final highlightedDeco = highlightedBubble.decoration! as BoxDecoration;
-        expect(highlightedDeco.border, isNotNull);
+        expect(
+          highlightedDeco.border,
+          Border.all(color: AppColors.teal, width: 1.8),
+        );
 
-        // Highlight clears after ~1.2s.
+        // Highlight clears after ~1.2s back to the resting peer bubble border.
         await tester.pump(const Duration(milliseconds: 1300));
         final clearedBubble = tester.widget<AnimatedContainer>(
           find.byKey(const ValueKey('msg-bubble-10')),
         );
         final clearedDeco = clearedBubble.decoration! as BoxDecoration;
-        expect(clearedDeco.border, isNull);
+        expect(
+          clearedDeco.border,
+          Border.all(color: AppColors.peerBubbleDarkBorder, width: 1),
+        );
       },
     );
 

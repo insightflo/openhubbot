@@ -901,7 +901,7 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
       decoration: BoxDecoration(
         color: isDark
             ? Colors.black.withValues(alpha: 0.20)
-            : Colors.white.withValues(alpha: 0.78),
+            : AppColors.lightBg,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: color.withValues(alpha: 0.42), width: 0.9),
       ),
