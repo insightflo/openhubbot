@@ -20,7 +20,8 @@
 //   mode "off"     None of this happens.
 //
 // A day has a limit on cases and on tokens, the review's own included. Above it
-// the review goes on alone, as without this module.
+// the review goes on alone, as without this module. The last part of it is kept
+// for work that nobody is on, so that busy days do not leave that unread.
 
 import type { Database } from "bun:sqlite";
 
@@ -35,11 +36,18 @@ const MAX_FIXES = 2;
 const MAX_CALLS_PER_ROUND = 4;
 /** One case never holds up the review for longer than this. */
 const MAX_CASE_MS = 6 * MINUTE_MS;
+/** The last answer gets at least this long. */
+const CONCLUDE_MS = 2 * MINUTE_MS;
 export const MAX_PICKS = 4;
 /** After an answer that was cut off or unusable, fewer rows are asked for. */
 const RETRY_PICKS = 2;
 /** Rows of the board may use at most this share of a day's cases. */
 const BOARD_SHARE = 0.4;
+/** Everything but work that nobody is on stops here. */
+const ORDINARY_SHARE = 0.8;
+/** A case whose reading broke off waits longer each time: one hour, four, sixteen. */
+const BROKEN_BASE_MS = HOUR_MS;
+const MAX_BROKEN = 3;
 /** A picked row that has not moved is not read again for this long. */
 const SAME_ROW_MS = DAY_MS;
 
@@ -445,11 +453,18 @@ export function createOrgCases(deps: OrgCasesDeps) {
     return { cases: Number(own.cases), board: Number(own.board), tokens: Number(own.tokens) + Number(review.tokens) };
   }
 
-  /** Is there room for one more case today? */
-  function mayRead(source: CaseSource, nowMs: number): boolean {
+  /** Is there room for one more case today? `unattended`: nobody is on it, so it may use what is kept back. */
+  function mayRead(source: CaseSource, nowMs: number, unattended = false): boolean {
     if (settings.mode === "off") return false;
     const { cases, board, tokens } = used(nowMs);
-    return cases < settings.casesPerDay && tokens < settings.tokensPerDay && (source !== "board" || board < Math.floor(settings.casesPerDay * BOARD_SHARE));
+    const share = unattended ? 1 : ORDINARY_SHARE;
+    return cases < Math.ceil(settings.casesPerDay * share) && tokens < settings.tokensPerDay * share && (source !== "board" || board < Math.floor(settings.casesPerDay * BOARD_SHARE));
+  }
+
+  /** How long a case waits after its reading broke off. What failed again and again costs as much as what worked. */
+  function brokenWaitMs(key: string, nowMs: number): number {
+    const broken = Number(one("SELECT COUNT(*) AS n FROM org_case_notes WHERE key = ? AND error != '' AND at > ?", key, iso(nowMs - DAY_MS))!.n);
+    return BROKEN_BASE_MS * 4 ** (Math.min(Math.max(broken, 1), MAX_BROKEN) - 1);
   }
 
   // -- Notes ---------------------------------------------------------------
@@ -590,15 +605,16 @@ export function createOrgCases(deps: OrgCasesDeps) {
     const end = (args: Record<string, unknown> | null, rounds: number, error?: string): TalkResult =>
       ({ args, botsRead, rounds, ...sum, seconds: Math.round((Date.now() - startMs) / 1000), ...(error ? { error: clip(error, 200) } : {}) });
     let retried = false;
+    let urged = 0;
     let fixes = 0;
     // Each correction leaves room to read once more and conclude.
-    for (let round = 1; round <= MAX_ROUNDS + fixes * 2; round += 1) {
-      const last = round === MAX_ROUNDS + fixes * 2 || sum.input + sum.output >= ask.tokensLeft || Date.now() - startMs > maxMs;
-      // The conclusion still gets its minute when the time is up.
-      const answer = await deps.ask(last ? ask.last : ask.read, messages, ask.callMs ?? Math.max(MINUTE_MS, maxMs - (Date.now() - startMs))).catch(() => null);
+    for (let round = 1; round <= MAX_ROUNDS + fixes * 2 + urged; round += 1) {
+      const last = urged > 0 || round >= MAX_ROUNDS + fixes * 2 || sum.input + sum.output >= ask.tokensLeft || Date.now() - startMs > maxMs;
+      // The conclusion still gets its time when the reading has used up its own.
+      const answer = await deps.ask(last ? ask.last : ask.read, messages, ask.callMs ?? Math.max(CONCLUDE_MS, maxMs - (Date.now() - startMs))).catch(() => null);
       if (!answer?.ok) {
-        // One hiccup does not throw away what was read so far.
-        if (retried || Date.now() - startMs > maxMs) return end(null, round, answer?.error ?? "no answer");
+        // One hiccup does not throw away what was read so far, nor does an answer that took all the time left: the conclusion is still asked for.
+        if (last || (retried && Date.now() - startMs <= maxMs)) return end(null, round, answer?.error ?? "no answer");
         retried = true;
         continue;
       }
@@ -614,7 +630,15 @@ export function createOrgCases(deps: OrgCasesDeps) {
           content: call === done ? `받지 못했습니다. ${wrong}\n고쳐서 ${ask.finish}을(를) 다시 불러 주세요.` : "읽지 않았습니다. 필요하면 다시 부르세요." })) });
         continue;
       }
-      if (last) return end(null, round, "no conclusion");
+      if (last) {
+        if (urged) return end(null, round, "no conclusion");
+        // Everything is read and paid for. One more plain request costs little next to reading it all again.
+        urged = 1;
+        messages.push({ role: "assistant", content: answer.text || "(빈 답)", ...(answer.toolCalls.length ? { tool_calls: answer.toolCalls } : {}) });
+        const only = `더 읽을 수 없습니다. 지금까지 읽은 것만으로 ${ask.finish} 도구를 불러 결론을 적어 주세요. 모르는 것은 모른다고 적으면 됩니다.`;
+        messages.push(answer.toolCalls.length ? { role: "tool", content: "", tool_results: answer.toolCalls.map((call) => ({ call_id: call.id, tool_name: call.name, content: only, is_error: true })) } : { role: "user", content: only });
+        continue;
+      }
       if (!answer.toolCalls.length) {
         messages.push({ role: "assistant", content: answer.text || "(빈 답)" }, { role: "user", content: `결론은 ${ask.finish} 도구로 적어 주세요.` });
         continue;
@@ -661,7 +685,7 @@ export function createOrgCases(deps: OrgCasesDeps) {
     };
   }
 
-  return { mode: settings.mode, mayRead, pickDue, pick, investigate, talk, botLines, write, lastNote, openKeys, newest, askedNow, noteAsked, report };
+  return { mode: settings.mode, mayRead, brokenWaitMs, pickDue, pick, investigate, talk, botLines, write, lastNote, openKeys, newest, askedNow, noteAsked, report };
 }
 
 export type OrgCases = ReturnType<typeof createOrgCases>;

@@ -175,6 +175,11 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
     return db.query("SELECT 1 FROM org_corrections WHERE act = 'reconnect' AND bot_id = ? AND at > ? LIMIT 1").get(botId, iso(nowMs - RECONNECT_AGAIN_MS)) !== null;
   }
 
+  /** A reconnection of this bot, asked for on any task, whose outcome is still open. */
+  function reconnecting(botId: string): boolean {
+    return db.query("SELECT 1 FROM org_corrections WHERE act = 'reconnect' AND bot_id = ? AND state = 'watching' LIMIT 1").get(botId) !== null;
+  }
+
   /** Keeps only what may be done now. Empty while the person wants to be asked each time. */
   function allowed(offers: CorrectionOffer[], nowMs: number): CorrectionOffer[] {
     if (!offers.length || !deps.mayAct()) return [];
@@ -381,7 +386,7 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
     return db.query("SELECT * FROM org_corrections WHERE at > ?1 OR checked_at > ?1 ORDER BY id DESC LIMIT 60").all(sinceIso) as CorrectionRow[];
   }
 
-  return { allowed, run, check, history, since, successors };
+  return { allowed, run, check, reconnecting, history, since, successors };
 }
 
 export type OrgCorrections = ReturnType<typeof createOrgCorrections>;
