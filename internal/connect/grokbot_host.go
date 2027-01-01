@@ -185,11 +185,13 @@ type DynamicGrokBotHost struct {
 	WakeJumpThreshold       time.Duration
 	OnWake                  func(jump time.Duration)
 
-	nowFn          func() time.Time
-	monoFn         func() time.Duration
-	sseMinBackoff  time.Duration
-	sseMaxBackoff  time.Duration
-	streamEventsFn func(context.Context, string, func(hub.Event)) error
+	nowFn            func() time.Time
+	monoFn           func() time.Duration
+	sseMinBackoff    time.Duration
+	sseMaxBackoff    time.Duration
+	streamEventsFn   func(context.Context, string, func(hub.Event)) error
+	followupInterval time.Duration
+	followupStable   time.Duration
 
 	mu               sync.RWMutex
 	state            GrokBridgeState
@@ -198,6 +200,9 @@ type DynamicGrokBotHost struct {
 	roomTracker      *RoomContextTracker
 	dispatcher       *AsyncDispatcher
 	seededBots       map[string]bool
+	activeTurns      map[string]int
+	turnSeq          map[string]uint64
+	claimedKeys      map[string]map[string]bool
 	followupPending  map[string]grokFollowupPending
 	followupBusy     map[string]string
 	interruptSeqs    map[string]int64
@@ -226,9 +231,13 @@ func NewDynamicGrokBotHost(hc *hub.Client, driver GrokBotDriver, alias string) *
 	h := &DynamicGrokBotHost{
 		Hub: hc, Driver: driver, Alias: alias, Logger: func(string) {},
 		state: *st, served: map[string]hub.ServedPeer{}, lastHumanTurn: map[string]GrokHumanRoute{},
-		roomTracker: NewRoomContextTracker(),
-		seededBots:  map[string]bool{}, followupPending: map[string]grokFollowupPending{},
-		followupBusy: map[string]string{}, interruptSeqs: map[string]int64{},
+		roomTracker:     NewRoomContextTracker(),
+		seededBots:      map[string]bool{},
+		activeTurns:     map[string]int{},
+		turnSeq:         map[string]uint64{},
+		claimedKeys:     map[string]map[string]bool{},
+		followupPending: map[string]grokFollowupPending{},
+		followupBusy:    map[string]string{}, interruptSeqs: map[string]int64{},
 		mediaCache: map[string]string{}, interruptEvent: NewGrokInterruptEvent(),
 		wakeCh: make(chan struct{}, 1),
 	}
@@ -719,22 +728,7 @@ func (h *DynamicGrokBotHost) recordDeliveredKeys(botName string, keys []string) 
 		return
 	}
 	h.mu.Lock()
-	cur := append([]string(nil), h.state.DeliveredKeys[botName]...)
-	existing := map[string]bool{}
-	for _, key := range cur {
-		existing[key] = true
-	}
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key != "" && !existing[key] {
-			existing[key] = true
-			cur = append(cur, key)
-		}
-	}
-	if len(cur) > 500 {
-		cur = cur[len(cur)-500:]
-	}
-	h.state.DeliveredKeys[botName] = cur
+	h.recordDeliveredKeysLocked(botName, keys)
 	h.mu.Unlock()
 }
 
@@ -1461,29 +1455,70 @@ func (h *DynamicGrokBotHost) processMessage(ctx context.Context, m hub.Message) 
 		attachReplyTo = 0
 	}
 
+	var bubbleMu sync.Mutex
 	streamedCount := 0
 	var streamedTexts []string
 	var emitBubbleErr error
+	turnDeliveredKeys := map[string]bool{}
+	failedBubbleKeys := map[string]bool{}
 	emitBubble := func(rowKey, text string, media []GrokMedia) {
 		clean := strings.TrimSpace(text)
+		rowKey = strings.TrimSpace(rowKey)
 		if clean != "" {
+			bubbleMu.Lock()
 			streamedTexts = append(streamedTexts, clean)
+			bubbleMu.Unlock()
+		}
+		if rowKey != "" {
+			bubbleMu.Lock()
+			alreadyInTurn := turnDeliveredKeys[rowKey]
+			bubbleMu.Unlock()
+			if alreadyInTurn || !h.tryClaimTurnRowKey(botName, rowKey) {
+				return
+			}
 		}
 		attIDs := h.uploadRowMedia(ctx, replyFromID, media)
 		if clean == "" && len(attIDs) == 0 {
+			if rowKey != "" {
+				h.releaseRowKeyClaim(botName, rowKey)
+			}
 			return
 		}
+		bubbleMu.Lock()
 		replyTo := int64(0)
 		if streamedCount == 0 && attachReplyTo != 0 {
 			replyTo = attachReplyTo
 		}
-		if err := h.sendGrokMessage(ctx, replyFromID, targetToID, clean, targetRoomID, replyTo, attIDs); err != nil && emitBubbleErr == nil {
-			emitBubbleErr = err
+		bubbleMu.Unlock()
+		if err := h.sendGrokMessage(ctx, replyFromID, targetToID, clean, targetRoomID, replyTo, attIDs); err != nil {
+			if rowKey != "" {
+				h.releaseRowKeyClaim(botName, rowKey)
+			}
+			bubbleMu.Lock()
+			if rowKey != "" {
+				failedBubbleKeys[rowKey] = true
+			}
+			if emitBubbleErr == nil {
+				emitBubbleErr = err
+			}
+			bubbleMu.Unlock()
+			return
 		}
+		bubbleMu.Lock()
 		streamedCount++
-		h.recordDeliveredKeys(botName, []string{rowKey})
+		if rowKey != "" {
+			turnDeliveredKeys[rowKey] = true
+			delete(failedBubbleKeys, rowKey)
+		}
+		bubbleMu.Unlock()
+		if rowKey != "" {
+			h.commitRowKeyClaim(botName, rowKey)
+		}
 		_ = h.saveState()
 	}
+
+	endTurn := h.beginActiveTurn(botName)
+	defer endTurn()
 
 	h.interruptEvent.Clear()
 	var activityLease *ActivityLease
@@ -1516,14 +1551,27 @@ func (h *DynamicGrokBotHost) processMessage(ctx context.Context, m hub.Message) 
 	if currRoom != "" {
 		h.setLastRoomForBot(botName, currRoom)
 	}
-	if emitBubbleErr != nil {
-		h.log("streamed bubble delivery warning: " + emitBubbleErr.Error())
+	bubbleMu.Lock()
+	localEmitErr := emitBubbleErr
+	localStreamedCount := streamedCount
+	localStreamedTexts := append([]string(nil), streamedTexts...)
+	localTurnDelivered := make(map[string]bool, len(turnDeliveredKeys))
+	for k, v := range turnDeliveredKeys {
+		localTurnDelivered[k] = v
+	}
+	localFailedKeys := make(map[string]bool, len(failedBubbleKeys))
+	for k, v := range failedBubbleKeys {
+		localFailedKeys[k] = v
+	}
+	bubbleMu.Unlock()
+	if localEmitErr != nil {
+		h.log("streamed bubble delivery warning: " + localEmitErr.Error())
 	}
 	if res == nil {
 		res = &GrokSendResult{}
 	}
 	if isHuman && fromID != "" {
-		turnOutputs := append([]string(nil), streamedTexts...)
+		turnOutputs := append([]string(nil), localStreamedTexts...)
 		if txt := strings.TrimSpace(res.Text); txt != "" {
 			turnOutputs = append(turnOutputs, txt)
 		}
@@ -1536,30 +1584,60 @@ func (h *DynamicGrokBotHost) processMessage(ctx context.Context, m hub.Message) 
 		h.interruptEvent.Clear()
 	}
 	h.recordDeliveredKeys(botName, res.BeforeKeys)
-	h.recordDeliveredKeys(botName, res.DeliveredKeys)
 	h.mu.Lock()
 	h.seededBots[botName] = true
 	h.mu.Unlock()
 
+	sendTurnReply := func(logPrefix string) {
+		claimedKeys, canSend := h.claimTurnKeys(botName, res.DeliveredKeys, localTurnDelivered)
+		if !canSend {
+			return
+		}
+		attIDs := h.uploadRowMedia(ctx, replyFromID, res.Media)
+		if strings.TrimSpace(res.Text) == "" && len(attIDs) == 0 {
+			h.releaseRowKeyClaims(botName, claimedKeys)
+			return
+		}
+		if err := h.sendGrokMessage(ctx, replyFromID, targetToID, strings.TrimSpace(res.Text), targetRoomID, attachReplyTo, attIDs); err != nil {
+			h.releaseRowKeyClaims(botName, claimedKeys)
+			h.log(logPrefix + ": " + err.Error())
+			return
+		}
+		h.commitRowKeyClaims(botName, claimedKeys)
+	}
+
 	if wasInterrupted {
-		if streamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
-			attIDs := h.uploadRowMedia(ctx, replyFromID, res.Media)
-			if strings.TrimSpace(res.Text) != "" || len(attIDs) > 0 {
-				_ = h.sendGrokMessage(ctx, replyFromID, targetToID, strings.TrimSpace(res.Text), targetRoomID, attachReplyTo, attIDs)
+		if localStreamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
+			sendTurnReply("interrupted reply delivery error")
+		} else if localStreamedCount > 0 {
+			succeeded := make([]string, 0, len(res.DeliveredKeys))
+			for _, k := range res.DeliveredKeys {
+				k = strings.TrimSpace(k)
+				if k != "" && !localFailedKeys[k] {
+					succeeded = append(succeeded, k)
+				}
 			}
+			h.recordDeliveredKeys(botName, succeeded)
 		}
 		stopReply := int64(0)
-		if streamedCount == 0 && strings.TrimSpace(res.Text) == "" && len(res.Media) == 0 {
+		if localStreamedCount == 0 && strings.TrimSpace(res.Text) == "" && len(res.Media) == 0 {
 			stopReply = attachReplyTo
 		}
 		_ = h.sendGrokMessage(ctx, replyFromID, targetToID, fmt.Sprintf("⏹ [%s] 현재 작업을 중단했습니다.", botName), targetRoomID, stopReply, nil)
 	} else if res.IsReactionOnly && botDM {
+		h.recordDeliveredKeys(botName, res.DeliveredKeys)
 		h.log(fmt.Sprintf("reaction-only ack (%s) to bot %s — closed cleanly without echo", res.Text, fromID))
-	} else if streamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
-		attIDs := h.uploadRowMedia(ctx, replyFromID, res.Media)
-		if strings.TrimSpace(res.Text) != "" || len(attIDs) > 0 {
-			_ = h.sendGrokMessage(ctx, replyFromID, targetToID, strings.TrimSpace(res.Text), targetRoomID, attachReplyTo, attIDs)
+	} else if localStreamedCount == 0 && (strings.TrimSpace(res.Text) != "" || len(res.Media) > 0) {
+		sendTurnReply("reply delivery error")
+	} else if localStreamedCount > 0 {
+		succeeded := make([]string, 0, len(res.DeliveredKeys))
+		for _, k := range res.DeliveredKeys {
+			k = strings.TrimSpace(k)
+			if k != "" && !localFailedKeys[k] {
+				succeeded = append(succeeded, k)
+			}
 		}
+		h.recordDeliveredKeys(botName, succeeded)
 	}
 	if activityLease == nil {
 		h.reportActivity(replyFromID, "idle", "")
@@ -1771,6 +1849,211 @@ func grokAssistantSignature(row GrokAssistantRow) string {
 	return strings.TrimSpace(row.Text) + "|" + strings.Join(media, "|")
 }
 
+func (h *DynamicGrokBotHost) clearFollowupPendingLocked(botName string) {
+	prefix := botName + "\x00"
+	for pkey := range h.followupPending {
+		if strings.HasPrefix(pkey, prefix) {
+			delete(h.followupPending, pkey)
+		}
+	}
+}
+
+func (h *DynamicGrokBotHost) hasAnyActiveTurnLocked() bool {
+	for _, count := range h.activeTurns {
+		if count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *DynamicGrokBotHost) beginActiveTurn(botName string) func() {
+	botKey := normalizeGrokLabel(botName)
+	if botKey == "" {
+		botKey = "Grok Bot"
+	}
+	h.mu.Lock()
+	if h.activeTurns == nil {
+		h.activeTurns = map[string]int{}
+	}
+	if h.turnSeq == nil {
+		h.turnSeq = map[string]uint64{}
+	}
+	h.activeTurns[botKey]++
+	h.turnSeq[botKey]++
+	h.clearFollowupPendingLocked(botKey)
+	delete(h.followupBusy, botKey)
+	h.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.mu.Lock()
+			h.clearFollowupPendingLocked(botKey)
+			delete(h.followupBusy, botKey)
+			if h.activeTurns != nil {
+				if h.activeTurns[botKey] <= 1 {
+					delete(h.activeTurns, botKey)
+				} else {
+					h.activeTurns[botKey]--
+				}
+			}
+			if h.turnSeq == nil {
+				h.turnSeq = map[string]uint64{}
+			}
+			h.turnSeq[botKey]++
+			h.mu.Unlock()
+		})
+	}
+}
+
+func (h *DynamicGrokBotHost) isDeliveredKeyLocked(botName, key string) bool {
+	for _, existing := range h.state.DeliveredKeys[botName] {
+		if existing == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *DynamicGrokBotHost) recordDeliveredKeysLocked(botName string, keys []string) {
+	botName = normalizeGrokLabel(botName)
+	if botName == "" || len(keys) == 0 {
+		return
+	}
+	if h.state.DeliveredKeys == nil {
+		h.state.DeliveredKeys = map[string][]string{}
+	}
+	cur := append([]string(nil), h.state.DeliveredKeys[botName]...)
+	existing := map[string]bool{}
+	for _, key := range cur {
+		existing[key] = true
+	}
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key != "" && !existing[key] {
+			existing[key] = true
+			cur = append(cur, key)
+		}
+	}
+	if len(cur) > 500 {
+		cur = cur[len(cur)-500:]
+	}
+	h.state.DeliveredKeys[botName] = cur
+}
+
+func (h *DynamicGrokBotHost) isRowKeyClaimedLocked(botName, key string) bool {
+	byKey := h.claimedKeys[botName]
+	return byKey != nil && byKey[key]
+}
+
+func (h *DynamicGrokBotHost) tryClaimTurnRowKey(botName, key string) bool {
+	botKey := normalizeGrokLabel(botName)
+	key = strings.TrimSpace(key)
+	if botKey == "" || key == "" {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.isRowKeyClaimedLocked(botKey, key) {
+		return false
+	}
+	if h.claimedKeys == nil {
+		h.claimedKeys = map[string]map[string]bool{}
+	}
+	if h.claimedKeys[botKey] == nil {
+		h.claimedKeys[botKey] = map[string]bool{}
+	}
+	h.claimedKeys[botKey][key] = true
+	return true
+}
+
+func (h *DynamicGrokBotHost) claimTurnKeys(botName string, keys []string, turnDelivered map[string]bool) ([]string, bool) {
+	botKey := normalizeGrokLabel(botName)
+	clean := make([]string, 0, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			clean = append(clean, k)
+		}
+	}
+	if botKey == "" || len(clean) == 0 {
+		return nil, true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.claimedKeys == nil {
+		h.claimedKeys = map[string]map[string]bool{}
+	}
+	if h.claimedKeys[botKey] == nil {
+		h.claimedKeys[botKey] = map[string]bool{}
+	}
+	claimed := make([]string, 0, len(clean))
+	for _, k := range clean {
+		if turnDelivered[k] || h.isRowKeyClaimedLocked(botKey, k) {
+			continue
+		}
+		h.claimedKeys[botKey][k] = true
+		claimed = append(claimed, k)
+	}
+	if len(claimed) == 0 {
+		return nil, false
+	}
+	return claimed, true
+}
+
+func (h *DynamicGrokBotHost) commitRowKeyClaim(botName, key string) {
+	h.commitRowKeyClaims(botName, []string{key})
+}
+
+func (h *DynamicGrokBotHost) commitRowKeyClaims(botName string, keys []string) {
+	botKey := normalizeGrokLabel(botName)
+	if botKey == "" || len(keys) == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.recordDeliveredKeysLocked(botKey, keys)
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		delete(h.followupPending, botKey+"\x00"+k)
+		if byKey := h.claimedKeys[botKey]; byKey != nil {
+			delete(byKey, k)
+			if len(byKey) == 0 {
+				delete(h.claimedKeys, botKey)
+			}
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (h *DynamicGrokBotHost) releaseRowKeyClaim(botName, key string) {
+	h.releaseRowKeyClaims(botName, []string{key})
+}
+
+func (h *DynamicGrokBotHost) releaseRowKeyClaims(botName string, keys []string) {
+	botKey := normalizeGrokLabel(botName)
+	if botKey == "" || len(keys) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if byKey := h.claimedKeys[botKey]; byKey != nil {
+		for _, k := range keys {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				delete(byKey, k)
+			}
+		}
+		if len(byKey) == 0 {
+			delete(h.claimedKeys, botKey)
+		}
+	}
+	h.mu.Unlock()
+}
+
 func (h *DynamicGrokBotHost) SeedActiveBot(ctx context.Context) {
 	if h.Driver == nil {
 		return
@@ -1778,6 +2061,10 @@ func (h *DynamicGrokBotHost) SeedActiveBot(ctx context.Context) {
 	botName, assistants, _, _, err := h.Driver.SnapshotActiveBot(ctx)
 	if err != nil {
 		return
+	}
+	botName = normalizeGrokLabel(botName)
+	if botName == "" {
+		botName = "Grok Bot"
 	}
 	keys := []string{}
 	for _, row := range assistants {
@@ -1799,14 +2086,40 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 	if stable <= 0 {
 		stable = 2200 * time.Millisecond
 	}
+	h.mu.RLock()
+	if h.hasAnyActiveTurnLocked() {
+		h.mu.RUnlock()
+		return 0
+	}
+	seqBefore := make(map[string]uint64, len(h.turnSeq))
+	for k, v := range h.turnSeq {
+		seqBefore[k] = v
+	}
+	h.mu.RUnlock()
+
 	botName, assistants, busy, busyLabel, err := h.Driver.SnapshotActiveBot(ctx)
 	if err != nil {
+		return 0
+	}
+	botName = normalizeGrokLabel(botName)
+	if botName == "" {
+		botName = "Grok Bot"
+	}
+	turnInterrupted := func() bool {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		return h.activeTurns[botName] > 0 || h.turnSeq[botName] != seqBefore[botName]
+	}
+	if turnInterrupted() {
 		return 0
 	}
 	h.mu.RLock()
 	seeded := h.seededBots[botName]
 	h.mu.RUnlock()
 	if !seeded {
+		if turnInterrupted() {
+			return 0
+		}
 		keys := []string{}
 		for _, row := range assistants {
 			if row.Key != "" {
@@ -1861,6 +2174,9 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 	}
 	sent := 0
 	for _, row := range assistants {
+		if turnInterrupted() {
+			break
+		}
 		key := strings.TrimSpace(row.Key)
 		txt := strings.TrimSpace(row.Text)
 		if key == "" || (txt == "" && len(row.Media) == 0) || delivered[key] {
@@ -1869,6 +2185,14 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 		sig := grokAssistantSignature(row)
 		pkey := botName + "\x00" + key
 		h.mu.Lock()
+		if h.activeTurns[botName] > 0 || h.turnSeq[botName] != seqBefore[botName] {
+			h.mu.Unlock()
+			break
+		}
+		if h.isDeliveredKeyLocked(botName, key) || h.isRowKeyClaimedLocked(botName, key) {
+			h.mu.Unlock()
+			continue
+		}
 		prev, ok := h.followupPending[pkey]
 		if !ok || prev.Signature != sig {
 			h.followupPending[pkey] = grokFollowupPending{Signature: sig, ChangedAt: now}
@@ -1891,33 +2215,61 @@ func (h *DynamicGrokBotHost) PollFollowups(ctx context.Context, stable time.Dura
 			h.log(fmt.Sprintf("follow-up deferred for %s/%s: no human route resolved", botName, key))
 			continue
 		}
-		attIDs := h.uploadRowMedia(ctx, peerID, row.Media)
-		if txt != "" || len(attIDs) > 0 {
-			if err := h.sendGrokMessage(ctx, peerID, toID, txt, roomID, 0, attIDs); err != nil {
-				h.log("follow-up delivery error: " + err.Error())
-				continue
-			}
-			sent++
-		}
 		h.mu.Lock()
-		delete(h.followupPending, pkey)
+		aborted := h.activeTurns[botName] > 0 || h.turnSeq[botName] != seqBefore[botName]
+		claimed := false
+		if !aborted && !h.isDeliveredKeyLocked(botName, key) && !h.isRowKeyClaimedLocked(botName, key) {
+			if h.claimedKeys == nil {
+				h.claimedKeys = map[string]map[string]bool{}
+			}
+			if h.claimedKeys[botName] == nil {
+				h.claimedKeys[botName] = map[string]bool{}
+			}
+			h.claimedKeys[botName][key] = true
+			claimed = true
+		}
 		h.mu.Unlock()
-		h.recordDeliveredKeys(botName, []string{key})
+		if aborted {
+			break
+		}
+		if !claimed {
+			continue
+		}
+		attIDs := h.uploadRowMedia(ctx, peerID, row.Media)
+		if txt == "" && len(attIDs) == 0 {
+			h.releaseRowKeyClaim(botName, key)
+			continue
+		}
+		if turnInterrupted() {
+			h.releaseRowKeyClaim(botName, key)
+			break
+		}
+		if err := h.sendGrokMessage(ctx, peerID, toID, txt, roomID, 0, attIDs); err != nil {
+			h.releaseRowKeyClaim(botName, key)
+			h.log("follow-up delivery error: " + err.Error())
+			continue
+		}
+		sent++
+		h.commitRowKeyClaim(botName, key)
 		delivered[key] = true
 		_ = h.saveState()
 	}
-	visible := map[string]bool{}
-	for _, row := range assistants {
-		visible[row.Key] = true
-	}
-	h.mu.Lock()
-	for pkey := range h.followupPending {
-		parts := strings.SplitN(pkey, "\x00", 2)
-		if len(parts) == 2 && parts[0] == botName && !visible[parts[1]] {
-			delete(h.followupPending, pkey)
+	if !turnInterrupted() {
+		visible := map[string]bool{}
+		for _, row := range assistants {
+			visible[row.Key] = true
 		}
+		h.mu.Lock()
+		if h.activeTurns[botName] == 0 && h.turnSeq[botName] == seqBefore[botName] {
+			for pkey := range h.followupPending {
+				parts := strings.SplitN(pkey, "\x00", 2)
+				if len(parts) == 2 && parts[0] == botName && !visible[parts[1]] {
+					delete(h.followupPending, pkey)
+				}
+			}
+		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
 	return sent
 }
 
@@ -2043,9 +2395,17 @@ func (h *DynamicGrokBotHost) Run(ctx context.Context, poll, hbInterval time.Dura
 			h.Driver.Close()
 		}
 	}()
+	followInterval := h.followupInterval
+	if followInterval <= 0 {
+		followInterval = DefaultGrokBotFollowupPollSec
+	}
+	followStable := h.followupStable
+	if followStable <= 0 {
+		followStable = 2200 * time.Millisecond
+	}
 	pollTicker := time.NewTicker(poll)
 	hbTicker := time.NewTicker(hbInterval)
-	followTicker := time.NewTicker(DefaultGrokBotFollowupPollSec)
+	followTicker := time.NewTicker(followInterval)
 	defer pollTicker.Stop()
 	defer hbTicker.Stop()
 	defer followTicker.Stop()
@@ -2166,7 +2526,7 @@ func (h *DynamicGrokBotHost) Run(ctx context.Context, poll, hbInterval time.Dura
 				h.log("poll error: " + err.Error())
 			}
 		case <-followTicker.C:
-			h.PollFollowups(runCtx, 2200*time.Millisecond)
+			h.PollFollowups(runCtx, followStable)
 		}
 	}
 }
