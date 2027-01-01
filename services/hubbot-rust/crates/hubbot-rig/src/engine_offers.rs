@@ -570,7 +570,7 @@ impl HubBotEngine {
     }
 
     /// One tool-free answer that nobody waits for.
-    async fn ask_quietly(
+    pub(super) async fn ask_quietly(
         &self,
         context: &BrokerContext,
         prompt: &str,

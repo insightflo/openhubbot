@@ -167,3 +167,70 @@ async fn a_rule_answers_a_request_only_for_plain_work() {
     promised["summary"] = json!(on_approve::RUNS_AT_ONCE);
     assert_eq!(engine.rule_for_request(asks(true, promised)).await.rule, None);
 }
+
+/// Real answers of the production model; run by scripts/hubbot_approval_rules_probe.py.
+#[tokio::test]
+#[ignore]
+async fn probe_approval_rules() {
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let context = BrokerContext {
+        config: config.clone(),
+        ..BrokerContext::default()
+    };
+    let one = |case: &Value| {
+        let (case, engine, config, context) = (case.clone(), &engine, config.clone(), &context);
+        async move {
+            let started = std::time::Instant::now();
+            let request = case["request"].clone();
+            let mut row = json!({"id": case["id"], "kind": case["kind"], "ms": 0});
+            if case["kind"] == "rule" {
+                let read = !approval_rules::always_asked(&request);
+                let answer = engine
+                    .rule_for_request(RuleForRequestRequest {
+                        own: false,
+                        request,
+                        rules: case["rules"].as_array().unwrap().clone(),
+                        config,
+                    })
+                    .await;
+                row["rule"] = json!(answer.rule);
+                row["choice"] = json!(answer.choice);
+                row["reason"] = json!(answer.reason);
+                row["error"] = json!(answer.error);
+                if read {
+                    row["ms"] = json!(started.elapsed().as_millis() as u64);
+                }
+                return row;
+            }
+            let all = case["earlier"].as_array().unwrap();
+            let (mut words, mut same) = (None, Vec::new());
+            if let Some(earlier) = approval_rules::worth_comparing(&request, all) {
+                let facts = approval_rules::offer_facts(&request, &earlier, &[]);
+                let answer = engine
+                    .ask_quietly(context, approval_rules::OFFER_PROMPT, &facts)
+                    .await;
+                match answer.and_then(|answer| approval_rules::kind(&answer, &earlier, "bot")) {
+                    Some(kind) => (words, same) = (kind.words, kind.same),
+                    None => row["error"] = json!("no answer"),
+                }
+            }
+            row["words"] = json!(words);
+            row["same"] = json!(same);
+            row
+        }
+    };
+    let cases = input["cases"].as_array().unwrap();
+    let mut rows = Vec::new();
+    for chunk in cases.chunks(4) {
+        rows.extend(futures::future::join_all(chunk.iter().map(one)).await);
+    }
+    std::fs::write(
+        std::env::var("PROBE_OUT").unwrap(),
+        serde_json::to_string(&rows).unwrap(),
+    )
+    .unwrap();
+}
