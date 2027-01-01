@@ -125,6 +125,9 @@ type ServedPeer struct {
 type PollResponse struct {
 	Messages             []Message        `json:"messages"`
 	Reregister           bool             `json:"reregister"`
+	HasMore              bool             `json:"has_more,omitempty"`
+	RemainingCount       int              `json:"remaining_count,omitempty"`
+	NextAfterID          int64            `json:"next_after_id,omitempty"`
 	InterruptSeq         int64            `json:"interrupt_seq"`
 	InterruptRequestedAt string           `json:"interrupt_requested_at"`
 	Interrupts           map[string]int64 `json:"interrupts"`
@@ -981,11 +984,42 @@ func (c *Client) ResolvePeerID(ctx context.Context, target string) string {
 	return clean
 }
 
+const (
+	defaultPollInboxLimit = 20
+	minPollInboxLimit     = 1
+	maxPollInboxLimit     = 100
+)
+
+// PollInboxLimit returns the bounded batch limit sent on POST /poll-messages.
+// Defaults to 20, overridable via PEERS_POLL_LIMIT, clamped to [1, 100].
+func PollInboxLimit() int {
+	raw := strings.TrimSpace(os.Getenv("PEERS_POLL_LIMIT"))
+	if raw == "" {
+		return defaultPollInboxLimit
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultPollInboxLimit
+	}
+	if v < minPollInboxLimit {
+		return minPollInboxLimit
+	}
+	if v > maxPollInboxLimit {
+		return maxPollInboxLimit
+	}
+	return v
+}
+
 func (c *Client) PollInbox(ctx context.Context, peek, noDownload, coalesce bool) (*PollResponse, error) {
 	if _, err := c.EnsureOnline(ctx); err != nil {
 		return nil, err
 	}
-	body := map[string]any{"id": c.PeerID(), "mark_delivered": !peek, "bridge_mode": "cloud"}
+	body := map[string]any{
+		"id":             c.PeerID(),
+		"mark_delivered": !peek,
+		"bridge_mode":    "cloud",
+		"limit":          PollInboxLimit(),
+	}
 	var out PollResponse
 	if err := c.JSON(ctx, "POST", "/poll-messages", body, &out); err != nil {
 		if IsHTTPStatus(err, 410) {

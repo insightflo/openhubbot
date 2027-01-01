@@ -1301,9 +1301,22 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
 
     const adapterErrorCount = workerPeers.filter((p) => p.backend_status === "degraded").length;
 
+    const hasDeliveryStateCol = (() => {
+      try {
+        const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+        return cols.some((c) => c.name === "delivery_state");
+      } catch {
+        return false;
+      }
+    })();
+
+    const realDeliveredExpr = hasDeliveryStateCol
+      ? "delivered = 1 AND COALESCE(delivery_state, '') != 'dismissed'"
+      : "delivered = 1";
+
     const delivery24hRow = db.query(
       `SELECT COUNT(*) AS total,
-              COALESCE(SUM(CASE WHEN delivered = 1 THEN 1 ELSE 0 END), 0) AS delivered
+              COALESCE(SUM(CASE WHEN ${realDeliveredExpr} THEN 1 ELSE 0 END), 0) AS delivered
        FROM messages
        WHERE sent_at >= ?
          AND to_id IN (SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) != 'human')`,
@@ -1354,7 +1367,9 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         if ((p.role ?? "").toLowerCase() === "human") humanPeerIds.add(p.id);
       }
       const undelivRows = db.query(
-        "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0",
+        hasDeliveryStateCol
+          ? "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0 AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')"
+          : "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0",
       ).all() as Array<{ id: number; to_id: string; sent_at: string }>;
 
       const initCounts = () =>

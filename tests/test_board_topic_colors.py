@@ -46,7 +46,12 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _broker_env(port: int, db_path: Path, token: str = TOKEN) -> dict[str, str]:
+def _broker_env(
+    port: int,
+    db_path: Path,
+    token: str = TOKEN,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
     env = os.environ.copy()
     env.update(
         {
@@ -68,6 +73,8 @@ def _broker_env(port: int, db_path: Path, token: str = TOKEN) -> dict[str, str]:
         "HUBBOT_RUNTIME",
     ):
         env.pop(key, None)
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -455,6 +462,8 @@ class BoardTopicColorClientTests(unittest.TestCase):
 
 
 class BoardTopicColorLiveChromeTests(_BrokerMixin, unittest.TestCase):
+    BROKER_EXTRA_ENV: dict[str, str] = {}
+
     @classmethod
     def setUpClass(cls) -> None:
         from tests import test_ui_cdp_gateway as cdp
@@ -476,7 +485,7 @@ class BoardTopicColorLiveChromeTests(_BrokerMixin, unittest.TestCase):
         cls.broker = subprocess.Popen(
             [bun, str(BROKER_PATH)],
             cwd=REPO_ROOT,
-            env=_broker_env(cls.port, cls.db_path),
+            env=_broker_env(cls.port, cls.db_path, extra_env=cls.BROKER_EXTRA_ENV or None),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

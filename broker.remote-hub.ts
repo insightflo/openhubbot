@@ -72,7 +72,12 @@ import {
   type PeerSpanState,
   type TransitionOptions,
 } from "./broker/peer_activity_spans";
-import { createMessageQueuesModule, isSilentRoutineCompletionPayload } from "./broker/message_queues";
+import {
+  INACTIVE_UNDELIVERED_STATES,
+  SERVER_EPHEMERAL_DELIVERY_STATE,
+  createMessageQueuesModule,
+  isSilentRoutineCompletionPayload,
+} from "./broker/message_queues";
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createCeoDecisionsModule } from "./broker/ceo_decisions";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
@@ -248,6 +253,19 @@ function readHubVersion(): string {
 }
 const HUB_VERSION = readHubVersion();
 const UPDATE_REPO = (process.env.CLAUDE_PEERS_UPDATE_REPO ?? "insightflo/peers-bridge").trim();
+
+// Active undelivered vs real ACKed delivery SQL predicates:
+// - Terminal explicit cancel (`delivered = 0, delivery_state = 'dismissed'`) and
+//   recoverable quarantine (`quarantined_expired`, `quarantined_overflow`) are
+//   NEVER treated as active undelivered AND NEVER miscounted as real bot ACK.
+const ACTIVE_UNDELIVERED_SQL =
+  "delivered = 0 AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')";
+const ACTIVE_UNDELIVERED_M_SQL =
+  "m.delivered = 0 AND COALESCE(m.delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')";
+const REAL_DELIVERED_SQL =
+  "delivered = 1 AND COALESCE(delivery_state, '') != 'dismissed'";
+const REAL_DELIVERED_M_SQL =
+  "m.delivered = 1 AND COALESCE(m.delivery_state, '') != 'dismissed'";
 
 // Inlined claude-peers protocol types (standalone — no external ./shared/types.ts needed)
 type PeerId = string;
@@ -546,7 +564,7 @@ const pairingBootstrap = createPairingBootstrapModule({
     const idPh = clean.map(() => "?").join(", ");
     const tgtPh = targets.map(() => "?").join(", ");
     const rows = db.query(
-      `SELECT id FROM messages WHERE delivered = 0 AND id IN (${idPh}) AND to_id IN (${tgtPh})`,
+      `SELECT id FROM messages WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${idPh}) AND to_id IN (${tgtPh})`,
     ).all(...clean, ...targets) as { id: number }[];
     return rows.map((r) => r.id);
   },
@@ -1589,7 +1607,7 @@ const hubBotOpsHost: HubBotOpsHost = {
     const unansweredRows = db.query(
       `SELECT DISTINCT m.room_id AS room_id
        FROM messages m
-       WHERE m.delivered = 1 AND m.replied_at IS NULL AND m.unanswered_cleared_at IS NULL
+       WHERE ${REAL_DELIVERED_M_SQL} AND m.replied_at IS NULL AND m.unanswered_cleared_at IS NULL
          AND COALESCE(m.from_kind, '') != 'system'
          AND m.to_id != ?
          AND (
@@ -1658,7 +1676,7 @@ const hubBotOpsHost: HubBotOpsHost = {
       `SELECT m.to_id AS peer_id, COALESCE(m.room_id, '') AS room_id, COUNT(*) AS cnt, MIN(m.sent_at) AS oldest
        FROM messages m
        LEFT JOIN peers p ON p.id = m.to_id
-       WHERE m.delivered = 1 AND m.replied_at IS NULL AND m.unanswered_cleared_at IS NULL
+       WHERE ${REAL_DELIVERED_M_SQL} AND m.replied_at IS NULL AND m.unanswered_cleared_at IS NULL
          AND COALESCE(m.from_kind, '') != 'system'
          AND m.to_id != ?
          AND (
@@ -7734,6 +7752,34 @@ if (!hasColumn("messages", "unanswered_cleared_at")) {
 if (!hasColumn("messages", "trace_json")) {
   db.run("ALTER TABLE messages ADD COLUMN trace_json TEXT");
 }
+// Delivery lifecycle state (additive, O(1) metadata-only ALTER without full-table rewrite):
+// '' (default/active), 'ephemeral_pending' (trusted server-emitted ephemeral pending),
+// 'restored_pending' (operator-restored from quarantine; never auto-re-quarantined),
+// 'delivered' (real ACK), 'dismissed' (explicit terminal cancel, delivered = 0),
+// 'quarantined_expired', 'quarantined_overflow'.
+if (!hasColumn("messages", "delivery_state")) {
+  db.run("ALTER TABLE messages ADD COLUMN delivery_state TEXT DEFAULT ''");
+}
+// Rollback-compatibility fence table (PR #527): emergency delivery-only fence that
+// records message IDs, exact original `delivery_state`, `sealed_delivered`, and an
+// immutable SHA-256 `message_fingerprint` when an operator runs
+// `scripts/outbox_rollback_preflight.py seal --confirm-service-stopped-and-backed-up`
+// before an unavoidable downgrade to a pre-#527 broker, enabling fail-closed atomic
+// CAS `unseal` on return to #527+.
+db.run(`CREATE TABLE IF NOT EXISTS outbox_rollback_fence (
+  message_id INTEGER PRIMARY KEY,
+  original_delivery_state TEXT NOT NULL,
+  sealed_delivered INTEGER NOT NULL DEFAULT 1,
+  message_fingerprint TEXT NOT NULL DEFAULT '',
+  sealed_at TEXT NOT NULL,
+  reason TEXT NOT NULL
+)`);
+if (!hasColumn("outbox_rollback_fence", "sealed_delivered")) {
+  db.run("ALTER TABLE outbox_rollback_fence ADD COLUMN sealed_delivered INTEGER NOT NULL DEFAULT 1");
+}
+if (!hasColumn("outbox_rollback_fence", "message_fingerprint")) {
+  db.run("ALTER TABLE outbox_rollback_fence ADD COLUMN message_fingerprint TEXT NOT NULL DEFAULT ''");
+}
 const unansweredIdxRow = db.query(
   "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_unanswered'",
 ).get() as { sql: string | null } | null;
@@ -7744,7 +7790,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_messages_sent ON messages(sent_at)");
 // Every view of the peers counts what each of them has not been given yet.
 db.run("CREATE INDEX IF NOT EXISTS idx_messages_undelivered ON messages(to_id) WHERE delivered = 0");
 db.run("CREATE INDEX IF NOT EXISTS idx_messages_unanswered ON messages(to_id, sent_at) WHERE delivered = 1 AND replied_at IS NULL AND unanswered_cleared_at IS NULL");
-db.run("UPDATE messages SET delivered = 1 WHERE delivered = 0 AND replied_at IS NOT NULL");
+db.run(`UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE ${ACTIVE_UNDELIVERED_SQL} AND replied_at IS NOT NULL`);
 
 // --- Message full-text search (SQLite FTS5, external-content table) ---
 
@@ -13832,11 +13878,11 @@ function markApprovalRelayMessagesDelivered(
     ? "AND to_id IN ('dashboard', ?)"
     : "AND (to_id IN ('dashboard', ?) OR to_id IN (SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human'))";
   const rows = db.query(
-    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${ph}) ${targetClause}`,
+    `SELECT id, room_id, to_id FROM messages WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${ph}) ${targetClause}`,
   ).all(...ids, HUBBOT_ID) as DeliveredTransitionRow[];
   if (!rows.length) return 0;
   db.run(
-    `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${ph}) ${targetClause}`,
+    `UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${ph}) ${targetClause}`,
     [...ids, HUBBOT_ID],
   );
   broadcastDashboardMessagesDelivered(rows);
@@ -19156,8 +19202,8 @@ const selectPeersByGitRoot = db.prepare(`
 `);
 
 const insertMessage = db.prepare(`
-  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id, unanswered_cleared_at, trace_json)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, from_alias, from_kind, attachments, room_id, reply_to_id, unanswered_cleared_at, trace_json)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
 const insertSettledMessage = db.prepare(`
@@ -19742,7 +19788,7 @@ function buildUndeliveredSelectSql(
      LEFT JOIN host_agents rha ON rha.host_id = rp.host_id AND rha.agent_id = rp.agent_id
      ${messageRoomMetaJoins}
      WHERE m.to_id IN (${targetPlaceholders})
-     AND m.delivered = 0${afterClause} ${orderBy}${limitClause}`;
+     AND ${ACTIVE_UNDELIVERED_M_SQL}${afterClause} ${orderBy}${limitClause}`;
 }
 
 function undeliveredTargetIdsForPeer(peer: PeerWithAlias | null, fallbackId: string): string[] {
@@ -19779,7 +19825,7 @@ function countUndeliveredForTargets(ids: string[], afterId?: number): number {
   const hasAfterId = afterId !== undefined;
   const params: Array<string | number> = hasAfterId ? [...ids, afterId!] : [...ids];
   const row = db.query(
-    `SELECT COUNT(*) AS cnt FROM messages WHERE to_id IN (${placeholders}) AND delivered = 0${hasAfterId ? " AND id > ?" : ""}`,
+    `SELECT COUNT(*) AS cnt FROM messages WHERE to_id IN (${placeholders}) AND ${ACTIVE_UNDELIVERED_SQL}${hasAfterId ? " AND id > ?" : ""}`,
   ).get(...params) as { cnt: number } | null;
   return Number(row?.cnt ?? 0);
 }
@@ -19809,7 +19855,7 @@ const selectUndeliveredRows = db.prepare(`
   LEFT JOIN peers rp ON rp.id = r.from_id
   LEFT JOIN host_agents rha ON rha.host_id = rp.host_id AND rha.agent_id = rp.agent_id
   ${messageRoomMetaJoins}
-  WHERE m.to_id = ? AND m.delivered = 0 ORDER BY m.sent_at ASC, m.id ASC
+  WHERE m.to_id = ? AND ${ACTIVE_UNDELIVERED_M_SQL} ORDER BY m.sent_at ASC, m.id ASC
 `);
 
 function selectUndeliveredMessages(peerId: string): MessageWithAttachments[] {
@@ -19953,21 +19999,31 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
   provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null; person_waits?: boolean } | null = null,
   trace?: Record<string, unknown> | null,
-  opts?: { delivered?: boolean; silentRoutineVerified?: boolean }): number {
+  opts?: { delivered?: boolean; deliveryState?: string; silentRoutineVerified?: boolean; ephemeralNotice?: boolean }): number {
   ensureLazyTaskRoomForMessage(roomId);
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   const initialDelivered = opts?.delivered === true ? 1 : 0;
+  // Trusted-producer server-only delivery_state marker (NEVER wired from untrusted
+  // client request bodies).
+  const initialDeliveryState = typeof opts?.deliveryState === "string"
+    ? opts.deliveryState
+    : (opts?.ephemeralNotice === true && initialDelivered === 0 ? SERVER_EPHEMERAL_DELIVERY_STATE : "");
   // Every write path funnels traces through the shared sanitizer (32 KiB cap,
   // span caps, KPI allow-list) before persistence; invalid traces store NULL.
-  // Only the server itself may stamp `silent_routine_verified: true` after DB verification.
+  // Only the server itself may stamp `silent_routine_verified` or `ephemeral_notice`.
   const sanitizedTrace = trace ? sanitizeTracePayload(trace) : null;
-  const persistedTrace = opts?.silentRoutineVerified === true
-    ? { ...(sanitizedTrace ?? {}), silent_routine_verified: true }
-    : sanitizedTrace;
+  let persistedTrace: Record<string, unknown> | null = sanitizedTrace;
+  if (opts?.silentRoutineVerified === true || opts?.ephemeralNotice === true) {
+    persistedTrace = {
+      ...(sanitizedTrace ?? {}),
+      ...(opts?.silentRoutineVerified === true ? { silent_routine_verified: true } : {}),
+      ...(opts?.ephemeralNotice === true ? { ephemeral_notice: true } : {}),
+    };
+  }
   const traceJson = persistedTrace ? JSON.stringify(persistedTrace) : null;
   const messageId = db.transaction(() => {
-    const inserted = insertMessage.run(fromId, toId, normalizedText, now, initialDelivered, fromAlias, fromKind,
+    const inserted = insertMessage.run(fromId, toId, normalizedText, now, initialDelivered, initialDeliveryState, fromAlias, fromKind,
       attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt, traceJson);
     const insertedMessageId = Number(inserted.lastInsertRowid);
     if (provenance) {
@@ -19993,7 +20049,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   if (fromKind !== "system") {
     if (replyToId != null) {
       const deliveryRes = db.run(
-        "UPDATE messages SET delivered = 1 WHERE id = ? AND to_id = ? AND delivered = 0",
+        `UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE id = ? AND to_id = ? AND ${ACTIVE_UNDELIVERED_SQL}`,
         [replyToId, fromId],
       );
       if (deliveryRes.changes > 0) {
@@ -22238,6 +22294,14 @@ function handleHeartbeat(body: HeartbeatRequest & {
   }
   if (existing.status !== "online") {
     if (isCloudOrMcp) {
+      const reconnectTargetIds = existing.kind === "openbot-host"
+        ? [existing.id, ...hostChildren(existing.id).map((child) => child.id)]
+        : [existing.id];
+      messageQueues.sweepBotOutbox(Date.now(), {
+        targetIds: reconnectTargetIds,
+        reason: "heartbeat_reconnect",
+        skipBroadcastSnapshot: true,
+      });
       const now = new Date().toISOString();
       db.run("UPDATE peers SET status = 'online', last_seen = ?, offline_since = NULL WHERE id = ?", [now, existing.id]);
       recordBotSpan(existing.id, "idle", "system");
@@ -23182,6 +23246,15 @@ function handleCancelPendingMessage(messageId: number): Response {
   return Response.json({ ok: true, id: messageId });
 }
 
+function parsePollDefaultLimit(): number {
+  const raw = (process.env.PEERS_POLL_DEFAULT_LIMIT ?? "").trim();
+  if (raw === "") return 20;
+  if (!/^\d+$/.test(raw)) return 20;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return 20;
+  return Math.min(parsed, 500);
+}
+
 function handlePollMessages(body: PollMessagesRequest & {
   mark_delivered?: boolean;
   limit?: number;
@@ -23190,6 +23263,7 @@ function handlePollMessages(body: PollMessagesRequest & {
   has_more?: boolean;
   remaining_count?: number;
   next_after_id?: number | null;
+  outbox_sweep?: { quarantined_expired_count: number; quarantined_overflow_count: number };
   interrupt_seq?: number;
   interrupt_requested_at?: string | null;
   interrupts?: Record<string, number>;
@@ -23200,6 +23274,9 @@ function handlePollMessages(body: PollMessagesRequest & {
       throw new RequestValidationError("limit must be a positive integer");
     }
     limit = Math.min(body.limit, 500);
+  } else {
+    const defaultLimit = parsePollDefaultLimit();
+    if (defaultLimit > 0) limit = defaultLimit;
   }
   let afterId: number | undefined;
   if (body.after_id !== undefined && body.after_id !== null) {
@@ -23210,6 +23287,24 @@ function handlePollMessages(body: PollMessagesRequest & {
   }
 
   const peer = getPeer(body.id);
+  const targetIds = undeliveredTargetIdsForPeer(peer, body.id);
+  // Quarantine opt-in non-critical/ephemeral bot outbox rows BEFORE flipping
+  // offline -> online (delivered stays 0; critical messages are never quarantined).
+  const outboxSweep = targetIds.length > 0
+    ? messageQueues.sweepBotOutbox(Date.now(), {
+      targetIds,
+      reason: peer && peer.status !== "online" ? "poll_reconnect" : "poll",
+      skipBroadcastSnapshot: true,
+    })
+    : {
+      quarantined_expired_count: 0,
+      quarantined_overflow_count: 0,
+      total_quarantined: 0,
+      quarantined_expired_ids: [],
+      quarantined_overflow_ids: [],
+      affected_bots: [],
+    };
+
   let statusChanged = false;
   if (peer) {
     const svc = getServiceBot(peer.id);
@@ -23228,7 +23323,6 @@ function handlePollMessages(body: PollMessagesRequest & {
       db.run("UPDATE peers SET last_seen = ? WHERE id = ?", [now, peer.id]);
     }
   }
-  const targetIds = undeliveredTargetIdsForPeer(peer, body.id);
   let messages: MessageWithAttachments[];
   let hasMore = false;
   if (limit !== undefined) {
@@ -23250,8 +23344,8 @@ function handlePollMessages(body: PollMessagesRequest & {
         advanceTasksOnMessageDelivered(msg.id);
       }
     }
-    if (messages.length || statusChanged) broadcastSnapshot();
-  } else if (statusChanged) {
+    if (messages.length || statusChanged || outboxSweep.total_quarantined > 0) broadcastSnapshot();
+  } else if (statusChanged || outboxSweep.total_quarantined > 0) {
     broadcastSnapshot();
   }
 
@@ -23259,6 +23353,7 @@ function handlePollMessages(body: PollMessagesRequest & {
     has_more?: boolean;
     remaining_count?: number;
     next_after_id?: number | null;
+    outbox_sweep?: { quarantined_expired_count: number; quarantined_overflow_count: number };
     interrupt_seq?: number;
     interrupt_requested_at?: string | null;
     interrupts?: Record<string, number>;
@@ -23269,6 +23364,12 @@ function handlePollMessages(body: PollMessagesRequest & {
     out.has_more = hasMore;
     out.remaining_count = remainingCount;
     out.next_after_id = hasMore && lastId !== undefined ? lastId : null;
+  }
+  if (outboxSweep.quarantined_expired_count > 0 || outboxSweep.quarantined_overflow_count > 0) {
+    out.outbox_sweep = {
+      quarantined_expired_count: outboxSweep.quarantined_expired_count,
+      quarantined_overflow_count: outboxSweep.quarantined_overflow_count,
+    };
   }
   if (peer?.kind === "openbot-host") {
     const interrupts: Record<string, number> = {};
@@ -23344,23 +23445,32 @@ function handleAckMessages(body: Record<string, unknown>): { ok: true; acked: nu
   const idPh = ids.map(() => "?").join(", ");
   const toPh = allowedIds.map(() => "?").join(", ");
   const rows = db.query(
-    `SELECT id, room_id, to_id, delivered FROM messages WHERE id IN (${idPh}) AND to_id IN (${toPh}) ORDER BY id ASC`,
-  ).all(...ids, ...allowedIds) as { id: number; room_id: string | null; to_id: string; delivered: number }[];
+    `SELECT id, room_id, to_id, delivered, delivery_state FROM messages WHERE id IN (${idPh}) AND to_id IN (${toPh}) ORDER BY id ASC`,
+  ).all(...ids, ...allowedIds) as { id: number; room_id: string | null; to_id: string; delivered: number; delivery_state: string | null }[];
   let newlyAcked = 0;
   const deliveredRows: Array<{ id: number; room_id: string | null; to_id: string }> = [];
+  const ackedIds: number[] = [];
   for (const row of rows) {
-    if (Number(row.delivered) === 1) continue;
-    const res = db.run("UPDATE messages SET delivered = 1 WHERE id = ? AND to_id = ? AND delivered = 0", [row.id, row.to_id]);
+    const dState = String(row.delivery_state ?? "").trim();
+    if (INACTIVE_UNDELIVERED_STATES.has(dState)) continue;
+    if (Number(row.delivered) === 1) {
+      ackedIds.push(row.id);
+      continue;
+    }
+    const res = db.run(
+      `UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE id = ? AND to_id = ? AND ${ACTIVE_UNDELIVERED_SQL}`,
+      [row.id, row.to_id],
+    );
     if (res.changes > 0) {
       newlyAcked += res.changes;
       deliveredRows.push({ id: row.id, room_id: row.room_id, to_id: row.to_id });
+      ackedIds.push(row.id);
       advanceTasksOnMessageDelivered(row.id);
     }
   }
   noteMessagesPickedUp(deliveredRows);
   if (deliveredRows.length) broadcastDashboardMessagesDelivered(deliveredRows);
   if (newlyAcked || statusChanged) broadcastSnapshot();
-  const ackedIds = rows.map((row) => row.id);
   return { ok: true, acked: ackedIds.length, ids: ackedIds };
 }
 
@@ -23653,7 +23763,7 @@ function unansweredStatsByPeer(): Map<string, { count: number; oldest: string | 
   const rows = db.query(
     `SELECT to_id, COUNT(*) AS cnt, MIN(sent_at) AS oldest
      FROM messages
-     WHERE delivered = 1 AND replied_at IS NULL AND unanswered_cleared_at IS NULL
+     WHERE ${REAL_DELIVERED_SQL} AND replied_at IS NULL AND unanswered_cleared_at IS NULL
        AND COALESCE(from_kind, '') != 'system'
        AND (
          from_id = 'dashboard'
@@ -23685,7 +23795,7 @@ function dashboardPeers() {
     p.voice_id, p.voice_label, p.voice_provider,
     p.host_capabilities_json, p.desired_cli_bots_json,
     p.avatar_character, p.avatar_shape, p.avatar_color,
-    (SELECT COUNT(*) FROM messages m WHERE m.to_id = p.id AND m.delivered = 0)
+    (SELECT COUNT(*) FROM messages m WHERE m.to_id = p.id AND ${ACTIVE_UNDELIVERED_M_SQL})
       AS undelivered_count FROM peers p ORDER BY p.registered_at, p.id`).all() as
         (PeerWithAlias & { undelivered_count: number; agents: HostAgent[]; muted?: number | boolean; notify_muted?: number | boolean; notify_mode?: string | null; display_name?: string; agent_name?: string | null })[];
   const serviceRows = new Map(
@@ -23865,7 +23975,7 @@ const selectReplayAlertMessages = db.prepare(`
   ${messageProjection}
   INNER JOIN hub_alert_dispatch_log adl ON adl.message_id = m.id
   WHERE adl.dispatched_at_ms >= ?
-    AND m.delivered = 0
+    AND ${ACTIVE_UNDELIVERED_M_SQL}
     AND m.unanswered_cleared_at IS NULL
     AND (
       NOT EXISTS (
@@ -24368,10 +24478,11 @@ function snapshot() {
     allTasks,
   );
   const counts = db.query(`SELECT COUNT(*) AS total,
-    COALESCE(SUM(CASE WHEN delivered = 0 THEN 1 ELSE 0 END), 0) AS undelivered,
+    COALESCE(SUM(CASE WHEN ${ACTIVE_UNDELIVERED_SQL} THEN 1 ELSE 0 END), 0) AS undelivered,
+    COALESCE(SUM(CASE WHEN ${REAL_DELIVERED_SQL} THEN 1 ELSE 0 END), 0) AS delivered,
     COALESCE(SUM(CASE WHEN sent_at >= ? THEN 1 ELSE 0 END), 0) AS per_min
     FROM messages`).get(new Date(Date.now() - 60_000).toISOString()) as {
-      total: number; undelivered: number; per_min: number;
+      total: number; undelivered: number; delivered: number; per_min: number;
     };
   const archivedGroupRoomIds = readArchivedGroupRoomPrefs().hidden_group_room_ids;
   const canonicalDecisions = ceoDecisions.getCanonicalSummary();
@@ -24399,7 +24510,7 @@ function snapshot() {
       peers_offline: peers.filter((p) => p.status === "offline").length,
       messages_total: counts.total, messages_undelivered: counts.undelivered,
       msg_per_min: counts.per_min,
-      delivery_rate: counts.total ? (counts.total - counts.undelivered) / counts.total : 0,
+      delivery_rate: counts.total ? counts.delivered / counts.total : 0,
     },
     peers,
     deleted_peers: listDeletedPeers(20),
@@ -24419,7 +24530,7 @@ function snapshot() {
     hubbot: getHubBotSnapshot(hubbotPeers),
     topology_edges: db.query(`SELECT m.from_id, m.to_id,
       COALESCE(sender.alias, m.from_alias) AS from_alias, target.alias AS to_alias,
-      COUNT(*) AS count, SUM(CASE WHEN m.delivered = 0 THEN 1 ELSE 0 END) AS undelivered,
+      COUNT(*) AS count, SUM(CASE WHEN ${ACTIVE_UNDELIVERED_M_SQL} THEN 1 ELSE 0 END) AS undelivered,
       MAX(m.sent_at) AS last_sent_at FROM messages m
       LEFT JOIN peers sender ON sender.id = m.from_id
       LEFT JOIN peers target ON target.id = m.to_id GROUP BY m.from_id, m.to_id`).all(),
@@ -25533,10 +25644,13 @@ function markMessagesDeliveredByIds(ids: number[]): DeliveredTransitionRow[] {
   if (clean.length === 0) return [];
   const ph = clean.map(() => "?").join(", ");
   const changedRows = db.query(
-    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${ph})`,
+    `SELECT id, room_id, to_id FROM messages WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${ph})`,
   ).all(...clean) as DeliveredTransitionRow[];
   if (changedRows.length === 0) return [];
-  db.run(`UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${ph})`, clean);
+  db.run(
+    `UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${ph})`,
+    clean,
+  );
   broadcastDashboardMessagesDelivered(changedRows);
   return changedRows;
 }
@@ -25557,6 +25671,14 @@ function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boo
     changed = true;
   }
   if (revive && peer.status !== "online") {
+    const reconnectTargetIds = peer.kind === "openbot-host"
+      ? [peer.id, ...hostChildren(peer.id).map((child) => child.id)]
+      : [peer.id];
+    messageQueues.sweepBotOutbox(Date.now(), {
+      targetIds: reconnectTargetIds,
+      reason: "sse_reconnect",
+      skipBroadcastSnapshot: true,
+    });
     db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [now, peer.id]);
     recordBotSpan(peer.id, "idle", "system");
     if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "online");
@@ -25947,10 +26069,10 @@ function patchPeer(id: string, body: Record<string, unknown>) {
     if (nextMuted) {
       // Immediately drain any queued undelivered messages and reset activity so runaway loops halt at once.
       const drainedRows = db.query(
-        `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND (to_id IN (${ph}) OR from_id IN (${ph}))`,
+        `SELECT id, room_id, to_id FROM messages WHERE ${ACTIVE_UNDELIVERED_SQL} AND (to_id IN (${ph}) OR from_id IN (${ph}))`,
       ).all(...affectedIds, ...affectedIds) as Array<{ id: number; room_id: string | null; to_id: string }>;
       db.run(
-        `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND (to_id IN (${ph}) OR from_id IN (${ph}))`,
+        `UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE ${ACTIVE_UNDELIVERED_SQL} AND (to_id IN (${ph}) OR from_id IN (${ph}))`,
         [...affectedIds, ...affectedIds],
       );
       if (drainedRows.length) broadcastDashboardMessagesDelivered(drainedRows);
@@ -30430,6 +30552,13 @@ async function route(req: Request, url: URL): Promise<Response> {
             { headers: { "Cache-Control": "no-store" } },
           );
         }
+        case "/api/queues/rollback-readiness": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.getOutboxRollbackReadiness(),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");
           const statusFilter = (url.searchParams.get("status") ?? "all").trim().toLowerCase();
@@ -31597,6 +31726,30 @@ async function route(req: Request, url: URL): Promise<Response> {
             }),
           );
         }
+        case "/api/queues/orphans/dismiss": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.dismissOrphans(body, {
+              actorId: peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
+        case "/api/queues/bot-delivery/quarantine/restore": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.restoreQuarantinedBotMessages(body, {
+              actorId: peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
+        case "/api/queues/bot-delivery/quarantine/dismiss": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.dismissQuarantinedBotMessages(body, {
+              actorId: peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
         case "/api/messages/read": {
           if (!Array.isArray(body.ids) || body.ids.length > 2000) {
             throw new RequestValidationError("ids must be an array of up to 2000 message IDs");
@@ -31632,21 +31785,21 @@ async function route(req: Request, url: URL): Promise<Response> {
                 if (scopedToIds !== null) {
                   const toPh = scopedToIds.map(() => "?").join(", ");
                   const matched = db.query(
-                    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND to_id IN (${toPh}) AND id IN (${idPh})`,
+                    `SELECT id, room_id, to_id FROM messages WHERE ${ACTIVE_UNDELIVERED_SQL} AND to_id IN (${toPh}) AND id IN (${idPh})`,
                   ).all(...scopedToIds, ...chunk) as DeliveredTransitionRow[];
                   if (matched.length > 0) {
                     db.run(
-                      `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND to_id IN (${toPh}) AND id IN (${idPh})`,
+                      `UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE ${ACTIVE_UNDELIVERED_SQL} AND to_id IN (${toPh}) AND id IN (${idPh})`,
                       [...scopedToIds, ...chunk],
                     );
                     transitioned.push(...matched);
                   }
                 } else {
                   const matched = db.query(
-                    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${idPh})`,
+                    `SELECT id, room_id, to_id FROM messages WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${idPh})`,
                   ).all(...chunk) as DeliveredTransitionRow[];
                   if (matched.length > 0) {
-                    db.run(`UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${idPh})`, chunk);
+                    db.run(`UPDATE messages SET delivered = 1, delivery_state = 'delivered' WHERE ${ACTIVE_UNDELIVERED_SQL} AND id IN (${idPh})`, chunk);
                     transitioned.push(...matched);
                   }
                 }
@@ -31955,6 +32108,23 @@ restoreRecentCloudPeers();
 restorePendingWakeTimers();
 voice.syncVoiceEnvFile(voice.getVoiceSttConfig());
 cleanStalePeers();
+try {
+  messageQueues.sweepBotOutbox(Date.now(), { reason: "startup" });
+} catch {
+  /* Bot outbox startup sweep must never block broker startup. */
+}
+const BOT_OUTBOX_SWEEP_INTERVAL_MS = parseNonNegativeEnvNumber(
+  "PEERS_BOT_OUTBOX_SWEEP_MS",
+  5 * 60_000,
+);
+const botOutboxSweepTimer = BOT_OUTBOX_SWEEP_INTERVAL_MS > 0
+  ? setInterval(() => {
+    try {
+      messageQueues.sweepBotOutbox(Date.now(), { reason: "periodic" });
+    } catch {}
+  }, BOT_OUTBOX_SWEEP_INTERVAL_MS)
+  : null;
+botOutboxSweepTimer?.unref?.();
 const spanRollupTimer = setInterval(() => {
   try {
     rollupOldSpans(db, Date.now(), 35);

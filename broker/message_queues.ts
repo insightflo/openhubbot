@@ -113,7 +113,55 @@ interface RawUndeliveredRow {
   from_kind: string | null;
   room_id: string | null;
   trace_json?: string | null;
+  delivery_state?: string | null;
+  reply_to_id?: number | null;
 }
+
+export interface OutboxQuarantineCandidateRow {
+  id: number;
+  from_id: string;
+  to_id: string;
+  text: string;
+  room_id: string | null;
+  reply_to_id?: number | null;
+  from_kind?: string | null;
+  delivery_state?: string | null;
+}
+
+export interface OutboxRollbackStateBreakdown {
+  dismissed: number;
+  quarantined_expired: number;
+  quarantined_overflow: number;
+}
+
+export interface OutboxRollbackReadiness {
+  ok: true;
+  legacy_rollback_safe: boolean;
+  unsealed_non_active_count: number;
+  by_state: OutboxRollbackStateBreakdown;
+  sealed_count: number;
+  sealed_by_state: OutboxRollbackStateBreakdown;
+  recommended_path: string;
+  recommended_action: string;
+  emergency_fence_limitation: string;
+}
+
+export const SERVER_EPHEMERAL_DELIVERY_STATE = "ephemeral_pending";
+export const RESTORED_PENDING_DELIVERY_STATE = "restored_pending";
+
+export const QUARANTINED_DELIVERY_STATES = new Set([
+  "quarantined_expired",
+  "quarantined_overflow",
+]);
+
+export const INACTIVE_UNDELIVERED_STATES = new Set([
+  "quarantined_expired",
+  "quarantined_overflow",
+  "dismissed",
+]);
+
+const OUTBOX_CRITICAL_MARKER_RE =
+  /\[승인\s*완료|\[승인요청|\[승인\s*필요|\[결정\s*필요|\[확인\s*필요|\[업무\s*검토|\[검토\s*요청|\[확정|\[장애|approval_id/i;
 
 const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요|장애)\]/;
 const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
@@ -147,6 +195,85 @@ const DISALLOWED_SCHEDULE_STATUSES = new Set([
 const ACK_CHUNK_SIZE = 100;
 const MAX_ACK_IDS = 10_000;
 const RETRY_COOLDOWN_MS = 15_000;
+// Fail-safe opt-in OFF defaults: never auto-quarantine undelivered messages
+// unless explicitly configured by the operator.
+const DEFAULT_BOT_OUTBOX_TTL_HOURS = 0;
+const DEFAULT_BOT_OUTBOX_MAX_PER_BOT = 0;
+
+export function parseBotOutboxTtlHours(raw = process.env.PEERS_BOT_OUTBOX_TTL_HOURS): number {
+  if (raw === undefined || raw === null) return DEFAULT_BOT_OUTBOX_TTL_HOURS;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return DEFAULT_BOT_OUTBOX_TTL_HOURS;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_BOT_OUTBOX_TTL_HOURS;
+  return parsed;
+}
+
+export function parseBotOutboxMaxPerBot(raw = process.env.PEERS_BOT_OUTBOX_MAX_PER_BOT): number {
+  if (raw === undefined || raw === null) return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  return parsed;
+}
+
+export interface OutboxSweepResult {
+  quarantined_expired_count: number;
+  quarantined_overflow_count: number;
+  total_quarantined: number;
+  quarantined_expired_ids: number[];
+  quarantined_overflow_ids: number[];
+  affected_bots: string[];
+}
+
+/**
+ * Strict fail-closed allowlist predicate for automatic bot outbox quarantine.
+ *
+ * SOLE trust criterion:
+ *   - Explicit server-only column marker `delivery_state === 'ephemeral_pending'`,
+ *     which did not exist before PR #527 and is writable ONLY by trusted internal
+ *     broker producers inside `insertMessageRow`.
+ *
+ * NEVER consults `trace_json` (so legacy pre-#527 rows carrying any client-supplied
+ * `trace_json` — including `ephemeral_notice` or `silent_routine_verified` — can
+ * NEVER be misclassified) and NEVER auto-quarantines:
+ *   - Operator-restored rows (`delivery_state === 'restored_pending'`)
+ *   - Legacy or unmarked rows (`delivery_state === ''` / `NULL`)
+ *   - CEO / human-origin or dashboard-origin directives
+ *   - Threaded replies (`reply_to_id != null`)
+ *   - Task-room directives/updates (`room_id` starting with `task:`)
+ *   - Messages carrying approval/decision/action/incident markers or error cues
+ *   - Arbitrary natural-language text (including `[heartbeat] ...`, `[ping] ...`, etc.)
+ */
+export function isAutoQuarantinableEphemeralMessage(
+  row: OutboxQuarantineCandidateRow,
+  humanIds: ReadonlySet<string>,
+): boolean {
+  // SOLE trust criterion: server-only `delivery_state = 'ephemeral_pending'` column.
+  // Fail closed for every other value (including '', NULL, 'restored_pending',
+  // 'dismissed', 'quarantined_*', 'delivered') with ZERO `trace_json` reliance.
+  const deliveryState = String(row.delivery_state ?? "").trim();
+  if (deliveryState !== SERVER_EPHEMERAL_DELIVERY_STATE) return false;
+
+  const fromId = String(row.from_id ?? "").trim();
+  if (!fromId || humanIds.has(fromId) || fromId.toLowerCase() === "dashboard") return false;
+  if (String(row.from_kind ?? "").trim().toLowerCase() === "human") return false;
+
+  if (row.reply_to_id !== null && row.reply_to_id !== undefined) return false;
+
+  const roomId = String(row.room_id ?? "").trim();
+  if (roomId.startsWith("task:")) return false;
+
+  const text = String(row.text ?? "").trim();
+  if (!text) return false;
+  if (OUTBOX_CRITICAL_MARKER_RE.test(text)) return false;
+  if (ACTION_TEXT_RE.test(text) || TASK_ACTION_TEXT_RE.test(text)) return false;
+  if (hasSilentRoutineNegativeCue(text)) return false;
+
+  return true;
+}
 
 function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return raw !== null && typeof raw === "object" && !Array.isArray(raw);
@@ -442,6 +569,25 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       return false;
     }
   })();
+  const hasDeliveryStateColumn = (() => {
+    try {
+      const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+      return cols.some((c) => c.name === "delivery_state");
+    } catch {
+      return false;
+    }
+  })();
+  const hasReplyToIdColumn = (() => {
+    try {
+      const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+      return cols.some((c) => c.name === "reply_to_id");
+    } catch {
+      return false;
+    }
+  })();
+  const activeDeliveryStateClause = hasDeliveryStateColumn
+    ? " AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')"
+    : "";
   const messageSelectCols = hasTraceJsonColumn
     ? "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id, trace_json"
     : "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id";
@@ -655,7 +801,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const allRows = db.query(
       `SELECT ${messageSelectCols}
        FROM messages
-       WHERE delivered = 0 AND to_id IN (${ph})
+       WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${ph})
        ORDER BY sent_at DESC, id DESC`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
 
@@ -821,7 +967,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const rows = db.query(
       `SELECT ${messageSelectCols}
        FROM messages
-       WHERE delivered = 0 AND to_id IN (${ph})`,
+       WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${ph})`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
     const sets = loadActionClassifierSets();
     let actionCount = 0;
@@ -897,7 +1043,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const candidates = db.query(
         `SELECT ${messageSelectCols}
          FROM messages
-         WHERE delivered = 0 AND to_id IN (${humanPh0})`,
+         WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh0})`,
       ).all(...humanPeerIds) as RawUndeliveredRow[];
       const sets = loadActionClassifierSets();
       targetIds = candidates
@@ -927,7 +1073,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const candidates = db.query(
         `SELECT ${messageSelectCols}
          FROM messages
-         WHERE delivered = 0 AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
+         WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
       ).all(...humanPeerIds, ...(upToId !== null ? [upToId] : [])) as RawUndeliveredRow[];
 
       const roomMatched = candidates.filter((row) =>
@@ -957,19 +1103,19 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const idPh = chunk.map(() => "?").join(", ");
         const matched = db.query(
           `SELECT id, room_id, to_id FROM messages
-           WHERE delivered = 0 AND to_id IN (${humanPh}) AND id IN (${idPh})`,
+           WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh}) AND id IN (${idPh})`,
         ).all(...humanPeerIds, ...chunk) as DeliveredTransition[];
         if (matched.length === 0) continue;
         db.run(
-          `UPDATE messages SET delivered = 1
-           WHERE delivered = 0 AND to_id IN (${humanPh}) AND id IN (${idPh})`,
+          `UPDATE messages SET delivered = 1${hasDeliveryStateColumn ? ", delivery_state = 'delivered'" : ""}
+           WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh}) AND id IN (${idPh})`,
           [...humanPeerIds, ...chunk],
         );
         for (const row of matched) transitioned.push(row);
       }
 
       const remRow = db.query(
-        `SELECT COUNT(*) AS n FROM messages WHERE delivered = 0 AND to_id IN (${humanPh})`,
+        `SELECT COUNT(*) AS n FROM messages WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh})`,
       ).get(...humanPeerIds) as { n: number } | null;
       const remainingTotal = Number(remRow?.n ?? 0) || 0;
 
@@ -1044,6 +1190,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const orphanOffset = searchParams
       ? parseIntParam(searchParams.get("orphan_offset"), 0, 0, 100_000, "orphan_offset", RequestValidationError)
       : 0;
+    const quarantineLimit = searchParams
+      ? parseIntParam(searchParams.get("quarantine_limit"), 50, 1, 200, "quarantine_limit", RequestValidationError)
+      : 50;
+    const quarantineOffset = searchParams
+      ? parseIntParam(searchParams.get("quarantine_offset"), 0, 0, 100_000, "quarantine_offset", RequestValidationError)
+      : 0;
 
     const allPeers = db.query(
       `SELECT id, alias, role, status, kind, host_id, offline_since, backend_status, backend_error, last_seen, registered_at
@@ -1059,8 +1211,12 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const peerLabels = loadPeerLabelMap();
     const roomNames = loadRoomNameMap();
 
+    const botSelectCols = hasDeliveryStateColumn
+      ? "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id, delivery_state"
+      : "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id";
+
     const undeliveredRows = db.query(
-      `SELECT id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id
+      `SELECT ${botSelectCols}
        FROM messages
        WHERE delivered = 0
        ORDER BY sent_at DESC, id DESC`,
@@ -1068,10 +1224,21 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const botRows: Array<{ row: RawUndeliveredRow; peer: QueuePeerRow }> = [];
     const orphanRows: RawUndeliveredRow[] = [];
+    const quarantinedRows: Array<{ row: RawUndeliveredRow; peer: QueuePeerRow | null; reason: "expired" | "overflow" }> = [];
 
     for (const row of undeliveredRows) {
       if (humanIds.has(row.to_id)) continue;
-      const targetPeer = peerMap.get(row.to_id);
+      const dState = String(row.delivery_state ?? "").trim();
+      if (dState === "dismissed") continue;
+      const targetPeer = peerMap.get(row.to_id) ?? null;
+      if (QUARANTINED_DELIVERY_STATES.has(dState)) {
+        quarantinedRows.push({
+          row,
+          peer: targetPeer,
+          reason: dState === "quarantined_expired" ? "expired" : "overflow",
+        });
+        continue;
+      }
       if (!targetPeer) {
         orphanRows.push(row);
         continue;
@@ -1233,6 +1400,54 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       age_sec: ageSecFromIso(row.sent_at, nowMs),
     }));
 
+    const baseFilteredQuarantinedRows = quarantinedRows.filter(({ row, peer, reason }) => {
+      if (botIdFilter && row.to_id !== botIdFilter) return false;
+      if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
+      if (!searchQuery) return true;
+      const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
+      const toLabel = (peer?.alias ?? "").trim() || row.to_id;
+      const roomName = row.room_id ? resolveRoomName(row.room_id, row.to_id, roomNames, peerLabels) : "";
+      const hay = [
+        String(row.id),
+        `#${row.id}`,
+        row.from_id,
+        fromLabel,
+        row.to_id,
+        toLabel,
+        row.room_id ?? "",
+        roomName,
+        row.text,
+        reason,
+        row.delivery_state ?? "",
+      ].join(" ").toLowerCase();
+      return hay.includes(searchQuery);
+    });
+
+    const filteredQuarantinedRows = rawSort === "oldest"
+      ? [...baseFilteredQuarantinedRows].sort((a, b) => a.row.sent_at.localeCompare(b.row.sent_at) || a.row.id - b.row.id)
+      : baseFilteredQuarantinedRows;
+
+    const quarantineSlice = filteredQuarantinedRows.slice(quarantineOffset, quarantineOffset + quarantineLimit);
+    const quarantined = quarantineSlice.map(({ row, peer, reason }) => ({
+      message_id: row.id,
+      bot_id: row.to_id,
+      to_id: row.to_id,
+      to_label: (peer?.alias ?? "").trim() || row.to_id,
+      from_id: row.from_id,
+      from_alias: row.from_alias,
+      from_label: (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id,
+      room_id: row.room_id,
+      room_name: row.room_id ? resolveRoomName(row.room_id, row.to_id, roomNames, peerLabels) : null,
+      preview: previewText(row.text),
+      body: row.text,
+      reason,
+      delivery_state: row.delivery_state ?? (reason === "expired" ? "quarantined_expired" : "quarantined_overflow"),
+      created_at: row.sent_at,
+      sent_at: row.sent_at,
+      age_sec: ageSecFromIso(row.sent_at, nowMs),
+      status: peer?.status ?? "offline",
+    }));
+
     return {
       ok: true,
       total: botRows.length,
@@ -1252,9 +1467,16 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       orphan_offset: orphanOffset,
       orphan_has_more: orphanOffset + orphans.length < filteredOrphanRows.length,
       orphan_ids: filteredOrphanRows.map((row) => row.id),
+      quarantined_total: quarantinedRows.length,
+      quarantined_filtered_total: filteredQuarantinedRows.length,
+      quarantine_limit: quarantineLimit,
+      quarantine_offset: quarantineOffset,
+      quarantine_has_more: quarantineOffset + quarantined.length < filteredQuarantinedRows.length,
+      quarantined_ids: filteredQuarantinedRows.map(({ row }) => row.id),
       by_bot,
       items,
       orphans,
+      quarantined,
     };
   }
 
@@ -1271,7 +1493,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     }
 
     const pendingRow = db.query(
-      "SELECT COUNT(*) AS n, MIN(id) AS oldest_id FROM messages WHERE to_id = ? AND delivered = 0",
+      `SELECT COUNT(*) AS n, MIN(id) AS oldest_id FROM messages WHERE to_id = ? AND delivered = 0${activeDeliveryStateClause}`,
     ).get(peer.id) as { n: number; oldest_id: number | null } | null;
     const pendingCount = Number(pendingRow?.n ?? 0) || 0;
     const oldestId = pendingRow?.oldest_id ? Number(pendingRow.oldest_id) : null;
@@ -1356,6 +1578,631 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     };
   }
 
+  function dismissOrphans(
+    body: Record<string, unknown>,
+    opts?: { actorId?: string | null },
+  ) {
+    if (body.confirm !== true) {
+      throw new RequestValidationError("confirm: true is required to dismiss orphan undelivered messages");
+    }
+    const hasIds = Object.prototype.hasOwnProperty.call(body, "ids") && body.ids !== undefined && body.ids !== null;
+    let requestedIds: number[] = [];
+    if (hasIds) {
+      if (!Array.isArray(body.ids)) {
+        throw new RequestValidationError("ids must be an array of positive integers");
+      }
+      if (body.ids.length > MAX_ACK_IDS) {
+        throw new RequestValidationError(`ids cannot exceed ${MAX_ACK_IDS} items`);
+      }
+      const dedup = new Set<number>();
+      for (const raw of body.ids) {
+        if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+          throw new RequestValidationError("each id must be a positive integer");
+        }
+        dedup.add(raw);
+      }
+      requestedIds = [...dedup];
+    }
+
+    if (!hasDeliveryStateColumn) {
+      return {
+        ok: true as const,
+        dismissed: 0,
+        ids: [] as number[],
+        remaining_orphans: 0,
+      };
+    }
+
+    // Explicit terminal cancel keeps delivered = 0 so it is NEVER conflated with
+    // a real bot ACK (delivered = 1).
+    const result = db.transaction(() => {
+      const transitioned: DeliveredTransition[] = [];
+      if (hasIds) {
+        for (let i = 0; i < requestedIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = requestedIds.slice(i, i + ACK_CHUNK_SIZE);
+          const idPh = chunk.map(() => "?").join(", ");
+          const matched = db.query(
+            `SELECT id, room_id, to_id FROM messages
+             WHERE delivered = 0${activeDeliveryStateClause}
+               AND to_id NOT IN (SELECT id FROM peers)
+               AND id IN (${idPh})`,
+          ).all(...chunk) as DeliveredTransition[];
+          if (matched.length === 0) continue;
+          db.run(
+            `UPDATE messages SET delivery_state = 'dismissed'
+             WHERE delivered = 0${activeDeliveryStateClause}
+               AND to_id NOT IN (SELECT id FROM peers)
+               AND id IN (${idPh})`,
+            chunk,
+          );
+          for (const row of matched) transitioned.push(row);
+        }
+      } else {
+        const allOrphans = db.query(
+          `SELECT id, room_id, to_id FROM messages
+           WHERE delivered = 0${activeDeliveryStateClause}
+             AND to_id NOT IN (SELECT id FROM peers)
+           ORDER BY id ASC`,
+        ).all() as DeliveredTransition[];
+        for (let i = 0; i < allOrphans.length; i += ACK_CHUNK_SIZE) {
+          const chunkRows = allOrphans.slice(i, i + ACK_CHUNK_SIZE);
+          const chunkIds = chunkRows.map((r) => r.id);
+          const idPh = chunkIds.map(() => "?").join(", ");
+          db.run(
+            `UPDATE messages SET delivery_state = 'dismissed'
+             WHERE delivered = 0${activeDeliveryStateClause}
+               AND to_id NOT IN (SELECT id FROM peers)
+               AND id IN (${idPh})`,
+            chunkIds,
+          );
+          for (const row of chunkRows) transitioned.push(row);
+        }
+      }
+
+      const remRow = db.query(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE delivered = 0${activeDeliveryStateClause}
+           AND to_id NOT IN (SELECT id FROM peers)`,
+      ).get() as { n: number } | null;
+      const remainingOrphans = Number(remRow?.n ?? 0) || 0;
+
+      if (transitioned.length > 0) {
+        deps.insertActivityEvent({
+          kind: "queue_orphan_dismiss",
+          objectKey: "queue:orphans",
+          roomId: null,
+          actorId: opts?.actorId ?? "dashboard",
+          summary: `레거시 · 미등록 대상 미전달 정리: ${transitioned.length}건`,
+          payload: {
+            mode: hasIds ? "ids" : "all",
+            dismissed: transitioned.length,
+            remaining_orphans: remainingOrphans,
+            requested_count: hasIds ? requestedIds.length : null,
+            sample_ids: transitioned.slice(0, 20).map((r) => r.id),
+          },
+        });
+      }
+
+      return { transitioned, remainingOrphans };
+    })();
+
+    // Explicit operator cancel/dismiss is NOT a bot ACK — NEVER emit broadcastMessagesDelivered.
+    if (result.transitioned.length > 0) {
+      deps.broadcastSnapshot();
+    }
+
+    return {
+      ok: true as const,
+      dismissed: result.transitioned.length,
+      ids: result.transitioned.map((r) => r.id),
+      remaining_orphans: result.remainingOrphans,
+    };
+  }
+
+  function parseOptionalPositiveIds(body: Record<string, unknown>): { hasIds: boolean; ids: number[] } {
+    const hasIds = Object.prototype.hasOwnProperty.call(body, "ids") && body.ids !== undefined && body.ids !== null;
+    if (!hasIds) return { hasIds: false, ids: [] };
+    if (!Array.isArray(body.ids)) {
+      throw new RequestValidationError("ids must be an array of positive integers");
+    }
+    if (body.ids.length > MAX_ACK_IDS) {
+      throw new RequestValidationError(`ids cannot exceed ${MAX_ACK_IDS} items`);
+    }
+    const dedup = new Set<number>();
+    for (const raw of body.ids) {
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+        throw new RequestValidationError("each id must be a positive integer");
+      }
+      dedup.add(raw);
+    }
+    return { hasIds: true, ids: [...dedup] };
+  }
+
+  function restoreQuarantinedBotMessages(
+    body: Record<string, unknown>,
+    opts?: { actorId?: string | null },
+  ) {
+    if (body.confirm !== true) {
+      throw new RequestValidationError("confirm: true is required to restore quarantined bot messages");
+    }
+    const { hasIds, ids: requestedIds } = parseOptionalPositiveIds(body);
+    if (!hasDeliveryStateColumn) {
+      return {
+        ok: true as const,
+        restored: 0,
+        ids: [] as number[],
+        affected_bots: [] as string[],
+        remaining_quarantined: 0,
+      };
+    }
+
+    const result = db.transaction(() => {
+      const restored: DeliveredTransition[] = [];
+      if (hasIds) {
+        for (let i = 0; i < requestedIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = requestedIds.slice(i, i + ACK_CHUNK_SIZE);
+          const idPh = chunk.map(() => "?").join(", ");
+          const matched = db.query(
+            `SELECT id, room_id, to_id FROM messages
+             WHERE delivered = 0
+               AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+               AND id IN (${idPh})`,
+          ).all(...chunk) as DeliveredTransition[];
+          if (matched.length === 0) continue;
+          db.run(
+            `UPDATE messages SET delivery_state = '${RESTORED_PENDING_DELIVERY_STATE}'
+             WHERE delivered = 0
+               AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+               AND id IN (${idPh})`,
+            chunk,
+          );
+          for (const row of matched) restored.push(row);
+        }
+      } else {
+        const allQuarantined = db.query(
+          `SELECT id, room_id, to_id FROM messages
+           WHERE delivered = 0
+             AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+           ORDER BY id ASC`,
+        ).all() as DeliveredTransition[];
+        for (let i = 0; i < allQuarantined.length; i += ACK_CHUNK_SIZE) {
+          const chunkRows = allQuarantined.slice(i, i + ACK_CHUNK_SIZE);
+          const chunkIds = chunkRows.map((r) => r.id);
+          const idPh = chunkIds.map(() => "?").join(", ");
+          db.run(
+            `UPDATE messages SET delivery_state = '${RESTORED_PENDING_DELIVERY_STATE}'
+             WHERE delivered = 0
+               AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+               AND id IN (${idPh})`,
+            chunkIds,
+          );
+          for (const row of chunkRows) restored.push(row);
+        }
+      }
+
+      const remRow = db.query(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE delivered = 0
+           AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')`,
+      ).get() as { n: number } | null;
+      const remainingQuarantined = Number(remRow?.n ?? 0) || 0;
+      const affectedBots = [...new Set(restored.map((r) => r.to_id))];
+
+      if (restored.length > 0) {
+        deps.insertActivityEvent({
+          kind: "bot_outbox_quarantine_restore",
+          objectKey: affectedBots.length === 1 ? `queue:bot-quarantine:${affectedBots[0]}` : "queue:bot-quarantine",
+          roomId: affectedBots.length === 1 ? `direct:${affectedBots[0]}` : null,
+          actorId: opts?.actorId ?? "dashboard",
+          summary: `봇 격리 메시지 복구 (전달 대기 큐 복귀): ${restored.length}건`,
+          payload: {
+            mode: hasIds ? "ids" : "all",
+            restored: restored.length,
+            remaining_quarantined: remainingQuarantined,
+            affected_bots: affectedBots,
+            restored_ids: restored.map((r) => r.id),
+          },
+        });
+      }
+
+      return { restored, affectedBots, remainingQuarantined };
+    })();
+
+    if (result.restored.length > 0) {
+      for (const botId of result.affectedBots) {
+        const peer = deps.getPeer(botId);
+        if (peer && !deps.isPeerMuted(peer.id) && (peer.status === "online" || deps.hasActiveSseSubscriber(peer))) {
+          deps.nudgePeerSse(peer);
+        }
+      }
+      deps.broadcastSnapshot();
+    }
+
+    return {
+      ok: true as const,
+      restored: result.restored.length,
+      ids: result.restored.map((r) => r.id),
+      affected_bots: result.affectedBots,
+      remaining_quarantined: result.remainingQuarantined,
+    };
+  }
+
+  function dismissQuarantinedBotMessages(
+    body: Record<string, unknown>,
+    opts?: { actorId?: string | null },
+  ) {
+    if (body.confirm !== true) {
+      throw new RequestValidationError("confirm: true is required to dismiss quarantined bot messages");
+    }
+    const { hasIds, ids: requestedIds } = parseOptionalPositiveIds(body);
+    if (!hasDeliveryStateColumn) {
+      return {
+        ok: true as const,
+        dismissed: 0,
+        ids: [] as number[],
+        remaining_quarantined: 0,
+      };
+    }
+
+    const result = db.transaction(() => {
+      const dismissed: DeliveredTransition[] = [];
+      if (hasIds) {
+        for (let i = 0; i < requestedIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = requestedIds.slice(i, i + ACK_CHUNK_SIZE);
+          const idPh = chunk.map(() => "?").join(", ");
+          const matched = db.query(
+            `SELECT id, room_id, to_id FROM messages
+             WHERE delivered = 0
+               AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+               AND id IN (${idPh})`,
+          ).all(...chunk) as DeliveredTransition[];
+          if (matched.length === 0) continue;
+          // Explicit terminal cancel keeps delivered = 0 (distinct from real bot ACK delivered = 1).
+          db.run(
+            `UPDATE messages SET delivery_state = 'dismissed'
+             WHERE delivered = 0
+               AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+               AND id IN (${idPh})`,
+            chunk,
+          );
+          for (const row of matched) dismissed.push(row);
+        }
+      } else {
+        const allQuarantined = db.query(
+          `SELECT id, room_id, to_id FROM messages
+           WHERE delivered = 0
+             AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+           ORDER BY id ASC`,
+        ).all() as DeliveredTransition[];
+        for (let i = 0; i < allQuarantined.length; i += ACK_CHUNK_SIZE) {
+          const chunkRows = allQuarantined.slice(i, i + ACK_CHUNK_SIZE);
+          const chunkIds = chunkRows.map((r) => r.id);
+          const idPh = chunkIds.map(() => "?").join(", ");
+          db.run(
+            `UPDATE messages SET delivery_state = 'dismissed'
+             WHERE delivered = 0
+               AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
+               AND id IN (${idPh})`,
+            chunkIds,
+          );
+          for (const row of chunkRows) dismissed.push(row);
+        }
+      }
+
+      const remRow = db.query(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE delivered = 0
+           AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')`,
+      ).get() as { n: number } | null;
+      const remainingQuarantined = Number(remRow?.n ?? 0) || 0;
+
+      if (dismissed.length > 0) {
+        deps.insertActivityEvent({
+          kind: "bot_outbox_quarantine_dismiss",
+          objectKey: "queue:bot-quarantine",
+          roomId: null,
+          actorId: opts?.actorId ?? "dashboard",
+          summary: `봇 격리 메시지 운영자 명시 취소: ${dismissed.length}건 (원문 보존)`,
+          payload: {
+            mode: hasIds ? "ids" : "all",
+            dismissed: dismissed.length,
+            remaining_quarantined: remainingQuarantined,
+            sample_ids: dismissed.slice(0, 20).map((r) => r.id),
+          },
+        });
+      }
+
+      return { dismissed, remainingQuarantined };
+    })();
+
+    // Explicit operator cancellation is NOT a bot ACK — NEVER emit broadcastMessagesDelivered.
+    if (result.dismissed.length > 0) {
+      deps.broadcastSnapshot();
+    }
+
+    return {
+      ok: true as const,
+      dismissed: result.dismissed.length,
+      ids: result.dismissed.map((r) => r.id),
+      remaining_quarantined: result.remainingQuarantined,
+    };
+  }
+
+  function sweepBotOutbox(
+    nowMs = Date.now(),
+    opts?: { targetIds?: string[]; reason?: string; skipBroadcastSnapshot?: boolean },
+  ): OutboxSweepResult {
+    const emptyResult: OutboxSweepResult = {
+      quarantined_expired_count: 0,
+      quarantined_overflow_count: 0,
+      total_quarantined: 0,
+      quarantined_expired_ids: [],
+      quarantined_overflow_ids: [],
+      affected_bots: [],
+    };
+    const ttlHours = parseBotOutboxTtlHours();
+    const maxPerBot = parseBotOutboxMaxPerBot();
+    if ((ttlHours <= 0 && maxPerBot <= 0) || !hasDeliveryStateColumn) {
+      return emptyResult;
+    }
+
+    let scopedPeerIds: string[] | null = null;
+    if (opts?.targetIds !== undefined) {
+      scopedPeerIds = [...new Set(opts.targetIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+      if (scopedPeerIds.length === 0) return emptyResult;
+    }
+
+    const reason = opts?.reason ?? "sweep";
+    const selectFields = [
+      "id",
+      "from_id",
+      "to_id",
+      "text",
+      "room_id",
+      "sent_at",
+      "from_kind",
+      hasReplyToIdColumn ? "reply_to_id" : "NULL AS reply_to_id",
+      hasDeliveryStateColumn ? "delivery_state" : "NULL AS delivery_state",
+    ].join(", ");
+
+    const result = db.transaction(() => {
+      type SweepPeerRow = {
+        id: string;
+        role: string | null;
+        status: string;
+        backend_status: string | null;
+      };
+      const allPeers = db.query(
+        "SELECT id, role, status, backend_status FROM peers",
+      ).all() as SweepPeerRow[];
+      const humanIds = new Set<string>();
+      const scopedSet = scopedPeerIds !== null ? new Set(scopedPeerIds) : null;
+      const peerById = new Map<string, SweepPeerRow>();
+      const botIds: string[] = [];
+
+      for (const peer of allPeers) {
+        if ((peer.role ?? "").toLowerCase() === "human") {
+          humanIds.add(peer.id);
+          continue;
+        }
+        if (scopedSet !== null && !scopedSet.has(peer.id)) continue;
+        peerById.set(peer.id, peer);
+        botIds.push(peer.id);
+      }
+
+      if (botIds.length === 0) {
+        return {
+          expiredRows: [] as DeliveredTransition[],
+          overflowRows: [] as DeliveredTransition[],
+          affectedBots: [] as string[],
+        };
+      }
+
+      type PendingOutboxRow = OutboxQuarantineCandidateRow & { sent_at: string };
+      const pendingByBot = new Map<string, PendingOutboxRow[]>();
+      for (let i = 0; i < botIds.length; i += ACK_CHUNK_SIZE) {
+        const chunk = botIds.slice(i, i + ACK_CHUNK_SIZE);
+        const ph = chunk.map(() => "?").join(", ");
+        const rows = db.query(
+          `SELECT ${selectFields} FROM messages
+           WHERE delivered = 0
+             AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')
+             AND to_id IN (${ph})
+           ORDER BY id ASC`,
+        ).all(...chunk) as PendingOutboxRow[];
+        for (const row of rows) {
+          let list = pendingByBot.get(row.to_id);
+          if (!list) {
+            list = [];
+            pendingByBot.set(row.to_id, list);
+          }
+          list.push(row);
+        }
+      }
+
+      const expiredRows: DeliveredTransition[] = [];
+      const overflowRows: DeliveredTransition[] = [];
+      const affectedBotSet = new Set<string>();
+      const cutoffMs = ttlHours > 0 ? nowMs - ttlHours * 3_600_000 : null;
+
+      for (const [botId, rows] of pendingByBot.entries()) {
+        const peer = peerById.get(botId);
+        if (!peer) continue;
+        const freshRows: Array<{ row: PendingOutboxRow; sentMs: number; quarantinable: boolean }> = [];
+        for (const row of rows) {
+          const sentMs = Date.parse(row.sent_at);
+          // Operator-restored rows (`delivery_state = 'restored_pending'`) are
+          // durably protected on the row itself and MUST NEVER be re-quarantined.
+          const quarantinable =
+            String(row.delivery_state ?? "").trim() !== RESTORED_PENDING_DELIVERY_STATE
+            && isAutoQuarantinableEphemeralMessage(row, humanIds);
+          if (quarantinable && cutoffMs !== null && Number.isFinite(sentMs) && sentMs < cutoffMs) {
+            expiredRows.push({ id: row.id, room_id: row.room_id, to_id: row.to_id });
+            affectedBotSet.add(botId);
+          } else {
+            freshRows.push({
+              row,
+              sentMs: Number.isFinite(sentMs) ? sentMs : 0,
+              quarantinable,
+            });
+          }
+        }
+
+        const isOfflineOrDegraded =
+          peer.status !== "online"
+          || String(peer.backend_status ?? "").trim().toLowerCase() === "degraded";
+        if (maxPerBot > 0 && isOfflineOrDegraded && freshRows.length > maxPerBot) {
+          // Only quarantine eligible non-critical/ephemeral messages (oldest first).
+          // Protected messages (CEO/human, approvals, replies, task rooms, regular messages)
+          // are NEVER auto-quarantined even if total exceeds maxPerBot.
+          const excessCount = freshRows.length - maxPerBot;
+          const eligibleOverflow = freshRows
+            .filter((entry) => entry.quarantinable)
+            .sort((a, b) => (a.sentMs - b.sentMs) || (a.row.id - b.row.id));
+          for (const overflow of eligibleOverflow.slice(0, excessCount)) {
+            overflowRows.push({
+              id: overflow.row.id,
+              room_id: overflow.row.room_id,
+              to_id: overflow.row.to_id,
+            });
+            affectedBotSet.add(botId);
+          }
+        }
+      }
+
+      // Recoverable quarantine: ALWAYS keep delivered = 0 so no message is ever
+      // falsely marked as bot-ACKed.
+      const quarantineBatch = (rows: DeliveredTransition[], state: "quarantined_expired" | "quarantined_overflow") => {
+        for (let i = 0; i < rows.length; i += ACK_CHUNK_SIZE) {
+          const chunk = rows.slice(i, i + ACK_CHUNK_SIZE).map((r) => r.id);
+          const ph = chunk.map(() => "?").join(", ");
+          db.run(
+            `UPDATE messages SET delivery_state = ?
+             WHERE delivered = 0
+               AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed', '${RESTORED_PENDING_DELIVERY_STATE}')
+               AND id IN (${ph})`,
+            [state, ...chunk],
+          );
+        }
+      };
+
+      if (expiredRows.length > 0) quarantineBatch(expiredRows, "quarantined_expired");
+      if (overflowRows.length > 0) quarantineBatch(overflowRows, "quarantined_overflow");
+
+      const affectedBots = [...affectedBotSet];
+      if (expiredRows.length > 0 || overflowRows.length > 0) {
+        deps.insertActivityEvent({
+          kind: "bot_outbox_quarantined",
+          objectKey: affectedBots.length === 1 ? `queue:bot-outbox:${affectedBots[0]}` : "queue:bot-outbox",
+          roomId: affectedBots.length === 1 ? `direct:${affectedBots[0]}` : null,
+          actorId: "system",
+          summary: `봇 아웃박스 비핵심 격리 (${reason}): 만료 ${expiredRows.length}건, 초과 ${overflowRows.length}건 (복구 가능)`,
+          payload: {
+            reason,
+            quarantined_expired_count: expiredRows.length,
+            quarantined_overflow_count: overflowRows.length,
+            ttl_hours: ttlHours,
+            max_per_bot: maxPerBot,
+            recoverable: true,
+            affected_bots: affectedBots,
+            sample_expired_ids: expiredRows.slice(0, 20).map((r) => r.id),
+            sample_overflow_ids: overflowRows.slice(0, 20).map((r) => r.id),
+          },
+        });
+      }
+
+      return { expiredRows, overflowRows, affectedBots };
+    })();
+
+    const totalQuarantined = result.expiredRows.length + result.overflowRows.length;
+    // NEVER call deps.broadcastMessagesDelivered — quarantined messages have delivered = 0
+    // and were NOT ACKed by any bot. Only refresh dashboard snapshot.
+    if (totalQuarantined > 0 && !opts?.skipBroadcastSnapshot) {
+      deps.broadcastSnapshot();
+    }
+
+    return {
+      quarantined_expired_count: result.expiredRows.length,
+      quarantined_overflow_count: result.overflowRows.length,
+      total_quarantined: totalQuarantined,
+      quarantined_expired_ids: result.expiredRows.map((r) => r.id),
+      quarantined_overflow_ids: result.overflowRows.map((r) => r.id),
+      affected_bots: result.affectedBots,
+    };
+  }
+
+  function getOutboxRollbackReadiness(): OutboxRollbackReadiness {
+    const byState: OutboxRollbackStateBreakdown = {
+      dismissed: 0,
+      quarantined_expired: 0,
+      quarantined_overflow: 0,
+    };
+    if (hasDeliveryStateColumn) {
+      const rows = db.query(
+        `SELECT delivery_state AS state, COUNT(*) AS n
+         FROM messages
+         WHERE delivered = 0
+           AND COALESCE(delivery_state, '') IN ('dismissed', 'quarantined_expired', 'quarantined_overflow')
+         GROUP BY delivery_state`,
+      ).all() as Array<{ state: string; n: number }>;
+      for (const row of rows) {
+        const count = Number(row.n ?? 0) || 0;
+        if (row.state === "dismissed") byState.dismissed = count;
+        else if (row.state === "quarantined_expired") byState.quarantined_expired = count;
+        else if (row.state === "quarantined_overflow") byState.quarantined_overflow = count;
+      }
+    }
+
+    const sealedByState: OutboxRollbackStateBreakdown = {
+      dismissed: 0,
+      quarantined_expired: 0,
+      quarantined_overflow: 0,
+    };
+    const fenceTableExists = Boolean(
+      db.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox_rollback_fence'",
+      ).get(),
+    );
+    if (fenceTableExists) {
+      const fenceRows = db.query(
+        `SELECT original_delivery_state AS state, COUNT(*) AS n
+         FROM outbox_rollback_fence
+         GROUP BY original_delivery_state`,
+      ).all() as Array<{ state: string; n: number }>;
+      for (const row of fenceRows) {
+        const count = Number(row.n ?? 0) || 0;
+        if (row.state === "dismissed") sealedByState.dismissed = count;
+        else if (row.state === "quarantined_expired") sealedByState.quarantined_expired = count;
+        else if (row.state === "quarantined_overflow") sealedByState.quarantined_overflow = count;
+      }
+    }
+
+    const unsealedTotal =
+      byState.dismissed + byState.quarantined_expired + byState.quarantined_overflow;
+    const sealedTotal =
+      sealedByState.dismissed + sealedByState.quarantined_expired + sealedByState.quarantined_overflow;
+    const legacyRollbackSafe = unsealedTotal === 0;
+
+    const emergencyFenceLimitation =
+      "Emergency delivery-only fence: while sealed, a downgraded pre-#527 legacy broker sees fenced rows as delivered=1 in delivery/unanswered stats until unsealed on #527+. Forward-fix or a delivery_state-aware compatibility broker is strongly preferred.";
+
+    return {
+      ok: true,
+      legacy_rollback_safe: legacyRollbackSafe,
+      unsealed_non_active_count: unsealedTotal,
+      by_state: byState,
+      sealed_count: sealedTotal,
+      sealed_by_state: sealedByState,
+      recommended_path: "forward_fix_or_delivery_state_compat_broker",
+      emergency_fence_limitation: emergencyFenceLimitation,
+      recommended_action: !legacyRollbackSafe
+        ? "Strongly prefer forward-fix or a delivery_state-aware compatibility broker. Only if an emergency downgrade to a pre-#527 broker is unavoidable: note that `seal` is an emergency delivery-only fence (the downgraded legacy broker will see sealed rows as delivered=1 in delivery/unanswered stats until unsealed). Stop the broker, back up the SQLite DB, run `python3 scripts/outbox_rollback_preflight.py --db <db_path> seal --confirm-service-stopped-and-backed-up`, and later run `unseal --confirm-service-stopped-and-backed-up` when returning to #527+."
+        : (sealedTotal > 0
+          ? "Database has active emergency delivery-only rollback fence entries (seen as delivered=1 by a downgraded legacy broker). When returning to #527+, stop the broker, back up the SQLite DB, and run `python3 scripts/outbox_rollback_preflight.py --db <db_path> unseal --confirm-service-stopped-and-backed-up` to atomically CAS-verify and restore exact dismissed/quarantined states."
+          : "No unsealed dismissed/quarantined rows with delivered=0; strongly prefer forward-fix or a delivery_state-aware compatibility broker."),
+    };
+  }
+
   return {
     getHumanPeers,
     resolveHumanScope,
@@ -1364,5 +2211,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     ackHumanUnread,
     getBotDelivery,
     retryBotDelivery,
+    dismissOrphans,
+    restoreQuarantinedBotMessages,
+    dismissQuarantinedBotMessages,
+    sweepBotOutbox,
+    getOutboxRollbackReadiness,
   };
 }

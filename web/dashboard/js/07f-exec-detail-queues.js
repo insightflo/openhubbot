@@ -30,6 +30,16 @@ function execDwRenderQueueDetail(host) {
   else void loadExecBotDelivery({ offset: bSt.offset, orphanOffset: bSt.orphanOffset });
  }, { 'data-exec-detail-refresh': '1' });
 
+ const topRightNodes = [];
+ if (tab === 'orphan') {
+  const dismissAllBtn = execBtn('exec-cta-btn', execT('전체 정리', 'Dismiss all'), ev => {
+   openExecConfirmModal('orphan_dismiss', { mode: 'all', count: orphanServerTotal }, ev.currentTarget);
+  }, { id: 'execOrphanDismissAllBtn', 'data-dismiss-all-orphans': '1' });
+  dismissAllBtn.disabled = orphanServerTotal === 0 || bSt.busy;
+  topRightNodes.push(dismissAllBtn);
+ }
+ topRightNodes.push(refreshBtn);
+
  const topBar = execDwMakeTopBar({
   title: execT('미전달 메시지 큐 상세', 'Undelivered Message Queues'),
   badgeText: tab === 'human'
@@ -38,7 +48,7 @@ function execDwRenderQueueDetail(host) {
     ? execT('봇 전달 ' + (bSt.botId ? bSt.filteredTotal : botServerTotal) + '건', 'Bot ' + (bSt.botId ? bSt.filteredTotal : botServerTotal))
     : execT('레거시 고아 ' + orphanServerTotal + '건', 'Orphans ' + orphanServerTotal),
   badgeCls: tab === 'bot' && execNum(bSt.data && bSt.data.online_bot_stuck_total) > 0 ? 'is-red' : 'is-amber',
-  rightNodes: [refreshBtn],
+  rightNodes: topRightNodes,
  });
 
  const shell = execEl('div', 'exec-dw-shell');
@@ -497,6 +507,108 @@ function execDwRenderQueueDetail(host) {
    total: bSt.filteredTotal, offset: bSt.offset, count: items.length, limit: bSt.pageLimit, hasMore: bSt.hasMore, busy: bSt.loading,
    onPage: nextOff => { bSt.offset = nextOff; execDwSyncHistory('replace'); void loadExecBotDelivery({ offset: nextOff, orphanOffset: bSt.orphanOffset }); },
   }));
+
+  // Recoverable Quarantine Buffer Card (shown whenever quarantined non-critical items exist)
+  const qItems = Array.isArray(bSt.quarantined) ? bSt.quarantined : [];
+  const qTotal = execNum(bSt.quarantinedTotal || (bSt.data && bSt.data.quarantined_total));
+  if (qTotal > 0 || qItems.length > 0) {
+   const qCard = execEl('section', 'exec-dw-card');
+   qCard.id = 'execBotQuarantineSection';
+   qCard.dataset.execQuarantineCount = String(qTotal);
+   const qHead = execEl('div', 'exec-dw-controls');
+   const qHeadLeft = execEl('div', '');
+   qHeadLeft.append(
+    execEl('h2', 'exec-dw-card-title', execT('비핵심 아웃박스 격리 보관함 (' + qTotal + '건 · 복구 가능)', 'Quarantined Non-Critical Outbox (' + qTotal + ' · Recoverable)')),
+    execEl('p', 'exec-dw-card-sub', execT('delivered=0 상태로 보관되며 원문은 보존됩니다. 복구 시 즉시 활성 전달 큐로 돌아갑니다.', 'Held with delivered=0 and full text preserved. Restore returns items to active delivery queue.')),
+   );
+   const qHeadActs = execEl('div', 'exec-dw-row-acts');
+   const restoreAllBtn = execBtn('exec-cta-btn', execT('전체 복구', 'Restore all'), ev => {
+    openExecConfirmModal('quarantine_restore', { mode: 'all', count: qTotal }, ev.currentTarget);
+   }, { id: 'execQuarantineRestoreAllBtn', 'data-restore-all-quarantine': '1' });
+   restoreAllBtn.disabled = qTotal === 0 || bSt.busy;
+   const dismissAllQBtn = execBtn('exec-mini-btn', execT('전체 취소', 'Dismiss all'), ev => {
+    openExecConfirmModal('quarantine_dismiss', { mode: 'all', count: qTotal }, ev.currentTarget);
+   }, { id: 'execQuarantineDismissAllBtn', 'data-dismiss-all-quarantine': '1' });
+   dismissAllQBtn.disabled = qTotal === 0 || bSt.busy;
+   qHeadActs.append(restoreAllBtn, dismissAllQBtn);
+   qHead.append(qHeadLeft, qHeadActs);
+   qCard.append(qHead);
+
+   if (qItems.length > 0) {
+    const qWrap = execEl('div', 'exec-dw-table-wrap');
+    const qTable = execEl('table', 'exec-dw-table');
+    const qThead = document.createElement('thead');
+    const qHr = document.createElement('tr');
+    for (const [col, cls] of [
+     ['#ID', 'exec-dw-col-id'],
+     [execT('발신 → 봇 / 사유', 'From → Bot / Reason'), 'exec-dw-col-route'],
+     [execT('원문', 'Message'), 'exec-dw-col-body'],
+     [execT('원본 방', 'Source Room'), 'exec-dw-col-room'],
+     [execT('경과 / 시각', 'Age / Sent'), 'exec-dw-col-age'],
+     [execT('복구 / 취소', 'Actions'), 'exec-dw-col-acts'],
+    ]) {
+     const th = execEl('th', cls, col);
+     th.scope = 'col';
+     qHr.append(th);
+    }
+    qThead.append(qHr);
+    const qTbody = document.createElement('tbody');
+    for (const qm of qItems) {
+     const qRoom = execStr(qm.room_id).trim();
+     const targetRoom = qRoom || ('direct:' + execStr(qm.bot_id || qm.to_id));
+     const tr = document.createElement('tr');
+     tr.dataset.execQuarantinedMsgId = String(qm.message_id);
+
+     const routeWrap = execEl('div', '');
+     const rLine = execEl('div', 'exec-dw-route-line');
+     rLine.append(
+      execEl('span', '', execStr(qm.from_label || qm.from_id)),
+      execEl('span', 'exec-dw-route-arrow', '→'),
+      execEl('span', '', execStr(qm.to_label || qm.bot_id || qm.to_id)),
+     );
+     const rMeta = execEl('div', 'exec-dw-route-meta');
+     const reasonLbl = qm.reason === 'expired'
+      ? execT('TTL 만료 격리', 'Expired Quarantine')
+      : execT('초과 격리', 'Overflow Quarantine');
+     rMeta.append(execEl('span', 'exec-tag is-amber', reasonLbl));
+     routeWrap.append(rLine, rMeta);
+
+     const roomBtn = execEl('button', 'exec-dw-room-link');
+     roomBtn.type = 'button';
+     roomBtn.dataset.openRoomId = targetRoom;
+     roomBtn.append(execEl('span', '', execStr(qm.room_name || targetRoom)), execEl('code', '', qRoom || targetRoom));
+     roomBtn.addEventListener('click', () => execOpenRoomSafe(targetRoom));
+
+     const ageWrap = execEl('div', '');
+     ageWrap.append(execEl('span', 'exec-dw-age-main', execFormatAgeSec(qm.age_sec)), execEl('span', 'exec-dw-age-sub', execFormatTimeShort(qm.sent_at || qm.created_at)));
+
+     const acts = execEl('div', 'exec-dw-row-acts');
+     const restoreBtn = execBtn('exec-cta-btn', execT('복구', 'Restore'), ev => {
+      openExecConfirmModal('quarantine_restore', { mode: 'ids', ids: [Number(qm.message_id)], count: 1 }, ev.currentTarget);
+     }, { 'data-restore-quarantine-id': String(qm.message_id) });
+     restoreBtn.disabled = bSt.busy;
+     const dismissBtn = execBtn('exec-mini-btn', execT('취소', 'Dismiss'), ev => {
+      openExecConfirmModal('quarantine_dismiss', { mode: 'ids', ids: [Number(qm.message_id)], count: 1 }, ev.currentTarget);
+     }, { 'data-dismiss-quarantine-id': String(qm.message_id) });
+     dismissBtn.disabled = bSt.busy;
+     acts.append(restoreBtn, dismissBtn);
+
+     tr.append(
+      execDwCell('#ID', '#' + qm.message_id, 'exec-dw-col-id'),
+      execDwCell(execT('발신 → 봇', 'From → Bot'), routeWrap, 'exec-dw-col-route'),
+      execDwCell(execT('원문', 'Message'), execEl('p', 'exec-dw-body-text', execStr(qm.body || qm.preview)), 'exec-dw-col-body'),
+      execDwCell(execT('원본 방', 'Room'), roomBtn, 'exec-dw-col-room'),
+      execDwCell(execT('경과 / 시각', 'Age'), ageWrap, 'exec-dw-col-age'),
+      execDwCell(execT('조치', 'Actions'), acts, 'exec-dw-col-acts'),
+     );
+     qTbody.append(tr);
+    }
+    qTable.append(qThead, qTbody);
+    qWrap.append(qTable);
+    qCard.append(qWrap);
+   }
+   shell.append(qCard);
+  }
  } else {
   const orphans = bSt.orphans;
   const oTotal = execNum(bSt.orphanFilteredTotal != null ? bSt.orphanFilteredTotal : bSt.orphanTotal);
@@ -554,7 +666,16 @@ function execDwRenderQueueDetail(host) {
 
     const acts = execEl('div', 'exec-dw-row-acts');
     if (oRoom) acts.append(execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomSafe(oRoom), { 'data-open-room-id': oRoom }));
-    else acts.append(execEl('span', 'exec-dw-route-meta', execT('보존됨', 'Preserved')));
+    const dismissBtn = execBtn('exec-cta-btn', execT('정리', 'Dismiss'), ev => {
+     openExecConfirmModal('orphan_dismiss', {
+      mode: 'ids',
+      ids: [Number(orp.message_id)],
+      count: 1,
+      targetId: execStr(orp.to_id),
+     }, ev.currentTarget);
+    }, { 'data-dismiss-orphan-id': String(orp.message_id) });
+    dismissBtn.disabled = bSt.busy;
+    acts.append(dismissBtn);
 
     tr.append(
      execDwCell('#ID', '#' + orp.message_id, 'exec-dw-col-id'),
