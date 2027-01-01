@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -295,6 +296,31 @@ class OneTimeCommandTests(unittest.TestCase):
         self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
         fresh = env_file.read_text().split("CLAUDE_PEERS_BROKER_AUTH=")[1].strip()
         self.assertEqual(self.req("GET", "/api/peers", token=fresh)[0], 200)
+
+    def test_shutting_a_bot_out_ends_its_unused_command_too(self) -> None:
+        bot = self.add_bot("shut-out")
+        home = Path(self.files.name, "shut-out-home")
+        self.assertEqual(self.run_in(home, self.command_for(bot)).returncode, 0)
+        unused = self.command_for(bot, again=True)
+        status, cloud = self.req("POST", f"/api/peers/{bot['id']}/cloud-bootstrap", {})
+        self.assertIn(status, (200, 201), cloud)
+        cloud_path = "/bootstrap/" + re.search(r"/bootstrap/([A-Za-z0-9_-]+)", json.dumps(cloud)).group(1)
+
+        # The dashboard drops its own never used tokens; that must not touch the command.
+        status, spare = self.req("POST", f"/api/peers/{bot['id']}/tokens", {"label": "dashboard-onboarding"})
+        self.assertEqual(status, 201)
+        states = lambda: [row["status"] for row in self.req("GET", f"/api/peers/{bot['id']}/pairing")[1]["pairings"]]
+        self.req("DELETE", f"/api/peers/{bot['id']}/tokens/{spare['record']['id']}")
+        self.assertEqual(states(), ["ready", "claimed"])
+
+        token_id = next(row["id"] for row in self.tokens_of(bot) if not row["revoked_at"])
+        self.assertEqual(self.req("DELETE", f"/api/peers/{bot['id']}/tokens/{token_id}")[0], 200)
+        self.assertEqual(states(), ["revoked", "claimed"])
+        self.assertNotEqual(self.run_in(home, unused).returncode, 0)
+        self.assertNotEqual(self.req("GET", cloud_path)[0], 200)
+
+        # Making a new command afterwards is how the owner lets it back in.
+        self.assertEqual(self.run_in(home, self.command_for(bot, again=True)).returncode, 0)
 
     def test_it_connects_one_bot_once_and_leaves_the_rest_alone(self) -> None:
         bot = self.add_bot("맥 비서")

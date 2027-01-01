@@ -25319,7 +25319,15 @@ async function handlePeerTokensRoute(req: Request, method: string, peerId: strin
     );
   }
   if (method === "DELETE" && tokenIdRaw) {
+    const token = peerTokens.list(peer.id).find((row) => row.id === Number(tokenIdRaw));
     const revoked = peerTokens.revoke(peer.id, Number(tokenIdRaw));
+    // Shutting a bot out also ends the codes it could still trade for a new token.
+    // The dashboard's own clean-up of tokens it issued and nobody used is no shutting out.
+    const cleanUp = token?.label === "dashboard-onboarding" && !token.last_used_at;
+    if (revoked && !cleanUp) {
+      pairingBootstrap.revokeAllForPeer(peer.id);
+      for (const [code, entry] of cloudBootstrapTokens) if (entry.peerId === peer.id) cloudBootstrapTokens.delete(code);
+    }
     if (!revoked) return Response.json({ error: "not_found", message: "Active token not found" }, { status: 404 });
     return Response.json({ ok: true, peer_id: peer.id, revoked_id: Number(tokenIdRaw) });
   }
