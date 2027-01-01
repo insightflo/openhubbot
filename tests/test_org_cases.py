@@ -438,6 +438,16 @@ class CalledBackTests(OrgCasesCase):
         self.assertEqual(self.sqlite_all("SELECT act, state FROM org_corrections"), [("reconnect", "failed")])
         self.assertEqual([offer["act"] for offer in self.looked_at(first)[0]["can_fix"]], ["reassign"])
 
+    def test_with_several_owners_the_one_that_may_be_called_is_called(self) -> None:
+        self.alone()
+        task_id = self.cut_off("영상 제작")
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (self.other,))
+        self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([self.worker, self.other]), task_id))
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (self.worker,))
+        self.begin()
+        self.wait_state(f"task:{task_id}", "problem")
+        self.assertEqual(self.sqlite_all("SELECT act, bot_id FROM org_corrections"), [("reconnect", self.other)])
+
     def test_nobody_is_called_back_while_the_person_wants_to_be_asked(self) -> None:
         key = f"task:{self.cut_off('영상 제작')}"
         self.engine.answer = lambda case: {"key": case["key"], "verdict": "waiting", "check_after_hours": 12}

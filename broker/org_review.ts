@@ -610,7 +610,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         });
       }
       if (silent.length || area === "owner") {
-        const first = silent.find((item) => item.bot.id === woken?.bot_id)?.bot ?? silent[0]?.bot ?? workers[0];
+        const first = silent.find((item) => item.bot.id === woken?.bot_id)?.bot ?? workers.find((bot) => bot.id === gone) ?? silent[0]?.bot ?? workers[0];
+        // With several owners cut off, the one that is offered is the one to call.
+        if (gone && first && !first.outside && !first.muted) gone = first.id;
         const slotId = woken?.bot_id === first?.id ? woken?.id : undefined;
         if (first && !first.outside) {
           offers.push({
