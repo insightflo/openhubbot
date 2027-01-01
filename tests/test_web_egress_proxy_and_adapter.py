@@ -261,38 +261,80 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
               type EgressAuditEvent,
             } from __PROXY_MOD__;
 
-            // 1. Synthetic target HTTP + WebSocket + raw TCP echo server on loopback.
+            // 1. Synthetic target HTTP + WebSocket server on loopback (raw net.Server
+            // so WebSocket 101 upgrades work deterministically on Bun 1.3.x & 1.4.x).
             let originHits = 0;
             let seenHeaders: Record<string, unknown> = {};
-            const originServer = http.createServer((req, res) => {
-              originHits += 1;
-              seenHeaders = { ...req.headers };
-              if (req.url?.startsWith("/redirect-loopback")) {
-                res.writeHead(302, { Location: "http://127.0.0.1/secret" });
-                res.end();
-                return;
-              }
-              if (req.url?.startsWith("/redirect-imds")) {
-                res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
-                res.end();
-                return;
-              }
-              if (req.url?.startsWith("/oversized")) {
-                res.writeHead(200, { "Content-Type": "text/plain" });
-                res.end("A".repeat(40_000));
-                return;
-              }
-              res.writeHead(200, { "Content-Type": "text/plain" });
-              res.end("OK_SYNTHETIC_ORIGIN");
-            });
-            originServer.on("upgrade", (req, socket) => {
-              originHits += 1;
-              socket.write(
-                "HTTP/1.1 101 Switching Protocols\\r\\n" +
-                "Upgrade: websocket\\r\\n" +
-                "Connection: Upgrade\\r\\n\\r\\n"
-              );
-              socket.on("data", (buf) => socket.write(buf));
+            const originSockets = new Set<net.Socket>();
+            const originServer = net.createServer((socket) => {
+              originSockets.add(socket);
+              socket.once("close", () => originSockets.delete(socket));
+              socket.on("error", () => {});
+              let buf = Buffer.alloc(0);
+              const onData = (chunk: Buffer) => {
+                buf = Buffer.concat([buf, chunk]);
+                const endIdx = buf.indexOf("\\r\\n\\r\\n");
+                if (endIdx < 0) return;
+                socket.removeListener("data", onData);
+                const headLines = buf.subarray(0, endIdx).toString("latin1").split("\\r\\n");
+                const reqTarget = (headLines[0] ?? "").split(" ")[1] ?? "/";
+                const hdrs: Record<string, string> = {};
+                for (let i = 1; i < headLines.length; i += 1) {
+                  const ci = headLines[i].indexOf(":");
+                  if (ci > 0) hdrs[headLines[i].slice(0, ci).toLowerCase()] = headLines[i].slice(ci + 1).trim();
+                }
+                originHits += 1;
+                seenHeaders = { ...hdrs };
+                if (hdrs["upgrade"]?.toLowerCase() === "websocket") {
+                  socket.write(
+                    "HTTP/1.1 101 Switching Protocols\\r\\n" +
+                    "Upgrade: websocket\\r\\n" +
+                    "Connection: Upgrade\\r\\n\\r\\n"
+                  );
+                  const tail = buf.subarray(endIdx + 4);
+                  if (tail.length > 0) socket.write(tail);
+                  socket.on("data", (d) => socket.write(d));
+                  return;
+                }
+                if (reqTarget.startsWith("/redirect-loopback")) {
+                  socket.end(
+                    "HTTP/1.1 302 Found\\r\\n" +
+                    "Location: http://127.0.0.1/secret\\r\\n" +
+                    "Content-Length: 0\\r\\n" +
+                    "Connection: close\\r\\n\\r\\n"
+                  );
+                  return;
+                }
+                if (reqTarget.startsWith("/redirect-imds")) {
+                  socket.end(
+                    "HTTP/1.1 302 Found\\r\\n" +
+                    "Location: http://169.254.169.254/latest/meta-data/\\r\\n" +
+                    "Content-Length: 0\\r\\n" +
+                    "Connection: close\\r\\n\\r\\n"
+                  );
+                  return;
+                }
+                if (reqTarget.startsWith("/oversized")) {
+                  const big = "A".repeat(40_000);
+                  socket.end(
+                    "HTTP/1.1 200 OK\\r\\n" +
+                    "Content-Type: text/plain\\r\\n" +
+                    `Content-Length: ${big.length}\\r\\n` +
+                    "Connection: close\\r\\n\\r\\n" +
+                    big
+                  );
+                  return;
+                }
+                const okBody = "OK_SYNTHETIC_ORIGIN";
+                socket.end(
+                  "HTTP/1.1 200 OK\\r\\n" +
+                  "Content-Type: text/plain\\r\\n" +
+                  `Content-Length: ${okBody.length}\\r\\n` +
+                  "Connection: close\\r\\n\\r\\n" +
+                  okBody
+                );
+              };
+              socket.on("data", onData);
             });
             await new Promise<void>((resolve) => originServer.listen(0, "127.0.0.1", () => resolve()));
             const originPort = (originServer.address() as net.AddressInfo).port;
@@ -348,11 +390,22 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
 
             function rawProxyRequest(raw: string): Promise<string> {
               return new Promise((resolve, reject) => {
+                let settled = false;
+                const doneResolve = (val: string) => {
+                  if (settled) return;
+                  settled = true;
+                  resolve(val);
+                };
+                const doneReject = (err: Error) => {
+                  if (settled) return;
+                  settled = true;
+                  reject(err);
+                };
                 const sock = net.connect({ host: proxy.host, port: proxy.port });
                 const chunks: Buffer[] = [];
                 sock.setTimeout(2500, () => {
                   sock.destroy();
-                  resolve(Buffer.concat(chunks).toString("utf-8"));
+                  doneReject(new Error(`rawProxyRequest timed out; partial=${Buffer.concat(chunks).toString("utf-8")}`));
                 });
                 sock.on("connect", () => sock.write(raw));
                 sock.on("data", (d) => {
@@ -361,12 +414,12 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                   if (str.includes("\\r\\n\\r\\n")) {
                     if (str.startsWith("HTTP/1.1 200 Connection Established") || str.startsWith("HTTP/1.1 101 ")) {
                       sock.destroy();
-                      resolve(str);
+                      doneResolve(str);
                     }
                   }
                 });
-                sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-                sock.on("error", reject);
+                sock.on("end", () => doneResolve(Buffer.concat(chunks).toString("utf-8")));
+                sock.on("error", (err) => doneReject(err));
               });
             }
 
@@ -540,6 +593,7 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
               console.log(JSON.stringify({ ok: true, audit_events: auditEvents.length }));
             } finally {
               await proxy.close().catch(() => {});
+              for (const s of originSockets) s.destroy();
               originServer.close();
               tunnelTarget.close();
             }
@@ -2857,7 +2911,7 @@ sys.exit(2)
                   const [rawHead, rawBody] = rawRedirectResp.split("\\r\\n\\r\\n", 2);
                   if (
                     !rawHead.startsWith("HTTP/1.1 403") ||
-                    !/^x-openhubbot-egress-denied:\s*port_not_allowed$/im.test(rawHead)
+                    !/^x-openhubbot-egress-denied:\\s*port_not_allowed$/im.test(rawHead)
                   ) {{
                     throw new Error(`Expected 403 + X-OpenHubBot-Egress-Denied header, got: ${{rawHead}}`);
                   }}
