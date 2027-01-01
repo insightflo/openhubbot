@@ -470,6 +470,23 @@ class OrgCorrectionTests(OrgReviewCase):
         self.assertLess(wakeup_count, 3)
         self.assertNotEqual(skip_reason, "max_wakeups_reached")
 
+        # After the scheduler fires the first wakeup (wakeup_count=1), a subsequent check must not re-arm or reset wakeup_count.
+        prev_checked_at = str(self.sqlite_all("SELECT checked_at FROM org_corrections WHERE act = 'reconnect' ORDER BY id DESC LIMIT 1")[0][0])
+        self.sqlite_exec("UPDATE bot_schedules SET wakeup_count = 1, last_wakeup_at = ? WHERE id = ?", (ago(minutes=0), due))
+        self.sqlite_exec("UPDATE org_corrections SET check_at = ? WHERE act = 'reconnect'", (ago(minutes=1),))
+        _wait_for(
+            lambda: next(
+                (
+                    row
+                    for row in self.sqlite_all("SELECT checked_at FROM org_corrections WHERE act = 'reconnect' ORDER BY id DESC LIMIT 1")
+                    if str(row[0]) > prev_checked_at
+                ),
+                None,
+            ),
+            description="re-check after first wakeup",
+        )
+        self.assertEqual(self.wakes(due)[0], 1)
+
     def test_a_step_that_was_answered_was_not_slept_through(self) -> None:
         said = self.say(self.worker, "hubbot", "확인했습니다", ago(hours=1))
         self.slept_through(reply=said)
@@ -750,6 +767,148 @@ if (setSlotCalls !== 1) throw new Error(`expected setSlot NOT to be re-called af
 const corrAfterSecond = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
 if (corrAfterSecond.state !== "watching" || !corrAfterSecond.outcome.includes("다시 깨움") || JSON.parse(corrAfterSecond.before_json).woken_again !== expectedWokenIso) {{
   throw new Error(`expected stable state on subsequent check, got ${{JSON.stringify(corrAfterSecond)}}`);
+}}
+
+console.log("OK");
+"""
+        done = subprocess.run([bun, "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, 0, f"stdout={done.stdout}\nstderr={done.stderr}")
+        self.assertEqual(done.stdout.strip(), "OK")
+
+    def test_atomic_rollback_emits_no_ghost_sse_and_post_commit_restart_preserves_wakeup_count(self) -> None:
+        bun = shutil.which("bun")
+        self.assertIsNotNone(bun, "bun is required to run broker unit assertions")
+        module_path = (Path(__file__).resolve().parents[1] / "broker" / "org_corrections.ts").as_posix()
+        script = f"""
+import {{ Database }} from "bun:sqlite";
+import {{ createOrgCorrections, ensureOrgCorrectionsSchema }} from {json.dumps(module_path)};
+
+const nowMs = Date.parse("2027-01-01T18:00:00.000Z");
+const nowIso = new Date(nowMs).toISOString();
+const oldIso = new Date(nowMs - 30 * 3600_000).toISOString();
+const atIso = new Date(nowMs - 3600_000).toISOString();
+const spokeIso = new Date(nowMs - 10_000).toISOString();
+const dueIso = new Date(nowMs - 60_000).toISOString();
+
+function setupDb() {{
+  const db = new Database(":memory:");
+  ensureOrgCorrectionsSchema(db);
+  db.run("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, status TEXT, assignees_json TEXT, auto_created INTEGER, status_changed_by TEXT)");
+  db.run("CREATE TABLE bot_schedules (id INTEGER PRIMARY KEY, bot_id TEXT, status TEXT, scheduled_at TEXT, updated_at TEXT, updated_by TEXT, last_wakeup_reply_message_id INTEGER, wakeup_count INTEGER, last_wakeup_at TEXT, last_wakeup_skip_reason TEXT)");
+  db.run("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT, sent_at TEXT, from_kind TEXT)");
+  db.run("CREATE TABLE shared_states (bot_id TEXT, updated_at TEXT)");
+  db.run("CREATE TABLE activity_events (object_key TEXT, actor_id TEXT, created_at TEXT)");
+  db.run("INSERT INTO tasks VALUES (1, '배치', 'in_progress', '[\\"w1\\"]', 1, NULL)");
+  db.run("INSERT INTO bot_schedules VALUES (10, 'w1', 'pending', ?, ?, 'hubbot', NULL, 3, ?, 'max_wakeups_reached')", [oldIso, oldIso, oldIso]);
+  db.run("INSERT INTO messages (from_id, sent_at, from_kind) VALUES ('w1', ?, 'bot')", [spokeIso]);
+  db.run("INSERT INTO org_corrections (case_key, act, task_id, slot_id, bot_id, title, before_json, quote, reason, at, state, check_at) VALUES ('task:1', 'reconnect', 1, 10, 'w1', '배치', '{{\\"status\\":\\"in_progress\\"}}', 'q', 'r', ?, 'watching', ?)", [atIso, dueIso]);
+  return db;
+}}
+
+function makeTransactionalDeps(db, counters) {{
+  return {{
+    db,
+    mayAct: () => true,
+    listBots: () => [],
+    isHuman: () => false,
+    peerLabel: (id) => id,
+    closeTask: () => false,
+    setSlot: (slotId, patch, onBeforeCommit) => {{
+      counters.setSlotCalls += 1;
+      try {{
+        db.transaction(() => {{
+          db.run(
+            "UPDATE bot_schedules SET status = ?, scheduled_at = ?, wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_skip_reason = NULL WHERE id = ?",
+            [patch.status, patch.scheduled_at, slotId],
+          );
+          if (onBeforeCommit) onBeforeCommit();
+        }})();
+        counters.sseEmits += 1;
+        return true;
+      }} catch {{
+        return false;
+      }}
+    }},
+    bookSlot: () => null,
+    moveTask: () => false,
+    reconnect: () => true,
+    sendToBot: () => null,
+    hubBotId: "hubbot",
+  }};
+}}
+
+// Case A: failure during org_corrections update inside the combined transaction rolls back bot_schedules AND emits 0 SSE.
+{{
+  const db = setupDb();
+  db.run(`
+    CREATE TEMP TRIGGER abort_wake_outcome
+    BEFORE UPDATE OF outcome ON org_corrections
+    WHEN NEW.outcome LIKE '%다시 깨움%'
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated org_corrections failure');
+    END
+  `);
+  const counters = {{ setSlotCalls: 0, sseEmits: 0 }};
+  const oc = createOrgCorrections(makeTransactionalDeps(db, counters));
+  oc.check(nowMs);
+
+  const slot = db.query("SELECT scheduled_at, wakeup_count, last_wakeup_skip_reason FROM bot_schedules WHERE id = 10").get();
+  const corr = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+
+  if (counters.setSlotCalls !== 1) throw new Error(`expected 1 setSlot attempt, got ${{counters.setSlotCalls}}`);
+  if (counters.sseEmits !== 0) throw new Error(`expected 0 ghost SSE emits on rollback, got ${{counters.sseEmits}}`);
+  if (slot.scheduled_at !== oldIso || slot.wakeup_count !== 3 || slot.last_wakeup_skip_reason !== "max_wakeups_reached") {{
+    throw new Error(`expected bot_schedules rolled back completely, got ${{JSON.stringify(slot)}}`);
+  }}
+  if (corr.state !== "watching" || corr.outcome.includes("다시 깨움") || !corr.outcome.includes("깨우지 못함")) {{
+    throw new Error(`expected retry outcome without false wake claim, got ${{JSON.stringify(corr)}}`);
+  }}
+  if (JSON.parse(corr.before_json).woken_again) {{
+    throw new Error(`expected no woken_again on rollback, got ${{corr.before_json}}`);
+  }}
+}}
+
+// Case B: atomic commit + first wakeup increments wakeup_count (0 -> 1) + restart before bot reply -> 0 re-arms, 0 SSE, wakeup_count stays 1.
+{{
+  const db = setupDb();
+  const beforeRestart = {{ setSlotCalls: 0, sseEmits: 0 }};
+  const oc1 = createOrgCorrections(makeTransactionalDeps(db, beforeRestart));
+  oc1.check(nowMs);
+
+  if (beforeRestart.setSlotCalls !== 1 || beforeRestart.sseEmits !== 1) {{
+    throw new Error(`expected 1 atomic commit + 1 post-commit SSE, got ${{JSON.stringify(beforeRestart)}}`);
+  }}
+  const slotCommitted = db.query("SELECT scheduled_at, wakeup_count, last_wakeup_skip_reason FROM bot_schedules WHERE id = 10").get();
+  const corrCommitted = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+  if (slotCommitted.scheduled_at !== nowIso || slotCommitted.wakeup_count !== 0 || slotCommitted.last_wakeup_skip_reason !== null) {{
+    throw new Error(`expected re-armed slot after commit, got ${{JSON.stringify(slotCommitted)}}`);
+  }}
+  if (corrCommitted.state !== "watching" || !corrCommitted.outcome.includes("다시 깨움") || JSON.parse(corrCommitted.before_json).woken_again !== nowIso) {{
+    throw new Error(`expected woken_again committed atomically, got ${{JSON.stringify(corrCommitted)}}`);
+  }}
+
+  // Scheduler fires first wakeup before bot replies: wakeup_count increments 0 -> 1.
+  const firstWakeupIso = new Date(nowMs + 500).toISOString();
+  db.run("UPDATE bot_schedules SET wakeup_count = 1, last_wakeup_at = ? WHERE id = 10", [firstWakeupIso]);
+
+  // Restart with a fresh OrgCorrections instance and run check() (including forced-due check_at).
+  const afterRestart = {{ setSlotCalls: 0, sseEmits: 0 }};
+  const oc2 = createOrgCorrections(makeTransactionalDeps(db, afterRestart));
+  oc2.check(nowMs + 1000);
+  db.run("UPDATE org_corrections SET check_at = ? WHERE id = 1", [new Date(nowMs + 1500).toISOString()]);
+  oc2.check(nowMs + 2000);
+
+  const slotAfterRestart = db.query("SELECT scheduled_at, wakeup_count, last_wakeup_at FROM bot_schedules WHERE id = 10").get();
+  const corrAfterRestart = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+
+  if (afterRestart.setSlotCalls !== 0) throw new Error(`expected 0 re-arms after restart, got ${{afterRestart.setSlotCalls}}`);
+  if (afterRestart.sseEmits !== 0) throw new Error(`expected 0 SSE re-emits after restart, got ${{afterRestart.sseEmits}}`);
+  if (slotAfterRestart.wakeup_count !== 1 || slotAfterRestart.scheduled_at !== nowIso || slotAfterRestart.last_wakeup_at !== firstWakeupIso) {{
+    throw new Error(`expected wakeup_count=1 preserved across restart, got ${{JSON.stringify(slotAfterRestart)}}`);
+  }}
+  if (corrAfterRestart.state !== "watching" || !corrAfterRestart.outcome.includes("다시 깨움") || JSON.parse(corrAfterRestart.before_json).woken_again !== nowIso) {{
+    throw new Error(`expected org_corrections preserved across restart, got ${{JSON.stringify(corrAfterRestart)}}`);
+  }}
 }}
 
 console.log("OK");
