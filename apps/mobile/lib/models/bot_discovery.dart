@@ -69,6 +69,7 @@ class BotGuide {
     required this.command,
     required this.role,
     required this.steps,
+    required this.actionStep,
     required this.limits,
   });
 
@@ -85,6 +86,10 @@ class BotGuide {
   /// The role to register with for [BotGuideAction.register].
   final String role;
   final List<BotGuideStep> steps;
+
+  /// The step that is done here, with a button: registering, or copying the
+  /// command. `-1` when every step happens in the other app.
+  final int actionStep;
   final List<String> limits;
 
   /// `null` when this app does not know how to finish the guide.
@@ -101,6 +106,19 @@ class BotGuide {
     final register = raw['register'];
     final role = register is Map ? _text(register['role']) : '';
     if (action == BotGuideAction.register && role.isEmpty) return null;
+    final steps = [
+      for (final step in _maps(raw['steps']))
+        BotGuideStep(
+          title: _text(step['title']),
+          code: _text(step['code']),
+          note: _text(step['note']),
+        ),
+    ];
+    final at = raw['action_step'];
+    final actionStep = at is int && at >= 0 && at < steps.length ? at : -1;
+    final here =
+        action == BotGuideAction.register || action == BotGuideAction.runCommand;
+    if (here && actionStep < 0) return null;
     final limits = raw['limits'];
     return BotGuide(
       headline: _text(raw['headline']),
@@ -109,14 +127,8 @@ class BotGuide {
       action: action,
       command: _text(raw['command']),
       role: role,
-      steps: [
-        for (final step in _maps(raw['steps']))
-          BotGuideStep(
-            title: _text(step['title']),
-            code: _text(step['code']),
-            note: _text(step['note']),
-          ),
-      ],
+      steps: steps,
+      actionStep: actionStep,
       limits: [
         if (limits is List)
           for (final limit in limits) _text(limit),

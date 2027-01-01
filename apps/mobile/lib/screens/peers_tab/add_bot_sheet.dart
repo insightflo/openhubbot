@@ -145,6 +145,7 @@ class _AddBotSheetState extends State<_AddBotSheet> {
   void _open(_AddBotView view) => setState(() {
     _view = view;
     _error = null;
+    _copied = null;
   });
 
   void _restart() {
@@ -425,7 +426,6 @@ class _AddBotSheetState extends State<_AddBotSheet> {
 
   List<Widget> _buildGuide(ThemeData theme, BotGuide guide) {
     final registers = guide.action == BotGuideAction.register;
-    final runs = guide.action == BotGuideAction.runCommand;
     return [
       Semantics(
         liveRegion: true,
@@ -459,60 +459,68 @@ class _AddBotSheetState extends State<_AddBotSheet> {
             onCopy: () => _copy('step-$index', step.code),
           ),
         ],
-        const SizedBox(height: 12),
+        if (index == guide.actionStep) ...[
+          const SizedBox(height: 8),
+          ..._buildGuideAction(theme, guide),
+        ],
+        const SizedBox(height: 14),
       ],
-      if (registers || runs) ...[
-        TextField(
-          key: const ValueKey('add-bot-guide-name-field'),
-          controller: _nameCtrl,
-          enabled: !_busy,
-          onChanged: (_) => setState(() {
-            _error = null;
-            _copied = null;
-          }),
-          decoration: InputDecoration(
-            labelText: s.t('봇 이름 (한글 가능)', 'Bot Name'),
-          ),
-        ),
-        const SizedBox(height: 12),
-      ],
-      if (runs) ...[
-        _CopyBox(
-          s: s,
-          id: 'command',
-          text: _connectCommand(guide, includeToken: false),
-        ),
-        const SizedBox(height: 4),
-        _muted(
-          theme,
-          s.t(
-            '화면에는 허브 토큰을 가렸어요. 복사하면 들어가요.',
-            'The hub token is hidden here and included when you copy.',
-          ),
-        ),
-        const SizedBox(height: 10),
-        _primary(
-          'add-bot-copy-command-btn',
-          _copied == 'command'
-              ? s.t('복사했어요', 'Copied')
-              : s.t('연결 명령 복사', 'Copy the connect command'),
-          () => _copy('command', _connectCommand(guide, includeToken: true)),
-        ),
-      ],
-      if (registers)
-        _primary(
-          'add-bot-guide-register-btn',
-          s.t('등록하고 연결 글 받기', 'Register and get the setup text'),
-          () => unawaited(_register(guide)),
-        ),
       if (guide.limits.isNotEmpty) ...[
-        const SizedBox(height: 4),
         _title(s.t('알아 두세요', 'Good to know')),
         for (final limit in guide.limits) ...[
           const SizedBox(height: 4),
           _muted(theme, '· $limit'),
         ],
       ],
+    ];
+  }
+
+  /// What is done on this phone: registering the bot, or copying its command.
+  List<Widget> _buildGuideAction(ThemeData theme, BotGuide guide) {
+    final command = _connectCommand(guide, includeToken: true);
+    final shown = _connectCommand(guide, includeToken: false);
+    final runs = guide.action == BotGuideAction.runCommand;
+    return [
+      TextField(
+        key: const ValueKey('add-bot-guide-name-field'),
+        controller: _nameCtrl,
+        enabled: !_busy,
+        onChanged: (_) => setState(() {
+          _error = null;
+          _copied = null;
+        }),
+        decoration: InputDecoration(
+          labelText: s.t('봇 이름 (한글 가능)', 'Bot Name'),
+        ),
+      ),
+      const SizedBox(height: 10),
+      if (runs) ...[
+        _CopyBox(s: s, id: 'command', text: shown),
+        // A hub without a token has nothing to hide.
+        if (shown != command) ...[
+          const SizedBox(height: 4),
+          _muted(
+            theme,
+            s.t(
+              '화면에는 허브 토큰을 가렸어요. 복사하면 들어가요.',
+              'The hub token is hidden here and included when you copy.',
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
+        _primary(
+          'add-bot-copy-command-btn',
+          _copied == 'command'
+              ? s.t('복사했어요', 'Copied')
+              : s.t('연결 명령 복사', 'Copy the connect command'),
+          () => _copy('command', command),
+        ),
+      ] else
+        _primary(
+          'add-bot-guide-register-btn',
+          s.t('등록하고 연결 글 받기', 'Register and get the setup text'),
+          () => unawaited(_register(guide)),
+        ),
     ];
   }
 }

@@ -5022,6 +5022,7 @@ fn read_only_tool_names_match_action_set() {
         HubBotAction::BotSetupGuide {
             bot_reply: None,
             answers: json!({}),
+            lang: None,
         },
         HubBotAction::ListHostCapabilities { host_id: None },
         HubBotAction::ListMissions,

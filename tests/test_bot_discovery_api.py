@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import subprocess
 import unittest
+from unittest import mock
 
 from tests import test_peer_tokens
 from tests.test_bot_discovery import _run_node
@@ -71,6 +73,18 @@ import {{ botDiscoveryFirstText, parseBotReply }} from "./broker/bot_discovery.t
 console.log(JSON.stringify([{replies}.map(parseBotReply), botDiscoveryFirstText("ko"), botDiscoveryFirstText("en")]));""")
         self.assertEqual(hub, web)
 
+    def test_what_counts_as_a_secret(self) -> None:
+        filler = "a1B2c3D4" * 5
+        secrets = [prefix + filler for prefix in (
+            "sk-", "ohb_pt_", "ghp_", "ghs_", "github_pat_", "xoxb-", "AIza", "glpat-", "Bearer ", "password: ",
+        )] + ["-----BEGIN " + "RSA PRIVATE KEY-----", "me@" + "example.test"]
+        texts = json.dumps(secrets + list(REPLIES.values()))
+        web = _run_node(f"console.log(JSON.stringify({texts}.map(botDiscoveryContainsSecret)));")
+        hub = _run_bun(f"""import {{ looksSecret }} from "./broker/bot_discovery.ts";
+console.log(JSON.stringify({texts}.map(looksSecret)));""")
+        self.assertEqual(hub, web)
+        self.assertEqual(hub, [True] * len(secrets) + [False] * len(REPLIES))
+
 
 class BotDiscoveryRouteTests(unittest.TestCase):
     # The peer-token suite's broker and request helper, without running its tests again.
@@ -113,6 +127,9 @@ class BotDiscoveryRouteTests(unittest.TestCase):
         guide = self.find(answers={"product": "Muse"})["guide"]
         self.assertEqual(guide["alias"], "Muse-2")
         self.assertEqual(guide["register"], {"adapter": "mcp", "provider": "muse", "role": "muse"})
+        # Full-width letters count as the same name, as they do when registering.
+        self.req("POST", "/api/peers", {"alias": "ＧrokBot", "role": "grokbot"})
+        self.assertEqual(self.find(answers={"product": "GrokBot"})["guide"]["alias"], "GrokBot-2")
         status, made = self.req("POST", "/api/peers", {
             "alias": guide["alias"], "role": guide["register"]["role"], "kind": "service",
             "service_config": {"adapter": guide["register"]["adapter"], "provider": guide["register"]["provider"]},
@@ -132,6 +149,26 @@ class BotDiscoveryRouteTests(unittest.TestCase):
         self.assertEqual((found["state"], found["guide"]), ("unknown", None))
         self.assertEqual(self.find(answers={**said, "scheduled": "yes"})["guide"]["action"], "register")
 
+    def test_picking_a_product_always_settles_it(self) -> None:
+        reply = ("[봇 확인]\n제품 이름: 모름\n명령을 실행할 수 있나: 아니오\n외부 MCP 서버 주소를 추가할 수 있나: 아니오\n"
+                 "대화가 끝나도 계속 켜져 있나: 예\n봇 여러 개를 직접 만들어 돌리나: 아니오\n"
+                 "비밀값을 저장할 수 있나: 아니오\n정해진 시간에 실행할 수 있나: 아니오\n[끝]")
+        stuck = self.find(reply=reply)
+        self.assertEqual(stuck["state"], "unknown")
+        for product in stuck["products"]:
+            if not product["value"]:
+                continue
+            for answers in ({}, {"alwaysOn": "yes", "mcp": "no", "cmd": "no"}):
+                found = self.find(reply=reply, answers={**answers, "product": product["value"]})
+                self.assertEqual(found["state"], "guide", product)
+
+    def test_a_client_knows_which_step_is_its_own(self) -> None:
+        for product in PRODUCTS:
+            guide = self.find(answers={"product": product, "surface": "terminal"})["guide"]
+            own = guide["action"] in ("register", "run_command")
+            self.assertEqual(guide["action_step"] >= 0, own, product)
+            self.assertLess(guide["action_step"], len(guide["steps"]))
+
     def test_unreadable_and_secret_replies(self) -> None:
         found = self.find(reply=REPLIES["no form"])
         self.assertEqual(found["state"], "unreadable")
@@ -139,6 +176,11 @@ class BotDiscoveryRouteTests(unittest.TestCase):
         found = self.find(reply=REPLIES["form"] + "\n토큰: abcd1234efgh")
         self.assertEqual((found["state"], found["fields"], found["guide"]), ("secret", None, None))
         self.assertNotIn("abcd1234efgh", json.dumps(found))
+        # This hub's own token is refused in any shape, and free text from the bot is not repeated.
+        self.assertEqual(self.find(reply=f"제품은 {self.hub_token} 이야")["state"], "secret")
+        self.assertEqual(self.find(answers={"product": self.hub_token})["state"], "secret")
+        found = self.find(answers={"product": "Zorblax 9", "mcp": "yes", "cmd": "yes"})
+        self.assertNotIn("Zorblax", json.dumps(found))
 
     def test_odd_input_is_no_error(self) -> None:
         self.assertEqual(self.find(reply=5, answers=["x"], lang=7)["state"], "ask")
@@ -157,6 +199,24 @@ class BotDiscoveryRouteTests(unittest.TestCase):
         self.assertIn(status, (200, 201))
         self.assertEqual(self.req("GET", "/api/bot-discovery", token=issued["token"])[0], 403)
         self.assertEqual(self.req("GET", "/api/bot-discovery", token="wrong")[0], 401)
+
+
+class ConfiguredAddressTests(unittest.TestCase):
+    tearDownClass = classmethod(test_peer_tokens.PeerTokenTests.tearDownClass.__func__)
+    req = classmethod(test_peer_tokens.PeerTokenTests.req.__func__)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_PEERS_PUBLIC_URL": "http://[broken",
+            "CLAUDE_PEERS_PUBLIC_ORIGIN": "https://hub.example.test",
+        }):
+            test_peer_tokens.PeerTokenTests.setUpClass.__func__(cls)
+
+    def test_a_broken_setting_is_passed_over_for_the_next(self) -> None:
+        status, found = self.req("POST", "/api/bot-discovery", {"answers": {"product": "Claude"}})
+        self.assertEqual(status, 200)
+        self.assertIn("https://hub.example.test/mcp", [step["code"] for step in found["guide"]["steps"]])
 
 
 if __name__ == "__main__":

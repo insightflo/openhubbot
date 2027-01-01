@@ -823,6 +823,8 @@ pub enum HubBotAction {
         bot_reply: Option<String>,
         #[serde(default)]
         answers: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
     },
     ListHostCapabilities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2623,6 +2625,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "keeps_secrets": opt_str_schema("비밀값을 대화 밖에 안전하게 보관하나: yes, no, unknown"),
                     "runs_on_schedule": opt_str_schema("정해진 시간에 스스로 도나: yes, no, unknown"),
                     "runs_many_bots": opt_str_schema("그 컴퓨터에서 봇 여러 개를 돌리나: yes, no, unknown"),
+                    "lang": opt_str_schema("사용자가 쓰는 언어: ko(기본) 또는 en"),
                 }),
                 &[],
             ),
@@ -12053,9 +12056,11 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("방 생성", error),
             }
         }
-        HubBotAction::BotSetupGuide { bot_reply, answers } => {
-            bot_guide::execute(bot_reply.as_deref(), answers, broker).await
-        }
+        HubBotAction::BotSetupGuide {
+            bot_reply,
+            answers,
+            lang,
+        } => bot_guide::execute(bot_reply.as_deref(), answers, lang.as_deref(), broker).await,
         HubBotAction::ListHostCapabilities { host_id } => {
             let rows = match broker.list_peers().await {
                 Ok(rows) => rows,

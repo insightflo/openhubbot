@@ -25114,8 +25114,11 @@ function inferPublicOrigin(req: Request, url: URL): string {
 
 /** The address another app can reach this hub at, or "" when the request only shows a loopback one (HubBot's own calls). */
 function discoveryHubUrl(req: Request, url: URL): string {
-  const configured = (process.env.CLAUDE_PEERS_PUBLIC_URL ?? process.env.PEERS_PUBLIC_URL ?? "").trim();
-  const origin = /^https?:\/\//i.test(configured) ? new URL(configured).origin : inferPublicOrigin(req, url);
+  const env = process.env;
+  const configured = [env.CLAUDE_PEERS_PUBLIC_URL, env.PEERS_PUBLIC_URL, env.CLAUDE_PEERS_PUBLIC_ORIGIN]
+    .map((value) => (value ?? "").trim())
+    .find((value) => /^https?:\/\//i.test(value) && URL.canParse(value));
+  const origin = configured ? new URL(configured).origin : inferPublicOrigin(req, url);
   return /^https?:\/\/(?:127\.|localhost|\[::1\]|0\.0\.0\.0)/i.test(origin) ? "" : origin;
 }
 
@@ -25123,13 +25126,13 @@ function discoveryHubUrl(req: Request, url: URL): string {
 async function handleBotDiscovery(req: Request, url: URL): Promise<Response> {
   if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
   const input = req.method === "POST" ? await readJsonObject(req, { allowEmpty: true }) : {};
-  const names = db.query("SELECT alias FROM peers WHERE alias IS NOT NULL").all() as { alias: string }[];
   const found = discoverBot({
     reply: input.reply,
     answers: input.answers,
     lang: input.lang ?? url.searchParams.get("lang"),
     hubUrl: discoveryHubUrl(req, url),
-    aliases: names.map((row) => row.alias),
+    isTaken: (alias) => findAliasConflict(alias) !== null,
+    secrets: [HUB_TOKEN],
   });
   return Response.json(found, { headers: { "Cache-Control": "no-store" } });
 }

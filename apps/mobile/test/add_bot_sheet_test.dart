@@ -97,6 +97,7 @@ final Map<String, Object?> _museGuide = _guide({
   'action': 'register',
   'command': '',
   'register': {'adapter': 'mcp', 'provider': 'muse', 'role': 'muse'},
+  'action_step': 0,
   'steps': [
     {'title': '아래 이름으로 봇을 등록하세요', 'code': 'Muse-2', 'note': ''},
     {
@@ -120,6 +121,7 @@ final Map<String, Object?> _claudeGuide = _guide({
   'action': 'connect_in_app',
   'command': '',
   'register': null,
+  'action_step': -1,
   'steps': [
     {
       'title': '아래 주소를 붙여넣고 Continue를 누르세요',
@@ -138,7 +140,14 @@ Map<String, Object?> _commandGuide(String command) => _guide({
   'action': 'run_command',
   'command': command,
   'register': null,
+  'action_step': command == 'hermes' ? 1 : 0,
   'steps': [
+    if (command == 'hermes')
+      {
+        'title': 'Hermes의 API 서버를 먼저 켜세요',
+        'code': 'hermes gateway restart',
+        'note': '',
+      },
     {
       'title': '봇이 도는 컴퓨터의 터미널에서 연결 명령을 실행하세요',
       'code': '',
@@ -231,6 +240,7 @@ Future<void> _openSheet(
   double textScale = 1,
   bool dark = false,
   AppLanguage language = AppLanguage.ko,
+  String token = _token,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -246,7 +256,7 @@ Future<void> _openSheet(
   await controller.init();
   await controller.addAndActivateHub(
     url: 'https://hub.example.test',
-    token: _token,
+    token: token,
     name: 'Hub',
   );
   await tester.pumpWidget(
@@ -351,8 +361,21 @@ void main() {
       ),
       isNull,
     );
+    // Registering with no role, or with no step to put the button on.
     expect(
       BotDiscovery.tryParse(_guide({'headline': 'x', 'action': 'register'})),
+      isNull,
+    );
+    expect(
+      BotDiscovery.tryParse(
+        _guide({
+          'headline': 'x',
+          'action': 'register',
+          'register': {'role': 'muse'},
+          'steps': <Object>[],
+          'action_step': 0,
+        }),
+      ),
       isNull,
     );
   });
@@ -455,6 +478,20 @@ void main() {
       expect(hub.created, isNull);
       await tester.pumpWidget(const SizedBox());
     }
+  });
+
+  testWidgets('a hub without a token speaks of no hidden token', (
+    tester,
+  ) async {
+    await _openSheet(
+      tester,
+      _hubThat((_) => _commandGuide('cli')),
+      token: '',
+    );
+    await _pasteReply(tester);
+    final shown = tester.widget<Text>(_key('add-bot-copy-text-command'));
+    expect(shown.data, isNot(contains('CLAUDE_PEERS_BROKER_AUTH')));
+    expect(find.textContaining('허브 토큰을 가렸어요'), findsNothing);
   });
 
   testWidgets('what the hub refuses, or cannot tell, leaves a way on', (

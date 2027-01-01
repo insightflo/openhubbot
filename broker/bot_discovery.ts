@@ -53,6 +53,8 @@ export type DiscoveryGuide = {
   /** Fields for `POST /api/peers` for action register. Never holds a secret. */
   register: { adapter: "mcp"; provider: string; role: string } | null;
   steps: DiscoveryStep[];
+  /** The step a client puts its own button on (register, or copy the command), or -1. */
+  action_step: number;
   limits: string[];
 };
 
@@ -73,7 +75,8 @@ export type DiscoveryResult = {
   first_text: string;
   products: { value: string; label: string }[];
   questions: DiscoveryQuestion[];
-  fields: DiscoveryFields | null;
+  /** What was understood, without the product name: that is free text from the bot. */
+  fields: Omit<DiscoveryFields, "product"> | null;
   guide: DiscoveryGuide | null;
 };
 
@@ -121,7 +124,7 @@ const PRODUCTS: readonly [value: string, ko: string, en: string][] = [
 ];
 
 const SECRET_LIKE =
-  /(?:sk-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|ghp_[a-z0-9]{10,}|glpat-[a-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|bearer\s+\S{10,}|(?:api[_-]?key|password|secret|token|비밀번호|토큰)\s*[:=]\s*["']?(?!(?:모름|unknown|예|아니오|yes|no|true|false)(?:\s|$))[^\s"']{6,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i;
+  /(?:sk-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|ohb_pt_[a-z0-9_-]{10,}|gh[opsur]_[a-z0-9]{10,}|github_pat_[a-z0-9_]{10,}|xox[a-z]-[a-z0-9-]{10,}|AIza[a-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|glpat-[a-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|bearer\s+\S{10,}|(?:api[_-]?key|password|secret|token|비밀번호|토큰)\s*[:=]\s*["']?(?!(?:모름|unknown|예|아니오|yes|no|true|false)(?:\s|$))[^\s"']{6,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i;
 
 export function looksSecret(raw: string): boolean {
   return SECRET_LIKE.test(raw);
@@ -218,11 +221,10 @@ export function classifyBot(f: DiscoveryFields): Classified {
   return { branch: "unknown", rule: "insufficient_signals", baseAlias: "Bot", servicePreset: "web", needsQuestion };
 }
 
-export function uniqueBotAlias(base: string, taken: Iterable<string>): string {
-  const used = new Set([...taken].map((name) => name.trim().toLowerCase()));
-  if (!used.has(base.toLowerCase())) return base;
+export function uniqueBotAlias(base: string, isTaken: (alias: string) => boolean): string {
+  if (!isTaken(base)) return base;
   let n = 2;
-  while (used.has(`${base}-${n}`.toLowerCase())) n += 1;
+  while (isTaken(`${base}-${n}`)) n += 1;
   return `${base}-${n}`;
 }
 
@@ -290,9 +292,9 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
   const step = (title: string, code = "", note = ""): DiscoveryStep => ({ title, code, note });
   const guide = (
     part: Pick<DiscoveryGuide, "headline" | "reason" | "method" | "action" | "steps">
-      & Partial<Pick<DiscoveryGuide, "command" | "register" | "limits">>,
+      & Partial<Pick<DiscoveryGuide, "command" | "register" | "action_step" | "limits">>,
   ): DiscoveryGuide => ({
-    branch: c.branch, rule: c.rule, alias, command: "", register: null, limits: [], ...part,
+    branch: c.branch, rule: c.rule, alias, command: "", register: null, action_step: -1, limits: [], ...part,
   });
   const check = step(t("봇 목록에 새 이름이 온라인으로 보이면 끝나요", "You are done when the new name shows as online in the bot list"));
 
@@ -342,6 +344,7 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
         method: t("컴퓨터에서 명령 실행", "Run a command on its computer"),
         action: "run_command",
         command: c.branch,
+        action_step: c.branch === "hermes" ? 1 : 0,
         steps: [
           ...(c.branch === "hermes"
             ? [step(
@@ -378,6 +381,7 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
         method: t("봇 대화창에 연결 글 붙여넣기", "Paste the setup text into the bot's chat"),
         action: "register",
         register: { adapter: "mcp", provider, role: provider },
+        action_step: 0,
         steps: [
           step(t("아래 이름으로 봇을 등록하세요", "Register the bot with this name"), alias),
           step(t("등록하면 나오는 연결 글을 복사해 봇 대화창에 붙여넣으세요", "Copy the setup text that appears and paste it into the bot's chat")),
@@ -414,7 +418,9 @@ export function discoverBot(input: {
   answers?: unknown;
   lang?: unknown;
   hubUrl: string;
-  aliases: Iterable<string>;
+  isTaken: (alias: string) => boolean;
+  /** Values of this hub that must never be read, such as its own token. */
+  secrets?: readonly string[];
 }): DiscoveryResult {
   const lang: DiscoveryLang = input.lang === "en" ? "en" : "ko";
   const t = (ko: string, en: string) => (lang === "en" ? en : ko);
@@ -426,7 +432,9 @@ export function discoverBot(input: {
     ok: true, state, message, first_text: "", products: [], questions: [], fields: null, guide: null, ...part,
   });
   const product = typeof given.product === "string" ? given.product.trim().slice(0, 120) : "";
-  if (looksSecret(reply) || looksSecret(product)) {
+  const isSecret = (text: string) =>
+    looksSecret(text) || (input.secrets ?? []).some((secret) => secret !== "" && text.includes(secret));
+  if (isSecret(reply) || isSecret(product)) {
     return result("secret", t(
       "비밀번호나 토큰, 이메일처럼 보이는 글이 있어서 읽지 않았어요. 그 줄을 지우고 다시 넣어 주세요.",
       "Something looked like a password, token or email, so nothing was read. Remove that line and try again.",
@@ -434,8 +442,8 @@ export function discoverBot(input: {
   }
 
   const answered = new Set<string>();
-  const fields = (reply.trim() ? parseBotReply(reply) : null) ?? noFields();
-  const readable = reply.trim() !== "" && parseBotReply(reply) !== null;
+  const read = parseBotReply(reply);
+  const fields = read ?? noFields();
   if (product) {
     fields.product = product;
     answered.add("product");
@@ -451,12 +459,15 @@ export function discoverBot(input: {
     answered.add(key);
   }
 
+  // Named by the person, the Claude app is settled: "stays on" would only lead back to asking for the product.
+  if (/claude(?! code)/i.test(product)) fields.alwaysOn = "unknown";
+
   const start = {
     first_text: botDiscoveryFirstText(lang),
     products: PRODUCTS.map(([value, ko, en]) => ({ value, label: t(ko, en) })),
     questions: personQuestions(lang),
   };
-  if (!readable && answered.size === 0) {
+  if (!read && answered.size === 0) {
     return reply.trim()
       ? result("unreadable", t(
         "봇의 답에서 [봇 확인] 칸을 찾지 못했어요. 답을 통째로 다시 붙여넣거나 질문에 직접 답해 주세요.",
@@ -469,20 +480,21 @@ export function discoverBot(input: {
   }
 
   const found = classifyBot(fields);
+  const { product: _product, ...shown } = fields;
   if (found.branch !== "unknown") {
-    const alias = uniqueBotAlias(found.baseAlias, input.aliases);
+    const alias = uniqueBotAlias(found.baseAlias, input.isTaken);
     const guide = buildGuide(found, alias, input.hubUrl.replace(/\/+$/, ""), lang);
-    return result("guide", guide.headline, { fields, guide });
+    return result("guide", guide.headline, { fields: shown, guide });
   }
   // "Not sure" to one question is no dead end while another could still settle it.
   const asking = ([found.needsQuestion, "mcp", "cmd", "scheduled"] as const)
     .find((key) => key !== null && fields[key] === "unknown" && !answered.has(key));
   if (asking) {
     const next = question(asking, lang);
-    return result("question", next.title, { fields, questions: [next] });
+    return result("question", next.title, { fields: shown, questions: [next] });
   }
   return result("unknown", t(
     "아직 어떤 봇인지 확실하지 않아요. 봇의 제품 이름을 알려 주시거나 목록에서 직접 골라 주세요.",
     "It is not clear yet which bot this is. Tell me its product name, or pick it from the list.",
-  ), { fields, products: start.products });
+  ), { fields: shown, products: start.products });
 }
