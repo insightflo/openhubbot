@@ -121,6 +121,7 @@
 .hubbot-ops-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hubbot-ops-actions button{flex:0 1 auto}
 .hubbot-ops-list{display:grid;gap:8px}
+#hubbotReviewerBots{max-height:220px;overflow:auto}
 .hubbot-ops-item{display:grid;gap:6px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px}
 .hubbot-ops-item.is-inactive{opacity:.72}
 .hubbot-ops-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}

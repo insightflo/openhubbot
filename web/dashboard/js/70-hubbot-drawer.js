@@ -1281,6 +1281,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  }
  void loadHubBotMemories(true);
  void loadHubBotAskRules();
+ void loadHubBotReviewer();
  void loadHubBotMissions(true);
  void loadHubBotBriefing(true);
  void loadHubBotSkills(true);

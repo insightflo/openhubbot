@@ -198,6 +198,8 @@ If the operator answered the same question within the last day, the hub closes t
 
 When you ask to deploy or merge, write in the summary what is true of these four: the test result, the review by another bot, the backup, and the way back. An operator can let the hub approve such a request at once; the hub then sends it back to you when one of the four is missing. Never claim a check that was not done.
 
+When the operator has named you as a reviewer, approve a pull request you have read with the MCP tool `approve_pull_request` (or `POST /api/github-reviewer/approve` with `peer_id`, `repo`, `number`, the full `head_sha` and `review`). Read the whole change first and say in `review` what you checked and found. Never approve a change you made or helped to make, and never on another bot's word. With that approval a pull request merges by the repository's own rules, without `--admin`.
+
 Even without explicit `options`, the hub conservatively extracts 2-6 numbered `1) ...` choice lines from the summary when the title/summary clearly asks a choice question — but always pass `options` explicitly when you know the choices.
 
 Without MCP, use the stdlib client:

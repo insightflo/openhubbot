@@ -1592,6 +1592,31 @@ export function createVaultModule(deps: VaultModuleDeps) {
     audit({ entry_id: id, entry_name: row.name, action: "delete", actor: "human" });
   }
 
+  /** A secret the hub itself works with. No bot can use or lease it, and the owner sees it listed like any other. */
+  const own = {
+    /** Throws where the vault could not store anything. */
+    ready(): void {
+      checkPreconditions();
+      resolveMasterKey();
+    },
+    store(name: string, label: string, value: string): void {
+      const old = getEntryByName(name);
+      if (old) deleteEntry(old.id);
+      insertEntry({ name, label, kind: "token", value, allow_proxy: false, allow_lease: false, created_by: "hub" });
+    },
+    use(name: string, by: string): string {
+      const row = getEntryByName(name);
+      if (!row) throw new VaultHttpError(404, "vault_entry_not_found", "Vault entry not found");
+      const value = decryptVaultRow(resolveMasterKey().key, row);
+      audit({ entry_id: row.id, entry_name: row.name, action: "hub_use", actor: "hub", detail: by });
+      return value;
+    },
+    remove(name: string): void {
+      const row = getEntryByName(name);
+      if (row) deleteEntry(row.id);
+    },
+  };
+
   // --- Auth ------------------------------------------------------------------
 
   function requireHumanAuth(req: Request): Response | null {
@@ -2503,6 +2528,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
     insertEntry,
     patchEntry,
     deleteEntry,
+    own,
     proxyFetch,
     requestLease,
     createLeaseForApproval,
