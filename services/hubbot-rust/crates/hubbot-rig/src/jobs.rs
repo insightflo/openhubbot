@@ -8,6 +8,7 @@ use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::long_replies::clip_reply;
 use crate::redact::SecretRedactor;
 use crate::request_thread::RequestAnchor;
+use crate::tools::HUBBOT_ROOM_ID;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,30 @@ pub(crate) const RESUME_FLAG_BOT_REPORT: i64 = 2;
 /// Set by startup recovery and cleared when the resumed run is dispatched,
 /// which is when the recovery attempt is consumed.
 const RESUME_FLAG_PENDING: i64 = 4;
+/// Set when a job is resumed out of `waiting` (`resume_waiting_job` or the
+/// `register_detached` waiting-adoption path) so even a `detached_turn`
+/// multi-step goal recovers safely across a process restart.
+const RESUME_FLAG_RESUMED_FROM_WAITING: i64 = 8;
+/// Set when a multi-step job with unfinished steps parks in `waiting` after a
+/// transient error, and cleared on a clean `Completed` step transition. Bounds
+/// consecutive transient failures per step to 1 while keeping `recovery_attempts`
+/// strictly monotonic for audit telemetry.
+const RESUME_FLAG_TRANSIENT_RETRY_PENDING: i64 = 16;
+/// Set alongside `RESUME_FLAG_PENDING` when lease-expiry recovery already
+/// incremented `recovery_attempts` on requeue so `try_pump_queue` does not
+/// double-charge the same recovery attempt on dispatch.
+const RESUME_FLAG_ATTEMPT_COUNTED: i64 = 32;
+/// Set when a job settles through a genuine `TerminalOutcome::Completed` —
+/// the consuming turn actually ran to confirmed success. Only this bit
+/// (never `status = 'completed'` alone) lets stranded-inbox reconciliation
+/// mark queued rows `applied`; force completions and out-of-band closeouts
+/// (plan sync) leave it clear so their rows reconcile as `unapplied`.
+const RESUME_FLAG_COMPLETED_CONFIRMED: i64 = 64;
+
+/// Hard lifetime cap on total transient-error / restart recoveries for a
+/// multi-step goal so alternating partial progress and transient errors can
+/// never loop unboundedly.
+pub const MAX_MULTI_STEP_RECOVERY_ATTEMPTS: i64 = 3;
 
 /// Structured failure reason for expired leases on job kinds that must never
 /// be re-queued automatically (detached turns already delivered effects).
@@ -167,6 +192,12 @@ pub struct HubBotJobInput {
     pub request_anchor: Option<RequestAnchor>,
     #[serde(default, skip_serializing)]
     pub report_context: Option<BotReportTurnContext>,
+    /// Claimed durable pending-inbox keys (`hubbot_pending_report_inbox`)
+    /// this job will consume. In-memory routing metadata like
+    /// `report_context`: the keys themselves are only persisted through the
+    /// resume payload, never through the serialized job input.
+    #[serde(default, skip)]
+    pub(crate) inbox_report_keys: Vec<String>,
 }
 
 impl HubBotJobInput {
@@ -184,6 +215,7 @@ impl HubBotJobInput {
             is_bot_report_child: false,
             request_anchor: None,
             report_context: None,
+            inbox_report_keys: Vec::new(),
         }
     }
 
@@ -241,6 +273,13 @@ impl HubBotJobInput {
     /// deliberately in-memory only and is never written into the durable prompt.
     pub fn with_report_context(mut self, context: BotReportTurnContext) -> Self {
         self.report_context = Some(context);
+        self
+    }
+
+    /// Link this job to the claimed durable pending-inbox rows it consumes so
+    /// enqueue can mark them `queued` on this job atomically with the insert.
+    pub fn with_inbox_report_keys(mut self, report_keys: Vec<String>) -> Self {
+        self.inbox_report_keys = report_keys;
         self
     }
 }
@@ -633,6 +672,99 @@ pub struct BotReportTurnContext {
     /// Reports of this batch that carry files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_report_ids: Vec<i64>,
+}
+
+/// One durable pending bot-report inbox row (`hubbot_pending_report_inbox`).
+///
+/// Staging (claiming) a trusted report inserts this row atomically with the
+/// claim itself: the row's existence — in any status — is the dedupe marker,
+/// so a crash between claim and dispatch can never silently lose the report
+/// payload, and redelivery of the same report message id stays a no-op until
+/// the row is pruned behind the bot's reconciliation watermark. The payload
+/// columns carry everything the startup drain needs to rebuild the exact
+/// digestion batch: text, attachments, provenance, and the resolved goal
+/// binding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingReportInboxRow {
+    /// Unique dedupe key: `"{stable_bot_id}:{report_message_id}"`.
+    pub report_key: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub room_id: Option<String>,
+    pub origin_room_id: Option<String>,
+    pub origin_room_resolved: bool,
+    pub origin_outreach_id: Option<i64>,
+    /// Working-plan scope the report was bound to at claim time, if any.
+    pub goal_scope_key: Option<String>,
+    pub goal_instance_id: Option<String>,
+    /// Job the report was attached to (`status = 'queued'`), once dispatched.
+    pub target_job_id: Option<i64>,
+    pub report_message_id: i64,
+    pub text: String,
+    /// JSON array of `ReportFile` entries attached to this report.
+    pub attachments_json: String,
+    /// JSON array of the ids of file-carrying reports (this row's own id when
+    /// it carries attachments).
+    pub file_report_ids_json: String,
+    /// Built digestion prompt, recorded once the row is attached to a job.
+    pub followup_prompt: Option<String>,
+    /// Serialized `BotReportTurnContext`, recorded once attached to a job.
+    pub report_context_json: Option<String>,
+    /// `'pending'` (claimed, not dispatched) | `'queued'` (attached to a job)
+    /// | `'applied'` (consumed by a turn that settled in confirmed success)
+    /// | `'unapplied'` (the target job ended — failed, cancelled,
+    /// force-completed, or over budget — without executing the report;
+    /// never silently `applied`).
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub applied_at_ms: Option<i64>,
+}
+
+impl PendingReportInboxRow {
+    /// Canonical dedupe key from the stable bot id and the trusted report
+    /// message id.
+    pub fn report_key(bot_id: &str, report_message_id: i64) -> String {
+        format!("{}:{}", bot_id.trim(), report_message_id)
+    }
+}
+
+/// Durable attach metadata: which claimed inbox rows a job or turn will
+/// consume. Applied atomically with the job-row transition so the inbox can
+/// never disagree with the job state it is attached to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PendingReportAttach {
+    pub report_keys: Vec<String>,
+    pub followup_prompt: Option<String>,
+    pub report_context_json: Option<String>,
+}
+
+/// Crash-safe resume payload persisted on `hubbot_jobs.pending_resume_json`.
+///
+/// Written in the same SQLite transaction as the `waiting -> queued` commit
+/// (and at job insert for freshly spawned report jobs), then restored by
+/// restart recovery: the follow-up prompt, bot-report context, attachments
+/// metadata (`file_report_ids`), and request anchor all survive a crash that
+/// happens after the commit but before the in-memory executor closure runs.
+/// `inbox_report_keys` lets settlement mark exactly those inbox rows applied.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PendingResumePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_prompt_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_context: Option<BotReportTurnContext>,
+    #[serde(default)]
+    pub is_outreach_followup: bool,
+    #[serde(default)]
+    pub is_bot_report_child: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_anchor: Option<RequestAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_scope_override: Option<String>,
+    /// Claimed inbox rows this step will consume; settlement marks exactly
+    /// these keys applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbox_report_keys: Vec<String>,
 }
 
 const WORKING_PLAN_RENDER_CAP: usize = 3_500;
@@ -1040,6 +1172,9 @@ struct PoolInner {
     recovered: Mutex<HashSet<i64>>,
     /// Woken when a confirmation card was staged, answered or finished.
     cards_changed: tokio::sync::Notify,
+    /// Woken whenever any job changes lifecycle status (settled, waiting,
+    /// cancelled, or closed out-of-band by plan sync) so waiters never poll.
+    job_state_changed: tokio::sync::Notify,
 }
 
 impl PoolInner {
@@ -1078,14 +1213,15 @@ impl PoolInner {
                 let marked = conn.execute(
                     "UPDATE hubbot_jobs
                      SET status = ?1, started_at = ?2,
-                         recovery_attempts = recovery_attempts + (resume_flags & ?4 != 0),
-                         resume_flags = resume_flags & ~?4
+                         recovery_attempts = recovery_attempts + ((resume_flags & ?4 != 0) AND (resume_flags & ?5 = 0)),
+                         resume_flags = resume_flags & ~(?4 | ?5)
                      WHERE id = ?3 AND status = 'queued'",
                     params![
                         HubBotJobStatus::Running.as_str(),
                         format_time(now),
                         id,
-                        RESUME_FLAG_PENDING
+                        RESUME_FLAG_PENDING,
+                        RESUME_FLAG_ATTEMPT_COUNTED,
                     ],
                 )?;
                 if marked > 0
@@ -1209,73 +1345,209 @@ impl PoolInner {
     ) -> Result<bool, JobsError> {
         let now = Utc::now();
         {
-            let conn = self.lock_db();
-            let current = query_optional_record(&conn, id)?;
+            // ONE guard, ONE SQLite transaction: the `hubbot_jobs` status
+            // transition, the linked-plan bookkeeping, and the pending-inbox
+            // settlement below all commit atomically. No helper called in
+            // this scope may re-acquire `lock_db()` — the guard is already
+            // held here, so a recursive acquisition would self-deadlock the
+            // whole pool (PR #505).
+            let mut conn = self.lock_db();
+            let tx = conn.transaction()?;
+            let current = query_optional_record(&tx, id)?;
             let Some(current) = current else {
                 return Err(JobsError::NotFound(id));
             };
             if current.is_terminal() {
                 return Ok(false);
             }
-            let (status, result_summary, error, progress_detail, finished_at) = match terminal {
-                TerminalOutcome::Completed { summary } => {
-                    let linked_plan = linked_working_plan_for_job(&conn, &current)?;
+            let (current_recovery_attempts, current_resume_flags): (i64, i64) = tx.query_row(
+                "SELECT recovery_attempts, resume_flags FROM hubbot_jobs WHERE id = ?",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let (
+                status,
+                result_summary,
+                error,
+                progress_detail,
+                finished_at,
+                next_recovery_attempts,
+                next_resume_flags,
+                recovery_alert_pending,
+            ) = match terminal {
+                TerminalOutcome::Completed { ref summary } => {
+                    let linked_plan = linked_working_plan_for_job(&tx, &current)?;
                     if let Some(plan) = linked_plan
                         .as_ref()
                         .filter(|plan| plan.has_unfinished_steps())
                     {
                         (
                             HubBotJobStatus::Waiting,
-                            Some(summary),
+                            Some(summary.clone()),
                             None,
                             plan.waiting_progress_detail(),
                             None,
+                            // Keep recovery_attempts strictly monotonic for audit
+                            // telemetry; clear only the per-step transient retry
+                            // latch because this step succeeded cleanly. The
+                            // confirmed-completion bit records that this turn
+                            // genuinely ran to success — reconciliation may
+                            // trust it (and only it) to mark inbox rows applied.
+                            current_recovery_attempts,
+                            (current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING)
+                                | RESUME_FLAG_COMPLETED_CONFIRMED,
+                            false,
                         )
                     } else {
                         (
                             HubBotJobStatus::Completed,
-                            Some(summary),
+                            Some(summary.clone()),
                             None,
                             None,
                             Some(format_time(now)),
+                            current_recovery_attempts,
+                            (current_resume_flags & !RESUME_FLAG_TRANSIENT_RETRY_PENDING)
+                                | RESUME_FLAG_COMPLETED_CONFIRMED,
+                            false,
                         )
                     }
                 }
-                TerminalOutcome::ForceCompleted { summary } => (
+                TerminalOutcome::ForceCompleted { ref summary } => (
                     HubBotJobStatus::Completed,
-                    summary,
+                    summary.clone(),
                     None,
                     None,
                     Some(format_time(now)),
+                    current_recovery_attempts,
+                    // A force completion never executed the consuming turn,
+                    // so it can never confirm one.
+                    current_resume_flags
+                        & !(RESUME_FLAG_TRANSIENT_RETRY_PENDING | RESUME_FLAG_COMPLETED_CONFIRMED),
+                    false,
                 ),
-                TerminalOutcome::Failed { error } => (
-                    HubBotJobStatus::Failed,
-                    None,
-                    Some(error),
-                    None,
-                    Some(format_time(now)),
-                ),
-                TerminalOutcome::Cancelled { reason } => (
-                    HubBotJobStatus::Cancelled,
-                    None,
-                    Some(reason),
-                    None,
-                    Some(format_time(now)),
-                ),
+                TerminalOutcome::Failed { ref error } => {
+                    let linked_plan = linked_working_plan_for_job(&tx, &current)?;
+                    if let Some(plan) = linked_plan
+                        .as_ref()
+                        .filter(|plan| plan.has_unfinished_steps())
+                    {
+                        let step_retry_unused =
+                            current_resume_flags & RESUME_FLAG_TRANSIENT_RETRY_PENDING == 0;
+                        let lifetime_budget_left =
+                            current_recovery_attempts < MAX_MULTI_STEP_RECOVERY_ATTEMPTS;
+                        if is_transient_job_error(error)
+                            && step_retry_unused
+                            && lifetime_budget_left
+                        {
+                            (
+                                HubBotJobStatus::Waiting,
+                                None,
+                                Some(error.clone()),
+                                Some(transient_waiting_progress_detail(plan, error)),
+                                None,
+                                current_recovery_attempts.saturating_add(1),
+                                // A transient retry parks the turn — it did
+                                // NOT run to success, so the confirmed bit
+                                // must stay clear for reconciliation.
+                                (current_resume_flags | RESUME_FLAG_TRANSIENT_RETRY_PENDING)
+                                    & !RESUME_FLAG_COMPLETED_CONFIRMED,
+                                false,
+                            )
+                        } else {
+                            (
+                                HubBotJobStatus::Failed,
+                                None,
+                                Some(error.clone()),
+                                None,
+                                Some(format_time(now)),
+                                current_recovery_attempts,
+                                current_resume_flags & !RESUME_FLAG_COMPLETED_CONFIRMED,
+                                true,
+                            )
+                        }
+                    } else {
+                        (
+                            HubBotJobStatus::Failed,
+                            None,
+                            Some(error.clone()),
+                            None,
+                            Some(format_time(now)),
+                            current_recovery_attempts,
+                            current_resume_flags & !RESUME_FLAG_COMPLETED_CONFIRMED,
+                            false,
+                        )
+                    }
+                }
+                TerminalOutcome::Cancelled { ref reason } => {
+                    if let Some(plan) = linked_working_plan_for_job(&tx, &current)? {
+                        let _ = tx.execute(
+                            "DELETE FROM hubbot_working_plans
+                             WHERE scope_key = ? AND instance_id = ?",
+                            params![plan.scope_key, plan.instance_id],
+                        );
+                    }
+                    (
+                        HubBotJobStatus::Cancelled,
+                        None,
+                        Some(reason.clone()),
+                        None,
+                        Some(format_time(now)),
+                        current_recovery_attempts,
+                        current_resume_flags
+                            & !(RESUME_FLAG_TRANSIENT_RETRY_PENDING
+                                | RESUME_FLAG_COMPLETED_CONFIRMED),
+                        false,
+                    )
+                }
             };
-            let receipt = receipt.map(normalize_usage_receipt);
-            let receipt_values = receipt_sql_values(receipt.as_ref());
-            let trace_json = trace
-                .as_ref()
-                .and_then(|trace| serde_json::to_string(trace).ok());
-            let updated = conn.execute(
+            let merged_receipt = merge_usage_receipts(current.receipt.as_ref(), receipt);
+            let receipt_values = receipt_sql_values(merged_receipt.as_ref());
+            let effective_trace = trace.as_ref().or(current.trace.as_ref());
+            let trace_json = effective_trace.and_then(|trace| serde_json::to_string(trace).ok());
+            // A settle that leaves the job waiting for a transient retry keeps
+            // the resume payload: the retry still needs the follow-up prompt
+            // and report context that drove the failed step. Every other
+            // settle consumed that step, so the payload is cleared, and the
+            // inbox rows attached to this job settle with it in the SAME
+            // transaction below — never at claim time, and `applied` only
+            // for a turn that ran to confirmed success.
+            let keep_pending_resume = next_resume_flags & RESUME_FLAG_TRANSIENT_RETRY_PENDING != 0;
+            // Strict applied semantics (PR #505): ONLY a genuine
+            // `TerminalOutcome::Completed` marks the consumed rows `applied`.
+            // A transient failure parks them back in `pending` so the retry
+            // (or the next reopen's drain) re-applies them exactly once;
+            // every other terminal outcome — Failed, Cancelled,
+            // ForceCompleted, exhausted recovery budget — marks them
+            // explicitly `unapplied` so an unprocessed report is NEVER
+            // silently recorded as applied.
+            let inbox_settlement = match &terminal {
+                TerminalOutcome::Completed { .. } => PendingReportSettlement::Applied,
+                TerminalOutcome::ForceCompleted { .. } => PendingReportSettlement::Unapplied(
+                    "job force-completed without executing the report turn".to_owned(),
+                ),
+                TerminalOutcome::Cancelled { reason } => PendingReportSettlement::Unapplied(
+                    format!("job cancelled before consuming the report: {reason}"),
+                ),
+                TerminalOutcome::Failed { error } => {
+                    if keep_pending_resume {
+                        PendingReportSettlement::RetryPending
+                    } else {
+                        PendingReportSettlement::Unapplied(format!(
+                            "job failed before consuming the report: {error}"
+                        ))
+                    }
+                }
+            };
+            let updated = tx.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, progress_detail = ?, result_summary = ?, error = ?, finished_at = ?,
+                     recovery_attempts = ?, resume_flags = ?, recovery_alert_pending = ?,
                      input_tokens = ?, output_tokens = ?, total_tokens = ?,
                      tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
                      cost_usd = ?, cost_status = ?, trace_json = ?,
                      lease_owner = NULL, lease_expires_at_ms = NULL,
-                     heartbeat_at_ms = NULL
+                     heartbeat_at_ms = NULL,
+                     pending_resume_json = CASE WHEN ? THEN pending_resume_json ELSE NULL END
                  WHERE id = ? AND status IN ('queued','running','waiting')",
                 params![
                     status.as_str(),
@@ -1283,6 +1555,9 @@ impl PoolInner {
                     result_summary,
                     error,
                     finished_at,
+                    next_recovery_attempts,
+                    next_resume_flags,
+                    recovery_alert_pending,
                     receipt_values.input_tokens,
                     receipt_values.output_tokens,
                     receipt_values.total_tokens,
@@ -1293,14 +1568,21 @@ impl PoolInner {
                     receipt_values.cost_usd,
                     receipt_values.cost_status,
                     trace_json,
+                    keep_pending_resume,
                     id,
                 ],
             )?;
             if updated == 0 {
                 return Ok(false);
             }
+            // Same transaction as the status transition above: the job row
+            // and its inbox rows can never disagree, and a crash between the
+            // two is impossible — there is no "in between" left to crash in.
+            settle_pending_reports_tx(&tx, id, inbox_settlement)?;
+            tx.commit()?;
         }
         self.lock_running().remove(&id);
+        self.job_state_changed.notify_waiters();
 
         let record = self.require_job(id)?;
         if let Some(report) = self.report_for_terminal(&record)? {
@@ -1480,10 +1762,18 @@ impl WorkSessionPool {
                 live_turns: LiveTurnRegistry::default(),
                 recovered: Mutex::new(HashSet::new()),
                 cards_changed: tokio::sync::Notify::new(),
+                job_state_changed: tokio::sync::Notify::new(),
             }),
         };
         pool.recover_interrupted_jobs()?;
         Ok(pool)
+    }
+
+    /// Wait until any job changes lifecycle status. Callers should pin and
+    /// enable the returned future BEFORE inspecting SQLite state so no
+    /// transition can be missed.
+    pub(crate) fn job_state_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.job_state_changed.notified()
     }
 
     /// Live execution telemetry registry (in memory only).
@@ -1492,10 +1782,12 @@ impl WorkSessionPool {
     }
 
     /// Settle rows orphaned by a previous process. `background` / `routine`
-    /// rows with recovery budget go back to `queued`; over budget they fail
-    /// and are flagged for a CEO alert. `detached_turn` rows always fail
-    /// (their effects were already delivered live). Returns the number of
-    /// rows changed.
+    /// rows — plus `detached_turn` rows that were resumed from `waiting` or
+    /// carry an unfinished linked working plan — go back to `queued` when
+    /// recovery budget remains; over budget they fail and are flagged for a
+    /// CEO alert. Plain one-shot `detached_turn` rows fail immediately without
+    /// re-queueing (their effects were already delivered live). Returns the
+    /// number of rows changed.
     pub fn recover_interrupted_jobs(&self) -> Result<usize, JobsError> {
         let mut live: HashSet<i64> = self.inner.lock_running().keys().copied().collect();
         live.extend(self.inner.lock_queue().iter().map(|queued| queued.id));
@@ -1510,14 +1802,16 @@ impl WorkSessionPool {
         let tx = conn.transaction()?;
         let rows = {
             let mut statement = tx.prepare(
-                "SELECT id, kind, recovery_attempts FROM hubbot_jobs
+                "SELECT id, kind, status, recovery_attempts, resume_flags FROM hubbot_jobs
                  WHERE status IN ('queued', 'running') ORDER BY id",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -1525,20 +1819,32 @@ impl WorkSessionPool {
         let finished_at = format_time(Utc::now());
         let mut changed = 0;
         let mut requeued = Vec::new();
-        for (id, kind, attempts) in rows {
+        for (id, kind, status, attempts, resume_flags) in rows {
             if live.contains(&id) {
                 continue;
             }
-            let resumable = kind != HubBotJobKind::DetachedTurn.as_str();
-            changed += if resumable && attempts < DEFAULT_MAX_RECOVERY_ATTEMPTS {
+            let resumable = is_job_resumable_on_restart(&tx, id, &kind, resume_flags)?;
+            let already_requeued_for_dispatch = status == "queued"
+                && (resume_flags & (RESUME_FLAG_PENDING | RESUME_FLAG_ATTEMPT_COUNTED))
+                    == (RESUME_FLAG_PENDING | RESUME_FLAG_ATTEMPT_COUNTED);
+            if resumable && already_requeued_for_dispatch {
+                // Lease recovery already queued and charged this row before
+                // the restart; preserve it ready for `resumable_jobs()` without
+                // consuming another attempt or failing it prematurely.
+                requeued.push(id);
+                continue;
+            }
+            let max_attempts =
+                effective_recovery_budget(&tx, id, resume_flags, DEFAULT_MAX_RECOVERY_ATTEMPTS)?;
+            changed += if resumable && attempts < max_attempts {
                 requeued.push(id);
                 tx.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'queued', resume_flags = resume_flags | ?,
+                     SET status = 'queued', resume_flags = (resume_flags | ?) & ~?,
                          error = NULL, progress_detail = NULL,
                          lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
                      WHERE id = ?",
-                    params![RESUME_FLAG_PENDING, id],
+                    params![RESUME_FLAG_PENDING, RESUME_FLAG_ATTEMPT_COUNTED, id],
                 )?
             } else {
                 let error = if resumable {
@@ -1564,15 +1870,33 @@ impl WorkSessionPool {
     /// Re-queued rows that still have no executor in this process.
     pub fn resumable_jobs(&self) -> Result<Vec<HubBotJobRecord>, JobsError> {
         let queued: HashSet<i64> = self.inner.lock_queue().iter().map(|job| job.id).collect();
-        let ids = self.select_job_ids(&format!(
-            "SELECT id FROM hubbot_jobs
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(&format!(
+            "SELECT id, kind, resume_flags FROM hubbot_jobs
              WHERE status = 'queued' AND resume_flags & {RESUME_FLAG_PENDING} != 0
-               AND kind IN ('background', 'routine') ORDER BY id"
+             ORDER BY id"
         ))?;
-        ids.into_iter()
-            .filter(|id| !queued.contains(id))
-            .map(|id| self.inner.require_job(id))
-            .collect()
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut resumable = Vec::new();
+        for (id, kind, resume_flags) in rows {
+            if queued.contains(&id) {
+                continue;
+            }
+            if is_job_resumable_on_restart(&conn, id, &kind, resume_flags)?
+                && let Some(record) = query_optional_record(&conn, id)?
+            {
+                resumable.push(record);
+            }
+        }
+        Ok(resumable)
     }
 
     /// Attach a fresh executor to a re-queued row and schedule it.
@@ -1669,11 +1993,29 @@ impl WorkSessionPool {
         // Read before the database lock: a turn's lock always comes first.
         let request_message_id = current_request_message_id();
         let id = {
-            let conn = self.inner.lock_db();
-            let id = insert_job_row(&conn, &input, HubBotJobStatus::Queued, false)?;
+            let mut conn = self.inner.lock_db();
+            let tx = conn.transaction()?;
+            let id = insert_job_row(&tx, &input, HubBotJobStatus::Queued, false)?;
             if is_card_job(&input) {
-                insert_progress_row(&conn, id, request_message_id)?;
+                insert_progress_row(&tx, id, request_message_id)?;
             }
+            // Same transaction as the insert: the claimed inbox rows become
+            // `queued` on this job, and the resume payload names them, so a
+            // crash between commit and executor start re-attaches the exact
+            // report batch instead of double-digesting it.
+            attach_pending_reports_tx(
+                &tx,
+                id,
+                &PendingReportAttach {
+                    report_keys: input.inbox_report_keys.clone(),
+                    followup_prompt: Some(input.prompt.clone()),
+                    report_context_json: input
+                        .report_context
+                        .as_ref()
+                        .and_then(|context| serde_json::to_string(context).ok()),
+                },
+            )?;
+            tx.commit()?;
             id
         };
         let (steering_tx, steering_rx) = steering_channel();
@@ -1726,9 +2068,10 @@ impl WorkSessionPool {
             if let Some(waiting) = waiting_match {
                 let updated = conn.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'running', finished_at = NULL, progress_detail = NULL, error = NULL
+                     SET status = 'running', finished_at = NULL, progress_detail = NULL,
+                         error = NULL, resume_flags = resume_flags | ?
                      WHERE id = ? AND status = 'waiting'",
-                    params![waiting.id],
+                    params![RESUME_FLAG_RESUMED_FROM_WAITING, waiting.id],
                 )?;
                 if updated == 1 {
                     if let Err(error) = acquire_job_lease(
@@ -1803,9 +2146,34 @@ impl WorkSessionPool {
     where
         E: JobExecutor,
     {
+        self.resume_waiting_job_with_payload(id, steering_note, None, executor)
+    }
+
+    /// Resume a `waiting` job while persisting the crash-safe resume intent
+    /// (`hubbot_jobs.pending_resume_json`) and the claimed inbox-row attach
+    /// in the SAME SQLite transaction as the `waiting -> queued` commit.
+    ///
+    /// A crash after that commit but before the in-memory executor closure
+    /// runs leaves the job `queued` with the full resume payload on disk:
+    /// restart recovery ([`crate::engine`]) restores the follow-up prompt,
+    /// bot-report context, attachments metadata, and request anchor instead
+    /// of falling back to the job's original prompt, and settlement marks
+    /// exactly the attached inbox rows `applied`. `pending_resume` of `None`
+    /// keeps any previously persisted resume intent untouched.
+    pub(crate) fn resume_waiting_job_with_payload<E>(
+        &self,
+        id: i64,
+        steering_note: Option<&str>,
+        pending_resume: Option<&PendingResumePayload>,
+        executor: E,
+    ) -> Result<HubBotJobRecord, JobsError>
+    where
+        E: JobExecutor,
+    {
         {
-            let conn = self.inner.lock_db();
-            let current = query_optional_record(&conn, id)?.ok_or(JobsError::NotFound(id))?;
+            let mut conn = self.inner.lock_db();
+            let tx = conn.transaction()?;
+            let current = query_optional_record(&tx, id)?.ok_or(JobsError::NotFound(id))?;
             if current.status != HubBotJobStatus::Waiting {
                 return Err(JobsError::NotActive(id));
             }
@@ -1819,16 +2187,45 @@ impl WorkSessionPool {
             } else {
                 current.steering_notes_json.clone()
             };
-            let updated = conn.execute(
+            let pending_resume_json = match pending_resume {
+                Some(payload) => serde_json::to_string(payload)?,
+                // `NULL` keeps any previously persisted resume intent intact
+                // (see the `COALESCE` below) — a plain resume never wipes a
+                // durable follow-up a crash left queued.
+                None => String::new(),
+            };
+            let updated = tx.execute(
                 "UPDATE hubbot_jobs
-                 SET status = 'queued', finished_at = NULL, progress_detail = NULL,
-                     error = NULL, steering_notes_json = ?
-                 WHERE id = ? AND status = 'waiting'",
-                params![notes_json, id],
+                     SET status = 'queued', finished_at = NULL, progress_detail = NULL,
+                         error = NULL, steering_notes_json = ?,
+                         pending_resume_json = COALESCE(NULLIF(?, ''), pending_resume_json),
+                         resume_flags = resume_flags | ?
+                     WHERE id = ? AND status = 'waiting'",
+                params![
+                    notes_json,
+                    pending_resume_json,
+                    RESUME_FLAG_RESUMED_FROM_WAITING,
+                    id
+                ],
             )?;
             if updated == 0 {
                 return Err(JobsError::NotActive(id));
             }
+            if let Some(payload) = pending_resume {
+                attach_pending_reports_tx(
+                    &tx,
+                    id,
+                    &PendingReportAttach {
+                        report_keys: payload.inbox_report_keys.clone(),
+                        followup_prompt: payload.turn_prompt_override.clone(),
+                        report_context_json: payload
+                            .report_context
+                            .as_ref()
+                            .and_then(|context| serde_json::to_string(context).ok()),
+                    },
+                )?;
+            }
+            tx.commit()?;
         }
         let (steering_tx, steering_rx) = steering_channel();
         self.inner.lock_queue().push_back(QueuedJob {
@@ -1884,6 +2281,20 @@ impl WorkSessionPool {
         let scope_key = validate_scope_key(scope_key)?;
         let conn = self.inner.lock_db();
         find_waiting_job_for_plan_conn(&conn, &scope_key, instance_id)
+    }
+
+    /// Find the newest open (`waiting`, `running`, or `queued`) job linked to
+    /// `(scope_key, instance_id)`. Prefers `waiting` when present so callers
+    /// can resume directly, otherwise returns an active `running`/`queued` job
+    /// so concurrent bot reports steer or sequence onto the same goal card.
+    pub fn find_open_job_for_plan(
+        &self,
+        scope_key: &str,
+        instance_id: Option<&str>,
+    ) -> Result<Option<HubBotJobRecord>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let conn = self.inner.lock_db();
+        find_open_job_for_plan_conn(&conn, &scope_key, instance_id)
     }
 
     /// Find the newest `waiting` job in `room_id` whose linked working plan is
@@ -2000,6 +2411,7 @@ impl WorkSessionPool {
                 return self.inner.require_job(id);
             }
         }
+        self.inner.job_state_changed.notify_waiters();
         self.inner.require_job(id)
     }
 
@@ -2333,7 +2745,7 @@ impl WorkSessionPool {
                  WHERE scope_key = ? AND instance_id = ? AND revision = ?",
                 params![scope_key, existing.instance_id, existing.revision],
             )?;
-            sync_waiting_jobs_for_plan_tx(
+            let completed_waiting_ids = sync_waiting_jobs_for_plan_tx(
                 &tx,
                 &scope_key,
                 Some(existing.instance_id.as_str()),
@@ -2341,6 +2753,8 @@ impl WorkSessionPool {
                 &format_time(Utc::now()),
             )?;
             tx.commit()?;
+            drop(conn);
+            self.emit_batch_reports_for_completed_jobs(&completed_waiting_ids);
             return Ok(None);
         }
 
@@ -2397,7 +2811,7 @@ impl WorkSessionPool {
                 plan.updated_at,
             ],
         )?;
-        sync_waiting_jobs_for_plan_tx(
+        let completed_waiting_ids = sync_waiting_jobs_for_plan_tx(
             &tx,
             &scope_key,
             prev_instance_id
@@ -2407,6 +2821,8 @@ impl WorkSessionPool {
             &format_time(Utc::now()),
         )?;
         tx.commit()?;
+        drop(conn);
+        self.emit_batch_reports_for_completed_jobs(&completed_waiting_ids);
         Ok(Some(plan))
     }
 
@@ -2519,7 +2935,7 @@ impl WorkSessionPool {
                 binding.revision,
             ],
         )?;
-        sync_waiting_jobs_for_plan_tx(
+        let completed_waiting_ids = sync_waiting_jobs_for_plan_tx(
             &tx,
             &scope_key,
             Some(binding.instance_id.as_str()),
@@ -2527,7 +2943,31 @@ impl WorkSessionPool {
             &format_time(Utc::now()),
         )?;
         tx.commit()?;
+        drop(conn);
+        self.emit_batch_reports_for_completed_jobs(&completed_waiting_ids);
         Ok(plan)
+    }
+
+    /// Emit consolidated batch reports for any batched `waiting` jobs that were
+    /// closed out-of-band by a working-plan completion or clear so batches
+    /// never get stuck waiting on a silently completed member.
+    fn emit_batch_reports_for_completed_jobs(&self, completed_ids: &[i64]) {
+        if !completed_ids.is_empty() {
+            self.inner.job_state_changed.notify_waiters();
+        }
+        for &job_id in completed_ids {
+            let Ok(record) = self.inner.require_job(job_id) else {
+                continue;
+            };
+            if record
+                .batch_id
+                .as_deref()
+                .is_some_and(|batch| !batch.trim().is_empty())
+                && let Ok(Some(report)) = self.inner.report_for_terminal(&record)
+            {
+                self.inner.emit_or_defer(report);
+            }
+        }
     }
 
     /// Find every active/blocked unfinished plan step owned by one stable bot id.
@@ -2979,42 +3419,295 @@ impl WorkSessionPool {
             return Ok(false);
         }
 
-        let mut statement = tx.prepare(
-            "SELECT report_id, bot_id FROM hubbot_report_reconciliations ORDER BY report_id DESC",
+        prune_report_reconciliations(&tx)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Stage (claim) one trusted bot report into the durable pending inbox.
+    ///
+    /// Unlike [`Self::claim_report_reconciliation`], which only records the
+    /// dedupe ledger, this atomically persists the full report payload —
+    /// text, attachments, provenance, and the goal binding resolved at claim
+    /// time — as a `pending` inbox row in the SAME transaction as the
+    /// reconciliation claim. The row's existence in ANY status is the dedupe
+    /// marker (together with the legacy reconciliation row), so:
+    ///
+    /// * a crash between claim and dispatch never silently drops the report —
+    ///   startup drains `pending` rows and applies them exactly once;
+    /// * redelivery of the same report message id stays a no-op in every
+    ///   state (`pending`, `queued`, `applied`, `unapplied`, or legacy
+    ///   reconciled);
+    /// * the row only becomes `applied` when the job that consumed it
+    ///   settles in confirmed success (never at claim time); a transient
+    ///   failure keeps it `pending` for retry, and a terminal
+    ///   failure/cancellation/force-completion marks it `unapplied`.
+    pub fn stage_pending_report(&self, row: &PendingReportInboxRow) -> Result<bool, JobsError> {
+        let bot_id = row.bot_id.trim();
+        if row.report_message_id <= 0 || bot_id.is_empty() {
+            return Ok(false);
+        }
+        let expected_key = PendingReportInboxRow::report_key(bot_id, row.report_message_id);
+        if row.report_key != expected_key {
+            return Err(JobsError::Validation(format!(
+                "pending report inbox key mismatch: {} != {}",
+                row.report_key, expected_key
+            )));
+        }
+        let claim_scope = match row.goal_scope_key.as_deref() {
+            Some(scope) => validate_scope_key(scope)?,
+            None => HUBBOT_ROOM_ID.to_owned(),
+        };
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let watermark = tx
+            .query_row(
+                "SELECT min_retained_report_id FROM hubbot_report_watermarks WHERE bot_id = ?",
+                params![bot_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if row.report_message_id <= watermark {
+            tx.commit()?;
+            return Ok(false);
+        }
+        // Dedupe against BOTH the legacy reconciliation ledger (existing rows
+        // are treated as already applied) and the durable inbox itself.
+        let legacy_claimed = tx
+            .query_row(
+                "SELECT 1 FROM hubbot_report_reconciliations WHERE report_id = ?",
+                params![row.report_message_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if legacy_claimed.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let inbox_claimed = tx
+            .query_row(
+                "SELECT 1 FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![row.report_key],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if inbox_claimed.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO hubbot_report_reconciliations (
+                report_id, bot_id, scope_key, processed_at
+             ) VALUES (?, ?, ?, ?)",
+            params![row.report_message_id, bot_id, claim_scope, now],
+        )?;
+        tx.execute(
+            "INSERT INTO hubbot_pending_report_inbox (
+                report_key, bot_id, bot_name, room_id, origin_room_id,
+                origin_room_resolved, origin_outreach_id, goal_scope_key,
+                goal_instance_id, target_job_id, report_message_id, text,
+                attachments_json, file_report_ids_json, followup_prompt,
+                report_context_json, status, created_at_ms, updated_at_ms,
+                applied_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, NULL)",
+            params![
+                row.report_key,
+                bot_id,
+                if row.bot_name.trim().is_empty() {
+                    bot_id
+                } else {
+                    row.bot_name.trim()
+                },
+                row.room_id,
+                row.origin_room_id,
+                row.origin_room_resolved,
+                row.origin_outreach_id,
+                row.goal_scope_key,
+                row.goal_instance_id,
+                row.report_message_id,
+                row.text,
+                row.attachments_json,
+                row.file_report_ids_json,
+                now,
+                now,
+            ],
+        )?;
+        prune_report_reconciliations(&tx)?;
+        // Applied inbox rows behind this bot's watermark can no longer be
+        // redelivered (the claim above rejects them), so prune them with the
+        // same bounds the reconciliation ledger uses. `pending`/`queued`
+        // rows are never deleted: they are still awaiting application.
+        tx.execute(
+            "DELETE FROM hubbot_pending_report_inbox
+             WHERE bot_id = ? AND status = 'applied' AND report_message_id <= ?",
+            params![bot_id, watermark],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Durable pending-inbox rows still awaiting application, oldest first.
+    /// `pending` rows were claimed but never dispatched (crash between claim
+    /// and dispatch, or a dispatch that gave up after bounded retries); they
+    /// drain on every engine reopen.
+    pub fn drainable_pending_reports(&self) -> Result<Vec<PendingReportInboxRow>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT report_key, bot_id, bot_name, room_id, origin_room_id,
+                    origin_room_resolved, origin_outreach_id, goal_scope_key,
+                    goal_instance_id, target_job_id, report_message_id, text,
+                    attachments_json, file_report_ids_json, followup_prompt,
+                    report_context_json, status, created_at_ms, updated_at_ms,
+                    applied_at_ms
+             FROM hubbot_pending_report_inbox
+             WHERE status = 'pending'
+             ORDER BY created_at_ms, report_key",
         )?;
         let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
+            .query_map([], pending_report_inbox_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        if rows.len() > MAX_REPORT_RECONCILIATIONS {
-            let evicted = &rows[MAX_REPORT_RECONCILIATIONS..];
-            let mut by_bot: HashMap<String, i64> = HashMap::new();
-            for (evicted_id, bot_id) in evicted {
-                by_bot
-                    .entry(bot_id.clone())
-                    .and_modify(|current| *current = (*current).max(*evicted_id))
-                    .or_insert(*evicted_id);
-            }
-            for (bot_id, max_evicted) in by_bot {
-                tx.execute(
-                    "INSERT INTO hubbot_report_watermarks (bot_id, min_retained_report_id)
-                     VALUES (?, ?)
-                     ON CONFLICT(bot_id) DO UPDATE SET
-                        min_retained_report_id = MAX(min_retained_report_id, excluded.min_retained_report_id)",
-                    params![bot_id, max_evicted],
+        Ok(rows)
+    }
+
+    /// Close `queued` inbox rows whose target job can no longer consume
+    /// them — WITHOUT ever trusting `job.status` alone for `applied` (PR
+    /// #505). Per target-job outcome:
+    ///
+    /// * `waiting` → the row returns to `pending` so the reopen drain
+    ///   re-dispatches and executes it cleanly (the stale-attempt fence in
+    ///   `attach_pending_reports_tx` prevents double execution of an
+    ///   already-applied report);
+    /// * `completed` → `applied` ONLY when the job's settlement itself
+    ///   recorded confirmed completion (`RESUME_FLAG_COMPLETED_CONFIRMED`);
+    ///   a force completion or out-of-band closeout never confirms
+    ///   execution, so its rows become `unapplied`;
+    /// * `failed` / `cancelled` / missing row → explicitly `unapplied`
+    ///   (NEVER `applied`), preserving the reason for CEO inspection.
+    ///
+    /// `queued`/`running` targets keep their rows: the attached turn may
+    /// still run and settle them.
+    pub(crate) fn reconcile_stranded_queued_reports(&self) -> Result<usize, JobsError> {
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let stranded: Vec<(String, Option<i64>)> = {
+            let mut statement = tx.prepare(
+                "SELECT report_key, target_job_id FROM hubbot_pending_report_inbox
+                 WHERE status = 'queued'",
+            )?;
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut updated = 0;
+        for (report_key, target_job_id) in stranded {
+            let Some(target) = target_job_id else {
+                // A queued row that was never actually attached to a job is a
+                // torn attach, not a consumed report: it goes back to
+                // `pending` so the drain dispatches it.
+                updated += tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET status = 'pending', updated_at_ms = ?
+                     WHERE report_key = ? AND status = 'queued'",
+                    params![now, report_key],
                 )?;
-            }
-            for (evicted_id, _) in evicted {
-                tx.execute(
-                    "DELETE FROM hubbot_report_reconciliations WHERE report_id = ?",
-                    params![evicted_id],
+                continue;
+            };
+            let target_state: Option<(String, i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, resume_flags, error FROM hubbot_jobs WHERE id = ?",
+                    params![target],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((status, flags, target_error)) = target_state else {
+                updated += close_stranded_row_tx(
+                    &tx,
+                    &report_key,
+                    now,
+                    format!("target job {target} no longer exists"),
                 )?;
+                continue;
+            };
+            if matches!(status.as_str(), "queued" | "running") {
+                // Active target: the attached turn may still run and settle.
+                continue;
+            }
+            if status == "waiting" {
+                // The consuming turn never completed (for example a transient
+                // failure from the pre-transactional build, or a torn settle):
+                // hand the report back to the drain instead of guessing.
+                updated += tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET status = 'pending', updated_at_ms = ?
+                     WHERE report_key = ? AND status = 'queued'",
+                    params![now, report_key],
+                )?;
+                continue;
+            }
+            let confirmed_completion =
+                status == "completed" && (flags & RESUME_FLAG_COMPLETED_CONFIRMED) != 0;
+            if confirmed_completion {
+                // The settling turn ran to confirmed success but the row was
+                // left behind by the pre-transactional build's crash gap:
+                // apply it — the only path besides settlement itself that
+                // may ever write `applied`.
+                updated += tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET status = 'applied', applied_at_ms = ?, updated_at_ms = ?,
+                         unapplied_reason = NULL
+                     WHERE report_key = ? AND status = 'queued'",
+                    params![now, now, report_key],
+                )?;
+            } else {
+                let reason = match status.as_str() {
+                    "completed" => "target job completed without confirmed execution \
+                         (force completion or out-of-band closeout)"
+                        .to_owned(),
+                    "failed" => format!(
+                        "target job {target} failed: {}",
+                        target_error.as_deref().unwrap_or("unknown error")
+                    ),
+                    "cancelled" => format!(
+                        "target job {target} cancelled: {}",
+                        target_error.as_deref().unwrap_or("unknown reason")
+                    ),
+                    other => format!("target job {target} is {other}"),
+                };
+                updated += close_stranded_row_tx(&tx, &report_key, now, reason)?;
             }
         }
         tx.commit()?;
-        Ok(true)
+        Ok(updated)
+    }
+
+    /// Parsed crash-safe resume payload stored on `hubbot_jobs`.
+    pub(crate) fn pending_resume_payload(
+        &self,
+        id: i64,
+    ) -> Result<Option<PendingResumePayload>, JobsError> {
+        let raw: Option<String> = self
+            .inner
+            .lock_db()
+            .query_row(
+                "SELECT pending_resume_json FROM hubbot_jobs WHERE id = ?",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        match raw {
+            None => Ok(None),
+            Some(json) => Ok(serde_json::from_str(&json)?),
+        }
     }
 
     /// Upsert one pending outreach follow-up row (idempotent by outreach
@@ -3470,6 +4163,73 @@ fn tool_spill_from_row(row: &Row<'_>) -> rusqlite::Result<ToolSpill> {
     })
 }
 
+fn pending_report_inbox_from_row(row: &Row<'_>) -> rusqlite::Result<PendingReportInboxRow> {
+    Ok(PendingReportInboxRow {
+        report_key: row.get("report_key")?,
+        bot_id: row.get("bot_id")?,
+        bot_name: row.get("bot_name")?,
+        room_id: row.get("room_id")?,
+        origin_room_id: row.get("origin_room_id")?,
+        origin_room_resolved: row.get::<_, i64>("origin_room_resolved")? != 0,
+        origin_outreach_id: row.get("origin_outreach_id")?,
+        goal_scope_key: row.get("goal_scope_key")?,
+        goal_instance_id: row.get("goal_instance_id")?,
+        target_job_id: row.get("target_job_id")?,
+        report_message_id: row.get("report_message_id")?,
+        text: row.get("text")?,
+        attachments_json: row.get("attachments_json")?,
+        file_report_ids_json: row.get("file_report_ids_json")?,
+        followup_prompt: row.get("followup_prompt")?,
+        report_context_json: row.get("report_context_json")?,
+        status: row.get("status")?,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+        applied_at_ms: row.get("applied_at_ms")?,
+    })
+}
+
+/// Bound the reconciliation ledger to [`MAX_REPORT_RECONCILIATIONS`] newest
+/// rows, advancing each evicted owner's watermark in the same transaction
+/// before deletion. Shared by the legacy claim and the durable inbox stage
+/// paths so both dedupe ledgers prune identically.
+fn prune_report_reconciliations(tx: &Connection) -> Result<(), JobsError> {
+    let mut statement = tx.prepare(
+        "SELECT report_id, bot_id FROM hubbot_report_reconciliations ORDER BY report_id DESC",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    if rows.len() > MAX_REPORT_RECONCILIATIONS {
+        let evicted = &rows[MAX_REPORT_RECONCILIATIONS..];
+        let mut by_bot: HashMap<String, i64> = HashMap::new();
+        for (evicted_id, bot_id) in evicted {
+            by_bot
+                .entry(bot_id.clone())
+                .and_modify(|current| *current = (*current).max(*evicted_id))
+                .or_insert(*evicted_id);
+        }
+        for (bot_id, max_evicted) in by_bot {
+            tx.execute(
+                "INSERT INTO hubbot_report_watermarks (bot_id, min_retained_report_id)
+                 VALUES (?, ?)
+                 ON CONFLICT(bot_id) DO UPDATE SET
+                    min_retained_report_id = MAX(min_retained_report_id, excluded.min_retained_report_id)",
+                params![bot_id, max_evicted],
+            )?;
+        }
+        for (evicted_id, _) in evicted {
+            tx.execute(
+                "DELETE FROM hubbot_report_reconciliations WHERE report_id = ?",
+                params![evicted_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn pending_outreach_row_from_sql(row: &Row<'_>) -> rusqlite::Result<PendingOutreachRow> {
     Ok(PendingOutreachRow {
         outreach_key: row.get("outreach_key")?,
@@ -3569,6 +4329,45 @@ fn sqlite_u32(value: Option<u32>) -> Option<i64> {
     value.map(i64::from)
 }
 
+fn merge_usage_receipts(
+    prior: Option<&UsageReceipt>,
+    latest: Option<UsageReceipt>,
+) -> Option<UsageReceipt> {
+    match (prior, latest) {
+        (None, None) => None,
+        (Some(prior), None) => Some(prior.clone()),
+        (None, Some(latest)) => Some(normalize_usage_receipt(latest)),
+        (Some(prior), Some(latest)) => {
+            let latest = normalize_usage_receipt(latest);
+            let sum_opt_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+                (Some(lhs), Some(rhs)) => Some(lhs.saturating_add(rhs)),
+                (lhs, rhs) => lhs.or(rhs),
+            };
+            let cost_usd = match (prior.cost_usd, latest.cost_usd) {
+                (Some(lhs), Some(rhs)) => Some(lhs + rhs),
+                (lhs, rhs) => lhs.or(rhs),
+            };
+            let cost_status = if latest.cost_usd.is_some() || prior.cost_usd.is_none() {
+                latest.cost_status
+            } else {
+                prior.cost_status.clone()
+            };
+            Some(normalize_usage_receipt(UsageReceipt {
+                input_tokens: sum_opt_u64(prior.input_tokens, latest.input_tokens),
+                output_tokens: sum_opt_u64(prior.output_tokens, latest.output_tokens),
+                total_tokens: sum_opt_u64(prior.total_tokens, latest.total_tokens),
+                tool_calls: prior.tool_calls.saturating_add(latest.tool_calls),
+                duration_ms: prior.duration_ms.saturating_add(latest.duration_ms),
+                provider: latest.provider.or_else(|| prior.provider.clone()),
+                model: latest.model.or_else(|| prior.model.clone()),
+                cost_usd,
+                cost_status,
+                cached_tokens: sum_opt_u64(prior.cached_tokens, latest.cached_tokens),
+            }))
+        }
+    }
+}
+
 fn receipt_sql_values(receipt: Option<&UsageReceipt>) -> ReceiptSqlValues {
     let Some(receipt) = receipt else {
         return ReceiptSqlValues::default();
@@ -3651,6 +4450,70 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
         if !existing.contains(name) {
             conn.execute_batch(&format!("ALTER TABLE hubbot_jobs ADD COLUMN {definition}"))?;
         }
+    }
+    Ok(())
+}
+
+/// Install the durable pending-report inbox and the crash-safe resume intent
+/// column on `hubbot_jobs`.
+///
+/// Legacy compatibility is conservative: existing
+/// `hubbot_report_reconciliations` rows have no inbox counterpart and are
+/// therefore treated as already `applied` — they are never re-drained, and a
+/// redelivery of their report ids keeps hitting the reconciliation dedupe.
+fn ensure_pending_report_inbox_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hubbot_pending_report_inbox (
+            report_key TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL,
+            bot_name TEXT NOT NULL,
+            room_id TEXT,
+            origin_room_id TEXT,
+            origin_room_resolved INTEGER NOT NULL DEFAULT 0,
+            origin_outreach_id INTEGER,
+            goal_scope_key TEXT,
+            goal_instance_id TEXT,
+            target_job_id INTEGER,
+            report_message_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            file_report_ids_json TEXT NOT NULL DEFAULT '[]',
+            followup_prompt TEXT,
+            report_context_json TEXT,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'queued', 'applied', 'unapplied')),
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            applied_at_ms INTEGER,
+            unapplied_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_pending_report_inbox_status
+            ON hubbot_pending_report_inbox(status, created_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_hubbot_pending_report_inbox_target
+            ON hubbot_pending_report_inbox(target_job_id);",
+    )?;
+    // `unapplied` is a new status (PR #505 strict applied semantics): a job
+    // that ended without executing its report turn marks the row
+    // `unapplied` instead of silently `applied`. Fresh databases get the
+    // four-value CHECK above; existing tables get the new nullable reason
+    // column via ALTER (SQLite cannot rewrite a table's CHECK without a
+    // full rebuild, and every writer of the column is this module, so the
+    // stale CHECK on upgraded tables is acceptable).
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_pending_report_inbox)")?;
+    let inbox_columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    drop(statement);
+    if !inbox_columns.contains("unapplied_reason") {
+        conn.execute_batch(
+            "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN unapplied_reason TEXT",
+        )?;
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_jobs)")?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    if !existing.contains("pending_resume_json") {
+        conn.execute_batch("ALTER TABLE hubbot_jobs ADD COLUMN pending_resume_json TEXT")?;
     }
     Ok(())
 }
@@ -3752,70 +4615,228 @@ pub fn recover_expired_running_jobs(
 ) -> Result<LeaseRecoveryOutcome, JobsError> {
     let mut outcome = LeaseRecoveryOutcome::default();
 
-    let requeue_ids: Vec<i64> = {
+    let expired_rows: Vec<(i64, String, i64, i64)> = {
         let mut statement = conn.prepare(
-            "SELECT id FROM hubbot_jobs
-             WHERE status = 'running'
-               AND kind IN ('background', 'routine')
-               AND recovery_attempts < ?1
-               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?2
-             ORDER BY id ASC",
-        )?;
-        let rows = statement.query_map(params![max_recovery_attempts, now_ms], |row| {
-            row.get::<_, i64>(0)
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    for id in &requeue_ids {
-        conn.execute(
-            "UPDATE hubbot_jobs
-             SET status = 'queued', recovery_attempts = recovery_attempts + 1,
-                 lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL,
-                 error = NULL
-             WHERE id = ?1 AND status = 'running'
-               AND kind IN ('background', 'routine')
-               AND recovery_attempts < ?2
-               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?3",
-            params![id, max_recovery_attempts, now_ms],
-        )?;
-    }
-    outcome.requeued_job_ids = requeue_ids;
-
-    let failed_ids: Vec<i64> = {
-        let mut statement = conn.prepare(
-            "SELECT id FROM hubbot_jobs
+            "SELECT id, kind, recovery_attempts, resume_flags FROM hubbot_jobs
              WHERE status = 'running'
                AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?1
              ORDER BY id ASC",
         )?;
-        let rows = statement.query_map(params![now_ms], |row| row.get::<_, i64>(0))?;
+        let rows = statement.query_map(params![now_ms], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    if !failed_ids.is_empty() {
-        let finished_at = format_time(parse_time_millis(now_ms));
-        for id in &failed_ids {
-            conn.execute(
+    let finished_at = format_time(parse_time_millis(now_ms));
+    for (id, kind, attempts, resume_flags) in expired_rows {
+        let resumable = is_job_resumable_on_restart(conn, id, &kind, resume_flags)?;
+        let effective_max =
+            effective_recovery_budget(conn, id, resume_flags, max_recovery_attempts)?;
+        if resumable && attempts < effective_max {
+            let updated = conn.execute(
+                "UPDATE hubbot_jobs
+                 SET status = 'queued', recovery_attempts = recovery_attempts + 1,
+                     resume_flags = resume_flags | ?4 | ?5,
+                     lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL,
+                     error = NULL
+                 WHERE id = ?1 AND status = 'running'
+                   AND recovery_attempts < ?2
+                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?3",
+                params![
+                    id,
+                    effective_max,
+                    now_ms,
+                    RESUME_FLAG_PENDING,
+                    RESUME_FLAG_ATTEMPT_COUNTED,
+                ],
+            )?;
+            if updated > 0 {
+                outcome.requeued_job_ids.push(id);
+            }
+        } else {
+            let error = if resumable {
+                LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR
+            } else {
+                LEASE_EXPIRED_NON_REQUEUEABLE_ERROR
+            };
+            let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = 'failed',
-                     error = CASE WHEN kind IN ('background', 'routine')
-                                 THEN ?2 ELSE ?3 END,
-                     finished_at = ?4,
+                     error = ?2,
+                     finished_at = ?3,
+                     recovery_alert_pending = CASE WHEN ?5 THEN 1 ELSE recovery_alert_pending END,
                      lease_owner = NULL, lease_expires_at_ms = NULL,
                      heartbeat_at_ms = NULL
                  WHERE id = ?1 AND status = 'running'
-                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?5",
-                params![
-                    id,
-                    LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR,
-                    LEASE_EXPIRED_NON_REQUEUEABLE_ERROR,
-                    finished_at,
-                    now_ms,
-                ],
+                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?4",
+                params![id, error, finished_at, now_ms, resumable],
             )?;
+            if updated > 0 {
+                outcome.failed_job_ids.push(id);
+            }
         }
     }
-    outcome.failed_job_ids = failed_ids;
     Ok(outcome)
+}
+
+/// Whether a job belongs to a multi-step goal (either already resumed out of
+/// `waiting` or carrying an unfinished linked working plan).
+fn is_multi_step_job(conn: &Connection, id: i64, resume_flags: i64) -> Result<bool, JobsError> {
+    if resume_flags & RESUME_FLAG_RESUMED_FROM_WAITING != 0 {
+        return Ok(true);
+    }
+    let Some(record) = query_optional_record(conn, id)? else {
+        return Ok(false);
+    };
+    Ok(linked_working_plan_for_job(conn, &record)?.is_some_and(|plan| plan.has_unfinished_steps()))
+}
+
+/// Multi-step goals get `MAX_MULTI_STEP_RECOVERY_ATTEMPTS` so an earlier
+/// transient failure on step N never starves a subsequent process restart on
+/// step N+1, while single-step background/routine jobs keep `base_limit`.
+fn effective_recovery_budget(
+    conn: &Connection,
+    id: i64,
+    resume_flags: i64,
+    base_limit: i64,
+) -> Result<i64, JobsError> {
+    if is_multi_step_job(conn, id, resume_flags)? {
+        Ok(base_limit.max(MAX_MULTI_STEP_RECOVERY_ATTEMPTS))
+    } else {
+        Ok(base_limit)
+    }
+}
+
+/// Whether an interrupted `running`/`queued` job is safe to recover across a
+/// process restart or expired lease. `background` and `routine` jobs are
+/// always eligible; `detached_turn` rows are eligible ONLY when they were
+/// resumed out of `waiting` (`RESUME_FLAG_RESUMED_FROM_WAITING`) or still
+/// hold an unfinished linked working plan. Plain one-shot detached turns stay
+/// non-requeueable because their live effects may already have been delivered.
+fn is_job_resumable_on_restart(
+    conn: &Connection,
+    id: i64,
+    kind: &str,
+    resume_flags: i64,
+) -> Result<bool, JobsError> {
+    if kind != HubBotJobKind::DetachedTurn.as_str() {
+        return Ok(true);
+    }
+    is_multi_step_job(conn, id, resume_flags)
+}
+
+fn contains_status_code(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(code) {
+        let idx = start + pos;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after = idx + needle.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Conservative classifier for job execution errors that are safe to park in
+/// `waiting` (bounded by `DEFAULT_MAX_RECOVERY_ATTEMPTS`) when a multi-step
+/// working plan still has unfinished steps.
+///
+/// Cancellation, hard auth/config rejections, and 4xx client errors are never
+/// transient and always fail terminally.
+pub(crate) fn is_transient_job_error(error: &str) -> bool {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    const NON_TRANSIENT_MARKERS: [&str; 17] = [
+        "cancelled",
+        "canceled",
+        "취소",
+        "unsupported hubbot llm provider",
+        "invalid hubbot llm configuration",
+        "llm config unavailable",
+        "at least one chat message is required",
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "invalid api key",
+        "authentication failed",
+        "bad request",
+        "unprocessable",
+        "model not found",
+        "permission denied",
+        "access denied",
+    ];
+    if NON_TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || ["400", "401", "403", "404", "422"]
+            .iter()
+            .any(|code| contains_status_code(&lower, code))
+    {
+        return false;
+    }
+
+    const TRANSIENT_MARKERS: [&str; 24] = [
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "overloaded",
+        "overload",
+        "service unavailable",
+        "temporarily unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "timed out",
+        "timeout",
+        "deadline elapsed",
+        "connection refused",
+        "connection reset",
+        "connection closed",
+        "connection error",
+        "reset by peer",
+        "broken pipe",
+        "unexpected eof",
+        "dns error",
+        "failed to connect",
+        "connect error",
+        "broker request failed",
+    ];
+    TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || ["408", "429", "500", "502", "503", "504", "529"]
+            .iter()
+            .any(|code| contains_status_code(&lower, code))
+}
+
+fn transient_waiting_progress_detail(plan: &WorkingPlan, error: &str) -> String {
+    let next = plan
+        .waiting_progress_detail()
+        .unwrap_or_else(|| "남은 단계 진행 대기".to_owned());
+    clip(
+        &format!(
+            "일시적 오류로 대기 전환 (재시도 가능) · {next} · 사유: {}",
+            error.trim()
+        ),
+        160,
+    )
 }
 
 /// Whether the row is still actively running. Waiting, queued, terminal, or
@@ -3863,7 +4884,10 @@ fn linked_working_plan_for_job(
             _ => Ok(None),
         };
     }
-    if job.kind == HubBotJobKind::Background {
+    if matches!(
+        job.kind,
+        HubBotJobKind::Background | HubBotJobKind::DetachedTurn
+    ) {
         return query_working_plan(conn, &format!("job:{}", job.id));
     }
     Ok(None)
@@ -3888,6 +4912,39 @@ fn find_waiting_job_for_plan_conn(
         .and_then(|raw| raw.parse::<i64>().ok())
         && let Some(job) = query_optional_record(conn, job_id)?
         && job.status == HubBotJobStatus::Waiting
+    {
+        return Ok(Some(job));
+    }
+    Ok(None)
+}
+
+fn find_open_job_for_plan_conn(
+    conn: &Connection,
+    scope_key: &str,
+    instance_id: Option<&str>,
+) -> Result<Option<HubBotJobRecord>, JobsError> {
+    if let Some(waiting) = find_waiting_job_for_plan_conn(conn, scope_key, instance_id)? {
+        return Ok(Some(waiting));
+    }
+    for status in [HubBotJobStatus::Running, HubBotJobStatus::Queued] {
+        let jobs = query_records(conn, Some(status), 100)?;
+        for job in jobs {
+            if let Some(plan) = linked_working_plan_for_job(conn, &job)?
+                && plan.scope_key == scope_key
+                && instance_id.is_none_or(|expected| plan.instance_id == expected)
+            {
+                return Ok(Some(job));
+            }
+        }
+    }
+    if let Some(job_id) = scope_key
+        .strip_prefix("job:")
+        .and_then(|raw| raw.parse::<i64>().ok())
+        && let Some(job) = query_optional_record(conn, job_id)?
+        && matches!(
+            job.status,
+            HubBotJobStatus::Waiting | HubBotJobStatus::Running | HubBotJobStatus::Queued
+        )
     {
         return Ok(Some(job));
     }
@@ -3928,7 +4985,7 @@ fn sync_waiting_jobs_for_plan_tx(
     match_instance_id: Option<&str>,
     new_plan: Option<&WorkingPlan>,
     finished_at_rfc3339: &str,
-) -> Result<(), JobsError> {
+) -> Result<Vec<i64>, JobsError> {
     let mut matched_ids = Vec::new();
     {
         let mut statement = conn.prepare(
@@ -3957,6 +5014,7 @@ fn sync_waiting_jobs_for_plan_tx(
         }
     }
     let new_plan_json = new_plan.map(serde_json::to_string).transpose()?;
+    let mut completed_ids = Vec::new();
     for job_id in matched_ids {
         if let Some(ref json) = new_plan_json {
             conn.execute(
@@ -3972,16 +5030,19 @@ fn sync_waiting_jobs_for_plan_tx(
                 )?;
             }
             _ => {
-                conn.execute(
+                let updated = conn.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'completed', progress_detail = NULL, finished_at = ?
+                     SET status = 'completed', progress_detail = NULL, error = NULL, finished_at = ?
                      WHERE id = ? AND status = 'waiting'",
                     params![finished_at_rfc3339, job_id],
                 )?;
+                if updated > 0 {
+                    completed_ids.push(job_id);
+                }
             }
         }
     }
-    Ok(())
+    Ok(completed_ids)
 }
 
 /// Idempotently migrate legacy `hubbot_jobs` tables whose SQLite `CHECK`
@@ -4043,6 +5104,7 @@ fn ensure_waiting_status_constraint(conn: &Connection) -> Result<(), rusqlite::E
         "recovery_alert_pending",
         "resume_flags",
         "request_anchor",
+        "pending_resume_json",
     ];
     let copy_cols: Vec<&str> = CANONICAL_COLS
         .iter()
@@ -4097,7 +5159,8 @@ fn ensure_waiting_status_constraint(conn: &Connection) -> Result<(), rusqlite::E
             recovery_attempts INTEGER NOT NULL DEFAULT 0,
             recovery_alert_pending INTEGER NOT NULL DEFAULT 0,
             resume_flags INTEGER NOT NULL DEFAULT 0,
-            request_anchor TEXT
+            request_anchor TEXT,
+            pending_resume_json TEXT
         );",
     )?;
     tx.execute_batch(&format!(
@@ -4291,6 +5354,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     ensure_waiting_status_constraint(conn)?;
     ensure_compaction_columns(conn)?;
     ensure_confirm_card_columns(conn)?;
+    ensure_pending_report_inbox_schema(conn)?;
     initialize_progress_schema(conn)
 }
 
@@ -4316,8 +5380,8 @@ fn insert_job_row(
             batch_id, title, prompt, kind, source_room_id, requested_by,
             allow_safe_outreach, status, progress_detail, steering_notes_json,
             result_summary, error, reply_message_id, created_at, started_at, finished_at,
-            resume_flags, request_anchor
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?, ?)",
+            resume_flags, request_anchor, pending_resume_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?)",
         params![
             input
                 .batch_id
@@ -4351,9 +5415,151 @@ fn insert_job_row(
                 .request_anchor
                 .as_ref()
                 .and_then(|anchor| serde_json::to_string(anchor).ok()),
+            pending_resume_json_for_input(input),
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Durable crash-safe resume intent for a freshly inserted job: the
+/// bot-report turn context and claimed inbox keys, so a crash between the
+/// job insert and the in-memory executor start still restores the exact
+/// digestion binding (never just the original prompt).
+fn pending_resume_json_for_input(input: &HubBotJobInput) -> Option<String> {
+    if input.report_context.is_none() && input.inbox_report_keys.is_empty() {
+        return None;
+    }
+    let payload = PendingResumePayload {
+        turn_prompt_override: None,
+        report_context: input.report_context.clone(),
+        is_outreach_followup: input.is_outreach_followup,
+        is_bot_report_child: input.is_bot_report_child || input.report_context.is_some(),
+        // The durable `request_anchor` column already carries the anchor for
+        // freshly inserted rows; recovery falls back to it.
+        request_anchor: None,
+        plan_scope_override: None,
+        inbox_report_keys: input.inbox_report_keys.clone(),
+    };
+    serde_json::to_string(&payload).ok()
+}
+
+/// What settlement means for the `queued` inbox rows attached to the settled
+/// turn. Strict applied semantics (PR #505): only a turn that actually ran
+/// to completion may mark its consumed rows `applied`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingReportSettlement {
+    /// The turn ran to confirmed success — the rows were applied.
+    Applied,
+    /// The turn failed transiently and the job parks for retry — the rows go
+    /// back to `pending` (still linked to their target job) so the retry or
+    /// the next reopen's drain re-applies them exactly once. The report is
+    /// never lost and never silently recorded as applied.
+    RetryPending,
+    /// The job ended without executing the report turn — the rows are marked
+    /// explicitly `unapplied` (NEVER `applied`), preserving the reason for
+    /// CEO inspection, and no fake processed marker is written.
+    Unapplied(String),
+}
+
+/// Atomically settle the `queued` inbox rows attached to `job_id`, inside the
+/// SAME SQLite transaction as the `hubbot_jobs` status transition so the two
+/// can never disagree.
+///
+/// Takes the open transaction directly and must NEVER acquire `lock_db()`
+/// itself: settlement already holds the database guard when it calls this,
+/// and the guard is a non-reentrant mutex — a re-acquisition would
+/// self-deadlock the whole pool (the PR #505 regression).
+fn settle_pending_reports_tx(
+    tx: &Connection,
+    job_id: i64,
+    settlement: PendingReportSettlement,
+) -> Result<(), JobsError> {
+    let now = Utc::now().timestamp_millis();
+    match settlement {
+        PendingReportSettlement::Applied => {
+            tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'applied', applied_at_ms = ?, updated_at_ms = ?,
+                     unapplied_reason = NULL
+                 WHERE target_job_id = ? AND status = 'queued'",
+                params![now, now, job_id],
+            )?;
+        }
+        PendingReportSettlement::RetryPending => {
+            tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'pending', applied_at_ms = NULL, updated_at_ms = ?
+                 WHERE target_job_id = ? AND status = 'queued'",
+                params![now, job_id],
+            )?;
+        }
+        PendingReportSettlement::Unapplied(reason) => {
+            tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'unapplied', applied_at_ms = NULL,
+                     unapplied_reason = ?, updated_at_ms = ?
+                 WHERE target_job_id = ? AND status = 'queued'",
+                params![reason, now, job_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Mark one stranded inbox row explicitly `unapplied` (NEVER `applied`),
+/// preserving the reason for CEO inspection. Runs inside the reconciliation
+/// transaction.
+fn close_stranded_row_tx(
+    tx: &Connection,
+    report_key: &str,
+    now: i64,
+    reason: String,
+) -> Result<usize, JobsError> {
+    Ok(tx.execute(
+        "UPDATE hubbot_pending_report_inbox
+         SET status = 'unapplied', applied_at_ms = NULL,
+             unapplied_reason = ?, updated_at_ms = ?
+         WHERE report_key = ? AND status = 'queued'",
+        params![reason, now, report_key],
+    )?)
+}
+
+/// Mark the claimed inbox rows `queued` on `job_id` (atomically with the job
+/// transition that consumes them) so settlement can later mark exactly these
+/// rows `applied`, and a crash before execution still recovers them through
+/// the job's `pending_resume_json`.
+fn attach_pending_reports_tx(
+    tx: &Connection,
+    job_id: i64,
+    attach: &PendingReportAttach,
+) -> Result<(), JobsError> {
+    if attach.report_keys.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp_millis();
+    for key in &attach.report_keys {
+        let updated = tx.execute(
+            "UPDATE hubbot_pending_report_inbox
+             SET status = 'queued', target_job_id = ?1, followup_prompt = ?2,
+                 report_context_json = ?3, updated_at_ms = ?4
+             WHERE report_key = ?5 AND status IN ('pending', 'queued')",
+            params![
+                job_id,
+                attach.followup_prompt,
+                attach.report_context_json,
+                now,
+                key
+            ],
+        )?;
+        if updated == 0 {
+            tracing::warn!(
+                job_id,
+                report_key = %key,
+                "pending report inbox attach skipped: row missing or already applied"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn query_optional_record(conn: &Connection, id: i64) -> Result<Option<HubBotJobRecord>, JobsError> {
@@ -4714,12 +5920,13 @@ pub fn format_job_start_ack(job: &HubBotJobRecord) -> String {
 /// background jobs and non-completed states keep the clean work-session
 /// report card (`📋 [작업 완료 · 제목]` / `⚠️ [작업 중단 · 제목]`).
 pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
+    let primary_detail = if job.status == HubBotJobStatus::Waiting && job.result_summary.is_none() {
+        job.progress_detail.as_deref().or(job.error.as_deref())
+    } else {
+        job.result_summary.as_deref().or(job.error.as_deref())
+    };
     if job.kind == HubBotJobKind::DetachedTurn {
-        let detail = job
-            .result_summary
-            .as_deref()
-            .or(job.error.as_deref())
-            .unwrap_or("");
+        let detail = primary_detail.unwrap_or("");
         return match job.status {
             HubBotJobStatus::Completed | HubBotJobStatus::Waiting => {
                 let text = clip_reply(detail);
@@ -4759,12 +5966,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             || job.title.starts_with("봇 보고 분석")
             || job.title.starts_with("외부 봇 회신 확인"))
     {
-        let detail = job
-            .result_summary
-            .as_deref()
-            .or(job.error.as_deref())
-            .unwrap_or("")
-            .trim();
+        let detail = primary_detail.unwrap_or("").trim();
         return if detail.is_empty() {
             "세부 결과 없음".to_owned()
         } else {
@@ -4780,11 +5982,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             format!("🔎 [작업 진행 중 · {}]", clip(&job.title, 80))
         }
     };
-    let detail = job
-        .result_summary
-        .as_deref()
-        .or(job.error.as_deref())
-        .unwrap_or("세부 결과 없음");
+    let detail = primary_detail.unwrap_or("세부 결과 없음");
     format!("{heading}\n{}", clip_reply(detail))
 }
 
@@ -8091,5 +9289,1967 @@ mod tests {
             Some("5단계 모두 완료했습니다.")
         );
         assert_eq!(done.steering_notes(), vec!["2~4단계 진행", "5단계 마무리"]);
+    }
+
+    #[test]
+    fn transient_job_error_classifier_distinguishes_retryable_from_hard_failures() {
+        for retryable in [
+            "LLM provider error: HTTP 429 Too Many Requests",
+            "LLM provider error: rate_limit_exceeded",
+            "LLM turn timed out after 30000ms",
+            "LLM provider error: HTTP 500 Internal Server Error",
+            "LLM provider error: HTTP 502 Bad Gateway",
+            "LLM provider error: HTTP 503 Service Unavailable",
+            "LLM provider error: HTTP 504 Gateway Timeout",
+            "LLM provider error: HTTP 529 overloaded",
+            "broker returned HTTP 502: upstream gateway error",
+            "broker request failed: connection refused",
+            "connection reset by peer",
+            "HTTP 408 Request Timeout",
+        ] {
+            assert!(
+                is_transient_job_error(retryable),
+                "expected transient error: {retryable}"
+            );
+        }
+
+        for terminal in [
+            "",
+            "job cancelled",
+            "LLM turn was cancelled",
+            "작업이 취소되었습니다",
+            "unsupported HubBot LLM provider: unknown",
+            "invalid HubBot LLM configuration: missing api_key",
+            "LLM config unavailable",
+            "LLM provider error: HTTP 401 Unauthorized: invalid_api_key",
+            "LLM provider error: HTTP 403 Forbidden",
+            "LLM provider error: HTTP 400 Bad Request",
+            "LLM provider error: HTTP 404 Not Found: model not found",
+            "LLM provider error: HTTP 422 Unprocessable Entity",
+            "unexpected internal logic bug",
+            "job 15032 failed validation",
+        ] {
+            assert!(
+                !is_transient_job_error(terminal),
+                "expected non-transient error: {terminal}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_failure_on_unfinished_plan_preserves_waiting_until_cap_then_fails_terminally()
+     {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let pool_turn1 = pool.clone();
+
+        // Turn 1 writes a 3-step plan (step 1 done, 2..3 pending) then hits a transient 503 error.
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("다단계 점검", "3단계 점검 실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "3단계 점검".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계 완료".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: Some("ok".to_owned()),
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계 분석".to_owned(),
+                                            status: "in_progress".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                        WorkingPlanStep {
+                                            content: "3단계 보고".to_owned(),
+                                            status: "pending".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write plan")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save card plan");
+                        Err("LLM provider error: HTTP 503 Service Unavailable".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        let paused = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(paused.status, HubBotJobStatus::Waiting);
+        assert!(paused.finished_at.is_none());
+        assert_eq!(
+            paused.error.as_deref(),
+            Some("LLM provider error: HTTP 503 Service Unavailable")
+        );
+        assert!(
+            paused.progress_detail.as_deref().is_some_and(
+                |detail| detail.contains("일시적 오류") && detail.contains("2단계 대기")
+            ),
+            "unexpected progress_detail: {:?}",
+            paused.progress_detail
+        );
+        assert_eq!(pool.recovery_attempts(job.id).expect("attempts"), 1);
+        assert!(pool.pending_recovery_alerts().expect("alerts").is_empty());
+
+        // Turn 2 resumes the SAME job_id and hits another transient error -> budget exhausted -> terminal Failed + alert!
+        pool.resume_waiting_job(
+            job.id,
+            Some("재시도"),
+            |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| async {
+                Err("LLM turn timed out after 30000ms".to_owned())
+            },
+        )
+        .expect("resume");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("LLM turn timed out after 30000ms")
+        );
+        let alerts = pool.pending_recovery_alerts().expect("alerts");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].id, job.id);
+    }
+
+    #[tokio::test]
+    async fn non_transient_failure_on_unfinished_plan_fails_terminally_immediately() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let pool_turn = pool.clone();
+
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("인증 오류 테스트", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "인증 테스트".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![WorkingPlanStep {
+                                        content: "1단계 대기".to_owned(),
+                                        status: "in_progress".to_owned(),
+                                        owner_bot_id: None,
+                                        evidence: None,
+                                    }],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write plan")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save card plan");
+                        Err("LLM provider error: HTTP 401 Unauthorized: invalid_api_key".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert!(failed.finished_at.is_some());
+        assert_eq!(pool.recovery_attempts(job.id).expect("attempts"), 0);
+        let alerts = pool.pending_recovery_alerts().expect("alerts");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].id, job.id);
+    }
+
+    #[tokio::test]
+    async fn detached_turn_with_unfinished_plan_or_resumed_flag_recovers_on_restart() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = SecretRedactor::default();
+
+        let (plain_id, plan_id, resumed_id, over_budget_id) = {
+            let conn = pool.lock_db();
+            let plain_id = insert_raw_job(
+                &conn,
+                "plain detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            let plan_id = insert_raw_job(
+                &conn,
+                "planned detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            let resumed_id = insert_raw_job(
+                &conn,
+                "resumed detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            conn.execute(
+                "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+                params![RESUME_FLAG_RESUMED_FROM_WAITING, resumed_id],
+            )
+            .expect("flag resumed");
+            let over_budget_id = insert_raw_job(
+                &conn,
+                "over budget detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead"),
+                Some(1_000),
+                Some(900),
+                MAX_MULTI_STEP_RECOVERY_ATTEMPTS,
+            );
+            conn.execute(
+                "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+                params![RESUME_FLAG_RESUMED_FROM_WAITING, over_budget_id],
+            )
+            .expect("flag over_budget");
+            insert_progress_row(&conn, plan_id, None).expect("progress row");
+            (plain_id, plan_id, resumed_id, over_budget_id)
+        };
+
+        let plan = pool
+            .write_working_plan(
+                "task:212",
+                &WorkingPlanWrite {
+                    goal: "장기 목표".to_owned(),
+                    phase: "active".to_owned(),
+                    steps: vec![
+                        WorkingPlanStep {
+                            content: "1단계 완료".to_owned(),
+                            status: "completed".to_owned(),
+                            owner_bot_id: None,
+                            evidence: None,
+                        },
+                        WorkingPlanStep {
+                            content: "2단계 진행 중".to_owned(),
+                            status: "in_progress".to_owned(),
+                            owner_bot_id: None,
+                            evidence: None,
+                        },
+                    ],
+                    ..WorkingPlanWrite::default()
+                },
+                &redactor,
+            )
+            .expect("write plan")
+            .expect("plan");
+        pool.save_job_plan(plan_id, &plan).expect("save plan");
+        drop(pool);
+
+        // Simulated process restart: re-open pool on the same DB.
+        let (restarted, _) = pool_with_reports(&db, 1);
+
+        // Plain detached_turn still fails immediately without alert.
+        let plain = restarted.get_job(plain_id).expect("get").expect("row");
+        assert_eq!(plain.status, HubBotJobStatus::Failed);
+        assert_eq!(plain.error.as_deref(), Some(INTERRUPTED_ERROR));
+
+        // Detached turns with unfinished working plan OR RESUME_FLAG_RESUMED_FROM_WAITING are re-queued!
+        let resumable_ids: Vec<i64> = restarted
+            .resumable_jobs()
+            .expect("resumable")
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(resumable_ids, vec![plan_id, resumed_id]);
+
+        // Resumed detached_turn over budget fails terminally AND flags CEO recovery alert.
+        let over = restarted
+            .get_job(over_budget_id)
+            .expect("get")
+            .expect("row");
+        assert_eq!(over.status, HubBotJobStatus::Failed);
+        assert_eq!(over.error.as_deref(), Some(RESTART_BUDGET_EXHAUSTED_ERROR));
+        let alert_ids: Vec<i64> = restarted
+            .pending_recovery_alerts()
+            .expect("alerts")
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(alert_ids, vec![over_budget_id]);
+    }
+
+    #[test]
+    fn recover_expired_running_jobs_requeues_resumed_or_planned_detached_turn() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let plain_id = insert_raw_job(
+            &conn,
+            "plain detached",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+        let resumed_id = insert_raw_job(
+            &conn,
+            "resumed detached",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+        conn.execute(
+            "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+            params![RESUME_FLAG_RESUMED_FROM_WAITING, resumed_id],
+        )
+        .expect("set resumed flag");
+        let over_budget_id = insert_raw_job(
+            &conn,
+            "resumed over budget",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            MAX_MULTI_STEP_RECOVERY_ATTEMPTS,
+        );
+        conn.execute(
+            "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+            params![RESUME_FLAG_RESUMED_FROM_WAITING, over_budget_id],
+        )
+        .expect("set over-budget resumed flag");
+
+        let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+            .expect("recover expired");
+        assert_eq!(outcome.requeued_job_ids, vec![resumed_id]);
+        assert_eq!(outcome.failed_job_ids, vec![plain_id, over_budget_id]);
+
+        assert_eq!(
+            lease_columns(&conn, plain_id).error.as_deref(),
+            Some(LEASE_EXPIRED_NON_REQUEUEABLE_ERROR)
+        );
+        let resumed_row = lease_columns(&conn, resumed_id);
+        assert_eq!(resumed_row.status, "queued");
+        assert_eq!(resumed_row.recovery_attempts, 1);
+        assert_eq!(
+            lease_columns(&conn, over_budget_id).error.as_deref(),
+            Some(LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR)
+        );
+    }
+
+    #[tokio::test]
+    async fn completing_plan_out_of_band_flushes_waiting_batch_report() {
+        let db = TestDb::new();
+        let (pool, reports) = pool_with_reports(&db, 2);
+        let pool_for_job = pool.clone();
+
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("배치 다단계", "2단계 작업")
+                    .in_batch("batch-plan-sync")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_for_job.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "배치 목표".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계".to_owned(),
+                                            status: "pending".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save");
+                        Ok("1단계 완료".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+        // Waiting batched job must NEVER emit a premature batch report.
+        assert!(reports.lock().unwrap().is_empty());
+
+        // Completing the linked plan out-of-band closes the waiting job AND flushes its batch report!
+        let scope = format!("job:{}", job.id);
+        let plan = pool.read_working_plan(&scope).expect("read").expect("plan");
+        pool.write_working_plan(
+            &scope,
+            &WorkingPlanWrite {
+                goal: plan.goal,
+                phase: "complete".to_owned(),
+                steps: plan
+                    .steps
+                    .into_iter()
+                    .map(|mut step| {
+                        step.status = "completed".to_owned();
+                        step
+                    })
+                    .collect(),
+                expected_instance_id: Some(plan.instance_id),
+                expected_revision: Some(plan.revision),
+                ..WorkingPlanWrite::default()
+            },
+            &SecretRedactor::default(),
+        )
+        .expect("complete plan");
+
+        let finished = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(finished.status, HubBotJobStatus::Completed);
+        assert!(finished.finished_at.is_some());
+        let emitted = reports.lock().unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].batch_id.as_deref(), Some("batch-plan-sync"));
+    }
+
+    #[tokio::test]
+    async fn recover_expired_running_jobs_is_picked_up_by_resumable_jobs_without_double_charging() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let job_id = {
+            let conn = pool.lock_db();
+            let id = insert_raw_job(
+                &conn,
+                "lease-expired resumed detached",
+                "detached_turn",
+                "running",
+                None,
+                Some("dead-worker"),
+                Some(1_000),
+                Some(900),
+                0,
+            );
+            conn.execute(
+                "UPDATE hubbot_jobs SET resume_flags = ? WHERE id = ?",
+                params![RESUME_FLAG_RESUMED_FROM_WAITING, id],
+            )
+            .expect("flag resumed");
+            let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+                .expect("recover expired");
+            assert_eq!(outcome.requeued_job_ids, vec![id]);
+            id
+        };
+
+        // P505-B2: lease-expired job MUST appear in `resumable_jobs()` immediately!
+        let resumable_ids: Vec<i64> = pool
+            .resumable_jobs()
+            .expect("resumable")
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(resumable_ids, vec![job_id]);
+        assert_eq!(pool.recovery_attempts(job_id).expect("attempts"), 1);
+
+        // Even if a process restart happens before dispatch, `recover_interrupted_jobs`
+        // preserves the already-charged queued row without double-charging or killing it.
+        drop(pool);
+        let (restarted, _) = pool_with_reports(&db, 1);
+        assert_eq!(
+            restarted
+                .resumable_jobs()
+                .expect("resumable after restart")
+                .into_iter()
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+            vec![job_id]
+        );
+        assert_eq!(restarted.recovery_attempts(job_id).expect("attempts"), 1);
+
+        // Dispatching the recovered job runs it to completion without double-charging `recovery_attempts`!
+        restarted.resume_job(
+            job_id,
+            |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| async {
+                Ok("복구 후 완료".to_owned())
+            },
+        );
+        wait_until(|| {
+            restarted
+                .get_job(job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Completed)
+        })
+        .await;
+        assert_eq!(
+            restarted.recovery_attempts(job_id).expect("attempts"),
+            1,
+            "dispatching a lease-recovered job must NOT double-charge recovery_attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_step_resume_accumulates_usage_receipts_across_steps() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let pool_step1 = pool.clone();
+
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("누적 사용량", "2단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_step1.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "누적 사용량".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계".to_owned(),
+                                            status: "pending".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write")
+                            .expect("plan");
+                        pool.save_job_plan(job.id, &plan).expect("save");
+                        JobExecutionOutcome {
+                            result: Ok("1단계 완료".to_owned()),
+                            receipt: Some(UsageReceipt {
+                                input_tokens: Some(100),
+                                output_tokens: Some(40),
+                                total_tokens: Some(140),
+                                tool_calls: 2,
+                                duration_ms: 500,
+                                provider: Some("openai".to_owned()),
+                                model: Some("gpt-5".to_owned()),
+                                cost_usd: Some(0.01),
+                                cost_status: "known".to_owned(),
+                                cached_tokens: None,
+                            }),
+                            trace: None,
+                        }
+                    }
+                },
+            )
+            .expect("enqueue");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        let pool_step2 = pool.clone();
+        pool.resume_waiting_job(
+            job.id,
+            Some("2단계 마무리"),
+            move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                let pool = pool_step2.clone();
+                async move {
+                    let redactor = SecretRedactor::default();
+                    let scope = format!("job:{}", job.id);
+                    let current = pool.read_working_plan(&scope).expect("read").expect("plan");
+                    let steps = current
+                        .steps
+                        .into_iter()
+                        .map(|mut step| {
+                            step.status = "completed".to_owned();
+                            step
+                        })
+                        .collect();
+                    let updated = pool
+                        .write_working_plan(
+                            &scope,
+                            &WorkingPlanWrite {
+                                goal: current.goal,
+                                phase: "complete".to_owned(),
+                                steps,
+                                expected_instance_id: Some(current.instance_id),
+                                expected_revision: Some(current.revision),
+                                ..WorkingPlanWrite::default()
+                            },
+                            &redactor,
+                        )
+                        .expect("complete")
+                        .expect("plan");
+                    pool.save_job_plan(job.id, &updated).expect("save");
+                    JobExecutionOutcome {
+                        result: Ok("2단계 완료".to_owned()),
+                        receipt: Some(UsageReceipt {
+                            input_tokens: Some(250),
+                            output_tokens: Some(60),
+                            total_tokens: Some(310),
+                            tool_calls: 3,
+                            duration_ms: 800,
+                            provider: Some("openai".to_owned()),
+                            model: Some("gpt-5".to_owned()),
+                            cost_usd: Some(0.025),
+                            cost_status: "known".to_owned(),
+                            cached_tokens: None,
+                        }),
+                        trace: None,
+                    }
+                }
+            },
+        )
+        .expect("resume");
+
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        let done = pool.get_job(job.id).expect("get").expect("row");
+        let receipt = done.receipt.expect("accumulated receipt");
+        assert_eq!(receipt.input_tokens, Some(350));
+        assert_eq!(receipt.output_tokens, Some(100));
+        assert_eq!(receipt.total_tokens, Some(450));
+        assert_eq!(receipt.tool_calls, 5);
+        assert_eq!(receipt.duration_ms, 1300);
+        assert!((receipt.cost_usd.unwrap() - 0.035).abs() < 1e-9);
+    }
+
+    /// Durable pending-inbox lifecycle at the pool level (PR #505 fix):
+    /// staging is idempotent against redelivery, the `waiting -> queued`
+    /// attach lands atomically with the resume payload, rows only become
+    /// `applied` AFTER the consuming turn settles, the resume intent is
+    /// cleared on settle, and stranded `queued` rows close on reconcile.
+    #[tokio::test]
+    async fn pending_report_inbox_stages_once_attaches_atomically_and_applies_after_settlement() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+
+        // Turn 1: a 2-step plan with step 1 done settles the job into waiting.
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("수명 주기 목표", "수명 주기 작업 실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        let redactor = SecretRedactor::default();
+                        let scope = format!("job:{}", job.id);
+                        let plan = pool
+                            .write_working_plan(
+                                &scope,
+                                &WorkingPlanWrite {
+                                    goal: "수명 주기 목표".to_owned(),
+                                    phase: "active".to_owned(),
+                                    steps: vec![
+                                        WorkingPlanStep {
+                                            content: "1단계 수집".to_owned(),
+                                            status: "completed".to_owned(),
+                                            owner_bot_id: None,
+                                            evidence: Some("수집 완료".to_owned()),
+                                        },
+                                        WorkingPlanStep {
+                                            content: "2단계 초안".to_owned(),
+                                            status: "in_progress".to_owned(),
+                                            owner_bot_id: Some("bot-writer".to_owned()),
+                                            evidence: None,
+                                        },
+                                    ],
+                                    ..WorkingPlanWrite::default()
+                                },
+                                &redactor,
+                            )
+                            .expect("write plan")
+                            .expect("plan created");
+                        pool.save_job_plan(job.id, &plan).expect("link plan");
+                        Ok("1단계 완료, bot-writer 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue turn 1");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        // Durable claim: first stage persists the payload, redelivery of the
+        // same report key is a dedupe no-op, and the row stays drainable.
+        let attachments = serde_json::to_string(&[serde_json::json!({
+            "name": "report.md",
+            "mime": "text/markdown",
+            "size": 12_u64,
+        })])
+        .expect("serialize attachments");
+        let row = PendingReportInboxRow {
+            report_key: PendingReportInboxRow::report_key("bot-writer", 701),
+            bot_id: "bot-writer".to_owned(),
+            bot_name: "Bot Writer".to_owned(),
+            room_id: Some("direct:bot-writer".to_owned()),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            goal_scope_key: Some("direct:hubbot".to_owned()),
+            goal_instance_id: None,
+            target_job_id: None,
+            report_message_id: 701,
+            text: "2단계 초안을 보냅니다".to_owned(),
+            attachments_json: attachments,
+            file_report_ids_json: "[701]".to_owned(),
+            followup_prompt: None,
+            report_context_json: None,
+            status: "pending".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            applied_at_ms: None,
+        };
+        assert!(
+            pool.stage_pending_report(&row).expect("stage"),
+            "first claim must persist the report payload"
+        );
+        assert!(
+            !pool.stage_pending_report(&row).expect("re-stage"),
+            "redelivery of the same report key must be a no-op"
+        );
+        let drainable = pool.drainable_pending_reports().expect("drainable");
+        assert_eq!(drainable.len(), 1);
+        assert_eq!(drainable[0].report_key, row.report_key);
+        assert!(drainable[0].attachments_json.contains("report.md"));
+        assert_eq!(drainable[0].file_report_ids_json, "[701]");
+
+        // The waiting -> queued transition attaches the claimed row and the
+        // follow-up prompt atomically with the resume payload.
+        let payload = PendingResumePayload {
+            turn_prompt_override: Some("[봇 보고 통합 분석] 2단계 초안".to_owned()),
+            is_bot_report_child: true,
+            inbox_report_keys: vec![row.report_key.clone()],
+            ..PendingResumePayload::default()
+        };
+        let pool_turn2 = pool.clone();
+        let job_id = job.id;
+        pool.resume_waiting_job_with_payload(
+            job.id,
+            Some("보고 반영"),
+            Some(&payload),
+            move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                let pool = pool_turn2.clone();
+                async move {
+                    let redactor = SecretRedactor::default();
+                    let scope = format!("job:{}", job.id);
+                    let current = pool.read_working_plan(&scope).expect("read").expect("plan");
+                    let steps = current
+                        .steps
+                        .into_iter()
+                        .map(|mut step| {
+                            step.status = "completed".to_owned();
+                            step
+                        })
+                        .collect();
+                    let updated = pool
+                        .write_working_plan(
+                            &scope,
+                            &WorkingPlanWrite {
+                                goal: current.goal,
+                                phase: "complete".to_owned(),
+                                steps,
+                                expected_instance_id: Some(current.instance_id),
+                                expected_revision: Some(current.revision),
+                                ..WorkingPlanWrite::default()
+                            },
+                            &redactor,
+                        )
+                        .expect("complete plan")
+                        .expect("plan");
+                    pool.save_job_plan(job.id, &updated).expect("save");
+                    Ok("보고 반영 완료".to_owned())
+                }
+            },
+        )
+        .expect("resume with payload");
+        {
+            let conn = pool.lock_db();
+            let (status, target, followup): (String, Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, target_job_id, followup_prompt
+                     FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("attached inbox row");
+            assert_eq!(status, "queued", "attach lands with the queued transition");
+            assert_eq!(target, Some(job_id));
+            assert!(
+                followup
+                    .as_deref()
+                    .is_some_and(|prompt| prompt.contains("봇 보고")),
+                "follow-up prompt persisted with the attach: {followup:?}"
+            );
+        }
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        // Applied strictly AFTER settlement; the resume intent is cleared.
+        {
+            let conn = pool.lock_db();
+            let (status, applied_at): (String, Option<i64>) = conn
+                .query_row(
+                    "SELECT status, applied_at_ms FROM hubbot_pending_report_inbox
+                     WHERE report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("applied inbox row");
+            assert_eq!(status, "applied");
+            assert!(applied_at.is_some(), "applied_at recorded at settlement");
+            let resume_json: Option<String> = conn
+                .query_row(
+                    "SELECT pending_resume_json FROM hubbot_jobs WHERE id = ?",
+                    params![job.id],
+                    |row| row.get(0),
+                )
+                .expect("read resume payload");
+            assert!(
+                resume_json.is_none(),
+                "settled turn clears the durable resume intent"
+            );
+        }
+
+        // Stranded queued rows never close as `applied` from job status
+        // alone: a target job that no longer exists cannot confirm
+        // execution, so the row closes explicitly `unapplied` (PR #505).
+        {
+            let conn = pool.lock_db();
+            conn.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'queued', target_job_id = 999, updated_at_ms = 2
+                 WHERE report_key = ?",
+                params![row.report_key],
+            )
+            .expect("strand the row");
+        }
+        assert_eq!(
+            pool.reconcile_stranded_queued_reports().expect("reconcile"),
+            1,
+            "stranded queued row closes"
+        );
+        {
+            let conn = pool.lock_db();
+            let (status, applied_at, reason): (String, Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, applied_at_ms, unapplied_reason
+                     FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("reconciled inbox row");
+            assert_eq!(status, "unapplied");
+            assert!(applied_at.is_none());
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("999")),
+                "missing-target reason preserved for inspection: {reason:?}"
+            );
+        }
+    }
+
+    // ---- PR #505 strict applied/unapplied settlement regression tests ----
+
+    /// A minimal staged pending-inbox row for one bot report.
+    fn staged_inbox_row(bot_id: &str, report_message_id: i64) -> PendingReportInboxRow {
+        PendingReportInboxRow {
+            report_key: PendingReportInboxRow::report_key(bot_id, report_message_id),
+            bot_id: bot_id.to_owned(),
+            bot_name: format!("Bot {bot_id}"),
+            room_id: Some(format!("direct:{bot_id}")),
+            origin_room_id: Some("direct:hubbot".to_owned()),
+            origin_room_resolved: true,
+            origin_outreach_id: None,
+            goal_scope_key: Some("direct:hubbot".to_owned()),
+            goal_instance_id: None,
+            target_job_id: None,
+            report_message_id,
+            text: format!("{report_message_id}번 보고 내용"),
+            attachments_json: "[]".to_owned(),
+            file_report_ids_json: "[]".to_owned(),
+            followup_prompt: None,
+            report_context_json: None,
+            status: "pending".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            applied_at_ms: None,
+        }
+    }
+
+    /// A background-job input claiming one staged inbox row for consumption.
+    fn background_input_claiming(title: &str, prompt: &str, report_key: &str) -> HubBotJobInput {
+        let mut input = HubBotJobInput::background(title, prompt)
+            .from_room("direct:hubbot")
+            .requested_by("human");
+        input.inbox_report_keys = vec![report_key.to_owned()];
+        input
+    }
+
+    /// `(status, applied_at_ms, unapplied_reason)` of one inbox row.
+    fn inbox_row_state(
+        conn: &Connection,
+        report_key: &str,
+    ) -> (String, Option<i64>, Option<String>) {
+        conn.query_row(
+            "SELECT status, applied_at_ms, unapplied_reason
+             FROM hubbot_pending_report_inbox WHERE report_key = ?",
+            params![report_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("inbox row exists")
+    }
+
+    /// The pending-report claim ledger row count: `stage_pending_report`
+    /// claims exactly once, and settlement itself never inserts a new row.
+    fn reconciliation_ledger_count(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM hubbot_report_reconciliations",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reconciliation ledger count")
+    }
+
+    /// Write and link a 2-step plan with one unfinished step so the job
+    /// settles into `waiting` instead of a terminal state.
+    fn plan_with_unfinished_step(pool: &WorkSessionPool, job_id: i64, goal: &str) {
+        let redactor = SecretRedactor::default();
+        let scope = format!("job:{job_id}");
+        let plan = pool
+            .write_working_plan(
+                &scope,
+                &WorkingPlanWrite {
+                    goal: goal.to_owned(),
+                    phase: "active".to_owned(),
+                    steps: vec![
+                        WorkingPlanStep {
+                            content: "1단계 완료".to_owned(),
+                            status: "completed".to_owned(),
+                            owner_bot_id: None,
+                            evidence: Some("ok".to_owned()),
+                        },
+                        WorkingPlanStep {
+                            content: "2단계 진행 중".to_owned(),
+                            status: "in_progress".to_owned(),
+                            owner_bot_id: None,
+                            evidence: None,
+                        },
+                    ],
+                    ..WorkingPlanWrite::default()
+                },
+                &redactor,
+            )
+            .expect("write plan")
+            .expect("plan created");
+        pool.save_job_plan(job_id, &plan).expect("link plan");
+    }
+
+    /// Mark every step of the job's linked plan completed so a resumed turn
+    /// settles the job terminally in confirmed success.
+    fn complete_linked_plan(pool: &WorkSessionPool, job_id: i64) {
+        let redactor = SecretRedactor::default();
+        let scope = format!("job:{job_id}");
+        let current = pool.read_working_plan(&scope).expect("read").expect("plan");
+        let steps = current
+            .steps
+            .into_iter()
+            .map(|mut step| {
+                step.status = "completed".to_owned();
+                step
+            })
+            .collect();
+        let updated = pool
+            .write_working_plan(
+                &scope,
+                &WorkingPlanWrite {
+                    goal: current.goal,
+                    phase: "complete".to_owned(),
+                    steps,
+                    expected_instance_id: Some(current.instance_id),
+                    expected_revision: Some(current.revision),
+                    ..WorkingPlanWrite::default()
+                },
+                &redactor,
+            )
+            .expect("complete plan")
+            .expect("plan");
+        pool.save_job_plan(job_id, &updated).expect("save plan");
+    }
+
+    /// Re-strand one inbox row as `queued` on `target_job_id` — the crash-gap
+    /// state `reconcile_stranded_queued_reports` drains.
+    fn strand_inbox_row_as_queued(pool: &WorkSessionPool, report_key: &str, target_job_id: i64) {
+        pool.lock_db()
+            .execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'queued', target_job_id = ?, updated_at_ms = 2
+                 WHERE report_key = ?",
+                params![target_job_id, report_key],
+            )
+            .expect("strand inbox row");
+    }
+
+    /// Attach a staged inbox row to a job through the REAL attach path (the
+    /// same code the `waiting -> queued` resume transition runs), reproducing
+    /// the torn attach state a crash between attach and execution leaves.
+    fn attach_inbox_row_to_job(pool: &WorkSessionPool, report_key: &str, job_id: i64) {
+        let mut conn = pool.lock_db();
+        let tx = conn.transaction().expect("attach transaction");
+        attach_pending_reports_tx(
+            &tx,
+            job_id,
+            &PendingReportAttach {
+                report_keys: vec![report_key.to_owned()],
+                followup_prompt: Some("[봇 보고 통합] 2단계 처리".to_owned()),
+                report_context_json: None,
+            },
+        )
+        .expect("attach inbox row");
+        tx.commit().expect("commit attach");
+    }
+
+    /// `TerminalOutcome::Failed` with a permanent (non-transient) error
+    /// settles the attached inbox row explicitly `unapplied` — NEVER
+    /// `applied` — preserving the failure reason for CEO inspection and
+    /// writing no new processed row into the reconciliation ledger (PR
+    /// #505 strict applied semantics).
+    #[tokio::test]
+    async fn terminal_failure_settles_attached_report_unapplied_not_applied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+
+        let row = staged_inbox_row("bot-writer", 901);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        let job = pool
+            .enqueue(
+                background_input_claiming("인증 오류 목표", "보고 반영 실행", &row.report_key),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move {
+                    Err("LLM provider error: HTTP 401 Unauthorized".to_owned())
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("LLM provider error: HTTP 401 Unauthorized")
+        );
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "terminal failure must never mark the report applied"
+        );
+        assert!(
+            applied_at.is_none(),
+            "unapplied rows never record an applied timestamp"
+        );
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("401 Unauthorized")),
+            "failure reason preserved for CEO inspection: {reason:?}"
+        );
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "settlement never inserts a processed reconciliation row"
+        );
+    }
+
+    /// `TerminalOutcome::Cancelled` settles the attached row `unapplied`
+    /// (never `applied`) with the operator reason preserved, and a late
+    /// executor completion cannot overwrite the decision afterwards.
+    #[tokio::test]
+    async fn cancelled_settlement_marks_attached_report_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let row = staged_inbox_row("bot-writer", 902);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_executor = Arc::clone(&saw_cancel);
+        let job = pool
+            .enqueue(
+                background_input_claiming("중단 목표", "보고 반영 실행", &row.report_key),
+                move |_job: HubBotJobRecord, token: CancellationToken, _rx: SteeringReceiver| {
+                    let saw_cancel = Arc::clone(&saw_cancel_executor);
+                    async move {
+                        token.cancelled().await;
+                        saw_cancel.store(true, Ordering::SeqCst);
+                        Err("executor observed cancellation".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| pool.running_len() == 1).await;
+        {
+            let conn = pool.lock_db();
+            let (status, ..) = inbox_row_state(&conn, &row.report_key);
+            assert_eq!(
+                status, "queued",
+                "claim attaches the row to the running job"
+            );
+        }
+
+        let cancelled = pool
+            .cancel_job(job.id, Some("사용자 중단"))
+            .expect("cancel");
+        assert_eq!(cancelled.status, HubBotJobStatus::Cancelled);
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "cancellation must never mark the report applied"
+        );
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("사용자 중단")),
+            "cancellation reason preserved for inspection: {reason:?}"
+        );
+
+        // The cancelled executor still finishes; its late settle must not
+        // resurrect the row or flip it to any other status.
+        wait_until(|| saw_cancel.load(Ordering::SeqCst)).await;
+        let (status_late, applied_at_late, _) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status_late, "unapplied",
+            "late completion cannot resurrect the row"
+        );
+        assert!(applied_at_late.is_none());
+    }
+
+    /// `TerminalOutcome::ForceCompleted` (operator closeout through
+    /// `complete_waiting_job`) never confirms execution of the report turn:
+    /// the attached row settles `unapplied` (never `applied`) and the
+    /// confirmed-completion bit stays clear.
+    #[tokio::test]
+    async fn force_completed_settlement_marks_attached_report_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("강제 완료 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "강제 완료 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        let row = staged_inbox_row("bot-writer", 903);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        attach_inbox_row_to_job(&pool, &row.report_key, job.id);
+        {
+            let conn = pool.lock_db();
+            let (status, ..) = inbox_row_state(&conn, &row.report_key);
+            assert_eq!(status, "queued", "torn attach leaves the row queued");
+        }
+
+        let completed = pool
+            .complete_waiting_job(job.id, Some("관리자 강제 완료"))
+            .expect("force complete");
+        assert_eq!(completed.status, HubBotJobStatus::Completed);
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "force completion must never mark the report applied"
+        );
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("force-completed")),
+            "force-completion reason preserved for inspection: {reason:?}"
+        );
+        {
+            let conn = pool.lock_db();
+            let flags: i64 = conn
+                .query_row(
+                    "SELECT resume_flags FROM hubbot_jobs WHERE id = ?",
+                    params![job.id],
+                    |row| row.get(0),
+                )
+                .expect("resume flags");
+            assert_eq!(
+                flags & RESUME_FLAG_COMPLETED_CONFIRMED,
+                0,
+                "a force completion never records confirmed execution"
+            );
+        }
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "force completion never inserts a processed reconciliation row"
+        );
+    }
+
+    /// A transient failure on an unfinished working plan (retry budget
+    /// unused) parks the job in `waiting` and keeps the attached row
+    /// retryable at `pending` — NOT `applied`, NOT `unapplied` — still
+    /// linked to its target job; the successful retry then settles the row
+    /// `applied` exactly once.
+    #[tokio::test]
+    async fn transient_failure_keeps_report_pending_until_successful_retry_applies_it() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let row = staged_inbox_row("bot-writer", 904);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                background_input_claiming("일시적 오류 목표", "보고 반영 실행", &row.report_key),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "일시적 오류 목표");
+                        Err("LLM provider error: HTTP 503 Service Unavailable".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+        assert_eq!(pool.recovery_attempts(job.id).expect("attempts"), 1);
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        let target: Option<i64> = {
+            let conn = pool.lock_db();
+            conn.query_row(
+                "SELECT target_job_id FROM hubbot_pending_report_inbox
+                 WHERE report_key = ?",
+                params![row.report_key],
+                |row| row.get(0),
+            )
+            .expect("target job")
+        };
+        assert_eq!(
+            status, "pending",
+            "a transient failure keeps the row retryable, never applied or unapplied"
+        );
+        assert!(applied_at.is_none());
+        assert!(reason.is_none(), "retryable rows carry no unapplied reason");
+        assert_eq!(
+            target,
+            Some(job.id),
+            "the retryable row stays linked to its target job"
+        );
+
+        // Retry: the resume re-attaches the exact row through the real
+        // `waiting -> queued` path and completes every remaining step.
+        let payload = PendingResumePayload {
+            turn_prompt_override: Some("[봇 보고 통합] 2단계 처리".to_owned()),
+            is_bot_report_child: true,
+            inbox_report_keys: vec![row.report_key.clone()],
+            ..PendingResumePayload::default()
+        };
+        let pool_retry = pool.clone();
+        pool.resume_waiting_job_with_payload(
+            job.id,
+            Some("재시도"),
+            Some(&payload),
+            move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                let pool = pool_retry.clone();
+                async move {
+                    complete_linked_plan(&pool, job.id);
+                    Ok("보고 반영 완료".to_owned())
+                }
+            },
+        )
+        .expect("resume");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "applied",
+            "the successful retry applies the row exactly once"
+        );
+        assert!(applied_at.is_some(), "applied_at recorded at settlement");
+        assert!(reason.is_none());
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "applying on retry never inserts a new reconciliation row"
+        );
+    }
+
+    /// An exhausted multi-step recovery budget turns the next transient
+    /// failure into a terminal `Failed` settle: the attached row goes
+    /// `unapplied` (never `applied`) and the CEO recovery alert fires.
+    #[tokio::test]
+    async fn exhausted_recovery_budget_fails_terminally_and_marks_report_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        // Turn 1 completes one step cleanly and parks the job waiting with
+        // the per-step transient retry latch unused.
+        let pool_turn1 = pool.clone();
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("예산 소진 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_turn1.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "예산 소진 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        // Lifetime recovery budget consumed by earlier lease-expiry
+        // recoveries (the same seeded state the restart tests use).
+        pool.lock_db()
+            .execute(
+                "UPDATE hubbot_jobs SET recovery_attempts = ? WHERE id = ?",
+                params![MAX_MULTI_STEP_RECOVERY_ATTEMPTS, job.id],
+            )
+            .expect("seed exhausted budget");
+
+        let row = staged_inbox_row("bot-writer", 905);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        // The retry attaches the row, then transiently fails: no budget
+        // left, so settlement is terminally Failed, never another park.
+        let payload = PendingResumePayload {
+            is_bot_report_child: true,
+            inbox_report_keys: vec![row.report_key.clone()],
+            ..PendingResumePayload::default()
+        };
+        pool.resume_waiting_job_with_payload(
+            job.id,
+            Some("재시도"),
+            Some(&payload),
+            move |_job: HubBotJobRecord,
+                  _token: CancellationToken,
+                  _rx: SteeringReceiver| async move {
+                Err("LLM provider error: HTTP 503 Service Unavailable".to_owned())
+            },
+        )
+        .expect("resume");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        let failed = pool.get_job(job.id).expect("get").expect("row");
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("LLM provider error: HTTP 503 Service Unavailable")
+        );
+        assert_eq!(
+            pool.recovery_attempts(job.id).expect("attempts"),
+            MAX_MULTI_STEP_RECOVERY_ATTEMPTS
+        );
+        assert!(
+            pool.pending_recovery_alerts()
+                .expect("alerts")
+                .iter()
+                .any(|record| record.id == job.id),
+            "budget exhaustion flags the CEO recovery alert"
+        );
+
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &row.report_key)
+        };
+        assert_eq!(
+            status, "unapplied",
+            "exhausted-budget failure must never mark the report applied"
+        );
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("503 Service Unavailable")),
+            "failure reason preserved for inspection: {reason:?}"
+        );
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "budget-exhausted settlement never inserts a processed row"
+        );
+    }
+
+    /// `reconcile_stranded_queued_reports()` covers all four outcome
+    /// branches for stranded `queued` rows: confirmed completion applies;
+    /// completion without the confirmed bit (force completion) closes
+    /// `unapplied`; `failed`/`cancelled` targets close `unapplied` with the
+    /// target error preserved; a still-`waiting` target hands the row back
+    /// to the drain as `pending`.
+    #[tokio::test]
+    async fn reconcile_stranded_queued_reports_covers_all_outcome_branches() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        // Branch 1: a genuine completion records the confirmed bit.
+        let confirmed = pool
+            .enqueue(
+                HubBotJobInput::background("정상 완료 목표", "실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move { Ok("완료".to_owned()) },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(confirmed.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Completed)
+        })
+        .await;
+
+        // Branch 2: a force completion leaves the confirmed bit clear.
+        let pool_force = pool.clone();
+        let forced = pool
+            .enqueue(
+                HubBotJobInput::background("강제 완료 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_force.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "강제 완료 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(forced.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+        let forced_done = pool
+            .complete_waiting_job(forced.id, Some("관리자 완료"))
+            .expect("force complete");
+        assert_eq!(forced_done.status, HubBotJobStatus::Completed);
+
+        // Branch 3a: a failed target preserves its error in the reason.
+        let failed = pool
+            .enqueue(
+                HubBotJobInput::background("실패 목표", "실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move {
+                    Err("LLM provider error: HTTP 401 Unauthorized".to_owned())
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(failed.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Failed)
+        })
+        .await;
+
+        // Branch 3b: a cancelled target preserves its reason.
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_executor = Arc::clone(&saw_cancel);
+        let cancelled = pool
+            .enqueue(
+                HubBotJobInput::background("중단 목표", "실행")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |_job: HubBotJobRecord, token: CancellationToken, _rx: SteeringReceiver| {
+                    let saw_cancel = Arc::clone(&saw_cancel_executor);
+                    async move {
+                        token.cancelled().await;
+                        saw_cancel.store(true, Ordering::SeqCst);
+                        Err("executor observed cancellation".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| pool.running_len() == 1).await;
+        let cancelled_row = pool
+            .cancel_job(cancelled.id, Some("사용자 중단"))
+            .expect("cancel");
+        assert_eq!(cancelled_row.status, HubBotJobStatus::Cancelled);
+        wait_until(|| saw_cancel.load(Ordering::SeqCst)).await;
+
+        // Branch 4: a still-waiting target hands the row back to the drain.
+        let pool_waiting = pool.clone();
+        let waiting = pool
+            .enqueue(
+                HubBotJobInput::background("대기 목표", "다단계 작업")
+                    .from_room("direct:hubbot")
+                    .requested_by("human"),
+                move |job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                    let pool = pool_waiting.clone();
+                    async move {
+                        plan_with_unfinished_step(&pool, job.id, "대기 목표");
+                        Ok("1단계 완료, 보고 대기".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(waiting.id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.status == HubBotJobStatus::Waiting)
+        })
+        .await;
+
+        // One stranded queued row per target (the crash-gap state).
+        let stranded: Vec<(PendingReportInboxRow, i64)> = vec![
+            (staged_inbox_row("bot-writer", 911), confirmed.id),
+            (staged_inbox_row("bot-writer", 912), forced.id),
+            (staged_inbox_row("bot-writer", 913), failed.id),
+            (staged_inbox_row("bot-writer", 914), cancelled.id),
+            (staged_inbox_row("bot-writer", 915), waiting.id),
+        ];
+        for (row, target) in &stranded {
+            assert!(pool.stage_pending_report(row).expect("stage"));
+            strand_inbox_row_as_queued(&pool, &row.report_key, *target);
+        }
+        let ledger_before = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+
+        // The branch selectors themselves: only the genuine completion
+        // recorded confirmed execution.
+        {
+            let conn = pool.lock_db();
+            let confirmed_flags: i64 = conn
+                .query_row(
+                    "SELECT resume_flags FROM hubbot_jobs WHERE id = ?",
+                    params![confirmed.id],
+                    |row| row.get(0),
+                )
+                .expect("confirmed flags");
+            let forced_flags: i64 = conn
+                .query_row(
+                    "SELECT resume_flags FROM hubbot_jobs WHERE id = ?",
+                    params![forced.id],
+                    |row| row.get(0),
+                )
+                .expect("forced flags");
+            assert_ne!(
+                confirmed_flags & RESUME_FLAG_COMPLETED_CONFIRMED,
+                0,
+                "genuine completion records the confirmed bit"
+            );
+            assert_eq!(
+                forced_flags & RESUME_FLAG_COMPLETED_CONFIRMED,
+                0,
+                "force completion leaves the confirmed bit clear"
+            );
+        }
+
+        assert_eq!(
+            pool.reconcile_stranded_queued_reports().expect("reconcile"),
+            stranded.len(),
+            "every stranded row closes on exactly one branch"
+        );
+
+        {
+            let conn = pool.lock_db();
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[0].0.report_key);
+            assert_eq!(
+                status, "applied",
+                "completed + confirmed applies the stranded row"
+            );
+            assert!(applied_at.is_some());
+            assert!(reason.is_none());
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[1].0.report_key);
+            assert_eq!(
+                status, "unapplied",
+                "completion without the confirmed bit never applies"
+            );
+            assert!(applied_at.is_none());
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("force completion")),
+                "unconfirmed-completion reason preserved: {reason:?}"
+            );
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[2].0.report_key);
+            assert_eq!(status, "unapplied", "a failed target closes unapplied");
+            assert!(applied_at.is_none());
+            assert!(
+                reason.as_deref().is_some_and(|reason| {
+                    reason.contains("failed") && reason.contains("401 Unauthorized")
+                }),
+                "target failure error preserved in the reason: {reason:?}"
+            );
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[3].0.report_key);
+            assert_eq!(status, "unapplied", "a cancelled target closes unapplied");
+            assert!(applied_at.is_none());
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("cancelled")),
+                "target cancellation reason preserved: {reason:?}"
+            );
+
+            let (status, applied_at, reason) = inbox_row_state(&conn, &stranded[4].0.report_key);
+            assert_eq!(
+                status, "pending",
+                "a waiting target hands the row back to the drain"
+            );
+            assert!(applied_at.is_none());
+            assert!(reason.is_none());
+        }
+        assert!(
+            pool.drainable_pending_reports()
+                .expect("drainable")
+                .iter()
+                .any(|row| row.report_key == stranded[4].0.report_key),
+            "the waiting branch's row is drainable again"
+        );
+        let ledger_after = {
+            let conn = pool.lock_db();
+            reconciliation_ledger_count(&conn)
+        };
+        assert_eq!(
+            ledger_before, ledger_after,
+            "reconciliation never inserts processed rows"
+        );
+    }
+
+    /// `settle_job` with an attached pending report must never self-deadlock
+    /// (settlement re-acquiring the non-reentrant `lock_db()` guard inside
+    /// its own transaction was the PR #505 regression) and must commit the
+    /// `hubbot_jobs` transition together with the inbox settlement in ONE
+    /// transaction — an outside reader never observes a terminal job with
+    /// an unsettled row. Runs under a tight 2s wall-clock budget.
+    #[tokio::test]
+    async fn settle_job_with_attached_pending_report_never_deadlocks_and_commits_atomically() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        let row = staged_inbox_row("bot-writer", 916);
+        assert!(pool.stage_pending_report(&row).expect("stage"));
+
+        // Outside reader on its own connection: every observation is a
+        // single JOIN snapshot, so a torn (terminal job, unsettled row)
+        // pair can only exist if settlement split its commit. SQLITE_BUSY
+        // (writer mid-commit) is skipped and retried on the next tick.
+        let db_path = db.path.clone();
+        let report_key = row.report_key.clone();
+        let torn = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher_torn = Arc::clone(&torn);
+        let watcher_stop = Arc::clone(&stop);
+        let watcher = tokio::spawn(async move {
+            let conn = Connection::open(&db_path).expect("watcher connection");
+            while !watcher_stop.load(Ordering::SeqCst) {
+                let observed: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT j.status, i.status
+                         FROM hubbot_jobs j
+                         JOIN hubbot_pending_report_inbox i ON i.target_job_id = j.id
+                         WHERE i.report_key = ?",
+                        params![report_key.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok();
+                if let Some((job_status, row_status)) = observed
+                    && matches!(job_status.as_str(), "completed" | "failed" | "cancelled")
+                    && row_status != "applied"
+                {
+                    watcher_torn
+                        .lock()
+                        .expect("torn observations")
+                        .push((job_status, row_status));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+
+        let job = pool
+            .enqueue(
+                background_input_claiming("원자성 목표", "보고 반영 실행", &row.report_key),
+                move |_job: HubBotJobRecord,
+                      _token: CancellationToken,
+                      _rx: SteeringReceiver| async move { Ok("보고 반영 완료".to_owned()) },
+            )
+            .expect("enqueue");
+
+        // Tight wall-clock budget: poll on a SEPARATE connection so a
+        // deadlocked settle (which would hold `lock_db()` forever) still
+        // lets this deadline fire instead of blocking the poll itself.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let poll = Connection::open(&db.path).expect("poll connection");
+        let job_id = job.id;
+        loop {
+            let settled: Option<String> = poll
+                .query_row(
+                    "SELECT status FROM hubbot_jobs WHERE id = ?",
+                    params![job_id],
+                    |row| row.get(0),
+                )
+                .ok();
+            if settled.as_deref() == Some("completed") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settle_job with an attached pending report deadlocked or \
+                 stalled past the 2s budget"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // One snapshot sees one coherent state: the job transition and the
+        // inbox settlement committed together.
+        {
+            let conn = pool.lock_db();
+            let (job_status, row_status, applied_at): (String, String, Option<i64>) = conn
+                .query_row(
+                    "SELECT j.status, i.status, i.applied_at_ms
+                     FROM hubbot_jobs j
+                     JOIN hubbot_pending_report_inbox i ON i.target_job_id = j.id
+                     WHERE i.report_key = ?",
+                    params![row.report_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("joined settle state");
+            assert_eq!(job_status, "completed");
+            assert_eq!(row_status, "applied");
+            assert!(applied_at.is_some());
+            assert_eq!(
+                reconciliation_ledger_count(&conn),
+                1,
+                "the claim ledger row only; settlement adds no processed row"
+            );
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_millis(500), watcher)
+            .await
+            .expect("watcher stops promptly")
+            .expect("watcher task finishes");
+        let torn = torn.lock().expect("torn observations").clone();
+        assert!(
+            torn.is_empty(),
+            "settlement must commit atomically: torn (job, inbox) observations: {torn:?}"
+        );
     }
 }
