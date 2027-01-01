@@ -478,6 +478,7 @@ class PeerTokenTests(unittest.TestCase):
             ("POST", "/api/hosts/h1/cli-bots", {}),
             ("POST", "/api/schedules/wakeup-sweep", {}),
             ("DELETE", "/api/schedules/1", None),
+            ("DELETE", "/schedules/1", None),
             ("DELETE", "/api/tasks/1", None),
             ("DELETE", "/api/messages/1", None),
             ("DELETE", "/shared-states/1", None),

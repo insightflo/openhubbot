@@ -262,6 +262,15 @@ class BrokerAttachmentTests(unittest.TestCase):
         self.assertEqual(400, status)
         status, _, _ = self.raw("POST", "/attachments", b"garbage", {"Content-Type": "multipart/form-data"})
         self.assertEqual(400, status)
+        multi_file, multi_ct = multipart(
+            ("file", "one.png", "image/png", PNG_BYTES),
+            ("file", "two.png", "image/png", PNG_BYTES),
+        )
+        status, _, payload = self.raw("POST", "/attachments", multi_file, {"Content-Type": multi_ct})
+        self.assertEqual(400, status)
+        parsed = json.loads(payload)
+        self.assertEqual("invalid_request", parsed["error"])
+        self.assertIn("one file", parsed["message"])
 
     def test_upload_rejects_file_over_max_bytes(self) -> None:
         self._stop_broker()
@@ -277,11 +286,13 @@ class BrokerAttachmentTests(unittest.TestCase):
         self.assertEqual(b"%PDF-1.4 body", body)
         self.assertEqual("application/pdf", headers["Content-Type"])
         self.assertEqual('attachment; filename="report.pdf"', headers["Content-Disposition"])
+        self.assertEqual(uploaded["sha256"], headers["X-Attachment-Sha256"])
         status, head_headers, head_body = self.raw("HEAD", f"/attachments/{uploaded['id']}")
         self.assertEqual(200, status)
         self.assertEqual("", head_body.decode())
         self.assertEqual(headers["Content-Disposition"], head_headers["Content-Disposition"])
         self.assertEqual(headers["Content-Type"], head_headers["Content-Type"])
+        self.assertEqual(uploaded["sha256"], head_headers["X-Attachment-Sha256"])
 
     def test_download_quotes_filename_and_requires_auth(self) -> None:
         uploaded = self.upload(name='quote"name.png')
@@ -350,6 +361,23 @@ class BrokerAttachmentTests(unittest.TestCase):
                                                                    "attachments": bad}, 400)
                 self.assertEqual("invalid_request", payload["error"])
         self.assertEqual([], self.post("/poll-messages", {"id": receiver})["messages"])
+
+    def test_send_message_and_poll_messages_validation(self) -> None:
+        sender, receiver = self.register("sender"), self.register("receiver")
+        for bad_poll in ({}, {"id": ""}, {"id": "   "}, {"id": 123}):
+            with self.subTest(poll=bad_poll):
+                payload = self.request("POST", "/poll-messages", bad_poll, 400)
+                self.assertEqual("invalid_request", payload["error"])
+        payload = self.request("POST", "/send-message", {"to_id": receiver, "text": "missing sender"}, 400)
+        self.assertEqual("invalid_request", payload["error"])
+        self.assertIn("from_id", payload["message"])
+        payload = self.request("POST", "/send-message", {"from": sender, "to_id": receiver, "text": "wrong key"}, 400)
+        self.assertEqual("invalid_request", payload["error"])
+        self.assertIn("not 'from'", payload["message"])
+        mp_body, mp_ct = multipart(("file", "shot.png", "image/png", PNG_BYTES))
+        status, _, raw = self.raw("POST", "/send-message", mp_body, {"Content-Type": mp_ct})
+        self.assertEqual(415, status)
+        self.assertEqual("unsupported_media_type", json.loads(raw)["error"])
 
     def test_gc_deletes_old_unreferenced_attachment_only(self) -> None:
         sender, receiver = self.register("sender"), self.register("receiver")
