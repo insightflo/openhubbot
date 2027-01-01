@@ -445,10 +445,12 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertGreaterEqual(lst["flags_summary"]["duplicate_title"], 2)
 
         # Collapsing duplicates reduces filtered_total cleanly without mutating raw total
+        # (2 cross-links: org_case:request:999 -> Q7 and Q9 -> own_card_approval_id)
         st_d, lst_d = self.req("GET", "/api/executive-overview/decisions?status=open&dedup=1&limit=50")
         self.assertEqual(st_d, 200)
         self.assertEqual(lst_d["total"], 17)
-        self.assertEqual(lst_d["filtered_total"], 16)
+        self.assertEqual(lst_d["duplicates_collapsed"], 2)
+        self.assertEqual(lst_d["filtered_total"], 15)
 
         # Verify generalized vs external-application deadline separation:
         # Q1 (4YFN IR 신청) -> external_deadline_applicable=True; Q12 (서버 백업 주기) -> False!
@@ -714,14 +716,15 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertIn("defer", hist_actions)
         self.assertTrue(all(h.get("actor_id") and h.get("created_at") for h in d_can_after["action_history"]))
 
-        # Cancel an ops-lane incident directly as well
+        # Cancel an ops-lane incident directly as well (records non-resolved 'dismissed' state)
         st_inc, inc_res = self.req(
             "POST",
             "/api/executive-overview/decisions/incident:inc:test-1/act",
             {"action": "cancel", "confirm": True, "reason": "오탐 확인", "idempotency_key": "cancel-inc-1"},
         )
         self.assertEqual(st_inc, 200, inc_res)
-        self.assertEqual(inc_res["state"], "resolved")
+        self.assertEqual(inc_res["state"], "dismissed")
+        self.assertIsNone(inc_res.get("resolved_at"))
 
         # --- Flow B: Re-brief in chat + 2-click server dedup + zero duplicate card + bot reply anchor ---
         conn = sqlite3.connect(self.db_path)

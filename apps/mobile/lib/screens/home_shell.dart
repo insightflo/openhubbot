@@ -1115,7 +1115,7 @@ class _HomeShellState extends State<HomeShell> {
       const KubaiDuoIcon(KubaiIconName.board, size: 22, active: true),
     );
     final manageBadgeIcon = countBadge(
-      c.pendingApprovals.length,
+      c.canonicalCeoDecisionCount,
       const KubaiDuoIcon(
         KubaiIconName.tune,
         size: 22,
@@ -1123,7 +1123,7 @@ class _HomeShellState extends State<HomeShell> {
       ),
     );
     final manageSelectedBadgeIcon = countBadge(
-      c.pendingApprovals.length,
+      c.canonicalCeoDecisionCount,
       const KubaiDuoIcon(KubaiIconName.tune, size: 22, active: true),
     );
     // Keys whichever of icon / selectedIcon is showing, never both: the bar

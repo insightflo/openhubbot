@@ -426,7 +426,7 @@ function execV4cBuildOpenDonutCard(data) {
  return card;
 }
 
-// --- Row 1 Card 3: Human Decisions Pending + Concise Live Bot Status ---
+// --- Row 1 Card 3: Canonical CEO Decisions Pending + Separate Ops Readout + Live Bot Status ---
 function execV4cBuildDecisionsCard(data) {
  const k = (data && data.kpis) || {};
  const decs = k.ceo_decisions || {};
@@ -434,6 +434,7 @@ function execV4cBuildDecisionsCard(data) {
  const decTotal = execNum(decs.total);
  const apprPending = execNum(decs.approvals_pending);
  const otherDec = Math.max(0, decTotal - apprPending);
+ const opsTotal = execNum(decs.operational_alerts);
  const botOnline = execNum(bots.online);
  const botTotal = execNum(bots.total);
  const botWorking = execNum(bots.working_now);
@@ -441,23 +442,46 @@ function execV4cBuildDecisionsCard(data) {
  const card = execEl('article', 'exec-panel v4c-row1-card v4c-card' + (decTotal > 0 ? ' is-warn' : ''));
  card.id = 'execV4cDecisionsCard';
  card.dataset.v4cChart = 'decisions-kpi';
+ card.dataset.ceoTotal = String(decTotal);
+ card.dataset.opsTotal = String(opsTotal);
 
  const head = execEl('div', 'exec-panel-head v4c-row1-head');
- const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('사람 결정 대기', 'Human Decisions'));
- head.append(title, execEl('span', 'v4c-row1-meta', execT('현재 스냅샷', 'Snapshot')));
+ const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('대표 결정 대기', 'CEO Decisions'));
+ if (opsTotal > 0) {
+  const opsBtn = execEl('button', 'exec-tag exec-tag-btn', execT('운영 이슈 ' + opsTotal, 'Ops ' + opsTotal));
+  opsBtn.type = 'button';
+  opsBtn.dataset.execKey = 'execKpiOpsIssues';
+  opsBtn.setAttribute('aria-label', execT('봇 운영 이슈 ' + opsTotal + '건 별도 목록 열기', 'Open ' + opsTotal + ' bot ops issues'));
+  opsBtn.addEventListener('click', ev => {
+   if (typeof openExecDecisionList === 'function') {
+    openExecDecisionList({ lane: 'ops', dedup: true, status: 'open' }, ev.currentTarget);
+   } else {
+    execDrill('kpi_decisions', { title: execT('담당 봇 · 운영 이슈', 'Bot / Ops Issues'), lane: 'ops' }, ev.currentTarget);
+   }
+  });
+  head.append(title, opsBtn);
+ } else {
+  head.append(title, execEl('span', 'v4c-row1-meta', execT('운영 이슈 0', 'Ops 0')));
+ }
 
  const body = execEl('div', 'v4c-stat-body');
  const decBtn = execEl('button', 'v4c-big-val-btn');
  decBtn.type = 'button';
  decBtn.id = 'execKpiDecisions';
  decBtn.dataset.execKey = 'execKpiDecisions';
- decBtn.setAttribute('aria-label', execT('사람 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending decisions'));
+ decBtn.setAttribute('aria-label', execT('대표 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending CEO decisions'));
  decBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (decTotal > 0 ? ' is-warn' : ''), decTotal + execT('건', '')));
- decBtn.addEventListener('click', ev => execDrill('kpi_decisions', { title: execT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, ev.currentTarget));
+ decBtn.addEventListener('click', ev => {
+  if (typeof openExecDecisionList === 'function') {
+   openExecDecisionList({ lane: 'ceo', dedup: true, status: 'open' }, ev.currentTarget);
+  } else {
+   execDrill('kpi_decisions', { title: execT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, ev.currentTarget);
+  }
+ });
 
  const decSub = execEl('div', 'v4c-stat-sub', execT(
-  '승인 ' + apprPending + ' · 확인/장애 ' + otherDec,
-  'Approvals ' + apprPending + ' · Other ' + otherDec,
+  '승인 ' + apprPending + ' · 질문·안건 ' + otherDec,
+  'Approvals ' + apprPending + ' · Items ' + otherDec,
  ));
 
  const botBtn = execEl('button', 'v4c-inline-bot-btn');

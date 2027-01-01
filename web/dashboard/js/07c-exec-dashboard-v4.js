@@ -159,7 +159,14 @@ function execBuildFallbackOverviewFromSnapshot(snap, winKey) {
    orgs: { total: 0, active: 0, paused: 0, has_unassigned_bots: bots.length > 0 },
    businesses: { total: 0, on_track: 0, warning: 0, unmeasured: 0, unclassified_count: 0 },
    tasks: { open: openCount, in_progress: inProgCount, review: reviewCount, queued: queuedCount, overdue: overdueCount, done_total: doneCount, done_in_window: doneCount, completion_rate_pct: completionPct },
-   ceo_decisions: { total: decisions.length, approvals_pending: pendingApprovals.length, questions_open: 0, org_problems: reviewCount, operational_alerts: 0 },
+   ceo_decisions: {
+    total: snap && snap.ceo_decisions_count != null ? execNum(snap.ceo_decisions_count) : decisions.length,
+    approvals_pending: pendingApprovals.length,
+    questions_open: snap && snap.ceo_decisions_count != null ? Math.max(0, execNum(snap.ceo_decisions_count) - pendingApprovals.length) : Math.max(0, decisions.length - pendingApprovals.length),
+    org_problems: reviewCount,
+    operational_alerts: snap && snap.ceo_ops_issues_count != null ? execNum(snap.ceo_ops_issues_count) : 0,
+    decisions_revision: snap && snap.ceo_decisions_revision ? execStr(snap.ceo_decisions_revision) : '',
+   },
    bots: { online: workingNow + waitingNow + idleNow, total: bots.length, offline: offlineBots, working_now: workingNow, waiting_now: waitingNow, idle_now: idleNow },
    queues: { human_unread_total: execVisibleSidebarUnreadCount(), human_action_total: 0, bot_delivery_total: botQueuedTotal, bot_online_stuck_total: 0, orphan_total: 0 },
   },
@@ -443,9 +450,15 @@ function execBuildKpiStrip(data) {
  );
 
  const decTotal = execNum(decs.total);
- const decSub = decTotal > 0
-  ? execT('승인 ' + execNum(decs.approvals_pending) + ' · 확인/장애 ' + (decTotal - execNum(decs.approvals_pending)), 'Approvals ' + execNum(decs.approvals_pending) + ' · Other ' + (decTotal - execNum(decs.approvals_pending)))
-  : execT('승인·결정·막힘 통합 큐', 'Unified decision queue');
+ const apprPending = execNum(decs.approvals_pending);
+ const otherDec = Math.max(0, decTotal - apprPending);
+ const opsAlerts = execNum(decs.operational_alerts);
+ const decSub = decTotal > 0 || opsAlerts > 0
+  ? execT(
+     '승인 ' + apprPending + ' · 질문·안건 ' + otherDec + (opsAlerts > 0 ? ' · 운영 이슈 ' + opsAlerts + ' 별도' : ''),
+     'Approvals ' + apprPending + ' · Items ' + otherDec + (opsAlerts > 0 ? ' · Ops ' + opsAlerts + ' sep' : ''),
+    )
+  : execT('대표 결정 통합 큐', 'Canonical CEO decision queue');
 
  const botOnline = execNum(bots.online);
  const botTotal = execNum(bots.total);
@@ -486,14 +499,17 @@ function execBuildKpiStrip(data) {
   }),
   makeTile({
    id: 'execKpiDecisions',
-   label: execT('CEO 현재 결정 대기', 'CEO Pending Decisions'),
+   label: execT('대표 결정 대기', 'CEO Decisions'),
    value: String(decTotal),
    unit: execT('건', ''),
    sub: decSub,
    tileTone: decTotal > 0 ? 'is-warn' : '',
    valTone: decTotal > 0 ? 'is-warn' : '',
-   ariaLabel: execT('CEO 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending CEO decisions'),
-   onClick: trigger => execDrill('kpi_decisions', { title: execT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, trigger),
+   ariaLabel: execT('대표 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending CEO decisions'),
+   onClick: trigger => {
+    if (typeof openExecDecisionList === 'function') openExecDecisionList({ lane: 'ceo', dedup: true, status: 'open' }, trigger);
+    else execDrill('kpi_decisions', { title: execT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, trigger);
+   },
   }),
   makeTile({
    id: 'execKpiBots',
