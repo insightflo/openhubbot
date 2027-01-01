@@ -1939,13 +1939,13 @@ async fn crash_point_right_after_claim_drains_and_applies_exactly_once_on_reopen
     assert_eq!(bindings.len(), 1, "worker-a owns exactly one unfinished step");
     let binding = bindings.into_iter().next().expect("binding");
     let row = pending_report_inbox_row("worker-a", &report, Some(&binding));
-    assert!(
+    assert!(matches!(
         engine1
             .pool()
             .stage_pending_report(&row)
             .expect("durable claim"),
-        "first claim must persist the report"
-    );
+        crate::jobs::StagePendingOutcome::Inserted(_)
+    ));
     let staged = engine1
         .pool()
         .drainable_pending_reports()

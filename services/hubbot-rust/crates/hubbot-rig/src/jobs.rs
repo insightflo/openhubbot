@@ -198,6 +198,11 @@ pub struct HubBotJobInput {
     /// resume payload, never through the serialized job input.
     #[serde(default, skip)]
     pub(crate) inbox_report_keys: Vec<String>,
+    /// Exact-binding drain claim tokens (`report_key -> token`) for the
+    /// claimed rows this job consumes. In-memory routing metadata exactly
+    /// like `inbox_report_keys`; persisted only through the resume payload.
+    #[serde(default, skip)]
+    pub(crate) inbox_claim_tokens: HashMap<String, String>,
 }
 
 impl HubBotJobInput {
@@ -216,6 +221,7 @@ impl HubBotJobInput {
             request_anchor: None,
             report_context: None,
             inbox_report_keys: Vec::new(),
+            inbox_claim_tokens: HashMap::new(),
         }
     }
 
@@ -280,6 +286,14 @@ impl HubBotJobInput {
     /// enqueue can mark them `queued` on this job atomically with the insert.
     pub fn with_inbox_report_keys(mut self, report_keys: Vec<String>) -> Self {
         self.inbox_report_keys = report_keys;
+        self
+    }
+
+    /// Attach the exact-binding drain claim tokens for the rows named by
+    /// [`HubBotJobInput::with_inbox_report_keys`], so the atomic attach can
+    /// reject a stale drainer whose claim was superseded or expired.
+    pub fn with_inbox_claim_tokens(mut self, claim_tokens: HashMap<String, String>) -> Self {
+        self.inbox_claim_tokens = claim_tokens;
         self
     }
 }
@@ -684,6 +698,16 @@ pub struct BotReportTurnContext {
 /// columns carry everything the startup drain needs to rebuild the exact
 /// digestion batch: text, attachments, provenance, and the resolved goal
 /// binding.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PendingReportDeliveryStatus {
+    pub report_message_id: i64,
+    pub status: String,
+    pub target_job_id: Option<i64>,
+    pub drain_attempts: i64,
+    pub reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingReportInboxRow {
     /// Unique dedupe key: `"{stable_bot_id}:{report_message_id}"`.
@@ -729,12 +753,42 @@ impl PendingReportInboxRow {
     }
 }
 
+/// Outcome of one durable pending-inbox stage attempt.
+///
+/// `Inserted` means the full report payload was newly persisted as a
+/// `pending` row. `Duplicate` means the report message id was already
+/// durably known — either an existing `hubbot_pending_report_inbox` row
+/// (carrying its exact current status) or a legacy reconciliation-ledger
+/// settlement (always `applied`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagePendingOutcome {
+    /// Newly staged as `'pending'`; carries the `report_key`.
+    Inserted(String),
+    /// Already durably known; carries the exact current status
+    /// (`'pending' | 'queued' | 'applied' | 'unapplied'`).
+    Duplicate { status: String },
+}
+
+/// One pending-inbox row won by a drainer's CAS claim. The `claim_token` is
+/// the exact-binding fence: attach and release operations match on it, so a
+/// stale drainer can never touch a row a newer drainer re-claimed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaimedPendingReport {
+    pub row: PendingReportInboxRow,
+    pub claim_token: String,
+}
+
 /// Durable attach metadata: which claimed inbox rows a job or turn will
 /// consume. Applied atomically with the job-row transition so the inbox can
 /// never disagree with the job state it is attached to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PendingReportAttach {
     pub report_keys: Vec<String>,
+    /// Exact-binding claim tokens by report key: when present, the attach
+    /// additionally requires `claim_token = ?` (one-row-affected check) so a
+    /// stale drainer with a superseded token can never overwrite a row a
+    /// newer drainer re-claimed.
+    pub claim_tokens: HashMap<String, String>,
     pub followup_prompt: Option<String>,
     pub report_context_json: Option<String>,
 }
@@ -765,6 +819,10 @@ pub(crate) struct PendingResumePayload {
     /// these keys applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inbox_report_keys: Vec<String>,
+    /// Exact-binding claim tokens for the claimed rows (persisted so restart
+    /// recovery re-attaches under the SAME token fence).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub inbox_claim_tokens: HashMap<String, String>,
 }
 
 const WORKING_PLAN_RENDER_CAP: usize = 3_500;
@@ -774,6 +832,18 @@ const MAX_WORKING_PLAN_FACTS: usize = 12;
 const MAX_TURN_DIGESTS_PER_SCOPE: usize = 6;
 const MAX_TOOL_SPILLS_PER_SCOPE: usize = 16;
 const MAX_REPORT_RECONCILIATIONS: usize = 200;
+/// Default lease (ms) held by one drain claim over a pending-inbox row.
+/// Covers the full dispatch path (broker schedule lookup, job enqueue);
+/// an expired lease lets a live reconciler re-claim a stalled row.
+pub(crate) const DEFAULT_INBOX_CLAIM_LEASE_MS: i64 = 30_000;
+/// Maximum `drain_attempts` before a `pending` row is dead-lettered
+/// `unapplied` (`drain_retry_budget_exhausted`). Attempts are ONLY consumed
+/// by real dispatch claims or expired stalled leases — never by
+/// config-absent ticks.
+pub(crate) const MAX_INBOX_DRAIN_ATTEMPTS: i64 = 5;
+/// Maximum pending rows one drain claim round dispatches; the live
+/// reconciler drains the rest on later ticks.
+pub(crate) const MAX_INBOX_DRAIN_BATCH: i64 = 32;
 static NEXT_BRAIN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn mint_brain_id(prefix: &str) -> String {
@@ -1136,6 +1206,8 @@ pub enum JobsError {
     StaleRevision(String),
     #[error("not_found: {0}")]
     MissingData(String),
+    #[error("stale inbox claim token: {0}")]
+    StaleInboxClaimToken(String),
 }
 
 struct QueuedJob {
@@ -1747,6 +1819,11 @@ impl WorkSessionPool {
     {
         let conn = Connection::open(db_path)?;
         initialize_schema(&conn)?;
+        // A fresh pool open means the previous process is gone: release its
+        // still-`pending` drain claims so the startup drain never waits out
+        // a dead holder's lease. `queued` rows keep their tokens — the job
+        // that owns them is recovered separately below.
+        release_stale_pending_report_claims(&conn)?;
         let requested = u32::try_from(max_concurrent_jobs).unwrap_or(u32::MAX);
         let pool = Self {
             inner: Arc::new(PoolInner {
@@ -2008,6 +2085,7 @@ impl WorkSessionPool {
                 id,
                 &PendingReportAttach {
                     report_keys: input.inbox_report_keys.clone(),
+                    claim_tokens: input.inbox_claim_tokens.clone(),
                     followup_prompt: Some(input.prompt.clone()),
                     report_context_json: input
                         .report_context
@@ -2217,6 +2295,7 @@ impl WorkSessionPool {
                     id,
                     &PendingReportAttach {
                         report_keys: payload.inbox_report_keys.clone(),
+                        claim_tokens: payload.inbox_claim_tokens.clone(),
                         followup_prompt: payload.turn_prompt_override.clone(),
                         report_context_json: payload
                             .report_context
@@ -2461,6 +2540,102 @@ impl WorkSessionPool {
             "UPDATE hubbot_jobs SET steering_notes_json = ? WHERE id = ?",
             params![serde_json::to_string(&notes)?, id],
         )?;
+        Ok(())
+    }
+
+    /// Steer a live job AND atomically attach the claimed inbox rows this
+    /// dispatch still holds: the steering note is recorded and the rows
+    /// transition `pending -> queued` bound to `id` in ONE transaction
+    /// ([`attach_pending_reports_tx`] runs inside the same commit as the
+    /// note append), so steered rows settle with exactly this job and the
+    /// periodic live reconciler can never re-claim and re-dispatch them
+    /// after the steer.
+    ///
+    /// The live steering channel is verified first (it must exist and
+    /// still accept instructions), then the note append and the inbox
+    /// attach commit atomically, and only the committed note is handed to
+    /// the live channel. Ordering the transaction BEFORE the send means a
+    /// stale claim token fails closed with
+    /// [`JobsError::StaleInboxClaimToken`] and rolls the whole transaction
+    /// back WITHOUT ever delivering a spurious steering note to the
+    /// running job — the newer claimant keeps the row. A channel that
+    /// closes in the narrow window between the pre-flight check and the
+    /// send fails after the commit: the durable note and the attached
+    /// rows simply ride the job's next settle/resume instead of the live
+    /// turn.
+    pub(crate) fn steer_job_with_pending_reports(
+        &self,
+        id: i64,
+        message: &str,
+        attach: &PendingReportAttach,
+    ) -> Result<(), JobsError> {
+        if attach.report_keys.is_empty() {
+            return self.steer_job(id, message);
+        }
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(JobsError::Validation(
+                "steering message must not be empty".to_owned(),
+            ));
+        }
+        if self.inner.require_job(id)?.is_terminal() {
+            return Err(JobsError::NotActive(id));
+        }
+
+        let sender = self
+            .inner
+            .lock_running()
+            .get(&id)
+            .map(|running| running.steering_tx.clone())
+            .or_else(|| {
+                self.inner
+                    .lock_queue()
+                    .iter()
+                    .find(|queued| queued.id == id)
+                    .map(|queued| queued.steering_tx.clone())
+            });
+        let Some(sender) = sender else {
+            return Err(JobsError::SteeringUnavailable(format!(
+                "job {id} has no live steering channel"
+            )));
+        };
+        // Pre-flight: refuse early (nothing recorded, nothing attached)
+        // when the live end is already gone, preserving the guarantee that
+        // an instruction the job can no longer take is never recorded.
+        sender.can_accept().map_err(|refused| {
+            JobsError::SteeringUnavailable(match refused {
+                SteeringRefused::Full => format!("job {id} has too many waiting instructions"),
+                SteeringRefused::Closed => format!("job {id} no longer takes instructions"),
+            })
+        })?;
+
+        // ONE transaction, BEFORE the live send: the durable steering note
+        // and the `pending -> queued` inbox attach (bound to this job)
+        // commit together, or not at all — a stale claim token rolls both
+        // back and the running job never sees the note.
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let current = query_optional_record(&tx, id)?.ok_or(JobsError::NotFound(id))?;
+        let mut notes = current.steering_notes();
+        notes.push(message.to_owned());
+        tx.execute(
+            "UPDATE hubbot_jobs SET steering_notes_json = ? WHERE id = ?",
+            params![serde_json::to_string(&notes)?, id],
+        )?;
+        attach_pending_reports_tx(&tx, id, attach)?;
+        tx.commit()?;
+        drop(conn);
+
+        // The committed note reaches the live turn last: a channel that
+        // raced closed here keeps the durable note and the attached rows
+        // bound to the job (settling with its next resume), and the caller
+        // falls back to the event-driven wait path.
+        sender.send(message).map_err(|refused| {
+            JobsError::SteeringUnavailable(match refused {
+                SteeringRefused::Full => format!("job {id} has too many waiting instructions"),
+                SteeringRefused::Closed => format!("job {id} no longer takes instructions"),
+            })
+        })?;
         Ok(())
     }
 
@@ -3434,18 +3609,28 @@ impl WorkSessionPool {
     /// marker (together with the legacy reconciliation row), so:
     ///
     /// * a crash between claim and dispatch never silently drops the report —
-    ///   startup drains `pending` rows and applies them exactly once;
+    ///   startup/live drains `pending` rows and apply them exactly once;
     /// * redelivery of the same report message id stays a no-op in every
     ///   state (`pending`, `queued`, `applied`, `unapplied`, or legacy
-    ///   reconciled);
+    ///   reconciled) — reported back as the exact duplicate status;
     /// * the row only becomes `applied` when the job that consumed it
     ///   settles in confirmed success (never at claim time); a transient
     ///   failure keeps it `pending` for retry, and a terminal
     ///   failure/cancellation/force-completion marks it `unapplied`.
-    pub fn stage_pending_report(&self, row: &PendingReportInboxRow) -> Result<bool, JobsError> {
+    ///
+    /// Returns a typed [`StagePendingOutcome`]: `Inserted(report_key)` for a
+    /// newly staged row, or `Duplicate { status }` carrying the existing
+    /// row's exact current status (legacy reconciliation settlements are
+    /// `applied`).
+    pub fn stage_pending_report(
+        &self,
+        row: &PendingReportInboxRow,
+    ) -> Result<StagePendingOutcome, JobsError> {
         let bot_id = row.bot_id.trim();
         if row.report_message_id <= 0 || bot_id.is_empty() {
-            return Ok(false);
+            return Ok(StagePendingOutcome::Duplicate {
+                status: "unapplied".to_owned(),
+            });
         }
         let expected_key = PendingReportInboxRow::report_key(bot_id, row.report_message_id);
         if row.report_key != expected_key {
@@ -3461,6 +3646,23 @@ impl WorkSessionPool {
         let now = Utc::now().timestamp_millis();
         let mut conn = self.inner.lock_db();
         let tx = conn.transaction()?;
+        // Exact-status dedupe FIRST: when the durable inbox row exists, its
+        // current status is the authoritative replay answer (`pending` /
+        // `queued` rows must never be reported as `applied` via the legacy
+        // ledger row that was inserted together with it). Only when no
+        // inbox row exists do the legacy reconciliation ledger and the
+        // watermark apply (both mean already applied).
+        let inbox_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![row.report_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(status) = inbox_status {
+            tx.commit()?;
+            return Ok(StagePendingOutcome::Duplicate { status });
+        }
         let watermark = tx
             .query_row(
                 "SELECT min_retained_report_id FROM hubbot_report_watermarks WHERE bot_id = ?",
@@ -3471,10 +3673,13 @@ impl WorkSessionPool {
             .unwrap_or(0);
         if row.report_message_id <= watermark {
             tx.commit()?;
-            return Ok(false);
+            // Behind the watermark the id was already settled and pruned.
+            return Ok(StagePendingOutcome::Duplicate {
+                status: "applied".to_owned(),
+            });
         }
-        // Dedupe against BOTH the legacy reconciliation ledger (existing rows
-        // are treated as already applied) and the durable inbox itself.
+        // Dedupe against the legacy reconciliation ledger (rows without an
+        // inbox counterpart are treated as already applied).
         let legacy_claimed = tx
             .query_row(
                 "SELECT 1 FROM hubbot_report_reconciliations WHERE report_id = ?",
@@ -3484,18 +3689,9 @@ impl WorkSessionPool {
             .optional()?;
         if legacy_claimed.is_some() {
             tx.commit()?;
-            return Ok(false);
-        }
-        let inbox_claimed = tx
-            .query_row(
-                "SELECT 1 FROM hubbot_pending_report_inbox WHERE report_key = ?",
-                params![row.report_key],
-                |_| Ok(()),
-            )
-            .optional()?;
-        if inbox_claimed.is_some() {
-            tx.commit()?;
-            return Ok(false);
+            return Ok(StagePendingOutcome::Duplicate {
+                status: "applied".to_owned(),
+            });
         }
         tx.execute(
             "INSERT INTO hubbot_report_reconciliations (
@@ -3545,7 +3741,7 @@ impl WorkSessionPool {
             params![bot_id, watermark],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(StagePendingOutcome::Inserted(row.report_key.clone()))
     }
 
     /// Durable pending-inbox rows still awaiting application, oldest first.
@@ -3569,6 +3765,309 @@ impl WorkSessionPool {
             .query_map([], pending_report_inbox_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Whether any `'pending'` inbox row exists at all — the live
+    /// reconciler's quiet-tick fast path (no config fetch, no claim) when
+    /// there is nothing actionable.
+    pub fn has_pending_inbox_rows(&self) -> Result<bool, JobsError> {
+        let conn = self.inner.lock_db();
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM hubbot_pending_report_inbox WHERE status = 'pending'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Atomically claim up to `limit` drainable `'pending'` rows for a
+    /// background drainer, in ONE transaction:
+    ///
+    /// 1. any `'pending'` row whose `drain_attempts` already reached
+    ///    [`MAX_INBOX_DRAIN_ATTEMPTS`] (and whose lease is free) is first
+    ///    dead-lettered `'unapplied'` with
+    ///    `unapplied_reason = "drain_retry_budget_exhausted: ..."`;
+    /// 2. the oldest claimable rows (free or expired lease) each get a fresh
+    ///    unique `claim_token`, `claim_lease_until_ms = now_ms + lease_ms`,
+    ///    and `drain_attempts + 1`, and ONLY those claimed rows are
+    ///    returned.
+    ///
+    /// The CAS predicate (`status = 'pending' AND (lease IS NULL OR
+    /// lease <= now_ms)`) makes concurrent drainers claim disjoint sets,
+    /// so two live drains can never dispatch the same report.
+    ///
+    /// Callers MUST verify a usable digestion configuration exists BEFORE
+    /// calling this: a config-absent tick must never claim rows nor consume
+    /// `drain_attempts`.
+    pub fn claim_pending_reports_for_drain(
+        &self,
+        limit: i64,
+        lease_ms: i64,
+        now_ms: i64,
+    ) -> Result<Vec<ClaimedPendingReport>, JobsError> {
+        let limit = limit.clamp(1, MAX_INBOX_DRAIN_BATCH);
+        let lease_ms = lease_ms.max(1);
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let exhausted_reason =
+            format!("drain_retry_budget_exhausted: drain_attempts >= {MAX_INBOX_DRAIN_ATTEMPTS}");
+        let dead_lettered = tx.execute(
+            "UPDATE hubbot_pending_report_inbox
+             SET status = 'unapplied', applied_at_ms = NULL,
+                 unapplied_reason = ?, updated_at_ms = ?,
+                 claim_token = NULL, claim_lease_until_ms = NULL
+             WHERE status = 'pending' AND drain_attempts >= ?
+               AND (claim_lease_until_ms IS NULL OR claim_lease_until_ms <= ?)",
+            params![exhausted_reason, now_ms, MAX_INBOX_DRAIN_ATTEMPTS, now_ms],
+        )?;
+        if dead_lettered > 0 {
+            tracing::warn!(
+                rows = dead_lettered,
+                "pending report inbox rows dead-lettered: drain retry budget exhausted"
+            );
+        }
+        let mut claimed = Vec::new();
+        {
+            let keys: Vec<String> = {
+                let mut statement = tx.prepare(
+                    "SELECT report_key FROM hubbot_pending_report_inbox
+                     WHERE status = 'pending'
+                       AND (claim_lease_until_ms IS NULL OR claim_lease_until_ms <= ?)
+                     ORDER BY created_at_ms, report_key
+                     LIMIT ?",
+                )?;
+                let rows = statement
+                    .query_map(params![now_ms, limit], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(statement);
+                rows
+            };
+            for key in keys {
+                let token = mint_brain_id("inbox-drain");
+                let updated = tx.execute(
+                    "UPDATE hubbot_pending_report_inbox
+                     SET claim_token = ?, claim_lease_until_ms = ?,
+                         drain_attempts = drain_attempts + 1, updated_at_ms = ?
+                     WHERE report_key = ? AND status = 'pending'
+                       AND (claim_lease_until_ms IS NULL OR claim_lease_until_ms <= ?)",
+                    params![token, now_ms + lease_ms, now_ms, key, now_ms],
+                )?;
+                if updated == 0 {
+                    continue;
+                }
+                let row = tx
+                    .query_row(
+                        "SELECT report_key, bot_id, bot_name, room_id, origin_room_id,
+                                origin_room_resolved, origin_outreach_id, goal_scope_key,
+                                goal_instance_id, target_job_id, report_message_id, text,
+                                attachments_json, file_report_ids_json, followup_prompt,
+                                report_context_json, status, created_at_ms, updated_at_ms,
+                                applied_at_ms
+                         FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                        params![key],
+                        pending_report_inbox_from_row,
+                    )
+                    .optional()?;
+                if let Some(row) = row {
+                    claimed.push(ClaimedPendingReport {
+                        row,
+                        claim_token: token,
+                    });
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Claim a SPECIFIC set of `'pending'` rows for an ingress flush, with
+    /// the same bounded-lease CAS predicate as
+    /// [`Self::claim_pending_reports_for_drain`]. Returns ONLY the subset
+    /// this flusher actually won: rows already claimed by a background live
+    /// drainer (active lease) or already attached (`queued`) / settled are
+    /// silently skipped, so ingress-flush and background drain can never
+    /// both dispatch the same report.
+    pub fn claim_specific_pending_reports(
+        &self,
+        report_keys: &[String],
+        lease_ms: i64,
+        now_ms: i64,
+    ) -> Result<Vec<ClaimedPendingReport>, JobsError> {
+        if report_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lease_ms = lease_ms.max(1);
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let mut claimed = Vec::with_capacity(report_keys.len());
+        for key in report_keys {
+            let token = mint_brain_id("inbox-flush");
+            let updated = tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET claim_token = ?, claim_lease_until_ms = ?,
+                     drain_attempts = drain_attempts + 1, updated_at_ms = ?
+                 WHERE report_key = ? AND status = 'pending'
+                   AND (claim_lease_until_ms IS NULL OR claim_lease_until_ms <= ?)",
+                params![token, now_ms + lease_ms, now_ms, key, now_ms],
+            )?;
+            if updated == 0 {
+                continue;
+            }
+            let row = tx
+                .query_row(
+                    "SELECT report_key, bot_id, bot_name, room_id, origin_room_id,
+                            origin_room_resolved, origin_outreach_id, goal_scope_key,
+                            goal_instance_id, target_job_id, report_message_id, text,
+                            attachments_json, file_report_ids_json, followup_prompt,
+                            report_context_json, status, created_at_ms, updated_at_ms,
+                            applied_at_ms
+                     FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                    params![key],
+                    pending_report_inbox_from_row,
+                )
+                .optional()?;
+            if let Some(row) = row {
+                claimed.push(ClaimedPendingReport {
+                    row,
+                    claim_token: token,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Release drain claims this drainer still holds on `'pending'` rows
+    /// (for example a dispatch that failed before any job consumed them).
+    /// Each `(report_key, claim_token)` pair must match exactly
+    /// (`WHERE status = 'pending' AND claim_token = ?`), so a stale token
+    /// can never release a row a newer drainer re-claimed. The claim fields
+    /// are cleared; `last_error` records the release reason.
+    ///
+    /// `consume_attempt` keeps `drain_attempts` as-is (a real dispatch
+    /// attempt was consumed — including expired stalled leases).
+    /// `consume_attempt = false` (config vanished between the check and the
+    /// dispatch) ROLLS the budget back: `drain_attempts = MAX(0,
+    /// drain_attempts - 1)`, so `awaiting_config` rows can never be
+    /// dead-lettered by config-absent ticks.
+    pub fn release_pending_report_claim(
+        &self,
+        claims: &[(String, String)],
+        last_error: Option<&str>,
+        consume_attempt: bool,
+    ) -> Result<usize, JobsError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let mut released = 0;
+        for (report_key, claim_token) in claims {
+            released += tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET claim_token = NULL, claim_lease_until_ms = NULL,
+                     last_error = ?, updated_at_ms = ?,
+                     drain_attempts = CASE WHEN ? THEN drain_attempts
+                                           ELSE MAX(0, drain_attempts - 1) END
+                 WHERE report_key = ? AND status = 'pending' AND claim_token = ?",
+                params![last_error, now, consume_attempt, report_key, claim_token],
+            )?;
+        }
+        tx.commit()?;
+        Ok(released)
+    }
+
+    /// Renew the drain leases of claims a dispatcher still holds on
+    /// `'pending'` rows — the guard for an unbounded open-job wait
+    /// (`dispatch_bot_report_for_open_job` can loop on a running LLM turn
+    /// far past the 30s default lease). Each `(report_key, claim_token)`
+    /// pair must match exactly (`WHERE status = 'pending' AND
+    /// claim_token = ?`), so:
+    ///
+    /// * a row still owned by this dispatcher gets
+    ///   `claim_lease_until_ms = now_ms + lease_ms` (the periodic live
+    ///   reconciler can never re-claim and double-dispatch it);
+    /// * a row settled, attached, or re-claimed under a newer token is NOT
+    ///   renewed — the returned count stays below `claims.len()` and the
+    ///   caller must abort the dispatch instead of double-dispatching.
+    ///
+    /// Returns how many claims were actually renewed. Zero claims renews
+    /// zero rows (the legacy id-less dispatch path carries no lease).
+    pub fn renew_pending_report_lease(
+        &self,
+        claims: &[(String, String)],
+        lease_ms: i64,
+        now_ms: i64,
+    ) -> Result<usize, JobsError> {
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        let lease_ms = lease_ms.max(1);
+        let conn = self.inner.lock_db();
+        let mut renewed = 0;
+        for (report_key, claim_token) in claims {
+            renewed += conn.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET claim_lease_until_ms = ?1, updated_at_ms = ?2
+                 WHERE report_key = ?3 AND status = 'pending' AND claim_token = ?4",
+                params![now_ms + lease_ms, now_ms, report_key, claim_token],
+            )?;
+        }
+        Ok(renewed)
+    }
+
+    /// Read-only current status of one durable inbox row — the ingress
+    /// duplicate-replay fast path. NEVER claims and NEVER writes: a known
+    /// row's current status is the authoritative replay answer
+    /// (`pending`/`queued` → 202 not digested, `applied` → 200 digested,
+    /// `unapplied` → 200 not accepted) even while the RAM coalesce buffer
+    /// is at capacity, because a duplicate never enters the buffer.
+    pub fn lookup_pending_report_status(
+        &self,
+        report_key: &str,
+    ) -> Result<Option<String>, JobsError> {
+        let conn = self.inner.lock_db();
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![report_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(status)
+    }
+
+    /// Read-only status lookup by broker `report_message_id` for the
+    /// cross-process unknown-delivery reconciler (`GET /internal/bot-report/:id/status`).
+    pub fn lookup_pending_report_by_message_id(
+        &self,
+        report_message_id: i64,
+    ) -> Result<Option<PendingReportDeliveryStatus>, JobsError> {
+        let conn = self.inner.lock_db();
+        let row = conn
+            .query_row(
+                "SELECT report_message_id, status, target_job_id, drain_attempts, unapplied_reason, updated_at_ms
+                 FROM hubbot_pending_report_inbox
+                 WHERE report_message_id = ?
+                 ORDER BY updated_at_ms DESC
+                 LIMIT 1",
+                params![report_message_id],
+                |row| {
+                    Ok(PendingReportDeliveryStatus {
+                        report_message_id: row.get(0)?,
+                        status: row.get(1)?,
+                        target_job_id: row.get(2)?,
+                        drain_attempts: row.get(3)?,
+                        reason: row.get(4)?,
+                        updated_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     /// Close `queued` inbox rows whose target job can no longer consume
@@ -4461,6 +4960,23 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
 /// `hubbot_report_reconciliations` rows have no inbox counterpart and are
 /// therefore treated as already `applied` — they are never re-drained, and a
 /// redelivery of their report ids keeps hitting the reconciliation dedupe.
+/// Clear pending-inbox drain claims left behind by a previous process.
+///
+/// Claims belong to one engine instance; on a fresh pool open the previous
+/// holder is gone and its `'pending'` claims would otherwise block the
+/// startup drain for a full lease. The retry budget charged by the dead
+/// process stays counted (the claim was consumed). `'queued'` rows are
+/// untouched: their target job is recovered by [`WorkSessionPool::new`]'s
+/// interrupted-job sweep.
+fn release_stale_pending_report_claims(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "UPDATE hubbot_pending_report_inbox
+         SET claim_token = NULL, claim_lease_until_ms = NULL
+         WHERE status = 'pending' AND claim_token IS NOT NULL",
+        [],
+    )
+}
+
 fn ensure_pending_report_inbox_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS hubbot_pending_report_inbox (
@@ -4498,15 +5014,41 @@ fn ensure_pending_report_inbox_schema(conn: &Connection) -> Result<(), rusqlite:
     // column via ALTER (SQLite cannot rewrite a table's CHECK without a
     // full rebuild, and every writer of the column is this module, so the
     // stale CHECK on upgraded tables is acceptable).
+    //
+    // G1-B additive claim columns (idempotent ALTERs on existing databases):
+    // `claim_token` + `claim_lease_until_ms` implement the bounded-lease CAS
+    // drain claim, `drain_attempts` the retry budget, and `last_error` the
+    // last release reason.
     let mut statement = conn.prepare("PRAGMA table_info(hubbot_pending_report_inbox)")?;
     let inbox_columns = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<HashSet<_>, _>>()?;
     drop(statement);
-    if !inbox_columns.contains("unapplied_reason") {
-        conn.execute_batch(
+    for (name, definition) in [
+        (
+            "unapplied_reason",
             "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN unapplied_reason TEXT",
-        )?;
+        ),
+        (
+            "claim_token",
+            "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN claim_token TEXT",
+        ),
+        (
+            "claim_lease_until_ms",
+            "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN claim_lease_until_ms INTEGER",
+        ),
+        (
+            "drain_attempts",
+            "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN drain_attempts INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "last_error",
+            "ALTER TABLE hubbot_pending_report_inbox ADD COLUMN last_error TEXT",
+        ),
+    ] {
+        if !inbox_columns.contains(name) {
+            conn.execute_batch(definition)?;
+        }
     }
     let mut statement = conn.prepare("PRAGMA table_info(hubbot_jobs)")?;
     let existing = statement
@@ -5439,6 +5981,7 @@ fn pending_resume_json_for_input(input: &HubBotJobInput) -> Option<String> {
         request_anchor: None,
         plan_scope_override: None,
         inbox_report_keys: input.inbox_report_keys.clone(),
+        inbox_claim_tokens: input.inbox_claim_tokens.clone(),
     };
     serde_json::to_string(&payload).ok()
 }
@@ -5528,6 +6071,21 @@ fn close_stranded_row_tx(
 /// transition that consumes them) so settlement can later mark exactly these
 /// rows `applied`, and a crash before execution still recovers them through
 /// the job's `pending_resume_json`.
+///
+/// Exact binding (G1-B): when `attach.claim_tokens` carries a token for a
+/// key, the update additionally requires `AND claim_token = ?` — so a stale
+/// drainer whose claim expired and was re-claimed by a newer drainer can
+/// NEVER overwrite the row. The lease deadline is cleared on the transition
+/// to `queued` (the claim token itself is kept so the idempotent re-attach
+/// on resume still binds).
+///
+/// Fail-closed (G1-B verdict): when an expected token no longer owns the
+/// row (`rows_affected == 0` — the row is missing, settled, or re-claimed
+/// under a newer token) this returns
+/// [`JobsError::StaleInboxClaimToken`] instead of a warning, so the
+/// enclosing enqueue/resume/steer transaction ROLLS BACK and can never
+/// commit a job whose inbox rows belong to a newer claimant. Token-less
+/// attaches (legacy resume payloads) keep the benign skip-and-warn path.
 fn attach_pending_reports_tx(
     tx: &Connection,
     job_id: i64,
@@ -5538,24 +6096,51 @@ fn attach_pending_reports_tx(
     }
     let now = Utc::now().timestamp_millis();
     for key in &attach.report_keys {
-        let updated = tx.execute(
-            "UPDATE hubbot_pending_report_inbox
-             SET status = 'queued', target_job_id = ?1, followup_prompt = ?2,
-                 report_context_json = ?3, updated_at_ms = ?4
-             WHERE report_key = ?5 AND status IN ('pending', 'queued')",
-            params![
-                job_id,
-                attach.followup_prompt,
-                attach.report_context_json,
-                now,
-                key
-            ],
-        )?;
+        let updated = match attach.claim_tokens.get(key) {
+            Some(token) => tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'queued', target_job_id = ?1, followup_prompt = ?2,
+                     report_context_json = ?3, updated_at_ms = ?4,
+                     claim_lease_until_ms = NULL
+                 WHERE report_key = ?5 AND status IN ('pending', 'queued')
+                   AND claim_token = ?6",
+                params![
+                    job_id,
+                    attach.followup_prompt,
+                    attach.report_context_json,
+                    now,
+                    key,
+                    token
+                ],
+            )?,
+            None => tx.execute(
+                "UPDATE hubbot_pending_report_inbox
+                 SET status = 'queued', target_job_id = ?1, followup_prompt = ?2,
+                     report_context_json = ?3, updated_at_ms = ?4,
+                     claim_lease_until_ms = NULL
+                 WHERE report_key = ?5 AND status IN ('pending', 'queued')",
+                params![
+                    job_id,
+                    attach.followup_prompt,
+                    attach.report_context_json,
+                    now,
+                    key
+                ],
+            )?,
+        };
         if updated == 0 {
+            if let Some(token) = attach.claim_tokens.get(key) {
+                // Fail closed: the whole enclosing transaction rolls back, so
+                // a stale drainer can never commit a job (enqueue/resume/
+                // steer) whose inbox rows belong to a newer claimant.
+                return Err(JobsError::StaleInboxClaimToken(format!(
+                    "report {key} is no longer owned by claim token {token}"
+                )));
+            }
             tracing::warn!(
                 job_id,
                 report_key = %key,
-                "pending report inbox attach skipped: row missing or already applied"
+                "pending report inbox attach skipped: row missing or settled"
             );
         }
     }
@@ -10106,12 +10691,16 @@ mod tests {
             updated_at_ms: 1,
             applied_at_ms: None,
         };
-        assert!(
+        assert_eq!(
             pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(row.report_key.clone()),
             "first claim must persist the report payload"
         );
-        assert!(
-            !pool.stage_pending_report(&row).expect("re-stage"),
+        assert_eq!(
+            pool.stage_pending_report(&row).expect("re-stage"),
+            StagePendingOutcome::Duplicate {
+                status: "pending".to_owned()
+            },
             "redelivery of the same report key must be a no-op"
         );
         let drainable = pool.drainable_pending_reports().expect("drainable");
@@ -10413,6 +11002,7 @@ mod tests {
             job_id,
             &PendingReportAttach {
                 report_keys: vec![report_key.to_owned()],
+                claim_tokens: HashMap::new(),
                 followup_prompt: Some("[봇 보고 통합] 2단계 처리".to_owned()),
                 report_context_json: None,
             },
@@ -10432,7 +11022,10 @@ mod tests {
         let (pool, _) = pool_with_reports(&db, 2);
 
         let row = staged_inbox_row("bot-writer", 901);
-        assert!(pool.stage_pending_report(&row).expect("stage"));
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
         let ledger_before = {
             let conn = pool.lock_db();
             reconciliation_ledger_count(&conn)
@@ -10499,7 +11092,10 @@ mod tests {
         let (pool, _) = pool_with_reports(&db, 1);
 
         let row = staged_inbox_row("bot-writer", 902);
-        assert!(pool.stage_pending_report(&row).expect("stage"));
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
 
         let saw_cancel = Arc::new(AtomicBool::new(false));
         let saw_cancel_executor = Arc::clone(&saw_cancel);
@@ -10594,7 +11190,10 @@ mod tests {
         .await;
 
         let row = staged_inbox_row("bot-writer", 903);
-        assert!(pool.stage_pending_report(&row).expect("stage"));
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
         let ledger_before = {
             let conn = pool.lock_db();
             reconciliation_ledger_count(&conn)
@@ -10662,7 +11261,10 @@ mod tests {
         let (pool, _) = pool_with_reports(&db, 1);
 
         let row = staged_inbox_row("bot-writer", 904);
-        assert!(pool.stage_pending_report(&row).expect("stage"));
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
         let ledger_before = {
             let conn = pool.lock_db();
             reconciliation_ledger_count(&conn)
@@ -10809,7 +11411,10 @@ mod tests {
             .expect("seed exhausted budget");
 
         let row = staged_inbox_row("bot-writer", 905);
-        assert!(pool.stage_pending_report(&row).expect("stage"));
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
         let ledger_before = {
             let conn = pool.lock_db();
             reconciliation_ledger_count(&conn)
@@ -11021,7 +11626,10 @@ mod tests {
             (staged_inbox_row("bot-writer", 915), waiting.id),
         ];
         for (row, target) in &stranded {
-            assert!(pool.stage_pending_report(row).expect("stage"));
+            assert!(matches!(
+                pool.stage_pending_report(row).expect("stage"),
+                StagePendingOutcome::Inserted(_)
+            ));
             strand_inbox_row_as_queued(&pool, &row.report_key, *target);
         }
         let ledger_before = {
@@ -11145,7 +11753,10 @@ mod tests {
         let (pool, _) = pool_with_reports(&db, 1);
 
         let row = staged_inbox_row("bot-writer", 916);
-        assert!(pool.stage_pending_report(&row).expect("stage"));
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
 
         // Outside reader on its own connection: every observation is a
         // single JOIN snapshot, so a torn (terminal job, unsettled row)
@@ -11251,5 +11862,556 @@ mod tests {
             torn.is_empty(),
             "settlement must commit atomically: torn (job, inbox) observations: {torn:?}"
         );
+    }
+
+    // ---- G1-B bounded-lease CAS drain claim regression tests ----
+
+    /// `(status, drain_attempts, claim_token, claim_lease_until_ms,
+    /// last_error)` of one inbox row, read straight from SQLite.
+    fn inbox_claim_state(
+        pool: &WorkSessionPool,
+        report_key: &str,
+    ) -> (String, i64, Option<String>, Option<i64>, Option<String>) {
+        pool.lock_db()
+            .query_row(
+                "SELECT status, drain_attempts, claim_token, claim_lease_until_ms, last_error
+                 FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![report_key],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("inbox row exists")
+    }
+
+    /// Attach one claimed inbox row to a job through the REAL attach path
+    /// with an exact-binding claim token. Returns the attach result so
+    /// tests can assert the fail-closed `StaleInboxClaimToken` error (the
+    /// transaction must roll back — nothing is committed).
+    fn attach_inbox_row_with_token(
+        pool: &WorkSessionPool,
+        report_key: &str,
+        job_id: i64,
+        claim_token: &str,
+    ) -> Result<(), JobsError> {
+        let mut conn = pool.lock_db();
+        let tx = conn.transaction().expect("attach transaction");
+        let result = attach_pending_reports_tx(
+            &tx,
+            job_id,
+            &PendingReportAttach {
+                report_keys: vec![report_key.to_owned()],
+                claim_tokens: HashMap::from([(report_key.to_owned(), claim_token.to_owned())]),
+                followup_prompt: None,
+                report_context_json: None,
+            },
+        );
+        match result {
+            Ok(()) => tx.commit().expect("commit attach"),
+            Err(error) => {
+                // Roll back so the failed attach leaves NOTHING behind.
+                tx.rollback().expect("rollback failed attach");
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Count of `hubbot_jobs` rows — the duplicate-job guard for the
+    /// fail-closed attach regression tests.
+    fn jobs_row_count(pool: &WorkSessionPool) -> i64 {
+        pool.lock_db()
+            .query_row("SELECT COUNT(*) FROM hubbot_jobs", [], |row| row.get(0))
+            .expect("count jobs")
+    }
+
+    /// A permanently parked background job to attach claimed rows to.
+    fn parked_job(pool: &WorkSessionPool, title: &str) -> HubBotJobRecord {
+        pool.enqueue(
+            HubBotJobInput::background(title, title),
+            |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| {
+                std::future::pending::<JobExecutionResult>()
+            },
+        )
+        .expect("enqueue parked job")
+    }
+
+    /// G1-B Test 4 (pool level) — concurrent CAS claims are disjoint and a
+    /// stale `claim_token` can NEVER attach after lease expiration and
+    /// reclaim by a newer drainer.
+    #[tokio::test]
+    async fn claim_cas_disjoint_sets_and_stale_token_cannot_attach_after_reclaim() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        for id in [9811_i64, 9812] {
+            let row = staged_inbox_row("bot-cas", id);
+            assert!(matches!(
+                pool.stage_pending_report(&row).expect("stage"),
+                StagePendingOutcome::Inserted(_)
+            ));
+        }
+        let now = 5_000_000_i64;
+        // Two limited claim rounds take disjoint rows (each report claimed
+        // exactly once); while both leases are active, nothing else is
+        // claimable — not the batch drainer, not a specific-key flusher.
+        let first = pool
+            .claim_pending_reports_for_drain(1, 30_000, now)
+            .expect("first claim");
+        let second = pool
+            .claim_pending_reports_for_drain(1, 30_000, now)
+            .expect("second claim");
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_ne!(
+            first[0].row.report_key, second[0].row.report_key,
+            "concurrent claims must hand out disjoint rows"
+        );
+        assert!(
+            pool.claim_pending_reports_for_drain(32, 30_000, now)
+                .expect("batch claim")
+                .is_empty(),
+            "active leases block every other drainer"
+        );
+        let keys = vec![
+            first[0].row.report_key.clone(),
+            second[0].row.report_key.clone(),
+        ];
+        assert!(
+            pool.claim_specific_pending_reports(&keys, 30_000, now)
+                .expect("specific claim")
+                .is_empty(),
+            "a flush cannot steal a live drainer's claim"
+        );
+
+        // Lease expiry + reclaim: the newer drainer supersedes the token.
+        let stale_key = first[0].row.report_key.clone();
+        let stale_token = first[0].claim_token.clone();
+        let reclaimed = pool
+            .claim_pending_reports_for_drain(1, 30_000, now + 31_000)
+            .expect("reclaim after lease expiry");
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].row.report_key, stale_key);
+        let fresh_token = reclaimed[0].claim_token.clone();
+        assert_ne!(stale_token, fresh_token);
+
+        let job = parked_job(&pool, "stale-token attach");
+        let jobs_before = jobs_row_count(&pool);
+        // The STALE drainer's attach must FAIL CLOSED: the error is
+        // `StaleInboxClaimToken`, the transaction rolls back, the row keeps
+        // its `pending` status owned by the newer token, and zero duplicate
+        // job rows were inserted.
+        let stale_error = attach_inbox_row_with_token(&pool, &stale_key, job.id, &stale_token)
+            .expect_err("stale claim token attach must fail closed");
+        assert!(
+            matches!(&stale_error, JobsError::StaleInboxClaimToken(reason) if reason.contains(&stale_key)),
+            "stale attach must fail with StaleInboxClaimToken naming the row: {stale_error}"
+        );
+        let (status, _, token, lease, _) = inbox_claim_state(&pool, &stale_key);
+        assert_eq!(
+            status, "pending",
+            "a stale claim token must never attach the row"
+        );
+        assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
+        assert!(lease.is_some());
+        assert_eq!(
+            jobs_row_count(&pool),
+            jobs_before,
+            "the rolled-back attach must not insert any duplicate job row"
+        );
+        // The NEWER drainer's attach binds exactly: `queued`, lease cleared.
+        attach_inbox_row_with_token(&pool, &stale_key, job.id, &fresh_token)
+            .expect("fresh token attaches");
+        let (status, _, token, lease, _) = inbox_claim_state(&pool, &stale_key);
+        assert_eq!(status, "queued");
+        assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
+        assert!(
+            lease.is_none(),
+            "the lease deadline is cleared on the queued transition"
+        );
+    }
+
+    /// G1-B — a stale `claim_token` fails closed through the REAL enqueue
+    /// path too: `enqueue` returns `StaleInboxClaimToken`, the whole insert
+    /// transaction rolls back, and ZERO duplicate `hubbot_jobs` rows are
+    /// committed for the superseded report.
+    #[tokio::test]
+    async fn stale_claim_token_enqueue_fails_closed_without_duplicate_job_row() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-stale-enqueue", 9821);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+
+        // The stale drainer claims, then a newer drainer re-claims after the
+        // lease expires — the stale token is permanently superseded.
+        let t0 = 7_000_000_i64;
+        let stale = pool
+            .claim_pending_reports_for_drain(32, 100, t0)
+            .expect("stale claim");
+        assert_eq!(stale.len(), 1);
+        let stale_token = stale[0].claim_token.clone();
+        let reclaimed = pool
+            .claim_pending_reports_for_drain(32, 30_000, t0 + 1_000)
+            .expect("reclaim");
+        assert_eq!(reclaimed.len(), 1);
+        let fresh_token = reclaimed[0].claim_token.clone();
+        assert_ne!(stale_token, fresh_token);
+        let jobs_before = jobs_row_count(&pool);
+
+        // The stale drainer tries to spawn a digestion job for the row it no
+        // longer owns: enqueue must fail closed and roll the insert back.
+        let error = pool
+            .enqueue(
+                background_input_claiming("stale enqueue", "prompt", &key)
+                    .with_inbox_claim_tokens(HashMap::from([(key.clone(), stale_token.clone())])),
+                |_job: HubBotJobRecord, _token: CancellationToken, _rx: SteeringReceiver| async {
+                    Ok("done".to_owned())
+                },
+            )
+            .expect_err("stale claim token enqueue must fail closed");
+        assert!(
+            matches!(&error, JobsError::StaleInboxClaimToken(reason) if reason.contains(&key)),
+            "enqueue must fail with StaleInboxClaimToken naming the row: {error}"
+        );
+        assert_eq!(
+            jobs_row_count(&pool),
+            jobs_before,
+            "the rolled-back enqueue must commit ZERO duplicate job rows"
+        );
+        let (status, _, token, _, _) = inbox_claim_state(&pool, &key);
+        assert_eq!(
+            status, "pending",
+            "the superseded row stays pending for the newer claimant's dispatch"
+        );
+        assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
+    }
+
+    /// G1-B — lease renewal: `renew_pending_report_lease` extends only the
+    /// claims the dispatcher still owns. A renewed lease blocks the live
+    /// reconciler's re-claim (no double dispatch during an unbounded
+    /// open-job wait), while a superseded or settled row renews ZERO rows
+    /// so the caller aborts the dispatch.
+    #[test]
+    fn renew_pending_report_lease_extends_owned_claims_and_rejects_superseded_ones() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-renew", 9831);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+        let t0 = 8_000_000_i64;
+
+        // Short (500ms) lease, then renewal with the 30s default.
+        let claimed = pool
+            .claim_specific_pending_reports(std::slice::from_ref(&key), 500, t0)
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        let token = claimed[0].claim_token.clone();
+        let now = t0 + 400;
+        assert_eq!(
+            pool.renew_pending_report_lease(&[(key.clone(), token.clone())], 30_000, now)
+                .expect("renew"),
+            1,
+            "the still-owned claim renews exactly one row"
+        );
+        let (_, _, _, lease, _) = inbox_claim_state(&pool, &key);
+        assert_eq!(lease, Some(now + 30_000), "the lease deadline is extended");
+        // The original (expired-at t0+500) lease no longer exists: the live
+        // reconciler CANNOT re-claim the row during the renewed window.
+        assert!(
+            pool.claim_pending_reports_for_drain(32, 30_000, t0 + 600)
+                .expect("reconciler claim")
+                .is_empty(),
+            "a renewed lease blocks the reconciler's re-claim"
+        );
+
+        // Superseded token: renewal returns 0 (the caller must abort).
+        assert_eq!(
+            pool.renew_pending_report_lease(&[(key.clone(), "superseded".to_owned())], 30_000, now)
+                .expect("superseded renew"),
+            0,
+            "a superseded claim token renews nothing"
+        );
+        // Empty claim list is an explicit no-op (legacy id-less dispatch).
+        assert_eq!(
+            pool.renew_pending_report_lease(&[], 30_000, now)
+                .expect("empty renew"),
+            0
+        );
+    }
+
+    /// G1-B — `steer_job_with_pending_reports` commits the steering note and
+    /// the `pending -> queued` inbox attach in ONE transaction: the row binds
+    /// to the steered job (settlement then owns it), and a stale claim token
+    /// rolls BOTH back — the steering note is never recorded without its
+    /// rows.
+    #[tokio::test]
+    async fn steer_with_pending_reports_attaches_rows_and_rolls_back_together() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-steer", 9841);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+        let t0 = 9_000_000_i64;
+        let claimed = pool
+            .claim_specific_pending_reports(std::slice::from_ref(&key), 30_000, t0)
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        let token = claimed[0].claim_token.clone();
+
+        // A running job whose executor polls the steering channel.
+        let record = pool
+            .enqueue(
+                HubBotJobInput::background("steerable report turn", "prompt"),
+                |_job: HubBotJobRecord,
+                 _token: CancellationToken,
+                 steering: SteeringReceiver| async move {
+                    loop {
+                        if let Some(note) = steering.take().pop() {
+                            return Ok(format!("steered: {note}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+            )
+            .expect("enqueue steerable job");
+        wait_until(|| pool.running_len() == 1).await;
+
+        // Steer WITH the claimed row: note recorded + row queued, atomically.
+        pool.steer_job_with_pending_reports(
+            record.id,
+            "스티어 보고 반영 지시",
+            &PendingReportAttach {
+                report_keys: vec![key.clone()],
+                claim_tokens: HashMap::from([(key.clone(), token.clone())]),
+                followup_prompt: None,
+                report_context_json: None,
+            },
+        )
+        .expect("steer with pending reports");
+        let (status, _, _, lease, _) = inbox_claim_state(&pool, &key);
+        let target = pool
+            .lock_db()
+            .query_row(
+                "SELECT target_job_id FROM hubbot_pending_report_inbox WHERE report_key = ?",
+                params![&key],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .expect("target job");
+        assert_eq!(status, "queued");
+        assert_eq!(target, Some(record.id));
+        assert!(lease.is_none(), "the lease clears on the queued transition");
+        let job = pool.get_job(record.id).expect("get").expect("present");
+        assert_eq!(
+            job.steering_notes(),
+            vec!["스티어 보고 반영 지시".to_owned()],
+            "the steering note is recorded with the attach"
+        );
+
+        // The job settles from the steering note: the attached row settles
+        // `applied` WITH the steered job in the same commit.
+        wait_until(|| {
+            pool.get_job(record.id)
+                .expect("get")
+                .expect("present")
+                .is_terminal()
+        })
+        .await;
+        let (status, applied_at, _) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &key)
+        };
+        assert_eq!(status, "applied");
+        assert!(applied_at.is_some());
+
+        // Stale token steer: the note AND the attach roll back together.
+        let second = staged_inbox_row("bot-steer", 9842);
+        assert!(matches!(
+            pool.stage_pending_report(&second).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let second_key = second.report_key.clone();
+        let second_claim = pool
+            .claim_specific_pending_reports(std::slice::from_ref(&second_key), 100, t0)
+            .expect("second claim");
+        assert_eq!(second_claim.len(), 1);
+        let stale_token = second_claim[0].claim_token.clone();
+        // A newer drainer supersedes it after the short lease expires.
+        let reclaimed = pool
+            .claim_pending_reports_for_drain(32, 30_000, t0 + 1_000)
+            .expect("reclaim");
+        assert_eq!(reclaimed.len(), 1);
+        let fresh_token = reclaimed[0].claim_token.clone();
+
+        let steerable = pool
+            .enqueue(
+                HubBotJobInput::background("steerable two", "prompt"),
+                |_job: HubBotJobRecord,
+                 _token: CancellationToken,
+                 steering: SteeringReceiver| async move {
+                    loop {
+                        if let Some(note) = steering.take().pop() {
+                            return Ok(format!("steered: {note}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+            )
+            .expect("enqueue second steerable");
+        wait_until(|| pool.running_len() == 1).await;
+        let notes_before = pool
+            .get_job(steerable.id)
+            .expect("get")
+            .expect("present")
+            .steering_notes();
+        let error = pool
+            .steer_job_with_pending_reports(
+                steerable.id,
+                "스테일 토큰 스티어",
+                &PendingReportAttach {
+                    report_keys: vec![second_key.clone()],
+                    claim_tokens: HashMap::from([(second_key.clone(), stale_token)]),
+                    followup_prompt: None,
+                    report_context_json: None,
+                },
+            )
+            .expect_err("stale token steer must fail closed");
+        assert!(
+            matches!(&error, JobsError::StaleInboxClaimToken(reason) if reason.contains(&second_key)),
+            "steer must fail with StaleInboxClaimToken: {error}"
+        );
+        // The rollback removed BOTH sides: no note recorded, no attach.
+        assert_eq!(
+            pool.get_job(steerable.id)
+                .expect("get")
+                .expect("present")
+                .steering_notes(),
+            notes_before,
+            "the steering note rolled back with the failed attach"
+        );
+        let (status, _, token, _, _) = inbox_claim_state(&pool, &second_key);
+        assert_eq!(status, "pending");
+        assert_eq!(token.as_deref(), Some(fresh_token.as_str()));
+        let _ = pool.cancel_job(steerable.id, None);
+    }
+
+    /// G1-B Test 5 — expired leases are reclaimed once and the bounded
+    /// retry budget dead-letters over-budget rows explicitly `unapplied`
+    /// (`drain_retry_budget_exhausted`), while a config-absent release
+    /// (`consume_attempt = false`) rolls the budget back so
+    /// `awaiting_config` rows can never be dead-lettered by config-absent
+    /// ticks.
+    #[test]
+    fn expired_lease_reclaimed_and_retry_budget_exhaustion_dead_letters_unapplied() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let row = staged_inbox_row("bot-budget", 9901);
+        assert!(matches!(
+            pool.stage_pending_report(&row).expect("stage"),
+            StagePendingOutcome::Inserted(_)
+        ));
+        let key = row.report_key.clone();
+        let t0 = 6_000_000_i64;
+
+        // First claim: attempts 1, lease 100ms.
+        let first = pool
+            .claim_pending_reports_for_drain(32, 100, t0)
+            .expect("first claim");
+        assert_eq!(first.len(), 1);
+        let token = first[0].claim_token.clone();
+        // While the lease is active the stalled row is not claimable.
+        assert!(
+            pool.claim_pending_reports_for_drain(32, 100, t0 + 50)
+                .expect("active lease claim")
+                .is_empty()
+        );
+
+        // A release with a WRONG token is a no-op (exact binding).
+        assert_eq!(
+            pool.release_pending_report_claim(
+                &[(key.clone(), "not-the-token".to_owned())],
+                Some("wrong token"),
+                false
+            )
+            .expect("wrong-token release"),
+            0,
+            "a wrong claim token must release nothing"
+        );
+
+        // Config vanished between the check and the dispatch: the release
+        // rolls the consumed attempt back and clears the claim fields, so an
+        // awaiting_config row never burns budget on config-absent ticks.
+        assert_eq!(
+            pool.release_pending_report_claim(
+                &[(key.clone(), token.clone())],
+                Some("config vanished before dispatch"),
+                false
+            )
+            .expect("rollback release"),
+            1
+        );
+        let (status, attempts, claim_token, lease, last_error) = inbox_claim_state(&pool, &key);
+        assert_eq!(status, "pending");
+        assert_eq!(attempts, 0, "consume_attempt=false rolls the budget back");
+        assert!(claim_token.is_none() && lease.is_none());
+        assert_eq!(
+            last_error.as_deref(),
+            Some("config vanished before dispatch")
+        );
+
+        // Consume the full retry budget through expired-lease reclaims.
+        let mut now = t0 + 1_000;
+        for attempt in 1..=MAX_INBOX_DRAIN_ATTEMPTS {
+            let claimed = pool
+                .claim_pending_reports_for_drain(32, 100, now)
+                .expect("budget claim");
+            assert_eq!(
+                claimed.len(),
+                1,
+                "claim #{attempt} reclaims the expired lease"
+            );
+            now += 1_000;
+        }
+        let (_, attempts, _, _, _) = inbox_claim_state(&pool, &key);
+        assert_eq!(attempts, MAX_INBOX_DRAIN_ATTEMPTS);
+
+        // The next claim round dead-letters the over-budget row instead of
+        // returning it: explicitly `unapplied` with the budget reason.
+        let dead = pool
+            .claim_pending_reports_for_drain(32, 100, now)
+            .expect("dead-letter claim");
+        assert!(
+            dead.is_empty(),
+            "a budget-exhausted row must no longer be claimable"
+        );
+        let (status, applied_at, reason) = {
+            let conn = pool.lock_db();
+            inbox_row_state(&conn, &key)
+        };
+        assert_eq!(status, "unapplied");
+        assert!(applied_at.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("drain_retry_budget_exhausted")),
+            "budget exhaustion reason preserved for inspection: {reason:?}"
+        );
+        let (_, attempts, claim_token, lease, _) = inbox_claim_state(&pool, &key);
+        assert_eq!(attempts, MAX_INBOX_DRAIN_ATTEMPTS);
+        assert!(claim_token.is_none() && lease.is_none());
     }
 }

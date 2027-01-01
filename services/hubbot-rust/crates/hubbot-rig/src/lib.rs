@@ -76,7 +76,7 @@ pub use handoff::{
 pub use jobs::{
     HubBotCompactionInput, HubBotCompactionRecord, HubBotHandoffInput, HubBotHandoffRecord,
     HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobExecutionOutcome, JobExecutionResult,
-    JobsError, WorkSessionPool,
+    JobsError, PendingReportDeliveryStatus, WorkSessionPool,
 };
 pub use llm::{
     HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse, TraceRecorder,
