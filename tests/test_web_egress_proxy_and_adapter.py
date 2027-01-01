@@ -21,6 +21,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -1727,38 +1728,29 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
             self.assertTrue(data["ok"])
             self.assertEqual(data["links_kept"], 2)
 
-    def test_podman_per_job_container_runner_isolation_cancel_and_quarantine(self) -> None:
-        """Verify Layer-1 `PodmanPerJobContainerRunner` via a fake `podman` shim:
-        - Passes EVERY isolation flag (`--rm`, `--name`, `--network`, `--dns=none`,
-          `--add-host=egress-proxy:...`, `--read-only`, `--cap-drop=ALL`,
-          `--security-opt=no-new-privileges`, `--user 65534:65534`,
-          `--memory=768m`, `--memory-swap=768m`, `--pids-limit=128`, `--cpus=1`,
-          `--tmpfs /tmp:...`, `-v <uniquePerJobOutDir>:/out:rw,Z`, ZERO `WORKER_TOKEN`),
-        - Runs exact `v0.1.14` `markdown`, `links`, and `screenshot` modes end-to-end,
-        - Rejects symlink created by hostile container at `/out/screenshot.png`,
-        - Kills & removes container via `podman kill --signal SIGKILL` + `podman rm -f` +
-          confirms absence via `podman inspect` on cancel,
-        - Fails closed (`500` + `quarantined`) if `podman inspect` reports container STILL alive!
+    def _write_fake_podman(self, tmpdir: Path, state_dir: Path) -> Path:
+        """Create a deterministic fake `podman` shim supporting:
+        - `ps -aq --filter label=...`
+        - `container exists <name|cid>`
+        - `kill --signal SIGKILL <target>`
+        - `rm -f <target>`
+        - `run` with `--name`, `--label`, `--cidfile`, `-v ...:/out:...`
+        - Fault injection via `exists_mode.json`, `ps_mode.json`, `sticky` containers,
+          and deterministic late container creation after pre-start cancel.
         """
-        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
-        adapter_mod = json.dumps(str(REPO_ROOT / "broker/web_browser_adapter.ts"))
-        with tempfile.TemporaryDirectory(prefix="hubbot-podman-runner-") as tmpdir:
-            state_dir = Path(tmpdir) / "state"
-            state_dir.mkdir(parents=True, exist_ok=True)
-            session_root = Path(tmpdir) / "sessions"
-            session_root.mkdir(parents=True, exist_ok=True)
-
-            fake_podman = Path(tmpdir) / "fake-podman"
-            fake_podman.write_text(
-                textwrap.dedent(
-                    f"""#!/usr/bin/env python3
-import json, os, pathlib, signal, sys, time
+        (state_dir / "containers").mkdir(parents=True, exist_ok=True)
+        fake_podman = tmpdir / "fake-podman"
+        fake_podman.write_text(
+            textwrap.dedent(
+                f"""#!{sys.executable}
+import hashlib, json, os, pathlib, sys, time
 
 STATE_DIR = pathlib.Path({json.dumps(str(state_dir))})
+CONTAINERS_DIR = STATE_DIR / "containers"
+CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
 args = sys.argv[1:]
 sub = args[0] if args else ""
 
-# Log every podman invocation and environment presence of forbidden secrets!
 with (STATE_DIR / "invocations.jsonl").open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
         "sub": sub,
@@ -1767,99 +1759,289 @@ with (STATE_DIR / "invocations.jsonl").open("a", encoding="utf-8") as fh:
         "has_hub_token": bool(os.environ.get("CLAUDE_PEERS_HUB_TOKEN")),
     }}) + "\\n")
 
-def alive_file(name: str) -> pathlib.Path:
-    return STATE_DIR / f"alive_{{name}}"
+def iter_containers():
+    out = []
+    for p in sorted(CONTAINERS_DIR.glob("*.json")):
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            out.append((p, rec))
+        except Exception:
+            continue
+    return out
 
-def sticky_file(name: str) -> pathlib.Path:
-    return STATE_DIR / f"sticky_{{name}}"
+def write_container(cid: str, name: str, labels: dict, sticky: bool = False) -> None:
+    (CONTAINERS_DIR / f"{{cid}}.json").write_text(
+        json.dumps({{"cid": cid, "name": name, "labels": labels, "sticky": sticky}}),
+        encoding="utf-8",
+    )
+
+def materialize_deferred_if_any(target: str) -> None:
+    # Deterministic late-creation trigger: if a pre-start job armed a deferred
+    # container file for `target`, materialize it right AFTER the initial kill!
+    for dp in list(STATE_DIR.glob("deferred_*.json")):
+        try:
+            drec = json.loads(dp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if drec.get("name") == target or drec.get("cid") == target:
+            dp.unlink(missing_ok=True)
+            cid_file = drec.get("cidfile")
+            if cid_file:
+                try:
+                    pathlib.Path(cid_file).write_text(drec["cid"] + "\\n", encoding="utf-8")
+                except Exception:
+                    pass
+            write_container(
+                drec["cid"],
+                drec["name"],
+                drec.get("labels") or {{}},
+                sticky=bool(drec.get("sticky")),
+            )
+
+def check_override(filename: str, match_key: str):
+    p = STATE_DIR / filename
+    if not p.exists():
+        return None
+    try:
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    target_match = cfg.get("match")
+    if target_match and target_match != "*" and target_match not in match_key:
+        return None
+    return cfg
+
+if sub == "ps":
+    filters = []
+    i = 1
+    while i < len(args):
+        if args[i] == "--filter" and i + 1 < len(args):
+            filters.append(args[i + 1])
+            i += 2
+        elif args[i].startswith("--filter="):
+            filters.append(args[i].split("=", 1)[1])
+            i += 1
+        else:
+            i += 1
+    ov = check_override("ps_mode.json", " ".join(filters))
+    if ov is not None:
+        if ov.get("stderr"):
+            sys.stderr.write(str(ov["stderr"]) + "\\n")
+        if ov.get("stdout"):
+            sys.stdout.write(str(ov["stdout"]) + "\\n")
+        sys.exit(int(ov.get("code", 125)))
+    matched = []
+    for _p, rec in iter_containers():
+        labels = rec.get("labels") or {{}}
+        ok = True
+        for flt in filters:
+            if flt.startswith("label="):
+                expr = flt[len("label="):]
+                if "=" in expr:
+                    k, v = expr.split("=", 1)
+                    if str(labels.get(k, "")) != v:
+                        ok = False
+                        break
+                else:
+                    if expr not in labels:
+                        ok = False
+                        break
+        if ok:
+            matched.append(str(rec["cid"]))
+    if matched:
+        print("\\n".join(matched))
+    sys.exit(0)
+
+if sub == "container" and len(args) >= 3 and args[1] == "exists":
+    target = args[2]
+    ov = check_override("exists_mode.json", target)
+    if ov is not None:
+        if ov.get("stderr"):
+            sys.stderr.write(str(ov["stderr"]) + "\\n")
+        sys.exit(int(ov.get("code", 125)))
+    for _p, rec in iter_containers():
+        if rec.get("name") == target or rec.get("cid") == target:
+            sys.exit(0)
+    sys.exit(1)
 
 if sub == "kill":
-    name = args[-1]
-    if not sticky_file(name).exists():
-        alive_file(name).unlink(missing_ok=True)
+    target = args[-1]
+    existed = False
+    for p, rec in iter_containers():
+        if rec.get("name") == target or rec.get("cid") == target:
+            existed = True
+            if not rec.get("sticky"):
+                p.unlink(missing_ok=True)
+    if not existed:
+        materialize_deferred_if_any(target)
     sys.exit(0)
 
 if sub == "rm":
-    name = args[-1]
-    if not sticky_file(name).exists():
-        alive_file(name).unlink(missing_ok=True)
+    target = args[-1]
+    for p, rec in iter_containers():
+        if rec.get("name") == target or rec.get("cid") == target:
+            if not rec.get("sticky"):
+                p.unlink(missing_ok=True)
     sys.exit(0)
-
-if sub == "inspect":
-    name = args[-1]
-    if alive_file(name).exists() or sticky_file(name).exists():
-        print("true")
-        sys.exit(0)
-    sys.exit(1)
 
 if sub == "run":
     name = ""
     out_host_dir = ""
-    for i, a in enumerate(args):
+    cidfile = ""
+    labels = {{}}
+    i = 1
+    while i < len(args):
+        a = args[i]
         if a == "--name" and i + 1 < len(args):
             name = args[i + 1]
+            i += 2
+        elif a == "--cidfile" and i + 1 < len(args):
+            cidfile = args[i + 1]
+            i += 2
+        elif a == "--label" and i + 1 < len(args):
+            expr = args[i + 1]
+            if "=" in expr:
+                k, v = expr.split("=", 1)
+                labels[k] = v
+            i += 2
         elif a == "-v" and i + 1 < len(args) and ":/out:" in args[i + 1]:
             out_host_dir = args[i + 1].split(":/out:", 1)[0]
-    # Find pinned image and trailing v0.1.14 command args.
+            i += 2
+        else:
+            i += 1
     img_idx = args.index("localhost/openhubbot-web-browser:v0.1.14")
     blood_args = args[img_idx + 1:]
     blood_sub = blood_args[0]
     target_url = blood_args[1]
+    cid = "cid-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+
+    def register_running(sticky: bool = False):
+        if cidfile:
+            pathlib.Path(cidfile).write_text(cid + "\\n", encoding="utf-8")
+        write_container(cid, name, labels, sticky=sticky)
 
     if "/hang-clean" in target_url:
-        alive_file(name).write_text("running", encoding="utf-8")
+        register_running(sticky=False)
         for _ in range(200):
-            if not alive_file(name).exists():
+            if not (CONTAINERS_DIR / f"{{cid}}.json").exists():
                 sys.exit(137)
             time.sleep(0.05)
         sys.exit(0)
 
     if "/hang-sticky" in target_url:
-        # Simulate unkillable container where `podman inspect` stays alive!
-        alive_file(name).write_text("running", encoding="utf-8")
-        sticky_file(name).write_text("sticky", encoding="utf-8")
+        register_running(sticky=True)
         time.sleep(30)
         sys.exit(0)
 
-    if blood_sub == "markdown":
-        print(json.dumps({{
-            "url": target_url,
-            "status": 200,
-            "title": "Podman MD Title",
-            "content_type": "text/markdown; charset=utf-8",
-            "content": "# Isolated Container Markdown OK",
-            "notes": [],
-        }}))
+    if "/hang-daemon-125" in target_url:
+        register_running(sticky=False)
+        (STATE_DIR / "exists_mode.json").write_text(
+            json.dumps({{
+                "match": "*",
+                "code": 125,
+                "stderr": "Error: permission denied / storage error",
+            }}),
+            encoding="utf-8",
+        )
+        time.sleep(30)
         sys.exit(0)
 
-    if blood_sub == "links":
-        print(json.dumps({{
-            "url": target_url,
-            "status": 200,
-            "title": "Podman Links Title",
-            "content_type": "application/json",
-            "data": [
-                {{"url": "https://public.test/one", "text": "One", "rel": "", "internal": True}},
-                {{"url": "javascript:void(0)", "text": "Bad", "rel": "", "internal": False}},
-            ],
-            "notes": [],
-        }}))
-        sys.exit(0)
+    if "/late-create-clean" in target_url:
+        # Leave a live container behind when `podman run` exits non-zero!
+        register_running(sticky=False)
+        sys.exit(1)
 
-    if blood_sub == "screenshot":
-        out_png = pathlib.Path(out_host_dir) / "screenshot.png"
-        if "/evil-symlink" in target_url:
-            out_png.symlink_to("/etc/hosts")
+    if "/late-create-sticky" in target_url:
+        # Leave an unkillable container behind when `podman run` exits non-zero!
+        register_running(sticky=True)
+        sys.exit(1)
+
+    if "/prestart-late-create" in target_url:
+        # Container does NOT exist yet when cancel arrives; arm deferred creation
+        # triggered right after the initial pre-start `kill` call!
+        sticky_late = "/prestart-late-create-sticky" in target_url
+        (STATE_DIR / f"deferred_{{name}}.json").write_text(
+            json.dumps({{
+                "cid": cid,
+                "name": name,
+                "cidfile": cidfile,
+                "labels": labels,
+                "sticky": sticky_late,
+            }}),
+            encoding="utf-8",
+        )
+        (STATE_DIR / f"armed_{{labels.get('hubbot.job_id', name)}}").write_text("armed", encoding="utf-8")
+        time.sleep(30)
+        sys.exit(1)
+
+    # Normal short-lived container: create cidfile, run, then remove before exit 0 (`--rm`).
+    register_running(sticky=False)
+    try:
+        if blood_sub == "markdown":
+            print(json.dumps({{
+                "url": target_url,
+                "status": 200,
+                "title": "Podman MD Title",
+                "content_type": "text/markdown; charset=utf-8",
+                "content": "# Isolated Container Markdown OK",
+                "notes": [],
+            }}))
+        elif blood_sub == "links":
+            print(json.dumps({{
+                "url": target_url,
+                "status": 200,
+                "title": "Podman Links Title",
+                "content_type": "application/json",
+                "data": [
+                    {{"url": "https://public.test/one", "text": "One", "rel": "", "internal": True}},
+                    {{"url": "javascript:void(0)", "text": "Bad", "rel": "", "internal": False}},
+                ],
+                "notes": [],
+            }}))
+        elif blood_sub == "screenshot":
+            out_png = pathlib.Path(out_host_dir) / "screenshot.png"
+            if "/evil-symlink" in target_url:
+                out_png.symlink_to("/etc/hosts")
+            else:
+                out_png.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x01\\x02\\x03\\x04")
         else:
-            out_png.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x01\\x02\\x03\\x04")
-        sys.exit(0)
+            sys.exit(2)
+    finally:
+        (CONTAINERS_DIR / f"{{cid}}.json").unlink(missing_ok=True)
+    sys.exit(0)
 
 sys.exit(2)
 """
-                ),
-                encoding="utf-8",
-            )
-            fake_podman.chmod(fake_podman.stat().st_mode | stat.S_IXUSR)
+            ),
+            encoding="utf-8",
+        )
+        fake_podman.chmod(fake_podman.stat().st_mode | stat.S_IXUSR)
+        return fake_podman
+
+    def test_podman_per_job_container_runner_isolation_cancel_and_quarantine(self) -> None:
+        """Verify Layer-1 `PodmanPerJobContainerRunner` via a fake `podman` shim:
+        - Passes EVERY isolation flag (`--rm`, `--name`, `--label hubbot.web_worker=1`,
+          `--label hubbot.job_id=...`, `--label hubbot.job_session_id=...`,
+          `--cidfile` strictly OUTSIDE `/out`, `--network`, `--dns=none`,
+          `--add-host=egress-proxy:...`, `--read-only`, `--cap-drop=ALL`,
+          `--security-opt=no-new-privileges`, `--user 65534:65534`,
+          `--memory=768m`, `--memory-swap=768m`, `--pids-limit=128`, `--cpus=1`,
+          `--tmpfs /tmp:...`, `-v <uniquePerJobOutDir>:/out:rw,Z`, ZERO `WORKER_TOKEN`),
+        - Runs exact `v0.1.14` `markdown`, `links`, and `screenshot` modes end-to-end,
+        - Rejects symlink created by hostile container at `/out/screenshot.png`,
+        - Kills & removes container via `podman kill --signal SIGKILL` + `podman rm -f` +
+          explicitly confirms absence via `podman container exists` (exit `1`) AND
+          empty `podman ps -aq --filter label=hubbot.job_id=...` (exit `0`),
+        - Fails closed (`500` + `quarantined`) if `podman container exists` returns `0`!
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        adapter_mod = json.dumps(str(REPO_ROOT / "broker/web_browser_adapter.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-podman-runner-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+            fake_podman = self._write_fake_podman(Path(tmpdir), state_dir)
 
             script = textwrap.dedent(
                 f"""
@@ -1918,7 +2100,13 @@ sys.exit(2)
                     headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
                   }});
                   const h = await hRes.json();
-                  if (h.driver !== "podman-blood-browser-v0.1.14" || h.per_job_container_isolation !== true || h.synthetic_test_only !== false) {{
+                  if (
+                    h.driver !== "podman-blood-browser-v0.1.14" ||
+                    h.per_job_container_isolation !== true ||
+                    h.synthetic_test_only !== false ||
+                    h.startup_reconciled !== true ||
+                    h.startup_quarantined !== false
+                  ) {{
                     throw new Error(`Unexpected podman /health: ${{JSON.stringify(h)}}`);
                   }}
 
@@ -1947,7 +2135,7 @@ sys.exit(2)
                     throw new Error(`Expected worker_unavailable on hostile symlink screenshot, got ${{symErr}}`);
                   }}
 
-                  // 3. Clean cancel calls podman kill --signal SIGKILL + podman rm -f + podman inspect (absent -> terminated: true)!
+                  // 3. Clean cancel: explicit `container exists` (exit 1) + empty `ps -aq --filter label=hubbot.job_id=...` -> terminated: true!
                   const acClean = new AbortController();
                   const pClean = observeWebPage({{ url: "https://public.test/hang-clean", timeout_ms: 8_000 }}, deps, acClean.signal);
                   await new Promise((r) => setTimeout(r, 150));
@@ -1965,7 +2153,7 @@ sys.exit(2)
                     throw new Error("Expected zero quarantine after confirmed podman cancel");
                   }}
 
-                  // 4. Sticky container (`podman inspect` still reports alive) -> FAIL-CLOSED quarantine!
+                  // 4. Sticky container (`container exists` still returns 0) -> FAIL-CLOSED quarantine!
                   const acSticky = new AbortController();
                   const pSticky = observeWebPage({{ url: "https://public.test/hang-sticky", timeout_ms: 8_000 }}, deps, acSticky.signal);
                   await new Promise((r) => setTimeout(r, 150));
@@ -1977,13 +2165,13 @@ sys.exit(2)
                     stickyErr = e as WebObserveError;
                   }}
                   if (!stickyErr || stickyErr.code !== "cancelled" || !stickyErr.cancelUnconfirmed || stickyErr.quarantinedSlots !== 1) {{
-                    throw new Error(`Expected fail-closed quarantine when podman inspect stays alive, got: ${{JSON.stringify(stickyErr)}}`);
+                    throw new Error(`Expected fail-closed quarantine when container exists stays 0, got: ${{JSON.stringify(stickyErr)}}`);
                   }}
                   if (supervisor.quarantinedCount() !== 1 || registry.quarantinedCount() !== 1) {{
                     throw new Error(`Expected quarantined=1 on both supervisor & adapter, got sup=${{supervisor.quarantinedCount()}} reg=${{registry.quarantinedCount()}}`);
                   }}
 
-                  // 5. Inspect EVERY recorded podman invocation for isolation flags & zero WORKER_TOKEN!
+                  // 5. Inspect EVERY recorded podman invocation for isolation flags, labels, out-of-band cidfile & zero WORKER_TOKEN!
                   const invLines = fs.readFileSync(path.join(STATE_DIR, "invocations.jsonl"), "utf-8").trim().split("\\n");
                   const invs = invLines.map((l) => JSON.parse(l));
                   const runInvs = invs.filter((x) => x.sub === "run");
@@ -2000,6 +2188,10 @@ sys.exit(2)
                     }}
                     for (const mustHave of [
                       "--rm",
+                      "--label hubbot.web_worker=1",
+                      "--label hubbot.job_id=",
+                      "--label hubbot.job_session_id=",
+                      "--cidfile ",
                       "--network hubbot-web-internal",
                       "--dns=none",
                       "--add-host=egress-proxy:10.89.0.2",
@@ -2031,22 +2223,27 @@ sys.exit(2)
                       throw new Error(`Expected unique per-job /out mount, got ${{mountSpec}}`);
                     }}
                     seenOutDirs.add(mountSpec);
+                    const hostOutDir = mountSpec.slice(0, mountSpec.indexOf(":/out:rw,Z"));
+                    const cidIdx = inv.args.indexOf("--cidfile");
+                    const cidPath = inv.args[cidIdx + 1];
+                    if (!cidPath.endsWith("/container.cid") || path.resolve(cidPath).startsWith(path.resolve(hostOutDir))) {{
+                      throw new Error(`cidfile MUST live outside /out: cid=${{cidPath}} out=${{hostOutDir}}`);
+                    }}
                   }}
 
                   const sawKillSigkill = invs.some((x) => x.sub === "kill" && x.args.includes("--signal") && x.args.includes("SIGKILL"));
                   const sawRmForce = invs.some((x) => x.sub === "rm" && x.args.includes("-f"));
-                  const sawInspect = invs.some((x) => x.sub === "inspect");
-                  if (!sawKillSigkill || !sawRmForce || !sawInspect) {{
-                    throw new Error(`Missing podman teardown sequence: kill=${{sawKillSigkill}} rm=${{sawRmForce}} inspect=${{sawInspect}}`);
+                  const sawContainerExists = invs.some((x) => x.sub === "container" && x.args[1] === "exists");
+                  const sawPsJobLabel = invs.some((x) => x.sub === "ps" && x.args.join(" ").includes("label=hubbot.job_id="));
+                  const sawLegacyInspect = invs.some((x) => x.sub === "inspect");
+                  if (!sawKillSigkill || !sawRmForce || !sawContainerExists || !sawPsJobLabel || sawLegacyInspect) {{
+                    throw new Error(`Unexpected podman proof sequence: kill=${{sawKillSigkill}} rm=${{sawRmForce}} exists=${{sawContainerExists}} ps=${{sawPsJobLabel}} legacyInspect=${{sawLegacyInspect}}`);
                   }}
 
                   console.log(JSON.stringify({{ ok: true, podman_runs: runInvs.length, total_podman_calls: invs.length }}));
                 }} finally {{
-                  // Clear sticky markers before closing supervisor so teardown completes cleanly.
-                  for (const f of fs.readdirSync(STATE_DIR)) {{
-                    if (f.startsWith("sticky_") || f.startsWith("alive_")) {{
-                      fs.rmSync(path.join(STATE_DIR, f), {{ force: true }});
-                    }}
+                  for (const p of fs.readdirSync(path.join(STATE_DIR, "containers"))) {{
+                    fs.rmSync(path.join(STATE_DIR, "containers", p), {{ force: true }});
                   }}
                   await supervisor.close().catch(() => {{}});
                 }}
@@ -2055,6 +2252,591 @@ sys.exit(2)
             data = _run_bun_script(script)
             self.assertTrue(data["ok"])
             self.assertGreaterEqual(data["podman_runs"], 6)
+
+    def test_podman_daemon_outage_exit_125_and_error_stderr_quarantines_slot(self) -> None:
+        """Adversarial container-termination proof tests:
+        - `confirmPodmanContainerAbsent` treats exit `125` ("permission denied / storage error"),
+          other non-zero exits (e.g. `2`), exit `1` with daemon error stderr, and `ps` exit `125`
+          strictly as `'unknown'` (NEVER `'absent'`),
+        - Treats exit `0` on `name` OR differing `cid` OR non-empty `ps -aq --filter label=hubbot.job_id=...`
+          strictly as `'exists'`,
+        - Treats exit `1` (clean stderr) on `name` & `cid` + empty `ps -aq --filter label=hubbot.job_id=...`
+          (exit `0`) as `'absent'`,
+        - End-to-end supervisor cancel when fake Podman returns exit `125` on `container exists`
+          MUST return HTTP `500` (`terminated: false`, `state: "quarantined"`), report `quarantined_jobs: 1`
+          on `/health`, and NEVER release the slot!
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        adapter_mod = json.dumps(str(REPO_ROOT / "broker/web_browser_adapter.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-podman-125-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+            fake_podman = self._write_fake_podman(Path(tmpdir), state_dir)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{
+                  BloodBrowserWorkerBackend,
+                  WebObserveError,
+                  WebObserveJobRegistry,
+                  observeWebPage,
+                }} from {adapter_mod};
+                import {{
+                  confirmPodmanContainerAbsent,
+                  createWorkerSupervisorServer,
+                }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const CONTAINERS_DIR = path.join(STATE_DIR, "containers");
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const FAKE_PODMAN = {json.dumps(str(fake_podman))};
+                const WORKER_TOKEN = "PODMAN_125_SECRET";
+                const PROXY_URL = "http://worker:tok@egress-proxy:3128";
+
+                const clearOverrides = () => {{
+                  fs.rmSync(path.join(STATE_DIR, "exists_mode.json"), {{ force: true }});
+                  fs.rmSync(path.join(STATE_DIR, "ps_mode.json"), {{ force: true }});
+                  for (const f of fs.readdirSync(CONTAINERS_DIR)) {{
+                    fs.rmSync(path.join(CONTAINERS_DIR, f), {{ force: true }});
+                  }}
+                }};
+
+                // 1. Direct contract matrix for confirmPodmanContainerAbsent!
+                clearOverrides();
+                // 1a. Explicit not-found (exit 1 clean) + empty ps (exit 0) -> 'absent'
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a", "cid-aaa")) !== "absent") {{
+                  throw new Error("Expected 'absent' on exit 1 clean + empty ps");
+                }}
+                // 1b. Exit 125 ("permission denied / storage error") -> MUST be 'unknown'!
+                fs.writeFileSync(
+                  path.join(STATE_DIR, "exists_mode.json"),
+                  JSON.stringify({{ match: "*", code: 125, stderr: "Error: permission denied / storage error" }})
+                );
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a")) !== "unknown") {{
+                  throw new Error("Exit 125 MUST return 'unknown', NEVER 'absent'!");
+                }}
+                // 1c. Unexpected non-zero exit (exit 2) -> MUST be 'unknown'!
+                fs.writeFileSync(
+                  path.join(STATE_DIR, "exists_mode.json"),
+                  JSON.stringify({{ match: "*", code: 2, stderr: "unexpected error" }})
+                );
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a")) !== "unknown") {{
+                  throw new Error("Exit 2 MUST return 'unknown'!");
+                }}
+                // 1d. Exit 1 WITH daemon/permission stderr -> MUST be 'unknown'!
+                fs.writeFileSync(
+                  path.join(STATE_DIR, "exists_mode.json"),
+                  JSON.stringify({{ match: "*", code: 1, stderr: "permission denied connecting to podman socket" }})
+                );
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a")) !== "unknown") {{
+                  throw new Error("Exit 1 with daemon/permission stderr MUST return 'unknown'!");
+                }}
+                // 1e. Exit 1 clean on container exists, BUT ps -aq exits 125 -> MUST be 'unknown'!
+                clearOverrides();
+                fs.writeFileSync(
+                  path.join(STATE_DIR, "ps_mode.json"),
+                  JSON.stringify({{ match: "label=hubbot.job_id=job-a", code: 125, stderr: "storage database error" }})
+                );
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a")) !== "unknown") {{
+                  throw new Error("ps -aq exit 125 MUST return 'unknown'!");
+                }}
+                // 1f. Name absent, BUT differing CID still exists -> MUST be 'exists'!
+                clearOverrides();
+                fs.writeFileSync(
+                  path.join(CONTAINERS_DIR, "cid-live-diff.json"),
+                  JSON.stringify({{ cid: "cid-live-diff", name: "other-name", labels: {{}} }})
+                );
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a", "cid-live-diff")) !== "exists") {{
+                  throw new Error("Differing live CID MUST return 'exists'!");
+                }}
+                // 1g. Name & CID absent, BUT ps -aq finds a container with label=hubbot.job_id -> MUST be 'exists'!
+                clearOverrides();
+                fs.writeFileSync(
+                  path.join(CONTAINERS_DIR, "cid-by-label.json"),
+                  JSON.stringify({{ cid: "cid-by-label", name: "different-name", labels: {{ "hubbot.job_id": "job-a" }} }})
+                );
+                if ((await confirmPodmanContainerAbsent(FAKE_PODMAN, "hubbot-web-job-a", "job-a", "cid-other")) !== "exists") {{
+                  throw new Error("Non-empty ps -aq --filter label=hubbot.job_id MUST return 'exists'!");
+                }}
+
+                // 2. End-to-end supervisor + adapter test: daemon outage exit 125 during cancel -> HTTP 500 + quarantine!
+                clearOverrides();
+                const supervisor = await createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  podman: {{
+                    podmanBin: FAKE_PODMAN,
+                    pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                    internalNetwork: "hubbot-web-internal",
+                    egressProxyIp: "10.89.0.2",
+                    httpProxy: PROXY_URL,
+                    httpsProxy: PROXY_URL,
+                  }},
+                  maxConcurrentJobs: 1,
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 350,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                const registry = new WebObserveJobRegistry(1, 60_000);
+                const backend = new BloodBrowserWorkerBackend(supervisor.url, WORKER_TOKEN, {{ cancelTimeoutMs: 2_000 }});
+                const deps = {{
+                  backend,
+                  jobRegistry: registry,
+                  ownerActorId: "hubbot",
+                  lookupFn: async () => [{{ address: "93.184.216.34", family: 4 as const }}],
+                  getRuntimeSecrets: () => [],
+                  redactFn: (s: string) => s,
+                }};
+
+                try {{
+                  // 2a. Trigger /hang-daemon-125 which arms exit 125 on `container exists`, then cancel!
+                  const ac125 = new AbortController();
+                  const p125 = observeWebPage({{ url: "https://public.test/hang-daemon-125", timeout_ms: 8_000 }}, deps, ac125.signal);
+                  for (let i = 0; i < 40; i += 1) {{
+                    if (fs.existsSync(path.join(STATE_DIR, "exists_mode.json"))) break;
+                    await new Promise((r) => setTimeout(r, 30));
+                  }}
+                  ac125.abort();
+                  let err125: WebObserveError | null = null;
+                  try {{
+                    await p125;
+                  }} catch (e) {{
+                    err125 = e as WebObserveError;
+                  }}
+                  if (!err125 || err125.code !== "cancelled" || !err125.cancelUnconfirmed || err125.quarantinedSlots !== 1) {{
+                    throw new Error(`Exit 125 MUST fail-closed and quarantine slot, got: ${{JSON.stringify(err125)}}`);
+                  }}
+                  if (supervisor.quarantinedCount() !== 1 || supervisor.activeCount() !== 0) {{
+                    throw new Error(`Expected supervisor quarantined=1 active=0, got q=${{supervisor.quarantinedCount()}} a=${{supervisor.activeCount()}}`);
+                  }}
+                  // /health MUST expose quarantined_jobs: 1!
+                  const h1 = await (await fetch(`${{supervisor.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }})).json();
+                  if (h1.quarantined_jobs !== 1 || h1.active_jobs !== 0) {{
+                    throw new Error(`Expected /health quarantined_jobs=1, got ${{JSON.stringify(h1)}}`);
+                  }}
+                  // New observe on supervisor MUST be refused with 429 worker_busy because the slot is quarantined!
+                  const busyResp = await fetch(`${{supervisor.url}}/v1/observe`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: "after-125-job",
+                      job_session_id: "after-125-sess",
+                      owner_actor_id: "hubbot",
+                      url: "https://public.test/md",
+                      mode: "extract_text",
+                    }}),
+                  }});
+                  if (busyResp.status !== 429) {{
+                    throw new Error(`Expected 429 worker_busy while slot is quarantined by exit 125, got ${{busyResp.status}}`);
+                  }}
+
+                  // 2b. Once daemon recovers (clear exists_mode.json -> exit 1 clean + empty ps),
+                  //     retrying cancel for the quarantined job confirms terminated: true and releases slot!
+                  const qJob = registry.listQuarantined()[0];
+                  clearOverrides();
+                  const retryCancel = await fetch(`${{supervisor.url}}/v1/jobs/${{encodeURIComponent(qJob.jobId)}}/cancel`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: qJob.jobId,
+                      job_session_id: qJob.jobSessionId,
+                      owner_actor_id: qJob.ownerActorId,
+                    }}),
+                  }});
+                  const retryBody = await retryCancel.json();
+                  if (retryCancel.status !== 200 || retryBody.terminated !== true || supervisor.quarantinedCount() !== 0) {{
+                    throw new Error(`Expected clean release after daemon recovery, got status=${{retryCancel.status}} body=${{JSON.stringify(retryBody)}}`);
+                  }}
+
+                  console.log(JSON.stringify({{ ok: true }}));
+                }} finally {{
+                  clearOverrides();
+                  await supervisor.close().catch(() => {{}});
+                }}
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+
+    def test_podman_prestart_cancel_and_late_container_creation_cleanup_or_quarantine(self) -> None:
+        """Adversarial pre-start cancel & late container creation tests:
+        - Case A: `podman run` exits non-zero while leaving a late-created container
+          behind -> supervisor detects it via `confirmPodmanContainerAbsent`, kills/removes
+          it by name/cid/label, confirms `'absent'`, and cleanly releases the slot!
+        - Case B: `podman run` exits non-zero while leaving an unkillable late-created
+          container behind -> supervisor NEVER blindly drops the slot; keeps slot
+          quarantined (`quarantined_jobs === 1` on `/health`, refuses next job with `429`)!
+        - Case C: Pre-start cancel arrives BEFORE container is created, and container
+          materializes late right after the initial kill -> job's `containerName` & `jobId`
+          were pre-registered before `podman run`, so cancel catches & kills the late
+          container and confirms `'absent'` (or quarantines if kill fails)!
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-podman-late-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+            fake_podman = self._write_fake_podman(Path(tmpdir), state_dir)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{ createWorkerSupervisorServer }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const CONTAINERS_DIR = path.join(STATE_DIR, "containers");
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const FAKE_PODMAN = {json.dumps(str(fake_podman))};
+                const WORKER_TOKEN = "PODMAN_LATE_SECRET";
+                const PROXY_URL = "http://worker:tok@egress-proxy:3128";
+
+                const supervisor = await createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  podman: {{
+                    podmanBin: FAKE_PODMAN,
+                    pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                    internalNetwork: "hubbot-web-internal",
+                    egressProxyIp: "10.89.0.2",
+                    httpProxy: PROXY_URL,
+                    httpsProxy: PROXY_URL,
+                  }},
+                  maxConcurrentJobs: 1,
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 400,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                const postJson = async (urlPath: string, body: Record<string, unknown>) => {{
+                  const resp = await fetch(`${{supervisor.url}}${{urlPath}}`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify(body),
+                  }});
+                  return {{ status: resp.status, body: await resp.json() }};
+                }};
+
+                try {{
+                  if (supervisor.startupQuarantined()) {{
+                    throw new Error("Supervisor unexpectedly startup-quarantined before Case A");
+                  }}
+                  // Case A: `podman run` fails (exit 1) leaving a late-created container behind!
+                  // Supervisor MUST detect, kill+rm, confirm absent, and leave ZERO orphan containers.
+                  const resA = await postJson("/v1/observe", {{
+                    job_id: "late-clean-1",
+                    job_session_id: "sess-a",
+                    owner_actor_id: "hubbot",
+                    url: "https://public.test/late-create-clean",
+                    mode: "extract_text",
+                  }});
+                  if (resA.status !== 503 || resA.body.error !== "worker_unavailable" || resA.body.startup_quarantined) {{
+                    throw new Error(`Expected 503 worker_unavailable after cleaning late container, got ${{JSON.stringify(resA)}}`);
+                  }}
+                  const invsAfterA = fs.readFileSync(path.join(STATE_DIR, "invocations.jsonl"), "utf-8").trim().split("\\n").map((l) => JSON.parse(l));
+                  if (
+                    !invsAfterA.some((x) => x.sub === "run") ||
+                    !invsAfterA.some((x) => x.sub === "kill") ||
+                    !invsAfterA.some((x) => x.sub === "rm") ||
+                    !invsAfterA.some((x) => x.sub === "container" && x.args[1] === "exists")
+                  ) {{
+                    throw new Error(`Case A did not execute full late-container cleanup sequence: ${{JSON.stringify(invsAfterA)}}`);
+                  }}
+                  if (fs.readdirSync(CONTAINERS_DIR).length !== 0) {{
+                    throw new Error(`Late-created container leaked after podman run error: ${{fs.readdirSync(CONTAINERS_DIR)}}`);
+                  }}
+                  if (supervisor.quarantinedCount() !== 0 || supervisor.activeCount() !== 0) {{
+                    throw new Error(`Slot should be cleanly released once late container is confirmed absent`);
+                  }}
+
+                  // Case C: Pre-start cancel arrives BEFORE container exists, and container materializes late!
+                  const pC = postJson("/v1/observe", {{
+                    job_id: "prestart-job-1",
+                    job_session_id: "sess-c",
+                    owner_actor_id: "hubbot",
+                    url: "https://public.test/prestart-late-create",
+                    mode: "extract_text",
+                  }});
+                  for (let i = 0; i < 40; i += 1) {{
+                    if (fs.existsSync(path.join(STATE_DIR, "armed_prestart-job-1"))) break;
+                    await new Promise((r) => setTimeout(r, 30));
+                  }}
+                  if (!fs.existsSync(path.join(STATE_DIR, "armed_prestart-job-1"))) {{
+                    throw new Error("Pre-start job did not arm in time");
+                  }}
+                  // Verify container does NOT exist yet before cancel!
+                  if (fs.readdirSync(CONTAINERS_DIR).length !== 0) {{
+                    throw new Error("Expected zero containers before pre-start cancel");
+                  }}
+                  const cancelC = await postJson("/v1/jobs/prestart-job-1/cancel", {{
+                    job_id: "prestart-job-1",
+                    job_session_id: "sess-c",
+                    owner_actor_id: "hubbot",
+                  }});
+                  await pC;
+                  if (cancelC.status !== 200 || cancelC.body.terminated !== true) {{
+                    throw new Error(`Expected pre-start cancel to reap late-created container and confirm absent, got ${{JSON.stringify(cancelC)}}`);
+                  }}
+                  if (fs.readdirSync(CONTAINERS_DIR).length !== 0 || supervisor.quarantinedCount() !== 0) {{
+                    throw new Error("Expected zero remaining containers and zero quarantine after late-create reap");
+                  }}
+
+                  // Case B: `podman run` fails (exit 1) leaving an UNKILLABLE late container behind!
+                  // Supervisor MUST NOT blindly drop the slot — MUST quarantine!
+                  const resB = await postJson("/v1/observe", {{
+                    job_id: "late-sticky-1",
+                    job_session_id: "sess-b",
+                    owner_actor_id: "hubbot",
+                    url: "https://public.test/late-create-sticky",
+                    mode: "extract_text",
+                  }});
+                  if (resB.status !== 500 || resB.body.state !== "quarantined" || resB.body.terminated !== false) {{
+                    throw new Error(`Expected 500 quarantined on unkillable late container, got ${{JSON.stringify(resB)}}`);
+                  }}
+                  if (supervisor.quarantinedCount() !== 1 || supervisor.activeCount() !== 0) {{
+                    throw new Error(`Expected quarantined=1 active=0, got q=${{supervisor.quarantinedCount()}} a=${{supervisor.activeCount()}}`);
+                  }}
+                  const healthB = await (await fetch(`${{supervisor.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }})).json();
+                  if (healthB.quarantined_jobs !== 1) {{
+                    throw new Error(`Expected /health quarantined_jobs=1, got ${{JSON.stringify(healthB)}}`);
+                  }}
+                  const busyB = await postJson("/v1/observe", {{
+                    job_id: "after-late-sticky",
+                    job_session_id: "sess-b2",
+                    owner_actor_id: "hubbot",
+                    url: "https://public.test/md",
+                    mode: "extract_text",
+                  }});
+                  if (busyB.status !== 429) {{
+                    throw new Error(`Expected 429 worker_busy while late-sticky slot is quarantined, got ${{JSON.stringify(busyB)}}`);
+                  }}
+
+                  console.log(JSON.stringify({{ ok: true }}));
+                }} finally {{
+                  for (const f of fs.readdirSync(CONTAINERS_DIR)) {{
+                    fs.rmSync(path.join(CONTAINERS_DIR, f), {{ force: true }});
+                  }}
+                  await supervisor.close().catch(() => {{}});
+                }}
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+
+    def test_podman_startup_orphan_reconciliation_and_daemon_failure_fail_closed(self) -> None:
+        """Verify `reconcileOrphanContainersOnStartup()` on supervisor restart:
+        - Case A: Seed orphaned `hubbot.web_worker=1` containers from a prior supervisor crash
+          -> fresh `worker_supervisor.ts` lists `ps -aq --filter label=hubbot.web_worker=1`,
+          kills (`SIGKILL`), removes (`rm -f`), confirms empty list & absence on startup,
+          reports `startup_reconciled: true` + `startup_reconciled_orphans: 2`, and serves jobs!
+        - Case B: Daemon returns exit `125` during startup reconcile -> supervisor fails
+          closed: `startupQuarantined() === true`, `/health` returns HTTP `503` (`ok: false`,
+          `status: "quarantined"`), and `POST /v1/observe` refuses new jobs with `503` (ZERO `podman run`)!
+        - Case C: Unkillable sticky orphan survives startup reconcile -> supervisor fails
+          closed (`startupQuarantined() === true`, `/health` `503`, refuses new jobs)!
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        adapter_mod = json.dumps(str(REPO_ROOT / "broker/web_browser_adapter.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-podman-reconcile-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+            fake_podman = self._write_fake_podman(Path(tmpdir), state_dir)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{ BloodBrowserWorkerBackend }} from {adapter_mod};
+                import {{ createWorkerSupervisorServer }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const CONTAINERS_DIR = path.join(STATE_DIR, "containers");
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const FAKE_PODMAN = {json.dumps(str(fake_podman))};
+                const WORKER_TOKEN = "PODMAN_RECONCILE_SECRET";
+                const PROXY_URL = "http://worker:tok@egress-proxy:3128";
+
+                const resetState = () => {{
+                  fs.rmSync(path.join(STATE_DIR, "exists_mode.json"), {{ force: true }});
+                  fs.rmSync(path.join(STATE_DIR, "ps_mode.json"), {{ force: true }});
+                  fs.rmSync(path.join(STATE_DIR, "invocations.jsonl"), {{ force: true }});
+                  for (const f of fs.readdirSync(CONTAINERS_DIR)) {{
+                    fs.rmSync(path.join(CONTAINERS_DIR, f), {{ force: true }});
+                  }}
+                }};
+
+                const makeSupervisor = () => createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  podman: {{
+                    podmanBin: FAKE_PODMAN,
+                    pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                    internalNetwork: "hubbot-web-internal",
+                    egressProxyIp: "10.89.0.2",
+                    httpProxy: PROXY_URL,
+                    httpsProxy: PROXY_URL,
+                  }},
+                  maxConcurrentJobs: 2,
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 350,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                // Case A: Seed 2 orphaned `hubbot.web_worker=1` containers + 1 unrelated container!
+                resetState();
+                fs.writeFileSync(
+                  path.join(CONTAINERS_DIR, "orphan-cid-1.json"),
+                  JSON.stringify({{ cid: "orphan-cid-1", name: "hubbot-web-job-old-1", labels: {{ "hubbot.web_worker": "1", "hubbot.job_id": "old-1" }}, sticky: false }})
+                );
+                fs.writeFileSync(
+                  path.join(CONTAINERS_DIR, "orphan-cid-2.json"),
+                  JSON.stringify({{ cid: "orphan-cid-2", name: "hubbot-web-job-old-2", labels: {{ "hubbot.web_worker": "1", "hubbot.job_id": "old-2" }}, sticky: false }})
+                );
+                fs.writeFileSync(
+                  path.join(CONTAINERS_DIR, "unrelated-cid.json"),
+                  JSON.stringify({{ cid: "unrelated-cid", name: "egress-proxy", labels: {{ "other": "1" }}, sticky: false }})
+                );
+
+                const supA = await makeSupervisor();
+                try {{
+                  if (supA.startupQuarantined() || supA.startupReconciledOrphans() !== 2) {{
+                    throw new Error(`Expected clean startup reconcile of 2 orphans, got quarantined=${{supA.startupQuarantined()}} count=${{supA.startupReconciledOrphans()}}`);
+                  }}
+                  // Both worker orphans MUST be gone, while unrelated egress-proxy container stays untouched!
+                  const remainingFiles = fs.readdirSync(CONTAINERS_DIR);
+                  if (JSON.stringify(remainingFiles) !== JSON.stringify(["unrelated-cid.json"])) {{
+                    throw new Error(`Unexpected remaining containers after startup reconcile: ${{JSON.stringify(remainingFiles)}}`);
+                  }}
+                  const hAResp = await fetch(`${{supA.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }});
+                  const hA = await hAResp.json();
+                  if (hAResp.status !== 200 || hA.ok !== true || hA.startup_reconciled !== true || hA.startup_reconciled_orphans !== 2) {{
+                    throw new Error(`Unexpected Case A /health: status=${{hAResp.status}} body=${{JSON.stringify(hA)}}`);
+                  }}
+                  // Confirm new observe job succeeds after clean orphan reconciliation!
+                  const obsA = await fetch(`${{supA.url}}/v1/observe`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: "post-reconcile-ok",
+                      job_session_id: "sess-rec-ok",
+                      owner_actor_id: "hubbot",
+                      url: "https://public.test/md",
+                      mode: "extract_text",
+                    }}),
+                  }});
+                  if (obsA.status !== 200) {{
+                    throw new Error(`Expected 200 observe after clean reconcile, got ${{obsA.status}}`);
+                  }}
+                }} finally {{
+                  await supA.close().catch(() => {{}});
+                }}
+
+                // Case B: Daemon exit 125 during startup reconcile -> FAIL-CLOSED startup quarantine!
+                resetState();
+                fs.writeFileSync(
+                  path.join(STATE_DIR, "ps_mode.json"),
+                  JSON.stringify({{ match: "label=hubbot.web_worker=1", code: 125, stderr: "Error: podman storage/daemon unavailable" }})
+                );
+                const supB = await makeSupervisor();
+                try {{
+                  if (!supB.startupQuarantined()) {{
+                    throw new Error("Expected startupQuarantined() === true when startup reconcile hits exit 125");
+                  }}
+                  const hBResp = await fetch(`${{supB.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }});
+                  const hB = await hBResp.json();
+                  if (hBResp.status !== 503 || hB.ok !== false || hB.status !== "quarantined" || hB.startup_quarantined !== true) {{
+                    throw new Error(`Expected 503 unhealthy quarantined /health on startup exit 125, got status=${{hBResp.status}} body=${{JSON.stringify(hB)}}`);
+                  }}
+                  // Adapter checkHealth MUST see unhealthy (null) so quarantine reconciliation never falsely passes!
+                  const backendB = new BloodBrowserWorkerBackend(supB.url, WORKER_TOKEN);
+                  if ((await backendB.checkHealth()) !== null) {{
+                    throw new Error("Adapter checkHealth() MUST treat 503 startup-quarantined supervisor as unhealthy (null)");
+                  }}
+                  // New observe jobs MUST be refused with 503 and ZERO podman run calls!
+                  const obsB = await fetch(`${{supB.url}}/v1/observe`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: "refused-during-startup-q",
+                      job_session_id: "sess-refused",
+                      owner_actor_id: "hubbot",
+                      url: "https://public.test/md",
+                      mode: "extract_text",
+                    }}),
+                  }});
+                  const obsBBody = await obsB.json();
+                  if (obsB.status !== 503 || obsBBody.state !== "quarantined" || obsBBody.startup_quarantined !== true) {{
+                    throw new Error(`Expected 503 startup_quarantined refusal, got status=${{obsB.status}} body=${{JSON.stringify(obsBBody)}}`);
+                  }}
+                  const invsB = fs.readFileSync(path.join(STATE_DIR, "invocations.jsonl"), "utf-8").trim().split("\\n").map((l) => JSON.parse(l));
+                  if (invsB.some((x) => x.sub === "run")) {{
+                    throw new Error("Supervisor MUST NOT invoke podman run while startup-quarantined!");
+                  }}
+                }} finally {{
+                  await supB.close().catch(() => {{}});
+                }}
+
+                // Case C: Unkillable sticky orphan on startup -> ALSO fails closed into startup quarantine!
+                resetState();
+                fs.writeFileSync(
+                  path.join(CONTAINERS_DIR, "sticky-orphan.json"),
+                  JSON.stringify({{ cid: "sticky-orphan", name: "hubbot-web-job-stuck", labels: {{ "hubbot.web_worker": "1" }}, sticky: true }})
+                );
+                const supC = await makeSupervisor();
+                try {{
+                  if (!supC.startupQuarantined()) {{
+                    throw new Error("Expected startupQuarantined() === true when sticky orphan survives startup reconcile");
+                  }}
+                  const hCResp = await fetch(`${{supC.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }});
+                  if (hCResp.status !== 503) {{
+                    throw new Error(`Expected 503 /health with sticky startup orphan, got ${{hCResp.status}}`);
+                  }}
+                }} finally {{
+                  resetState();
+                  await supC.close().catch(() => {{}});
+                }}
+
+                console.log(JSON.stringify({{ ok: true }}));
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
 
     def test_adversarial_setsid_escape_prevents_false_clean_teardown_in_subprocess_mode(self) -> None:
         """Adversarial `setsid()` escape test in `synthetic-test-only` subprocess mode:

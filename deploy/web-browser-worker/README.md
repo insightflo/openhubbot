@@ -22,8 +22,8 @@ The supervisor (`worker_supervisor.ts`) MUST **NEVER** run inside the same UID/P
    - Minimal secret-less single-job image (`USER 65534:65534`, pinned `v0.1.14` `/opt/blood-browser/blood-browser` + `NOTICES.txt` ONLY — **NO Bun, NO `worker_supervisor.ts`, NO `WORKER_TOKEN`, NO listening port**).
    - Spawned fresh per job by Layer 1 with exact `v0.1.14` CLI commands (`markdown <url>`, `links <url>`, `screenshot <url> -o /out/screenshot.png --format png`, all with `--block-private-networks`, `--timeout <ms>`, `--proxy <url>`, `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1`):
      - Attached **ONLY** to `hubbot-web-internal` (`--dns=none` + `--add-host=egress-proxy:<proxy-internal-ip>` — zero outbound network, zero host loopback, zero supervisor reachability!).
-     - Separate PID namespace, mount namespace, network namespace, and per-job cgroup: `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user 65534:65534`, `--memory=768m --memory-swap=768m --pids-limit=128 --cpus=1`, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`, `-v <perJobOutDir>:/out:rw,Z`.
-     - Destroyed on completion, cancel, wall TTL, or oversized output via `podman kill --signal SIGKILL <container>` + `podman rm -f <container>` + confirmed absence via `podman inspect` (killing the entire per-job cgroup including any `setsid()`-escaped descendants; fails closed to `quarantined` if `podman inspect` still reports the container present!).
+     - Separate PID namespace, mount namespace, network namespace, and per-job cgroup: `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user 65534:65534`, `--memory=768m --memory-swap=768m --pids-limit=128 --cpus=1`, `--tmpfs /tmp:rw,noexec,nosuid,size=64m`, `-v <perJobOutDir>:/out:rw,Z`, plus `--label hubbot.web_worker=1 --label hubbot.job_id=<jobId> --label hubbot.job_session_id=<sessionId> --cidfile <perJobMetaDir>/container.cid` (strictly outside `/out` so the browser container cannot tamper with it).
+     - Destroyed on completion, error, cancel, wall TTL, or oversized output via `podman kill --signal SIGKILL <container>` + `podman rm -f <container>` + explicit absence proof via `confirmPodmanContainerAbsent` (`podman container exists` exit `1` without daemon/permission/storage/exec stderr for both container name and CID AND `podman ps -aq --filter label=hubbot.job_id=<jobId>` exit `0` with empty stdout). Exit `0`, exit `125`, any other non-zero exit, daemon error, or timeout fails closed to `quarantined` (never falsely releases the slot). On supervisor startup, `reconcileOrphanContainersOnStartup()` reaps any leftover `label=hubbot.web_worker=1` containers from a prior crash and refuses new jobs (`/health` HTTP `503` quarantined) if the daemon fails or orphans remain.
 
 ---
 
@@ -43,9 +43,20 @@ chmod +x deploy/web-browser-worker/run-isolated-podman.sh
 ./deploy/web-browser-worker/run-isolated-podman.sh
 ```
 
+## Honest VM Verification Checklist (Mandatory Before Real-Engine Sign-Off)
+
+> **Synthetic PASS != Real Execution Readiness**: All local synthetic and fake-Podman tests prove the **supervisor/proxy/adapter contract ONLY** — they do **NOT** prove real rootless Podman execution readiness or `blood-browser` engine safety. **Running this worker on A1 remains STRICTLY FORBIDDEN.**
+
+Before any real-engine sign-off in a separate, secret-less isolated `linux/arm64` VM (NEVER A1), explicitly verify:
+
+- [ ] **Rootless `UID 65534` write permission on `/out`**: Confirm container `--user 65534:65534` can write `/out/screenshot.png` into the mounted per-job `outDir` under rootless Podman UID mapping + SELinux `:Z` (verifying whether `--userns=keep-id`, `podman unshare chown`, or tmpfs/bind mount adjustments are needed) while `<perJobMetaDir>/container.cid` remains outside `/out` and unreachable to the container.
+- [ ] **`network Internal=true` live verification**: Confirm `podman network inspect --format '{{.Internal}}' hubbot-web-internal` is `true`, direct internet/DNS/loopback egress from a Layer-3 container fails closed, and `egress-proxy:3128` enforces public-only pinned-IP egress.
+- [ ] **Pinned image digest verification**: Verify and pin the built image digests (`@sha256:...`, zero `:latest` tags), `blood-browser v0.1.14` SHA-256 (`f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d`), and absence of Bun / `worker_supervisor.ts` / `WORKER_TOKEN` inside the Layer-3 browser image.
+- [ ] **Real container termination proof & startup orphan cleanup**: Verify live `podman container exists` (`0`/`1`/`125`), `--label hubbot.web_worker=1` / `hubbot.job_id` cross-checks, cgroup `SIGKILL` against `setsid()` descendants, and crash-restart orphan reaping.
+
 ## Teardown
 
 ```bash
-podman rm -f $(podman ps -aq --filter "name=^hubbot-web-job-") egress-proxy 2>/dev/null || true
+podman rm -f $(podman ps -aq --filter "label=hubbot.web_worker=1") egress-proxy 2>/dev/null || true
 podman network rm hubbot-web-internal hubbot-web-outbound 2>/dev/null || true
 ```

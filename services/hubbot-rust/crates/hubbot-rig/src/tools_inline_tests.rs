@@ -6921,7 +6921,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 42, "ACTION_READ must cover exactly 42");
+    assert_eq!(count(ACTION_READ), 43, "ACTION_READ must cover exactly 43");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 9);
@@ -6936,7 +6936,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 25, "exactly 25 read-only inspections");
+    assert_eq!(inspections, 26, "exactly 26 read-only inspections");
 }
 
 #[test]
@@ -7396,7 +7396,7 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_57_core_and_81_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
@@ -7494,7 +7494,12 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     assert_eq!(chat_default.len(), 57);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
-    for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
+    for excluded in [
+        "plan_mission",
+        "launch_mission",
+        "suppress_false_positive",
+        "web_observe",
+    ] {
         assert!(
             !chat_default_set.contains(excluded),
             "Extended-only tool `{excluded}` must be excluded when extended_tools=false"
@@ -7502,7 +7507,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 80);
+    assert_eq!(chat_extended.len(), 81);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -7511,6 +7516,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
         "register_host_agent",
         "add_host_cli_bot",
         "suppress_false_positive",
+        "web_observe",
     ] {
         assert!(
             chat_extended_set.contains(extended),

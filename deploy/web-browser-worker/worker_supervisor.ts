@@ -15,9 +15,14 @@
  *     secret-less single-job image (`USER 65534:65534`, NO Bun, NO supervisor,
  *     NO `WORKER_TOKEN`, NO listening port) attached ONLY to `hubbot-web-internal`
  *     with `--dns=none`, separate PID/mount/network/cgroup namespace per job,
- *     and killed via `podman kill --signal SIGKILL` + `podman rm -f` + verified
- *     absence via `podman inspect` (killing the entire per-job cgroup including
- *     any `setsid()`-escaped descendants!).
+ *     unique job labels (`hubbot.web_worker=1`, `hubbot.job_id=<id>`,
+ *     `hubbot.job_session_id=<sid>`) + out-of-band `--cidfile`, and killed via
+ *     `podman kill --signal SIGKILL` + `podman rm -f` + explicit container-absence
+ *     proof via `podman container exists` (exit `1` without daemon error) AND
+ *     empty `podman ps -aq --filter label=hubbot.job_id=<id>` (exit `0`) —
+ *     killing the entire per-job cgroup including any `setsid()`-escaped
+ *     descendants and failing closed to `quarantined` on exit `125` / daemon
+ *     errors / unconfirmed absence!
  *
  * Exact `blood-browser v0.1.14` (`f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa`)
  * CLI mapping verified against upstream `pkg/app/cli.blood`, `pkg/app/api.blood`,
@@ -80,8 +85,20 @@ const ALLOWED_CANCEL_KEYS = new Set([
 
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const SAFE_CONTAINER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/;
+const SAFE_CID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SAFE_NET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/;
 const SAFE_IP_RE = /^[0-9A-Fa-f:.]{3,64}$/;
+export const PODMAN_WORKER_LABEL = "hubbot.web_worker=1";
+
+export type PodmanContainerAbsenceState = "absent" | "exists" | "unknown";
+
+export interface StartupOrphanReconcileResult {
+  ok: boolean;
+  foundContainerIds: string[];
+  removedContainerIds: string[];
+  remainingContainerIds: string[];
+  error?: string;
+}
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB stdout cap
 const DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
@@ -216,6 +233,8 @@ export interface WorkerSupervisorHandle {
   driver: WorkerEngineDriver;
   activeCount: () => number;
   quarantinedCount: () => number;
+  startupQuarantined: () => boolean;
+  startupReconciledOrphans: () => number;
   close: () => Promise<void>;
 }
 
@@ -242,11 +261,13 @@ interface RunningJobHandle {
   startedAtMs: number;
   sessionDir: string;
   containerName?: string;
+  cidFilePath?: string;
   pid: number;
   isExitObserved: () => boolean;
   resultPromise: Promise<ObserveHttpOutcome>;
   killTrigger: (reason: "cancel" | "timeout" | "oversized" | "shutdown") => Promise<boolean>;
   verifyTerminated: () => Promise<boolean>;
+  quarantineUnconfirmed: (eventName: string, status: number, errCode: string) => void;
 }
 
 interface QuarantinedJobEntry {
@@ -255,6 +276,7 @@ interface QuarantinedJobEntry {
   ownerActorId: string;
   pid: number;
   containerName?: string;
+  cidFilePath?: string;
   sessionDir: string;
   quarantinedAtMs: number;
   verifyTerminated: () => Promise<boolean>;
@@ -793,6 +815,10 @@ export function makeSafePerJobContainerName(jobId: string, nonce?: string): stri
  *
  * Security invariants enforced on EVERY job container:
  *   - `--rm` + unique `--name hubbot-web-job-<safeJobId>-<nonce>`
+ *   - `--label hubbot.web_worker=1`, `--label hubbot.job_id=<jobId>`,
+ *     `--label hubbot.job_session_id=<jobSessionId>`
+ *   - `--cidfile <perJobMetaDir>/container.cid` (strictly OUTSIDE `/out` so the
+ *     untrusted browser container cannot tamper with its own cidfile!)
  *   - `--network <internalNetwork>` ONLY (zero outbound net, zero host net, zero supervisor access!)
  *   - `--dns=none` + `--add-host=egress-proxy:<egressProxyIp>`
  *   - `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`
@@ -806,13 +832,22 @@ export function makeSafePerJobContainerName(jobId: string, nonce?: string): stri
  */
 export function buildPodmanPerJobRunArgs(params: {
   containerName: string;
+  jobId: string;
+  jobSessionId: string;
+  cidFilePath: string;
   config: PodmanPerJobRunConfig;
   hostOutDir: string;
   bloodCmd: BloodBrowserV0114CommandSpec;
 }): string[] {
-  const { containerName, config, hostOutDir, bloodCmd } = params;
+  const { containerName, jobId, jobSessionId, cidFilePath, config, hostOutDir, bloodCmd } = params;
   if (!SAFE_CONTAINER_NAME_RE.test(containerName)) {
     throw new Error("Unsafe Podman container name");
+  }
+  if (!SAFE_ID_RE.test(jobId)) {
+    throw new Error("Unsafe jobId for Podman container label");
+  }
+  if (!SAFE_ID_RE.test(jobSessionId)) {
+    throw new Error("Unsafe jobSessionId for Podman container label");
   }
   const internalNetwork = String(config.internalNetwork ?? "").trim();
   if (!SAFE_NET_NAME_RE.test(internalNetwork)) {
@@ -829,6 +864,18 @@ export function buildPodmanPerJobRunArgs(params: {
   if (!hostOutDir || /[:,\r\n\0]/.test(hostOutDir)) {
     throw new Error("Unsafe per-job output directory path for Podman bind mount");
   }
+  if (!cidFilePath || /[:,\r\n\0]/.test(cidFilePath) || cidFilePath.startsWith("-")) {
+    throw new Error("Unsafe per-job cidfile path for Podman");
+  }
+  const resolvedOutDir = path.resolve(hostOutDir);
+  const resolvedCidPath = path.resolve(cidFilePath);
+  const relCidToOut = path.relative(resolvedOutDir, resolvedCidPath);
+  if (
+    relCidToOut === "" ||
+    (!relCidToOut.startsWith("..") && !path.isAbsolute(relCidToOut))
+  ) {
+    throw new Error("Podman cidfile must live outside the container-writable /out bind mount");
+  }
 
   const memoryLimit = (config.memoryLimit ?? "768m").trim() || "768m";
   const pidsLimit = Math.max(16, Math.min(512, Math.floor(config.pidsLimit ?? 128)));
@@ -841,6 +888,14 @@ export function buildPodmanPerJobRunArgs(params: {
     "--rm",
     "--name",
     containerName,
+    "--label",
+    PODMAN_WORKER_LABEL,
+    "--label",
+    `hubbot.job_id=${jobId}`,
+    "--label",
+    `hubbot.job_session_id=${jobSessionId}`,
+    "--cidfile",
+    cidFilePath,
     "--network",
     internalNetwork,
     "--dns=none",
@@ -884,22 +939,37 @@ export function buildPodmanPerJobRunArgs(params: {
   return args;
 }
 
+interface PodmanControlCommandResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  spawnError: boolean;
+}
+
 async function runPodmanControlCommand(
   podmanBin: string,
   args: string[],
   timeoutMs: number,
-): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+): Promise<PodmanControlCommandResult> {
   return new Promise((resolve) => {
-    const proc = spawn(podmanBin, args, {
-      env: buildMinimalPodmanClientEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    let proc: ChildProcess;
+    try {
+      proc = spawn(podmanBin, args, {
+        env: buildMinimalPodmanClientEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      resolve({ code: 127, stdout: "", stderr: "spawn_failed", timedOut: false, spawnError: true });
+      return;
+    }
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let outBytes = 0;
     let errBytes = 0;
     let done = false;
     let timedOut = false;
+    let spawnError = false;
 
     const timer = setTimeout(() => {
       if (done) return;
@@ -935,11 +1005,168 @@ async function runPodmanControlCommand(
         stdout: Buffer.concat(outChunks).toString("utf-8"),
         stderr: Buffer.concat(errChunks).toString("utf-8"),
         timedOut,
+        spawnError,
       });
     };
-    proc.once("error", () => finish(127));
+    proc.once("error", () => {
+      spawnError = true;
+      finish(127);
+    });
     proc.once("close", (code) => finish(code));
   });
+}
+
+function isPodmanDaemonOrRuntimeErrorStderr(stderr: string): boolean {
+  const trimmed = String(stderr ?? "").trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  const daemonErrorRe =
+    /(permission denied|access denied|eacces|eperm|operation not permitted|cannot connect|unable to connect|connection refused|no such file or directory|socket|daemon|storage|database|boltdb|sqlite|libpod|overlay|fuse|exec|enoent|timed out|timeout|panic|fatal|crun|conmon|rootless|cgroup|systemd|dbus|xdg_runtime_dir|cannot open|i\/o error|read-only file system)/i;
+  if (daemonErrorRe.test(lower)) {
+    return true;
+  }
+  // Any other non-empty stderr on `container exists` / `ps` that is not an
+  // explicit container-not-found message fails closed as unknown/runtime error.
+  const benignNotFoundRe = /^(error:\s*)?(no such container|container\b.*\bnot found)\b/i;
+  return !benignNotFoundRe.test(trimmed);
+}
+
+function parsePodmanPsQuietOutput(
+  stdout: string,
+): { ok: true; ids: string[] } | { ok: false } {
+  const trimmed = String(stdout ?? "").trim();
+  if (!trimmed) return { ok: true, ids: [] };
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    if (!SAFE_CID_RE.test(line)) {
+      return { ok: false };
+    }
+    if (!seen.has(line)) {
+      seen.add(line);
+      ids.push(line);
+    }
+  }
+  return { ok: true, ids };
+}
+
+function readContainerCidFile(
+  cidFilePath: string | undefined,
+): { present: boolean; cid?: string; invalid?: boolean } {
+  if (!cidFilePath) return { present: false };
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(cidFilePath);
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { present: false };
+    }
+    return { present: true, invalid: true };
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size > 512) {
+    return { present: true, invalid: true };
+  }
+  try {
+    const raw = fs.readFileSync(cidFilePath, "utf-8").trim();
+    if (!raw) return { present: false };
+    if (!SAFE_CID_RE.test(raw)) {
+      return { present: true, invalid: true };
+    }
+    return { present: true, cid: raw };
+  } catch {
+    return { present: true, invalid: true };
+  }
+}
+
+async function checkPodmanContainerExistsSingle(
+  podmanBin: string,
+  target: string,
+  timeoutMs: number,
+): Promise<PodmanContainerAbsenceState> {
+  if (!SAFE_CID_RE.test(target)) return "unknown";
+  const res = await runPodmanControlCommand(
+    podmanBin,
+    ["container", "exists", target],
+    timeoutMs,
+  );
+  if (res.timedOut || res.spawnError) return "unknown";
+  if (res.code === 0) return "exists";
+  if (res.code === 1) {
+    if (isPodmanDaemonOrRuntimeErrorStderr(res.stderr)) {
+      return "unknown";
+    }
+    return "absent";
+  }
+  // Exit 125 (Podman daemon/permission/storage error) or any other non-zero
+  // MUST NEVER be treated as absent -> fail closed as 'unknown'!
+  return "unknown";
+}
+
+/**
+ * Explicit fail-closed container-absence proof for a single job container.
+ *
+ * Uses `podman container exists <name>` (plus `<cid>` if provided & different)
+ * AND cross-checks `podman ps -aq --filter label=hubbot.job_id=<jobId>`:
+ *   - `'exists'`  -> container is still present (exit 0 or non-empty ps list).
+ *   - `'absent'`  -> ONLY when `container exists` returns exit `1` without
+ *                    daemon/permission/storage/exec stderr (for both name & cid)
+ *                    AND `podman ps -aq --filter label=hubbot.job_id=<jobId>`
+ *                    exits `0` with empty stdout!
+ *   - `'unknown'` -> exit `125`, any other non-zero exit, daemon/storage stderr,
+ *                    spawn error, unparseable output, or timeout (MUST quarantine!).
+ */
+export async function confirmPodmanContainerAbsent(
+  podmanBin: string,
+  containerName: string,
+  jobId: string,
+  cid?: string,
+  timeoutMs = 1_000,
+): Promise<PodmanContainerAbsenceState> {
+  if (!SAFE_CONTAINER_NAME_RE.test(containerName) || !SAFE_ID_RE.test(jobId)) {
+    return "unknown";
+  }
+  const stepTimeout = Math.max(100, timeoutMs);
+
+  const nameState = await checkPodmanContainerExistsSingle(podmanBin, containerName, stepTimeout);
+  if (nameState !== "absent") {
+    return nameState;
+  }
+
+  const trimmedCid = typeof cid === "string" ? cid.trim() : "";
+  if (trimmedCid && trimmedCid !== containerName) {
+    if (!SAFE_CID_RE.test(trimmedCid)) {
+      return "unknown";
+    }
+    const cidState = await checkPodmanContainerExistsSingle(podmanBin, trimmedCid, stepTimeout);
+    if (cidState !== "absent") {
+      return cidState;
+    }
+  }
+
+  // Cross-check by unique job label to guarantee zero labeled containers remain!
+  const ps = await runPodmanControlCommand(
+    podmanBin,
+    ["ps", "-aq", "--filter", `label=hubbot.job_id=${jobId}`],
+    stepTimeout,
+  );
+  if (ps.timedOut || ps.spawnError || ps.code !== 0) {
+    return "unknown";
+  }
+  if (isPodmanDaemonOrRuntimeErrorStderr(ps.stderr)) {
+    return "unknown";
+  }
+  const parsed = parsePodmanPsQuietOutput(ps.stdout);
+  if (!parsed.ok) {
+    return "unknown";
+  }
+  if (parsed.ids.length > 0) {
+    return "exists";
+  }
+  return "absent";
 }
 
 /**
@@ -947,13 +1174,16 @@ async function runPodmanControlCommand(
  * fresh ephemeral Layer-3 rootless Podman container (separate PID, mount,
  * network, and cgroup namespace per job).
  *
- * On cancel/timeout/oversized/shutdown, executes:
- *   1. `podman kill --signal SIGKILL <containerName>` (kills ENTIRE per-job cgroup,
- *      including any `setsid()`-escaped descendants!)
- *   2. `podman rm -f <containerName>`
- *   3. `podman inspect <containerName>` verification — returns `true` ONLY when
- *      `podman inspect` exits non-zero (confirmed container absence!). Otherwise
- *      returns `false` so the supervisor quarantines the slot fail-closed.
+ * Enforces:
+ *   1. Startup orphan reconciliation (`reconcileOrphanContainersOnStartup`)
+ *      listing `podman ps -aq --filter label=hubbot.web_worker=1`, killing &
+ *      removing any leftovers from a prior supervisor crash, and failing closed
+ *      if the daemon errors or orphans remain.
+ *   2. Explicit container-absence proof (`confirmPodmanContainerAbsent`) using
+ *      `podman container exists` (exit `1` without daemon error) + `cidfile` +
+ *      `podman ps -aq --filter label=hubbot.job_id=<jobId>` (exit `0`, empty).
+ *      Exit `125` / daemon / permission / storage / timeout -> `'unknown'` ->
+ *      slot MUST be quarantined fail-closed!
  */
 export class PodmanPerJobContainerRunner {
   readonly podmanBin: string;
@@ -965,6 +1195,9 @@ export class PodmanPerJobContainerRunner {
     // Fail-closed config validation up front.
     buildPodmanPerJobRunArgs({
       containerName: "hubbot-web-job-preflight",
+      jobId: "preflight-job",
+      jobSessionId: "preflight-session",
+      cidFilePath: "/tmp/preflight-meta/container.cid",
       config: this.config,
       hostOutDir: "/tmp/preflight-out",
       bloodCmd: buildBloodBrowserV0114Command(
@@ -974,51 +1207,255 @@ export class PodmanPerJobContainerRunner {
     });
   }
 
-  async killAndVerifyContainerAbsent(
+  async confirmPodmanContainerAbsent(
     containerName: string,
-    graceMs: number,
-  ): Promise<boolean> {
-    const deadline = Date.now() + Math.max(150, graceMs);
-    const stepTimeout = Math.max(150, Math.min(1_000, Math.floor(graceMs / 2)));
+    jobId: string,
+    cid?: string,
+    timeoutMs = 1_000,
+  ): Promise<PodmanContainerAbsenceState> {
+    return confirmPodmanContainerAbsent(this.podmanBin, containerName, jobId, cid, timeoutMs);
+  }
 
-    // 1. Kill entire per-job cgroup via SIGKILL.
-    await runPodmanControlCommand(
-      this.podmanBin,
-      ["kill", "--signal", "SIGKILL", containerName],
-      stepTimeout,
-    );
-    // 2. Force-remove container metadata & storage.
-    await runPodmanControlCommand(
-      this.podmanBin,
-      ["rm", "-f", containerName],
-      stepTimeout,
-    );
+  async forceKillAndRemoveTargets(
+    containerName: string,
+    jobId: string,
+    cid: string | undefined,
+    stepTimeoutMs: number,
+  ): Promise<void> {
+    const targets: string[] = [];
+    const seen = new Set<string>();
+    const addTarget = (t: string | undefined) => {
+      const trimmed = typeof t === "string" ? t.trim() : "";
+      if (trimmed && SAFE_CID_RE.test(trimmed) && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        targets.push(trimmed);
+      }
+    };
+    addTarget(containerName);
+    addTarget(cid);
 
-    // 3. Verify container absence via `podman inspect` (fail-closed: must exit non-zero!).
-    while (true) {
-      const remaining = Math.max(100, deadline - Date.now());
-      const inspect = await runPodmanControlCommand(
+    // Also discover any container labeled with this jobId (e.g. late creation or CID-only match).
+    const ps = await runPodmanControlCommand(
+      this.podmanBin,
+      ["ps", "-aq", "--filter", `label=hubbot.job_id=${jobId}`],
+      stepTimeoutMs,
+    );
+    if (!ps.timedOut && !ps.spawnError && ps.code === 0) {
+      const parsed = parsePodmanPsQuietOutput(ps.stdout);
+      if (parsed.ok) {
+        for (const id of parsed.ids) {
+          addTarget(id);
+        }
+      }
+    }
+
+    for (const target of targets) {
+      await runPodmanControlCommand(
         this.podmanBin,
-        ["inspect", "--format", "{{.State.Running}}", containerName],
-        Math.min(500, remaining),
+        ["kill", "--signal", "SIGKILL", target],
+        stepTimeoutMs,
       );
-      if (!inspect.timedOut && inspect.code !== 0) {
-        return true;
+      await runPodmanControlCommand(
+        this.podmanBin,
+        ["rm", "-f", target],
+        stepTimeoutMs,
+      );
+    }
+  }
+
+  async ensureContainerAbsent(
+    containerName: string,
+    jobId: string,
+    opts: {
+      cidFilePath?: string;
+      graceMs: number;
+      forceKillFirst: boolean;
+    },
+  ): Promise<PodmanContainerAbsenceState> {
+    const deadline = Date.now() + Math.max(250, opts.graceMs);
+    const stepTimeout = Math.max(200, Math.min(1_000, Math.floor(opts.graceMs / 2)));
+
+    if (!opts.forceKillFirst) {
+      const cidInfo = readContainerCidFile(opts.cidFilePath);
+      if (!cidInfo.invalid) {
+        const initial = await this.confirmPodmanContainerAbsent(
+          containerName,
+          jobId,
+          cidInfo.cid,
+          Math.min(stepTimeout, Math.max(100, deadline - Date.now())),
+        );
+        if (initial === "absent") {
+          return "absent";
+        }
+      }
+    }
+
+    let lastState: PodmanContainerAbsenceState = "unknown";
+    while (true) {
+      const cidBeforeKill = readContainerCidFile(opts.cidFilePath);
+      const killTimeout = Math.min(stepTimeout, Math.max(100, deadline - Date.now()));
+      await this.forceKillAndRemoveTargets(
+        containerName,
+        jobId,
+        cidBeforeKill.cid,
+        killTimeout,
+      );
+
+      const cidAfterKill = readContainerCidFile(opts.cidFilePath);
+      if (cidAfterKill.invalid) {
+        lastState = "unknown";
+      } else {
+        lastState = await this.confirmPodmanContainerAbsent(
+          containerName,
+          jobId,
+          cidAfterKill.cid,
+          Math.min(stepTimeout, Math.max(100, deadline - Date.now())),
+        );
+      }
+      if (lastState === "absent") {
+        return "absent";
       }
       if (Date.now() >= deadline) {
-        return false;
+        return lastState;
       }
-      // Retry SIGKILL + rm -f if container was still present.
-      await runPodmanControlCommand(
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+
+  async killAndVerifyContainerAbsent(
+    containerName: string,
+    jobId: string,
+    graceMs: number,
+    cidFilePath?: string,
+  ): Promise<boolean> {
+    const state = await this.ensureContainerAbsent(containerName, jobId, {
+      cidFilePath,
+      graceMs,
+      forceKillFirst: true,
+    });
+    return state === "absent";
+  }
+
+  async reconcileOrphanContainersOnStartup(
+    graceMs = DEFAULT_CANCEL_GRACE_MS,
+  ): Promise<StartupOrphanReconcileResult> {
+    const budgetMs = Math.max(1_000, graceMs);
+    const deadline = Date.now() + budgetMs;
+    const stepTimeout = Math.max(300, Math.min(1_500, Math.floor(budgetMs / 2)));
+
+    const initialList = await runPodmanControlCommand(
+      this.podmanBin,
+      ["ps", "-aq", "--filter", `label=${PODMAN_WORKER_LABEL}`],
+      stepTimeout,
+    );
+    if (
+      initialList.timedOut ||
+      initialList.spawnError ||
+      initialList.code !== 0 ||
+      isPodmanDaemonOrRuntimeErrorStderr(initialList.stderr)
+    ) {
+      return {
+        ok: false,
+        foundContainerIds: [],
+        removedContainerIds: [],
+        remainingContainerIds: [],
+        error: "startup_reconcile_daemon_error",
+      };
+    }
+    const parsedInitial = parsePodmanPsQuietOutput(initialList.stdout);
+    if (!parsedInitial.ok) {
+      return {
+        ok: false,
+        foundContainerIds: [],
+        removedContainerIds: [],
+        remainingContainerIds: [],
+        error: "startup_reconcile_parse_error",
+      };
+    }
+
+    const foundContainerIds = parsedInitial.ids;
+    if (foundContainerIds.length === 0) {
+      return {
+        ok: true,
+        foundContainerIds: [],
+        removedContainerIds: [],
+        remainingContainerIds: [],
+      };
+    }
+
+    let targetsToKill = [...foundContainerIds];
+    while (true) {
+      for (const cid of targetsToKill) {
+        await runPodmanControlCommand(
+          this.podmanBin,
+          ["kill", "--signal", "SIGKILL", cid],
+          Math.min(stepTimeout, Math.max(100, deadline - Date.now())),
+        );
+        await runPodmanControlCommand(
+          this.podmanBin,
+          ["rm", "-f", cid],
+          Math.min(stepTimeout, Math.max(100, deadline - Date.now())),
+        );
+      }
+
+      const verifyList = await runPodmanControlCommand(
         this.podmanBin,
-        ["kill", "--signal", "SIGKILL", containerName],
-        Math.min(300, Math.max(100, deadline - Date.now())),
+        ["ps", "-aq", "--filter", `label=${PODMAN_WORKER_LABEL}`],
+        Math.min(stepTimeout, Math.max(100, deadline - Date.now())),
       );
-      await runPodmanControlCommand(
-        this.podmanBin,
-        ["rm", "-f", containerName],
-        Math.min(300, Math.max(100, deadline - Date.now())),
-      );
+      let daemonFailed =
+        verifyList.timedOut ||
+        verifyList.spawnError ||
+        verifyList.code !== 0 ||
+        isPodmanDaemonOrRuntimeErrorStderr(verifyList.stderr);
+      const parsedVerify = daemonFailed
+        ? { ok: false as const }
+        : parsePodmanPsQuietOutput(verifyList.stdout);
+      if (!parsedVerify.ok) {
+        daemonFailed = true;
+      }
+
+      const remaining = new Set<string>(parsedVerify.ok ? parsedVerify.ids : foundContainerIds);
+      if (!daemonFailed && remaining.size === 0) {
+        // Also explicitly verify every discovered orphan CID via `container exists`!
+        for (const cid of foundContainerIds) {
+          const st = await checkPodmanContainerExistsSingle(
+            this.podmanBin,
+            cid,
+            Math.min(stepTimeout, Math.max(100, deadline - Date.now())),
+          );
+          if (st === "exists") {
+            remaining.add(cid);
+          } else if (st === "unknown") {
+            daemonFailed = true;
+            remaining.add(cid);
+          }
+        }
+      }
+
+      if (!daemonFailed && remaining.size === 0) {
+        return {
+          ok: true,
+          foundContainerIds,
+          removedContainerIds: [...foundContainerIds],
+          remainingContainerIds: [],
+        };
+      }
+
+      if (Date.now() >= deadline) {
+        const remainingList = Array.from(remaining);
+        return {
+          ok: false,
+          foundContainerIds,
+          removedContainerIds: foundContainerIds.filter((id) => !remaining.has(id)),
+          remainingContainerIds: remainingList,
+          error: daemonFailed
+            ? "startup_reconcile_daemon_error"
+            : "startup_reconcile_orphans_remain",
+        };
+      }
+
+      targetsToKill = Array.from(remaining);
       await new Promise((r) => setTimeout(r, 40));
     }
   }
@@ -1125,9 +1562,10 @@ function killProcessGroupSigkill(child: ChildProcess, pid: number): void {
  * SECURITY NOTE: Even stdio-close observation is NOT a complete OS security
  * boundary against a hostile child that calls `setsid()` and closes all FDs
  * (daemonization). That is why `PodmanPerJobContainerRunner` (separate PID
- * namespace + cgroup v2 termination + `podman inspect` verification) is
- * MANDATORY for real isolated-VM execution, and `synthetic-test-only`
- * subprocess mode is strictly a local contract harness!
+ * namespace + cgroup v2 termination + explicit `podman container exists` &
+ * `label=hubbot.job_id` absence verification) is MANDATORY for real
+ * isolated-VM execution, and `synthetic-test-only` subprocess mode is strictly
+ * a local contract harness!
  */
 async function waitForSubprocessFullClose(
   closePromise: Promise<void>,
@@ -1334,6 +1772,9 @@ export async function createWorkerSupervisorServer(
   const activeJobs = new Map<string, RunningJobHandle>();
   const quarantinedJobs = new Map<string, QuarantinedJobEntry>();
   const history = new Map<string, CompletedJobRecord>();
+  let startupQuarantined = false;
+  let startupQuarantineError: string | null = null;
+  let startupReconciledOrphans = 0;
 
   const emitAudit = (
     ev: Omit<
@@ -1354,6 +1795,31 @@ export async function createWorkerSupervisorServer(
       /* Never break supervisor on audit hook error. */
     }
   };
+
+  // Startup orphan reconciliation: reap any leftover `hubbot.web_worker=1`
+  // containers from a prior supervisor crash before serving traffic. If the
+  // Podman daemon errors or orphans cannot be removed, fail closed into
+  // startup quarantine (refuse new jobs & report unhealthy /health).
+  if (podmanRunner) {
+    const reconcile = await podmanRunner.reconcileOrphanContainersOnStartup(cancelGraceMs);
+    if (reconcile.ok) {
+      startupReconciledOrphans = reconcile.removedContainerIds.length;
+      emitAudit({
+        event: "startup_orphan_reconcile_ok",
+        status: 200,
+        ok: true,
+      });
+    } else {
+      startupQuarantined = true;
+      startupQuarantineError = reconcile.error ?? "startup_reconcile_failed";
+      emitAudit({
+        event: "startup_orphan_reconcile_quarantined",
+        status: 503,
+        ok: false,
+        error: startupQuarantineError,
+      });
+    }
+  }
 
   const pruneHistory = () => {
     const now = Date.now();
@@ -1423,103 +1889,18 @@ export async function createWorkerSupervisorServer(
     fs.chmodSync(sessionDir, 0o700);
     const outDir = path.join(sessionDir, "out");
     fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    // Keep per-job metadata (including container.cid) strictly OUTSIDE /out so
+    // the untrusted browser container can NEVER see or tamper with its cidfile!
+    const metaDir = path.join(sessionDir, "meta");
+    fs.mkdirSync(metaDir, { recursive: true, mode: 0o700 });
+    const cidFilePath = path.join(metaDir, "container.cid");
 
     const hostScreenshotPath = path.join(outDir, "screenshot.png");
+    const isPodmanMode = engineDriver === "podman-blood-browser-v0.1.14" && Boolean(podmanRunner);
+    const containerName = isPodmanMode ? makeSafePerJobContainerName(params.jobId) : undefined;
 
-    let child: ChildProcess;
-    let containerName: string | undefined;
-
-    if (engineDriver === "podman-blood-browser-v0.1.14" && podmanRunner) {
-      containerName = makeSafePerJobContainerName(params.jobId);
-      const bloodCmd = buildBloodBrowserV0114Command(
-        {
-          url: params.url,
-          mode: params.mode,
-          timeoutMs: params.timeoutMs,
-          maxChars: params.maxChars,
-        },
-        {
-          screenshotOutputPath: CONTAINER_SCREENSHOT_PATH,
-          httpProxy: podmanRunner.config.httpProxy,
-          httpsProxy: podmanRunner.config.httpsProxy,
-          homeDir: "/tmp",
-        },
-      );
-      const podmanArgs = buildPodmanPerJobRunArgs({
-        containerName,
-        config: podmanRunner.config,
-        hostOutDir: outDir,
-        bloodCmd,
-      });
-      child = spawn(podmanRunner.podmanBin, podmanArgs, {
-        env: buildMinimalPodmanClientEnv(),
-        cwd: sessionDir,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } else if (engineDriver === "blood-browser-v0.1.14") {
-      for (const sub of ["cache", "config", "data"]) {
-        fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
-      }
-      const bloodCmd = buildBloodBrowserV0114Command(
-        {
-          url: params.url,
-          mode: params.mode,
-          timeoutMs: params.timeoutMs,
-          maxChars: params.maxChars,
-        },
-        {
-          screenshotOutputPath: hostScreenshotPath,
-          httpProxy,
-          httpsProxy,
-          homeDir: sessionDir,
-          childPathEnv,
-        },
-      );
-      child = spawn(engineBin, [...engineArgs, ...bloodCmd.args], {
-        env: bloodCmd.env,
-        cwd: sessionDir,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } else {
-      // Explicit opt-in `synthetic-test-only` harness (NEVER default!).
-      for (const sub of ["cache", "config", "data"]) {
-        fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
-      }
-      const childEnv = buildIsolatedJobChildEnv({
-        sessionDir,
-        httpProxy,
-        httpsProxy,
-        childPathEnv,
-      });
-      child = spawn(engineBin, [...engineArgs], {
-        env: childEnv,
-        cwd: sessionDir,
-        detached: true,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      try {
-        child.stdin?.end(
-          JSON.stringify({
-            job_id: params.jobId,
-            job_session_id: params.jobSessionId,
-            owner_actor_id: params.ownerActorId,
-            url: params.url,
-            mode: params.mode,
-            max_chars: params.maxChars,
-            timeout_ms: params.timeoutMs,
-            session_dir: sessionDir,
-            out_dir: outDir,
-            screenshot_path: hostScreenshotPath,
-          }),
-        );
-      } catch {
-        /* Synthetic harness may ignore stdin. */
-      }
-    }
-
-    const pid = child.pid ?? 0;
+    let child: ChildProcess | null = null;
+    let pid = 0;
 
     // Track `close` (all stdio FDs closed!) rather than merely `exit` so a
     // `setsid()`-escaped descendant holding stdio open prevents false clean teardown.
@@ -1534,13 +1915,13 @@ export async function createWorkerSupervisorServer(
         resolveClose();
       }
     };
-    child.once("close", markClosed);
-    child.once("error", markClosed);
 
     let oversized = false;
     let timedOut = false;
     let cancelRequested = false;
+    let shutdownRequested = false;
     let settled = false;
+    let closeHandlerStarted = false;
     let killPromise: Promise<boolean> | null = null;
     let teardownConfirmed = false;
 
@@ -1548,22 +1929,36 @@ export async function createWorkerSupervisorServer(
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let exitCode: number | null = null;
+    let spawnError: Error | null = null;
+
+    let resolveOutcome!: (outcome: ObserveHttpOutcome) => void;
+    const resultPromise = new Promise<ObserveHttpOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
 
     const verifyTerminated = async (): Promise<boolean> => {
       if (podmanRunner && containerName) {
-        const containerGone = await podmanRunner.killAndVerifyContainerAbsent(
-          containerName,
-          cancelGraceMs,
-        );
-        killProcessGroupSigkill(child, pid);
-        const clientClosed = await waitForSubprocessFullClose(
-          closePromise,
-          pid,
-          Math.min(cancelGraceMs, 500),
-        );
-        return containerGone && clientClosed;
+        if (child) {
+          killProcessGroupSigkill(child, pid);
+        }
+        const clientClosed = child
+          ? await waitForSubprocessFullClose(
+              closePromise,
+              pid,
+              Math.min(cancelGraceMs, 500),
+            )
+          : true;
+        const absence = await podmanRunner.ensureContainerAbsent(containerName, params.jobId, {
+          cidFilePath,
+          graceMs: cancelGraceMs,
+          forceKillFirst: true,
+        });
+        return clientClosed && absence === "absent";
       }
-      killProcessGroupSigkill(child, pid);
+      if (child) {
+        killProcessGroupSigkill(child, pid);
+      }
       return closeObserved && !isProcessGroupAlive(pid) && !isSinglePidAlive(pid);
     };
 
@@ -1573,24 +1968,49 @@ export async function createWorkerSupervisorServer(
       if (reason === "cancel") cancelRequested = true;
       if (reason === "timeout") timedOut = true;
       if (reason === "oversized") oversized = true;
+      if (reason === "shutdown") shutdownRequested = true;
       if (!killPromise) {
         killPromise = (async () => {
           let confirmed = false;
           if (podmanRunner && containerName) {
-            const containerGone = await podmanRunner.killAndVerifyContainerAbsent(
+            const deadline = Date.now() + Math.max(200, cancelGraceMs);
+            // 1. Kill any already-created container by name / cid / job_id label.
+            const cidBefore = readContainerCidFile(cidFilePath);
+            await podmanRunner.forceKillAndRemoveTargets(
               containerName,
-              cancelGraceMs,
+              params.jobId,
+              cidBefore.cid,
+              Math.min(500, Math.max(150, Math.floor(cancelGraceMs / 3))),
             );
-            killProcessGroupSigkill(child, pid);
-            const clientClosed = await waitForSubprocessFullClose(
-              closePromise,
-              pid,
-              Math.min(cancelGraceMs, 600),
-            );
-            confirmed = containerGone && clientClosed;
+            // 2. Kill the `podman run` client process and wait for full stdio close
+            //    so it cannot create any new container after this point.
+            if (child) {
+              killProcessGroupSigkill(child, pid);
+            }
+            const clientClosed = child
+              ? await waitForSubprocessFullClose(
+                  closePromise,
+                  pid,
+                  Math.min(cancelGraceMs, 600),
+                )
+              : true;
+            // 3. Re-read cidfile and explicitly prove absence via
+            //    `podman container exists` + `ps -aq --filter label=hubbot.job_id=...`,
+            //    killing/removing any late-created container if discovered!
+            const remainingGrace = Math.max(150, deadline - Date.now());
+            const absence = await podmanRunner.ensureContainerAbsent(containerName, params.jobId, {
+              cidFilePath,
+              graceMs: remainingGrace,
+              forceKillFirst: false,
+            });
+            confirmed = clientClosed && absence === "absent";
           } else {
-            killProcessGroupSigkill(child, pid);
-            confirmed = await waitForSubprocessFullClose(closePromise, pid, cancelGraceMs);
+            if (child) {
+              killProcessGroupSigkill(child, pid);
+            }
+            confirmed = child
+              ? await waitForSubprocessFullClose(closePromise, pid, cancelGraceMs)
+              : true;
           }
           teardownConfirmed = confirmed;
           if (confirmed) {
@@ -1601,11 +2021,6 @@ export async function createWorkerSupervisorServer(
       }
       return killPromise;
     };
-
-    let resolveOutcome!: (outcome: ObserveHttpOutcome) => void;
-    const resultPromise = new Promise<ObserveHttpOutcome>((resolve) => {
-      resolveOutcome = resolve;
-    });
 
     const finalizeUnconfirmedQuarantine = (
       eventName: string,
@@ -1622,6 +2037,7 @@ export async function createWorkerSupervisorServer(
         ownerActorId: params.ownerActorId,
         pid,
         containerName,
+        cidFilePath: isPodmanMode ? cidFilePath : undefined,
         sessionDir,
         quarantinedAtMs: Date.now(),
         verifyTerminated,
@@ -1664,47 +2080,30 @@ export async function createWorkerSupervisorServer(
       })();
     }, params.timeoutMs);
 
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      if (oversized || settled) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      stdoutBytes += buf.length;
-      if (stdoutBytes > maxOutputBytes) {
-        oversized = true;
-        void (async () => {
-          const confirmed = await killTrigger("oversized");
-          if (!confirmed) {
-            finalizeUnconfirmedQuarantine(
-              "observe_oversized_unconfirmed_quarantined",
-              413,
-              "termination_unconfirmed",
-            );
-          }
-        })();
-        return;
-      }
-      stdoutChunks.push(buf);
-    });
+    // Register containerName & jobId in activeJobs BEFORE invoking `podman run`
+    // so a cancel arriving before/during container creation always targets the
+    // exact containerName, cidfile, and `hubbot.job_id` label!
+    const entry: RunningJobHandle = {
+      jobId: params.jobId,
+      jobSessionId: params.jobSessionId,
+      ownerActorId: params.ownerActorId,
+      mode: params.mode,
+      startedAtMs,
+      sessionDir,
+      containerName,
+      cidFilePath: isPodmanMode ? cidFilePath : undefined,
+      pid,
+      isExitObserved: () => closeObserved,
+      resultPromise,
+      killTrigger,
+      verifyTerminated,
+      quarantineUnconfirmed: finalizeUnconfirmedQuarantine,
+    };
+    activeJobs.set(params.jobId, entry);
 
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (stderrBytes + buf.length <= DEFAULT_MAX_STDERR_BYTES) {
-        stderrBytes += buf.length;
-        stderrChunks.push(buf);
-      }
-    });
-
-    let exitCode: number | null = null;
-    let spawnError: Error | null = null;
-
-    child.once("error", (err) => {
-      spawnError = err;
-    });
-    child.once("exit", (code) => {
-      exitCode = code;
-    });
-    child.once("close", (code) => {
-      if (settled) return;
-      settled = true;
+    const handleChildClose = async (code: number | null) => {
+      if (closeHandlerStarted) return;
+      closeHandlerStarted = true;
       clearTimeout(ttlTimer);
       if (exitCode === null) exitCode = code;
 
@@ -1712,9 +2111,15 @@ export async function createWorkerSupervisorServer(
       const rawStderr = Buffer.concat(stderrChunks).toString("utf-8");
       const durationMs = Date.now() - startedAtMs;
 
-      // Read screenshot file BEFORE disposing sessionDir!
+      // Read screenshot file BEFORE confirming absence / disposing sessionDir!
       const parsedBlood =
-        !isSyntheticTestOnly && !cancelRequested && !timedOut && !oversized && !spawnError && exitCode === 0
+        !isSyntheticTestOnly &&
+        !cancelRequested &&
+        !timedOut &&
+        !oversized &&
+        !shutdownRequested &&
+        !spawnError &&
+        exitCode === 0
           ? parseBloodBrowserV0114Output(
               params.mode,
               rawStdout,
@@ -1724,14 +2129,81 @@ export async function createWorkerSupervisorServer(
             )
           : null;
 
-      // Reap any lingering process-group children (best effort).
-      if (pid > 0) {
-        try {
-          process.kill(-pid, "SIGKILL");
-        } catch {
-          /* Already gone. */
+      // Full lifecycle cleanup BEFORE releasing slot or deleting session:
+      // NEVER release slot until container absence is explicitly confirmed!
+      if (podmanRunner && containerName) {
+        let confirmedAbsent = false;
+        if (killPromise) {
+          confirmedAbsent = await killPromise;
+        } else if (cancelRequested || timedOut || oversized || shutdownRequested) {
+          const reason = cancelRequested
+            ? "cancel"
+            : timedOut
+              ? "timeout"
+              : oversized
+                ? "oversized"
+                : "shutdown";
+          confirmedAbsent = await killTrigger(reason);
+        } else {
+          // On every normal/error exit of `podman run`, explicitly confirm
+          // container absence (and kill+rm any late/lingering container on
+          // error or leftover!). If absence cannot be confirmed ('exists' or
+          // 'unknown'), quarantine the slot fail-closed!
+          const absence = await podmanRunner.ensureContainerAbsent(containerName, params.jobId, {
+            cidFilePath,
+            graceMs: cancelGraceMs,
+            forceKillFirst: Boolean(spawnError || exitCode !== 0),
+          });
+          confirmedAbsent = absence === "absent";
+        }
+        if (!confirmedAbsent) {
+          const quarantineEvent = cancelRequested
+            ? "observe_cancel_unconfirmed_quarantined"
+            : timedOut
+              ? "observe_timeout_unconfirmed_quarantined"
+              : oversized
+                ? "observe_oversized_unconfirmed_quarantined"
+                : "observe_cleanup_unconfirmed_quarantined";
+          const quarantineStatus = timedOut ? 504 : oversized ? 413 : 500;
+          finalizeUnconfirmedQuarantine(
+            quarantineEvent,
+            quarantineStatus,
+            "termination_unconfirmed",
+          );
+          return;
+        }
+      } else {
+        if (killPromise) {
+          const confirmed = await killPromise;
+          if (!confirmed) {
+            const quarantineEvent = cancelRequested
+              ? "observe_cancel_unconfirmed_quarantined"
+              : timedOut
+                ? "observe_timeout_unconfirmed_quarantined"
+                : oversized
+                  ? "observe_oversized_unconfirmed_quarantined"
+                  : "observe_cleanup_unconfirmed_quarantined";
+            const quarantineStatus = timedOut ? 504 : oversized ? 413 : 500;
+            finalizeUnconfirmedQuarantine(
+              quarantineEvent,
+              quarantineStatus,
+              "termination_unconfirmed",
+            );
+            return;
+          }
+        }
+        // Reap any lingering process-group children (best effort).
+        if (pid > 0) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            /* Already gone. */
+          }
         }
       }
+
+      if (settled) return;
+      settled = true;
       disposeSessionDir(sessionDir);
       activeJobs.delete(params.jobId);
 
@@ -2076,24 +2548,157 @@ export async function createWorkerSupervisorServer(
         duration_ms: durationMs,
       });
       resolveOutcome(outcome);
-    });
-
-    const entry: RunningJobHandle = {
-      jobId: params.jobId,
-      jobSessionId: params.jobSessionId,
-      ownerActorId: params.ownerActorId,
-      mode: params.mode,
-      startedAtMs,
-      sessionDir,
-      containerName,
-      pid,
-      isExitObserved: () => closeObserved,
-      resultPromise,
-      killTrigger,
-      verifyTerminated,
     };
 
-    activeJobs.set(params.jobId, entry);
+    try {
+      if (isPodmanMode && podmanRunner && containerName) {
+        const bloodCmd = buildBloodBrowserV0114Command(
+          {
+            url: params.url,
+            mode: params.mode,
+            timeoutMs: params.timeoutMs,
+            maxChars: params.maxChars,
+          },
+          {
+            screenshotOutputPath: CONTAINER_SCREENSHOT_PATH,
+            httpProxy: podmanRunner.config.httpProxy,
+            httpsProxy: podmanRunner.config.httpsProxy,
+            homeDir: "/tmp",
+          },
+        );
+        const podmanArgs = buildPodmanPerJobRunArgs({
+          containerName,
+          jobId: params.jobId,
+          jobSessionId: params.jobSessionId,
+          cidFilePath,
+          config: podmanRunner.config,
+          hostOutDir: outDir,
+          bloodCmd,
+        });
+        child = spawn(podmanRunner.podmanBin, podmanArgs, {
+          env: buildMinimalPodmanClientEnv(),
+          cwd: sessionDir,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } else if (engineDriver === "blood-browser-v0.1.14") {
+        for (const sub of ["cache", "config", "data"]) {
+          fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
+        }
+        const bloodCmd = buildBloodBrowserV0114Command(
+          {
+            url: params.url,
+            mode: params.mode,
+            timeoutMs: params.timeoutMs,
+            maxChars: params.maxChars,
+          },
+          {
+            screenshotOutputPath: hostScreenshotPath,
+            httpProxy,
+            httpsProxy,
+            homeDir: sessionDir,
+            childPathEnv,
+          },
+        );
+        child = spawn(engineBin, [...engineArgs, ...bloodCmd.args], {
+          env: bloodCmd.env,
+          cwd: sessionDir,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } else {
+        // Explicit opt-in `synthetic-test-only` harness (NEVER default!).
+        for (const sub of ["cache", "config", "data"]) {
+          fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
+        }
+        const childEnv = buildIsolatedJobChildEnv({
+          sessionDir,
+          httpProxy,
+          httpsProxy,
+          childPathEnv,
+        });
+        child = spawn(engineBin, [...engineArgs], {
+          env: childEnv,
+          cwd: sessionDir,
+          detached: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        try {
+          child.stdin?.end(
+            JSON.stringify({
+              job_id: params.jobId,
+              job_session_id: params.jobSessionId,
+              owner_actor_id: params.ownerActorId,
+              url: params.url,
+              mode: params.mode,
+              max_chars: params.maxChars,
+              timeout_ms: params.timeoutMs,
+              session_dir: sessionDir,
+              out_dir: outDir,
+              screenshot_path: hostScreenshotPath,
+            }),
+          );
+        } catch {
+          /* Synthetic harness may ignore stdin. */
+        }
+      }
+    } catch (err) {
+      spawnError = err instanceof Error ? err : new Error(String(err));
+      markClosed();
+      void handleChildClose(null);
+      return entry;
+    }
+
+    pid = child.pid ?? 0;
+    entry.pid = pid;
+
+    child.once("close", markClosed);
+    child.once("error", markClosed);
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (oversized || settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxOutputBytes) {
+        oversized = true;
+        void (async () => {
+          const confirmed = await killTrigger("oversized");
+          if (!confirmed) {
+            finalizeUnconfirmedQuarantine(
+              "observe_oversized_unconfirmed_quarantined",
+              413,
+              "termination_unconfirmed",
+            );
+          }
+        })();
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes + buf.length <= DEFAULT_MAX_STDERR_BYTES) {
+        stderrBytes += buf.length;
+        stderrChunks.push(buf);
+      }
+    });
+
+    child.once("error", (err) => {
+      spawnError = err;
+      if (!child?.pid) {
+        queueMicrotask(() => {
+          void handleChildClose(exitCode);
+        });
+      }
+    });
+    child.once("exit", (code) => {
+      exitCode = code;
+    });
+    child.once("close", (code) => {
+      void handleChildClose(code);
+    });
+
     return entry;
   }
 
@@ -2108,13 +2713,20 @@ export async function createWorkerSupervisorServer(
 
     // 1. Authenticated liveness & slot telemetry
     if (method === "GET" && rawPath === "/health") {
-      sendJson(res, 200, {
-        ok: true,
-        status: "ok",
+      const healthy = !startupQuarantined;
+      sendJson(res, healthy ? 200 : 503, {
+        ok: healthy,
+        status: healthy ? "ok" : "quarantined",
+        ...(startupQuarantined
+          ? { error: startupQuarantineError ?? "startup_reconcile_failed" }
+          : {}),
         engine: engineName,
         driver: engineDriver,
         per_job_container_isolation: engineDriver === "podman-blood-browser-v0.1.14",
         synthetic_test_only: isSyntheticTestOnly,
+        startup_reconciled: !startupQuarantined,
+        startup_quarantined: startupQuarantined,
+        startup_reconciled_orphans: startupReconciledOrphans,
         active_jobs: activeJobs.size,
         quarantined_jobs: quarantinedJobs.size,
         max_concurrent_jobs: maxConcurrentJobs,
@@ -2124,6 +2736,16 @@ export async function createWorkerSupervisorServer(
 
     // 2. POST /v1/observe
     if (method === "POST" && rawPath === "/v1/observe") {
+      if (startupQuarantined) {
+        sendJson(res, 503, {
+          ok: false,
+          error: "worker_unavailable",
+          state: "quarantined",
+          startup_quarantined: true,
+          reason: startupQuarantineError ?? "startup_reconcile_failed",
+        });
+        return;
+      }
       let body: Record<string, unknown>;
       try {
         body = await readJsonBodyBounded(req, MAX_REQUEST_BODY_BYTES);
@@ -2314,28 +2936,37 @@ export async function createWorkerSupervisorServer(
           return;
         }
 
-        // Termination NOT confirmed (e.g., `podman inspect` still alive or
-        // `setsid()`-escaped descendant holding pipe FDs open): quarantine slot!
-        activeJobs.delete(pathJobId);
-        quarantinedJobs.set(pathJobId, {
-          jobId: pathJobId,
-          jobSessionId,
-          ownerActorId,
-          pid: active.pid,
-          containerName: active.containerName,
-          sessionDir: active.sessionDir,
-          quarantinedAtMs: Date.now(),
-          verifyTerminated: active.verifyTerminated,
-        });
-        emitAudit({
-          event: "cancel_unconfirmed_quarantined",
-          job_id: pathJobId,
-          job_session_id: jobSessionId,
-          owner_actor_id: ownerActorId,
-          status: 500,
-          ok: false,
-          error: "termination_unconfirmed",
-        });
+        // Termination NOT confirmed (e.g., `podman container exists` returned 0
+        // or exit 125 / daemon error, or `setsid()`-escaped descendant still
+        // holds pipe FDs open): quarantine slot fail-closed!
+        active.quarantineUnconfirmed(
+          "cancel_unconfirmed_quarantined",
+          500,
+          "termination_unconfirmed",
+        );
+        if (!quarantinedJobs.has(pathJobId)) {
+          activeJobs.delete(pathJobId);
+          quarantinedJobs.set(pathJobId, {
+            jobId: pathJobId,
+            jobSessionId,
+            ownerActorId,
+            pid: active.pid,
+            containerName: active.containerName,
+            cidFilePath: active.cidFilePath,
+            sessionDir: active.sessionDir,
+            quarantinedAtMs: Date.now(),
+            verifyTerminated: active.verifyTerminated,
+          });
+          emitAudit({
+            event: "cancel_unconfirmed_quarantined",
+            job_id: pathJobId,
+            job_session_id: jobSessionId,
+            owner_actor_id: ownerActorId,
+            status: 500,
+            ok: false,
+            error: "termination_unconfirmed",
+          });
+        }
         sendJson(res, 500, {
           ok: false,
           job_id: pathJobId,
@@ -2445,12 +3076,16 @@ export async function createWorkerSupervisorServer(
     driver: engineDriver,
     activeCount: () => activeJobs.size,
     quarantinedCount: () => quarantinedJobs.size,
+    startupQuarantined: () => startupQuarantined,
+    startupReconciledOrphans: () => startupReconciledOrphans,
     close: async () => {
       const kills = Array.from(activeJobs.values()).map((entry) => entry.killTrigger("shutdown"));
       await Promise.allSettled(kills);
       for (const q of quarantinedJobs.values()) {
-        await q.verifyTerminated().catch(() => false);
-        disposeSessionDir(q.sessionDir);
+        const confirmed = await q.verifyTerminated().catch(() => false);
+        if (confirmed) {
+          disposeSessionDir(q.sessionDir);
+        }
       }
       quarantinedJobs.clear();
       await new Promise<void>((resolve) => {
