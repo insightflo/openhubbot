@@ -146,6 +146,9 @@ const DEFAULT_ROUTINE_TIMEOUT_MS: u64 = 300_000;
 const ROUTINE_DEADLINE_SAFETY_MARGIN_MS: u64 = 10_000;
 const MIN_ROUTINE_INTERNAL_BUDGET_MS: u64 = 15_000;
 const ROUTINE_SYNTHESIS_RESERVE_MS: u64 = 65_000;
+const ROUTINE_RESULT_SAVE_RESERVE_MS: u64 = 5_000;
+const ROUTINE_MAX_SINGLE_CALL_MS: u64 = 90_000;
+const ROUTINE_MIN_TOOL_CALL_WINDOW_MS: u64 = 10_000;
 const ROUTINE_SYNTHESIS_EVIDENCE_MAX_CHARS: usize = 16_000;
 const ROUTINE_SYNTHESIS_ITEM_MAX_CHARS: usize = 3_200;
 const ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1022,6 +1025,14 @@ pub struct RoutineRunResponse {
     pub job_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<UsageReceipt>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub partial_result: bool,
+    #[serde(default)]
+    pub has_side_effects: bool,
+    #[serde(default)]
+    pub side_effect_actions: Vec<String>,
 }
 
 /// Background watchdog triage payload proxied by the Bun broker. `prompt` is
@@ -4100,6 +4111,68 @@ fn routine_synthesis_reserve_ms(budget_ms: u64) -> u64 {
     ROUTINE_SYNTHESIS_RESERVE_MS.min(budget_ms / 4)
 }
 
+fn routine_save_reserve_ms(budget_ms: u64) -> u64 {
+    ROUTINE_RESULT_SAVE_RESERVE_MS.min(budget_ms / 20)
+}
+
+fn routine_min_tool_call_window_ms(budget_ms: u64) -> u64 {
+    ROUTINE_MIN_TOOL_CALL_WINDOW_MS.min(budget_ms / 15)
+}
+
+/// Deterministic per-call timeout cap for one routine LLM tool round.
+///
+/// - On `round == 0 && executed_tool_calls == 0`: allows up to
+///   `min(remaining_ms, max_single_call_ms)` so the first round never hangs
+///   past `max_single_call_ms` (90s on production budgets, leaving 200s+ for
+///   remaining rounds and synthesis) while preserving tight synthetic test
+///   budgets (e.g. `600ms` with a `480ms` round-0 delay).
+/// - On subsequent rounds (`round > 0 || executed_tool_calls > 0`): reserves
+///   the full `synthesis_reserve_ms` for final synthesis. Returns `None` once
+///   the remaining tool-phase window drops below `min_tool_call_window_ms` (or
+///   hits zero) so the loop breaks cleanly into synthesis-only mode.
+fn routine_round_call_timeout_ms(
+    round: usize,
+    executed_tool_calls: usize,
+    remaining_ms: u64,
+    synthesis_reserve_ms: u64,
+    min_tool_call_window_ms: u64,
+    max_single_call_ms: u64,
+) -> Option<u64> {
+    if round == 0 && executed_tool_calls == 0 {
+        let capped = remaining_ms.min(max_single_call_ms);
+        (capped > 0).then_some(capped)
+    } else {
+        let tool_phase_remaining = remaining_ms.saturating_sub(synthesis_reserve_ms);
+        if tool_phase_remaining == 0 || tool_phase_remaining < min_tool_call_window_ms {
+            None
+        } else {
+            Some(tool_phase_remaining.min(max_single_call_ms))
+        }
+    }
+}
+
+fn format_routine_timeout_summary(
+    elapsed_or_budget_ms: u64,
+    phase: &str,
+    executed_tool_calls: usize,
+    side_effect_actions: &[String],
+) -> String {
+    let mut summary =
+        format!("routine internal deadline exceeded after {elapsed_or_budget_ms}ms ({phase})");
+    if executed_tool_calls > 0 || !side_effect_actions.is_empty() {
+        summary.push_str(&format!(
+            " [tools={executed_tool_calls}, side_effects={}]",
+            side_effect_actions.len()
+        ));
+    }
+    clip_chars(&summary, 400)
+}
+
+enum RoutineTurnFailure {
+    Error(String),
+    TimedOut(String),
+}
+
 fn routine_readonly_cache_key(action: &HubBotAction, raw_args: &Value) -> (String, String) {
     let canonical_args = serde_json::to_string(action).unwrap_or_else(|_| raw_args.to_string());
     (action.tool_name().to_owned(), canonical_args)
@@ -7137,6 +7210,10 @@ impl HubBotEngine {
                 "started_at": started_at,
                 "finished_at": finished_at,
                 "claim_token": claim_token,
+                "timed_out": resp.timed_out,
+                "partial_result": resp.partial_result,
+                "has_side_effects": resp.has_side_effects,
+                "side_effect_actions": resp.side_effect_actions,
             });
             if let Some(receipt) = &resp.receipt {
                 record_body["receipt"] = json!(receipt);
@@ -7976,8 +8053,18 @@ impl HubBotEngine {
 
     async fn execute_routine_turn_with_budget(
         &self,
+        request: RoutineRunRequest,
+        budget: Duration,
+    ) -> RoutineRunResponse {
+        self.execute_routine_turn_with_limits(request, budget, ROUTINE_MAX_SINGLE_CALL_MS)
+            .await
+    }
+
+    async fn execute_routine_turn_with_limits(
+        &self,
         mut request: RoutineRunRequest,
         budget: Duration,
+        max_single_call_ms: u64,
     ) -> RoutineRunResponse {
         let incoming_config = request.config.take();
         if let Some(cfg) = incoming_config.as_ref()
@@ -8024,6 +8111,10 @@ impl HubBotEngine {
                 summary: "LLM config unavailable".to_owned(),
                 job_id: None,
                 receipt: None,
+                timed_out: false,
+                partial_result: false,
+                has_side_effects: false,
+                side_effect_actions: Vec::new(),
             };
         };
 
@@ -8067,11 +8158,17 @@ impl HubBotEngine {
         let actor_label = format!("routine:{}", meta.trigger);
 
         let mut actions: Vec<String> = Vec::new();
+        let mut side_effect_actions: Vec<String> = Vec::new();
+        let mut partial_result = false;
+        let mut gathered_evidence_count: usize = 0;
         let mut briefing_item_ids: Vec<i64> = Vec::new();
         let mut must_ask: Vec<BriefingItem> = Vec::new();
         let cancellation = CancellationToken::new();
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
         let synthesis_reserve_ms = routine_synthesis_reserve_ms(budget_ms);
+        let save_reserve_ms = routine_save_reserve_ms(budget_ms);
+        let min_tool_call_window_ms = routine_min_tool_call_window_ms(budget_ms);
+        let effective_max_single_call_ms = max_single_call_ms.max(1);
 
         let deadline = Instant::now() + budget;
         let routine_turn = async {
@@ -8111,14 +8208,18 @@ impl HubBotEngine {
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, routine_id = meta.id, "failed to fetch briefing queue items");
-                        return Err(format!("briefing queue fetch failed: {error}"));
+                        return Err(RoutineTurnFailure::Error(format!(
+                            "briefing queue fetch failed: {error}"
+                        )));
                     }
                     Err(_) => {
                         tracing::warn!(
                             routine_id = meta.id,
                             "timed out fetching briefing queue items"
                         );
-                        return Err("briefing queue fetch timed out".to_owned());
+                        return Err(RoutineTurnFailure::TimedOut(
+                            "briefing queue fetch timed out (deadline exceeded)".to_owned(),
+                        ));
                     }
                 }
             } else {
@@ -8171,25 +8272,44 @@ impl HubBotEngine {
             let mut synthesis_wrap_up_reason = ROUTINE_ROUNDS_EXHAUSTED_WRAP_UP_INSTRUCTION;
 
             for round in 0..MAX_ROUTINE_TOOL_ROUNDS {
-                if round > 0 && executed_tool_calls > 0 {
-                    let remaining_ms = u64::try_from(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    if remaining_ms <= synthesis_reserve_ms {
+                let remaining_ms = u64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                if routine_round_call_timeout_ms(
+                    round,
+                    executed_tool_calls,
+                    remaining_ms,
+                    synthesis_reserve_ms,
+                    min_tool_call_window_ms,
+                    effective_max_single_call_ms,
+                )
+                .is_none()
+                {
+                    if executed_tool_calls > 0 || !gathered_tool_evidence.is_empty() {
                         tracing::info!(
                             routine_id = meta.id,
                             round = round + 1,
                             remaining_ms,
                             synthesis_reserve_ms,
+                            min_tool_call_window_ms,
                             executed_tool_calls,
                             "routine entering deadline-aware final synthesis mode"
                         );
+                        partial_result = true;
                         synthesis_wrap_up_reason = ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION;
                         break;
                     }
+                    return Err(RoutineTurnFailure::TimedOut(
+                        format_routine_timeout_summary(
+                            budget_ms,
+                            "tool_round_window_exhausted",
+                            executed_tool_calls,
+                            &side_effect_actions,
+                        ),
+                    ));
                 }
                 if round >= 1 {
                     compact_routine_tool_results(
@@ -8225,25 +8345,109 @@ impl HubBotEngine {
                         "routine token-budget compaction applied"
                     );
                 }
-                let round_completion = complete_tool_round_with_overflow_retry(
-                    &llm,
-                    &mut messages,
-                    &mut base_messages_len,
-                    &routine_tools,
-                    &cancellation,
-                    "routine-tool-round",
-                    Some(&usage),
-                    &self.pool,
-                    compaction_scope_key.as_deref(),
-                    job_id,
+
+                // Recompute remaining budget after compaction so the per-call
+                // timeout never eats into `synthesis_reserve_ms`.
+                let remaining_ms = u64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                let Some(call_timeout_ms) = routine_round_call_timeout_ms(
                     round,
-                    &compaction_config,
-                    &routine_redactor,
-                    &routine_goal,
-                    Some(&trace),
+                    executed_tool_calls,
+                    remaining_ms,
+                    synthesis_reserve_ms,
+                    min_tool_call_window_ms,
+                    effective_max_single_call_ms,
+                ) else {
+                    if executed_tool_calls > 0 || !gathered_tool_evidence.is_empty() {
+                        partial_result = true;
+                        synthesis_wrap_up_reason = ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION;
+                        break;
+                    }
+                    return Err(RoutineTurnFailure::TimedOut(
+                        format_routine_timeout_summary(
+                            budget_ms,
+                            "tool_round_window_exhausted",
+                            executed_tool_calls,
+                            &side_effect_actions,
+                        ),
+                    ));
+                };
+
+                let round_cancel = cancellation.child_token();
+                let round_start_ms = trace_elapsed_ms(&trace);
+                let round_completion = match tokio::time::timeout(
+                    Duration::from_millis(call_timeout_ms),
+                    complete_tool_round_with_overflow_retry(
+                        &llm,
+                        &mut messages,
+                        &mut base_messages_len,
+                        &routine_tools,
+                        &round_cancel,
+                        "routine-tool-round",
+                        Some(&usage),
+                        &self.pool,
+                        compaction_scope_key.as_deref(),
+                        job_id,
+                        round,
+                        &compaction_config,
+                        &routine_redactor,
+                        &routine_goal,
+                        Some(&trace),
+                    ),
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+                {
+                    Ok(Ok(completion)) => completion,
+                    Ok(Err(error)) => return Err(RoutineTurnFailure::Error(error.to_string())),
+                    Err(_) => {
+                        round_cancel.cancel();
+                        let round_dur_ms = trace_elapsed_ms(&trace).saturating_sub(round_start_ms);
+                        if executed_tool_calls > 0 || !gathered_tool_evidence.is_empty() {
+                            lock_trace_recorder(&trace).record_span(
+                                TRACE_KIND_HANDOFF,
+                                "routine-tool-round-timeout",
+                                round_start_ms,
+                                round_dur_ms,
+                                "warning",
+                                &format!(
+                                    "round {} timed out after {}ms; switching to synthesis-only mode ({} tool calls gathered)",
+                                    round + 1,
+                                    call_timeout_ms,
+                                    executed_tool_calls
+                                ),
+                                None,
+                            );
+                            tracing::warn!(
+                                routine_id = meta.id,
+                                round = round + 1,
+                                call_timeout_ms,
+                                executed_tool_calls,
+                                "routine tool round hit per-call timeout; switching to synthesis-only mode"
+                            );
+                            partial_result = true;
+                            synthesis_wrap_up_reason = ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION;
+                            break;
+                        }
+                        tracing::warn!(
+                            routine_id = meta.id,
+                            round = round + 1,
+                            call_timeout_ms,
+                            "routine round 0 hit per-call timeout with zero gathered evidence"
+                        );
+                        return Err(RoutineTurnFailure::TimedOut(
+                            format_routine_timeout_summary(
+                                call_timeout_ms,
+                                "round_0_llm_timeout",
+                                executed_tool_calls,
+                                &side_effect_actions,
+                            ),
+                        ));
+                    }
+                };
                 let response = round_completion.response;
 
                 if response.tool_calls.is_empty() {
@@ -8254,8 +8458,32 @@ impl HubBotEngine {
 
                 let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
                 let mut tool_results: Vec<LlmToolResult> = Vec::with_capacity(round_calls.len());
+                let mut hit_mid_batch_reserve = false;
 
                 for call in &round_calls {
+                    if executed_tool_calls > 0 {
+                        let remaining_ms = u64::try_from(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        if remaining_ms <= synthesis_reserve_ms {
+                            tracing::info!(
+                                routine_id = meta.id,
+                                round = round + 1,
+                                remaining_ms,
+                                synthesis_reserve_ms,
+                                executed_tool_calls,
+                                "routine reached synthesis reserve mid-tool-batch; stopping extra tool calls"
+                            );
+                            partial_result = true;
+                            synthesis_wrap_up_reason = ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION;
+                            hit_mid_batch_reserve = true;
+                            break;
+                        }
+                    }
+
                     let tool_name = call.name.trim();
                     if !is_routine_tool_allowed(tool_name, meta.allow_bot_outreach) {
                         tool_results.push(LlmToolResult {
@@ -8367,6 +8595,12 @@ impl HubBotEngine {
                         });
                         continue;
                     }
+                    // Fail-closed side-effect tracking: record before dispatch so
+                    // even an in-flight timeout or uncertain broker response never
+                    // permits an automatic retry to duplicate a mutating call.
+                    if !spec.is_read_only_inspection {
+                        side_effect_actions.push(routine_action_key(&action));
+                    }
                     record_shared_tool_calls(&usage, 1);
                     let tool_start = trace_elapsed_ms(&trace);
                     let handler = EngineJobActionHandler {
@@ -8439,12 +8673,17 @@ impl HubBotEngine {
                         is_error: !result.ok,
                         content: rendered.clone(),
                     });
+                    gathered_evidence_count = gathered_tool_evidence.len();
                     tool_results.push(LlmToolResult {
                         call_id: call.id.clone(),
                         tool_name: call.name.clone(),
                         content: rendered,
                         is_error: !result.ok,
                     });
+                }
+
+                if hit_mid_batch_reserve {
+                    break;
                 }
 
                 messages.push(LlmMessage::assistant_tool_calls(
@@ -8455,35 +8694,74 @@ impl HubBotEngine {
             }
 
             if exhausted_tool_rounds && final_text.trim().is_empty() {
+                let remaining_until_deadline = u64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                if remaining_until_deadline == 0 {
+                    return Err(RoutineTurnFailure::TimedOut(
+                        format_routine_timeout_summary(
+                            budget_ms,
+                            "synthesis_no_budget_remaining",
+                            executed_tool_calls,
+                            &side_effect_actions,
+                        ),
+                    ));
+                }
+                let effective_save_reserve_ms = save_reserve_ms.min(remaining_until_deadline / 4);
+                let synth_timeout_ms = remaining_until_deadline
+                    .saturating_sub(effective_save_reserve_ms)
+                    .max(1);
                 let base_end = base_messages_len.min(messages.len());
                 let synth_messages = build_routine_synthesis_messages(
                     &messages[..base_end],
                     &gathered_tool_evidence,
                     synthesis_wrap_up_reason,
                 );
-                let synth = complete_with_transient_retry(
-                    &llm,
-                    &synth_messages,
-                    &[],
-                    &cancellation,
-                    "routine-final-summary",
-                    Some(&usage),
-                    Some(&trace),
-                    0,
+                let synth_cancel = cancellation.child_token();
+                let synth = match tokio::time::timeout(
+                    Duration::from_millis(synth_timeout_ms),
+                    complete_with_transient_retry(
+                        &llm,
+                        &synth_messages,
+                        &[],
+                        &synth_cancel,
+                        "routine-final-summary",
+                        Some(&usage),
+                        Some(&trace),
+                        0,
+                    ),
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+                {
+                    Ok(Ok(synth)) => synth,
+                    Ok(Err(error)) => return Err(RoutineTurnFailure::Error(error.to_string())),
+                    Err(_) => {
+                        synth_cancel.cancel();
+                        return Err(RoutineTurnFailure::TimedOut(
+                            format_routine_timeout_summary(
+                                synth_timeout_ms,
+                                "synthesis_llm_timeout",
+                                executed_tool_calls,
+                                &side_effect_actions,
+                            ),
+                        ));
+                    }
+                };
                 final_text = synth.text;
             }
 
-            Ok::<String, String>(final_text)
+            Ok::<String, RoutineTurnFailure>(final_text)
         };
         let loop_result =
             tokio::time::timeout(budget, answering_until(deadline, routine_turn)).await;
+        let has_side_effects = !side_effect_actions.is_empty();
 
         let raw_text = match loop_result {
             Ok(Ok(text)) => text,
-            Ok(Err(error)) => {
+            Ok(Err(RoutineTurnFailure::Error(error))) => {
                 let summary = clip_chars(&error, 400);
                 let receipt = job_guard.receipt();
                 record_error_span(
@@ -8512,16 +8790,54 @@ impl HubBotEngine {
                     summary,
                     job_id,
                     receipt: Some(receipt),
+                    timed_out: false,
+                    partial_result: partial_result || gathered_evidence_count > 0,
+                    has_side_effects,
+                    side_effect_actions,
+                };
+            }
+            Ok(Err(RoutineTurnFailure::TimedOut(summary))) => {
+                let summary = clip_chars(&summary, 400);
+                let receipt = job_guard.receipt();
+                record_error_span(
+                    Some(&trace),
+                    "routine-deadline",
+                    0,
+                    trace_elapsed_ms(&trace),
+                    &summary,
+                );
+                let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
+                job_guard.finish(
+                    false,
+                    None,
+                    Some(&summary),
+                    None,
+                    receipt.clone(),
+                    Some(turn_trace),
+                );
+                return RoutineRunResponse {
+                    ok: false,
+                    started: true,
+                    posted: false,
+                    status: "error".to_owned(),
+                    notified: false,
+                    actions,
+                    summary,
+                    job_id,
+                    receipt: Some(receipt),
+                    timed_out: true,
+                    partial_result: gathered_evidence_count > 0,
+                    has_side_effects,
+                    side_effect_actions,
                 };
             }
             Err(_) => {
                 cancellation.cancel();
-                let summary = clip_chars(
-                    &format!(
-                        "routine internal deadline exceeded after {}ms",
-                        budget.as_millis()
-                    ),
-                    400,
+                let summary = format_routine_timeout_summary(
+                    budget_ms,
+                    "outer_deadline",
+                    gathered_evidence_count,
+                    &side_effect_actions,
                 );
                 let receipt = job_guard.receipt();
                 record_error_span(
@@ -8550,6 +8866,10 @@ impl HubBotEngine {
                     summary,
                     job_id,
                     receipt: Some(receipt),
+                    timed_out: true,
+                    partial_result: gathered_evidence_count > 0,
+                    has_side_effects,
+                    side_effect_actions,
                 };
             }
         };
@@ -8591,6 +8911,10 @@ impl HubBotEngine {
                 summary,
                 job_id,
                 receipt: Some(receipt),
+                timed_out: false,
+                partial_result,
+                has_side_effects,
+                side_effect_actions,
             };
         }
 
@@ -8616,6 +8940,10 @@ impl HubBotEngine {
                 summary,
                 job_id,
                 receipt: Some(receipt),
+                timed_out: false,
+                partial_result,
+                has_side_effects,
+                side_effect_actions,
             };
         }
 
@@ -8681,6 +9009,10 @@ impl HubBotEngine {
                         summary,
                         job_id,
                         receipt: Some(receipt),
+                        timed_out: false,
+                        partial_result,
+                        has_side_effects,
+                        side_effect_actions,
                     }
                 }
                 Err(error) => {
@@ -8708,6 +9040,10 @@ impl HubBotEngine {
                         summary: err_summary,
                         job_id,
                         receipt: Some(receipt),
+                        timed_out: false,
+                        partial_result,
+                        has_side_effects,
+                        side_effect_actions,
                     }
                 }
             };
@@ -8780,6 +9116,10 @@ impl HubBotEngine {
                 summary,
                 job_id,
                 receipt: Some(receipt),
+                timed_out: false,
+                partial_result,
+                has_side_effects,
+                side_effect_actions,
             };
         }
 
@@ -8821,6 +9161,10 @@ impl HubBotEngine {
             summary,
             job_id,
             receipt: Some(receipt),
+            timed_out: false,
+            partial_result,
+            has_side_effects,
+            side_effect_actions,
         }
     }
 

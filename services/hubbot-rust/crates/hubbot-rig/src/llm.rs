@@ -1416,8 +1416,20 @@ impl HubBotLlmClient {
         })
     }
 
+    fn shared_anthropic_http_client() -> &'static reqwest::Client {
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        CLIENT.get_or_init(reqwest::Client::new)
+    }
+
     /// Construct from Bun-compatible HubBot configuration.
     pub fn from_config(config: &HubBotConfig) -> Result<Self, LlmError> {
+        // Warm rig-reqwest (v0.13), reqwest (v0.12), and rig-core's embedded
+        // models.dev catalog OnceLock before any turn deadline starts (in
+        // debug builds parsing the catalog + loading system trust stores can
+        // take ~100ms on the first call). Zero network I/O; O(1) thereafter.
+        let _ = rig_core::catalog::Catalog::builtin();
+        let _ = AnthropicConfig::new(String::new()).client();
+        let _ = Self::shared_anthropic_http_client();
         let credential = if config.auth_type.eq_ignore_ascii_case("oauth")
             || config.auth_type.eq_ignore_ascii_case("subscription")
         {
@@ -2567,7 +2579,7 @@ impl HubBotLlmClient {
         if let Some(budget) = thinking_budget {
             body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         }
-        let request = reqwest::Client::new()
+        let request = Self::shared_anthropic_http_client()
             .post(anthropic_messages_endpoint(&self.base_url))
             .header("x-api-key", &self.credential)
             .header("anthropic-version", "2023-06-01")

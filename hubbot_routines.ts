@@ -39,6 +39,8 @@ export const HUBBOT_ROUTINE_NOTIFY_POLICIES: readonly HubBotRoutineNotifyPolicy[
 ]);
 export const HUBBOT_BRIEFING_RETRY_DELAY_MS = 15 * 60_000;
 export const HUBBOT_BRIEFING_MAX_RETRIES = 3;
+export const HUBBOT_ROUTINE_MAX_RETRIES_DEFAULT = 2;
+export const HUBBOT_ROUTINE_RETRY_BASE_MS_DEFAULT = 10 * 60_000;
 export const HUBBOT_ROUTINE_TITLE_MAX = 120;
 export const HUBBOT_ROUTINE_PROMPT_MAX = 4000;
 export const HUBBOT_ROUTINE_SUMMARY_MAX = 500;
@@ -72,6 +74,10 @@ export interface HubBotRoutineRunPublic {
   cost_usd: number | null;
   cost_status: string | null;
   slot_key?: string | null;
+  timed_out: boolean;
+  partial_result: boolean;
+  has_side_effects: boolean;
+  side_effect_actions: string[];
 }
 
 export interface HubBotRoutinePublic {
@@ -159,6 +165,11 @@ export interface RecordRoutineRunInput {
   cost_status?: unknown;
   /** Durable idempotency key; blank/absent means "never deduplicate". */
   slot_key?: string | null;
+  timed_out?: boolean;
+  partial_result?: boolean;
+  /** Explicitly confirmed side-effect flag; omitted/undefined is fail-closed when actions are non-empty. */
+  has_side_effects?: boolean;
+  side_effect_actions?: string[];
 }
 
 /** The schedule subset `computeNextRunAt` needs (a routine row qualifies). */
@@ -230,6 +241,10 @@ interface HubBotRoutineRunRow {
   cost_usd: number | null;
   cost_status: string | null;
   slot_key: string | null;
+  timed_out: number;
+  partial_result: number;
+  has_side_effects: number;
+  side_effect_actions_json: string;
 }
 
 interface NormalizedRoutineUsageReceipt {
@@ -256,7 +271,7 @@ const HUBBOT_ROUTINE_USAGE_COLUMNS = Object.freeze([
   "cost_status",
 ] as const);
 
-const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status, slot_key";
+const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status, slot_key, timed_out, partial_result, has_side_effects, side_effect_actions_json";
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -326,6 +341,18 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
   // Nullable so legacy rows and unkeyed records stay outside the unique index.
   if (!runColumns.has("slot_key")) {
     db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN slot_key TEXT");
+  }
+  if (!runColumns.has("timed_out")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN timed_out INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!runColumns.has("partial_result")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN partial_result INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!runColumns.has("has_side_effects")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN has_side_effects INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!runColumns.has("side_effect_actions_json")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN side_effect_actions_json TEXT NOT NULL DEFAULT '[]'");
   }
   db.run(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_routine_runs_slot_key ON hubbot_routine_runs(routine_id, slot_key) WHERE slot_key IS NOT NULL AND slot_key <> ''",
@@ -823,6 +850,29 @@ export function describeRoutineSchedule(spec: HubBotRoutineScheduleSpec): string
   return `매주 ${days.map((day) => labels[day] ?? "?").join("·")} ${time} (${timeZone})`;
 }
 
+export function hubBotRoutineMaxRetries(): number {
+  const raw = (process.env.HUBBOT_ROUTINE_RETRY_MAX ?? "").trim();
+  if (!raw) return HUBBOT_ROUTINE_MAX_RETRIES_DEFAULT;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0) return HUBBOT_ROUTINE_MAX_RETRIES_DEFAULT;
+  return Math.min(10, parsed);
+}
+
+export function hubBotRoutineRetryBaseMs(): number {
+  const raw = (process.env.HUBBOT_ROUTINE_RETRY_BASE_MS ?? "").trim();
+  if (!raw) return HUBBOT_ROUTINE_RETRY_BASE_MS_DEFAULT;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 100) return HUBBOT_ROUTINE_RETRY_BASE_MS_DEFAULT;
+  return Math.trunc(parsed);
+}
+
+/** Canonical `YYYY-MM-DD` local calendar date for a timestamp in `timeZone`. */
+export function formatRoutineLocalDate(ms: number, timeZone: string): string {
+  const stamp = Number.isFinite(ms) ? ms : Date.now();
+  const parts = zonedParts(stamp, normalizeTimeZone(timeZone));
+  return `${String(parts.year).padStart(4, "0")}-${pad2(parts.month)}-${pad2(parts.day)}`;
+}
+
 /** Human-readable `next_run_at` in the routine's own timezone. */
 export function formatRoutineNextRun(nextRunAt: number, timeZone: string): string {
   const ms = Number(nextRunAt);
@@ -1015,6 +1065,10 @@ function rowToRunPublic(row: HubBotRoutineRunRow): HubBotRoutineRunPublic {
     cost_usd: row.cost_usd == null ? null : Number(row.cost_usd),
     cost_status: row.cost_status ?? null,
     slot_key: row.slot_key ?? null,
+    timed_out: Boolean(row.timed_out),
+    partial_result: Boolean(row.partial_result),
+    has_side_effects: Boolean(row.has_side_effects),
+    side_effect_actions: parseStoredActions(row.side_effect_actions_json ?? "[]"),
   };
 }
 
@@ -1348,6 +1402,9 @@ export class HubBotRoutinesStore {
     deduplicated?: true;
     briefing_retry_scheduled?: boolean;
     briefing_fallback_needed?: boolean;
+    retry_scheduled?: boolean;
+    retry_skipped_reason?: string;
+    persistent_failure_alert_needed?: boolean;
   } {
     return this.db.transaction(() => this.writeRunResult(id, run)).immediate();
   }
@@ -1387,6 +1444,9 @@ export class HubBotRoutinesStore {
     deduplicated?: true;
     briefing_retry_scheduled?: boolean;
     briefing_fallback_needed?: boolean;
+    retry_scheduled?: boolean;
+    retry_skipped_reason?: string;
+    persistent_failure_alert_needed?: boolean;
   } {
     const numericId = Number(id);
     const row = this.getRow(numericId);
@@ -1404,14 +1464,21 @@ export class HubBotRoutinesStore {
     const actions = Array.isArray(run.actions)
       ? run.actions.filter((entry): entry is string => typeof entry === "string").slice(0, 20)
       : [];
+    const sideEffectActions = Array.isArray(run.side_effect_actions)
+      ? run.side_effect_actions.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).slice(0, 20)
+      : [];
+    const explicitHasSideEffects = typeof run.has_side_effects === "boolean" ? run.has_side_effects : undefined;
+    const hasSideEffects = explicitHasSideEffects === true || sideEffectActions.length > 0;
+    const timedOut = run.timed_out === true;
+    const partialResult = run.partial_result === true;
     const receipt = normalizeRoutineUsageReceipt(run);
     const slotKey = typeof run.slot_key === "string" && run.slot_key.trim() ? run.slot_key.trim() : null;
     const inserted = this.db.run(
       `INSERT OR IGNORE INTO hubbot_routine_runs (
         routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at,
         input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status,
-        slot_key
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        slot_key, timed_out, partial_result, has_side_effects, side_effect_actions_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         numericId,
         trigger,
@@ -1431,6 +1498,10 @@ export class HubBotRoutinesStore {
         receipt.cost_usd,
         receipt.cost_status,
         slotKey,
+        timedOut ? 1 : 0,
+        partialResult ? 1 : 0,
+        hasSideEffects ? 1 : 0,
+        JSON.stringify(sideEffectActions),
       ],
     );
     if (inserted.changes === 0 && slotKey) {
@@ -1467,6 +1538,9 @@ export class HubBotRoutinesStore {
     let nextRunAt = Number(row.next_run_at) || 0;
     let briefingRetryScheduled = false;
     let briefingFallbackNeeded = false;
+    let retryScheduled = false;
+    let retrySkippedReason: string | undefined;
+    let persistentFailureAlertNeeded = false;
     if (trigger === "schedule" && Boolean(row.is_daily_briefing)) {
       if (status === "error") {
         if (currentRetry < HUBBOT_BRIEFING_MAX_RETRIES) {
@@ -1484,6 +1558,74 @@ export class HubBotRoutinesStore {
       } else {
         nextRetry = 0;
       }
+    } else if (!Boolean(row.is_daily_briefing)) {
+      if (status === "ok" || status === "silent") {
+        nextRetry = 0;
+      } else if (trigger === "schedule") {
+        const spec: HubBotRoutineScheduleSpec = {
+          schedule_kind: normalizeScheduleKind(row.schedule_kind),
+          interval_minutes: clampRoutineIntervalMinutes(row.interval_minutes),
+          time_of_day: normalizeTimeOfDay(row.time_of_day) ?? HUBBOT_ROUTINE_DEFAULT_TIME_OF_DAY,
+          days_of_week: parseStoredDays(row.days_of_week_json),
+          timezone: normalizeTimeZone(row.timezone),
+          quiet_hours_start: normalizeTimeOfDay(row.quiet_hours_start) ?? "",
+          quiet_hours_end: normalizeTimeOfDay(row.quiet_hours_end) ?? "",
+        };
+        const computedNormalNext = row.enabled ? computeNextRunAt(spec, finishedAt) : 0;
+        const normalNextRunAt = !row.enabled
+          ? 0
+          : (currentRetry === 0 && Number(row.next_run_at) > finishedAt
+            ? Math.min(Number(row.next_run_at), computedNormalNext)
+            : computedNormalNext);
+        if (hasSideEffects) {
+          // Fail-closed: never auto-retry a run that executed or attempted mutating tools.
+          nextRetry = 0;
+          nextRunAt = normalNextRunAt;
+          retrySkippedReason = "side_effects_present";
+          persistentFailureAlertNeeded = true;
+        } else if (explicitHasSideEffects === undefined && actions.length > 0) {
+          // Fail-closed for legacy sidecars that omit `has_side_effects` when actions ran.
+          nextRetry = 0;
+          nextRunAt = normalNextRunAt;
+          retrySkippedReason = "unknown_side_effects";
+          persistentFailureAlertNeeded = true;
+        } else {
+          const maxRetries = hubBotRoutineMaxRetries();
+          if (!row.enabled) {
+            nextRunAt = 0;
+          } else if (currentRetry < maxRetries) {
+            const delayMs = hubBotRoutineRetryBaseMs() * Math.pow(3, currentRetry);
+            let candidateRetryAt = finishedAt + delayMs;
+            if (
+              spec.quiet_hours_start
+              && spec.quiet_hours_end
+              && spec.quiet_hours_start !== spec.quiet_hours_end
+              && isInQuietHours(candidateRetryAt, spec.quiet_hours_start, spec.quiet_hours_end, spec.timezone)
+            ) {
+              candidateRetryAt = Math.max(
+                nextQuietHoursEnd(candidateRetryAt, spec.quiet_hours_end, spec.timezone),
+                candidateRetryAt,
+              );
+            }
+            if (normalNextRunAt > 0 && candidateRetryAt < normalNextRunAt) {
+              nextRetry = currentRetry + 1;
+              nextRunAt = candidateRetryAt;
+              retryScheduled = true;
+            } else {
+              nextRunAt = normalNextRunAt;
+              retrySkippedReason = "normal_schedule_sooner";
+              if (failures >= 2) {
+                persistentFailureAlertNeeded = true;
+              }
+            }
+          } else {
+            // Bounded retries exhausted: stop at cap, keep normal schedule, alert operator.
+            nextRetry = currentRetry;
+            nextRunAt = normalNextRunAt;
+            persistentFailureAlertNeeded = true;
+          }
+        }
+      }
     }
     this.db.run(
       `UPDATE hubbot_routines SET
@@ -1497,6 +1639,9 @@ export class HubBotRoutinesStore {
       run: rowToRunPublic(runRow),
       ...(briefingRetryScheduled ? { briefing_retry_scheduled: true } : {}),
       ...(briefingFallbackNeeded ? { briefing_fallback_needed: true } : {}),
+      ...(retryScheduled ? { retry_scheduled: true } : {}),
+      ...(retrySkippedReason ? { retry_skipped_reason: retrySkippedReason } : {}),
+      ...(persistentFailureAlertNeeded ? { persistent_failure_alert_needed: true } : {}),
     };
   }
 }
