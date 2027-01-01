@@ -8820,26 +8820,37 @@ impl HubBotEngine {
         if approval_rules::always_asked(&request) {
             return RuleForRequestResponse::for_the_person("its words");
         }
-        let bound = self.bound_soon(id).await;
-        if bound.is_empty() {
+        if !approval_rules::runs_at_once(&request) {
             return RuleForRequestResponse::for_the_person("it runs nothing by itself");
         }
+        let bound = self.bound_soon(id).await;
         let Ok(context) = self.broker.fetch_context().await else {
             return RuleForRequestResponse::failed("no context");
         };
+        if !bound.iter().any(|batch| {
+            let choice = batch.option.as_deref().unwrap_or_default();
+            one_plain_act(&bound, choice, &context).is_some()
+        }) {
+            return RuleForRequestResponse::for_the_person("what it runs");
+        }
         let llm = match self.background_llm_client(Some(config)).await {
             Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
             Err(error) => return RuleForRequestResponse::failed(error),
         };
         let started = Instant::now();
-        let facts = approval_rules::rule_facts(&request, &runs_of(&bound, &context), &rules);
-        let messages = |prompt: String| [LlmMessage::system(prompt), LlmMessage::user(&facts)];
-        let plain = messages(approval_rules::RULE_PROMPT.to_owned());
-        let doubting = messages(format!(
-            "{}{}",
-            approval_rules::DOUBT,
-            approval_rules::RULE_PROMPT
-        ));
+        let messages =
+            |prompt: String, facts: String| [LlmMessage::system(prompt), LlmMessage::user(facts)];
+        let runs = runs_of(&bound, &context);
+        let plain = messages(
+            format!("{}{}", approval_rules::RUNS, approval_rules::RULE_PROMPT),
+            approval_rules::rule_facts(&request, Some(&runs), &rules),
+        );
+        // The doubting one sees the card alone: next to a harmless act, a model
+        // takes the card's other words for harmless as well.
+        let doubting = messages(
+            format!("{}{}", approval_rules::DOUBT, approval_rules::RULE_PROMPT),
+            approval_rules::rule_facts(&request, None, &rules),
+        );
         let read = |messages| llm.complete(messages, &[], None, CancellationToken::new());
         let mut answer = match tokio::try_join!(read(&plain), read(&doubting)) {
             Ok((first, second)) => {
@@ -11072,6 +11083,18 @@ impl HubBotEngine {
                     &trace,
                 )
                 .await?;
+            if decision.by_rule {
+                // The rule was accepted for what the card runs. With nobody
+                // there, no turn goes on from it.
+                return Ok(followed.map_or_else(
+                    || TurnExecutionOutput {
+                        text: "규칙에 따라 승인했지만 이 카드에 묶인 일이 없어 아무것도 하지 않았습니다."
+                            .to_owned(),
+                        ..TurnExecutionOutput::default()
+                    },
+                    |(output, ..)| output,
+                ));
+            }
         } else {
             match self.press_card(&request) {
                 CardAnswer::Say(text) => {
@@ -13746,6 +13769,11 @@ impl HubBotEngine {
         let Some(first) = batches.first().cloned() else {
             return Ok(None);
         };
+        if decision.by_rule {
+            for batch in &batches {
+                Cards(&self.pool).finish(&batch.id, pending_cards::BY_RULE);
+            }
+        }
         entered_work_phase.store(true, Ordering::SeqCst);
         let batch = PendingBatch {
             actions: batches
@@ -14312,6 +14340,29 @@ fn runs_of(bound: &[PendingBatch], context: &BrokerContext) -> Vec<Value> {
         .collect()
 }
 
+/// Closing a task and handing it to someone else are two matters.
+fn changes_one_thing(action: &HubBotAction) -> bool {
+    let HubBotAction::UpdateTask {
+        title,
+        status,
+        priority,
+        due_at,
+        assignees,
+        ..
+    } = action
+    else {
+        return true;
+    };
+    let changes = [
+        title.is_some(),
+        status.is_some(),
+        priority.is_some(),
+        due_at.is_some(),
+        assignees.is_some(),
+    ];
+    changes.into_iter().filter(|changes| *changes).count() <= 1
+}
+
 /// The one act that this choice of the card runs, when a rule may cover it.
 fn one_plain_act<'b>(
     bound: &'b [PendingBatch],
@@ -14335,11 +14386,15 @@ fn one_plain_act<'b>(
         peers: &peers,
         tasks: &context.tasks,
         person: "",
-        unattended: false,
+        unattended: true,
         reporter: None,
     };
     let redactor = secret_redactor_for_config(&context.config);
+    let shown = action_preview_lines_with_context(action, &peers, Some(context)).join("\n");
     let is_plain = crate::ask_rules::COVERABLE.contains(&action.tool_name())
+        && changes_one_thing(action)
+        && evaluate_action(action, &peers, true, true, false, false) == DECISION_ALLOW
+        && !alone::plainly_the_persons(&redactor, &shown)
         && match autonomy::way(action, &around) {
             autonomy::Way::Go => true,
             // Closing what a person made takes their own word, and the rule
@@ -14367,7 +14422,10 @@ fn person_said(request: &HubBotTurnRequest) -> Option<&str> {
 /// outside and no message; nothing goes without a card there.
 fn a_person_is_here(request: &HubBotTurnRequest, peers: &[PeerInfo]) -> bool {
     (request.carried_on.is_some()
-        || request.approval_decision.is_some()
+        || request
+            .approval_decision
+            .as_ref()
+            .is_some_and(|decision| !decision.by_rule)
         || request.message_id.is_some_and(|id| id > 0))
         && (request.sender_id == "dashboard"
             || resolve_peer(&request.sender_id, peers)

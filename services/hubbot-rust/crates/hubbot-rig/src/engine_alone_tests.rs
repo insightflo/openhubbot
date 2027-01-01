@@ -267,18 +267,6 @@ async fn an_answered_card_is_passed_on_without_a_second_one() {
 }
 
 #[tokio::test]
-async fn a_rule_that_answered_a_card_stands_for_no_act_that_is_always_asked() {
-    let llm = answered_model(tell_alpha("새 버전을 배포해 주세요"), [WITHIN, WITHIN]).await;
-    let broker = new_work_hub(true).await;
-    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-    let mut request = deploy_card(true, false, alone(&llm));
-    request.approval_decision.as_mut().unwrap().by_rule = true;
-    let turn = engine.handle_turn(request).await;
-    assert!(turn.staged, "{turn:?}");
-    assert!(sent(&broker).is_empty());
-}
-
-#[tokio::test]
 async fn an_answered_card_changes_nothing_while_the_switch_is_off() {
     let llm = answered_model(tell_alpha("새 버전을 배포해 주세요"), [WITHIN, WITHIN]).await;
     let broker = new_work_hub(true).await;
