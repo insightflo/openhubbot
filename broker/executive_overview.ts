@@ -12,6 +12,7 @@
 //   - `kpi_tasks` (exact server status, overdue, and window-scoped done classification)
 
 import type { Database } from "bun:sqlite";
+import type { CanonicalDecisionsSummary } from "./ceo_decisions";
 import {
   classifyQueueAgeBucket,
   QUEUE_AGE_BUCKETS,
@@ -191,6 +192,7 @@ export interface ExecutiveOverviewDeps {
     oldest_online_stuck_at?: string | null;
     orphan_total: number;
   };
+  getCanonicalDecisionsSummary?: () => CanonicalDecisionsSummary;
   RequestValidationError: new (message: string) => Error;
 }
 
@@ -1463,200 +1465,180 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       queue_age_histogram: queueAgeHistogram,
     };
 
-    // 7. Prioritized CEO Decisions (SSOT matching kpis.ceo_decisions!)
-    const decisionsRaw: DecisionItem[] = [];
+    // 7. Prioritized CEO Decisions (Canonical SSOT from ceo_decisions matching kpis.ceo_decisions 1:1!)
+    const canonicalSummary = deps.getCanonicalDecisionsSummary?.() ?? null;
+    let decisions: Array<Omit<DecisionItem, "severity_rank"> & {
+      owner_lane?: "ceo_decision" | "ops_issue";
+      linked_ids?: string[];
+      linked_resolved?: boolean;
+    }>;
 
-    for (const appr of pendingApprovals) {
-      decisionsRaw.push({
-        id: `approval:${appr.id}`,
-        source_kind: "approval",
-        source_id: appr.id,
-        category: "approval",
-        category_label: "승인 대기",
-        severity_rank: 1,
-        title: appr.title,
-        detail: (appr.summary || "").slice(0, 240),
-        due_at: null,
-        room_id: appr.room_id,
-        task_id: null,
-        bot_id: appr.requester_id,
+    if (canonicalSummary) {
+      decisions = canonicalSummary.ceo_items.map((item) => ({
+        id: item.id,
+        source_kind: item.source_kind,
+        source_id: item.source_id,
+        owner_lane: item.owner_lane,
+        category: item.category,
+        category_label: item.category_label,
+        title: item.title,
+        detail: item.detail || item.situation_preview,
+        question: item.question,
+        situation: item.situation,
+        raised: item.raised,
+        options: item.options,
+        recommend: item.recommend,
+        reason: item.reason,
+        source: item.source,
+        approval_id: item.linked_approval_id,
+        shown_message_id: item.shown_message_id,
+        created_at: item.created_at,
+        state: item.state,
+        is_expired: item.is_expired,
+        anchor_status: item.anchor_status,
+        has_context_gap: item.has_context_gap,
+        linked_ids: item.linked_ids,
+        linked_resolved: item.linked_resolved,
+        due_at: item.due_at,
+        room_id: item.room_id,
+        task_id: item.linked_task_id,
+        bot_id: item.requester_id,
         unit_id: null,
-        action_label: "승인 검토",
-        action_target: `/api/approvals/${appr.id}`,
-      });
-    }
+        action_label: item.action_label,
+        action_target: item.action_target,
+      }));
+    } else {
+      const decisionsRaw: DecisionItem[] = [];
 
-    for (const q of openQuestions) {
-      let opts: string[] = [];
-      try {
-        const parsedOpts = JSON.parse(q.options_json || "[]");
-        if (Array.isArray(parsedOpts)) {
-          opts = parsedOpts.map((v) => String(v ?? "").trim()).filter(Boolean);
-        }
-      } catch {
-        opts = [];
-      }
-      const dueMs = q.due_at ? Date.parse(q.due_at) : NaN;
-      const isExpired = Number.isFinite(dueMs) && dueMs < winEndMs;
-      const sit = String(q.situation || "").trim();
-      const qText = String(q.question || "").trim();
-      const summaryParts = [sit || String(q.raised || "").trim(), qText].filter((s, idx, arr) => s && arr.indexOf(s) === idx);
-      const richDetail = summaryParts.join(" · ").slice(0, 320);
-      const anchorStatus: "exact_message" | "exact_room" | "none" = q.shown_message_id
-        ? "exact_message"
-        : (q.task_id ? "exact_room" : "none");
-      decisionsRaw.push({
-        id: `question:${q.id}`,
-        source_kind: "person_question",
-        source_id: q.id,
-        category: "blocked",
-        category_label: "대표 확인 필요",
-        severity_rank: 2,
-        title: q.title || qText.slice(0, 80) || "확인 질문",
-        detail: richDetail,
-        question: qText,
-        situation: sit,
-        raised: String(q.raised || ""),
-        options: opts,
-        recommend: String(q.recommend || ""),
-        reason: String(q.reason || ""),
-        source: q.source || "",
-        approval_id: q.approval_id ?? null,
-        shown_message_id: q.shown_message_id ?? null,
-        created_at: q.created_at || null,
-        state: q.state || "open",
-        is_expired: isExpired,
-        anchor_status: anchorStatus,
-        has_context_gap: opts.length === 0 || (!sit && !String(q.raised || "").trim()) || anchorStatus === "none",
-        due_at: q.due_at || null,
-        room_id: null,
-        task_id: q.task_id,
-        bot_id: q.bot_id || null,
-        unit_id: null,
-        action_label: opts.length > 0 ? "상세 · 답변" : "상세 · 보완",
-        action_target: `/api/executive-overview/decisions/question:${q.id}`,
-      });
-    }
-
-    for (const oc of openOrgCases) {
-      decisionsRaw.push({
-        id: `org_case:${oc.key}`,
-        source_kind: "org_case",
-        source_id: oc.key,
-        category: oc.decision ? "business_impact" : "blocked",
-        category_label: oc.decision ? "조직 결정 필요" : "조직 이슈",
-        severity_rank: 2,
-        title: oc.title || oc.key,
-        detail: (oc.summary || "").slice(0, 320),
-        situation: oc.summary || "",
-        created_at: oc.opened_at || null,
-        state: oc.state || "person",
-        anchor_status: oc.key.startsWith("room:") ? "exact_room" : "none",
-        room_id: oc.key.startsWith("room:") ? oc.key.slice("room:".length) : null,
-        due_at: null,
-        task_id: null,
-        bot_id: oc.bot_id || null,
-        unit_id: null,
-        action_label: "상세 확인",
-        action_target: `/api/executive-overview/decisions/org_case:${encodeURIComponent(oc.key)}`,
-      });
-    }
-
-    for (const inc of openIncidents) {
-      decisionsRaw.push({
-        id: `incident:${inc.target_key}`,
-        source_kind: "incident",
-        source_id: inc.target_key,
-        category: "ops_failure",
-        category_label: "운영 장애",
-        severity_rank: 3,
-        title: inc.title,
-        detail: `감지 시각: ${inc.opened_at} (${inc.opened_by})`,
-        due_at: null,
-        room_id: `direct:${deps.hubBotId}`,
-        task_id: null,
-        bot_id: inc.opened_by || null,
-        unit_id: null,
-        action_label: "장애 확인",
-        action_target: "/api/incidents",
-      });
-    }
-
-    for (const bot of workerPeers) {
-      if (bot.backend_status === "degraded") {
+      for (const appr of pendingApprovals) {
         decisionsRaw.push({
-          id: `bot_degraded:${bot.id}`,
-          source_kind: "bot_degraded",
-          source_id: bot.id,
-          category: "ops_failure",
-          category_label: "어댑터 이상",
-          severity_rank: 3,
-          title: `${peerLabelMap.get(bot.id) ?? bot.id} 백엔드 저하`,
-          detail: (bot.backend_error || "backend_status=degraded").slice(0, 240),
+          id: `approval:${appr.id}`,
+          source_kind: "approval",
+          source_id: appr.id,
+          category: "approval",
+          category_label: "승인 대기",
+          severity_rank: 1,
+          title: appr.title,
+          detail: (appr.summary || "").slice(0, 240),
           due_at: null,
-          room_id: `direct:${bot.id}`,
+          room_id: appr.room_id,
           task_id: null,
-          bot_id: bot.id,
+          bot_id: appr.requester_id,
           unit_id: null,
-          action_label: "봇 점검",
-          action_target: `/api/peers/${bot.id}/inspector`,
+          action_label: "승인 검토",
+          action_target: `/api/approvals/${appr.id}`,
         });
       }
-    }
 
-    for (const task of parsedTasks) {
-      if (task.status === "review") {
+      for (const q of openQuestions) {
+        let opts: string[] = [];
+        try {
+          const parsedOpts = JSON.parse(q.options_json || "[]");
+          if (Array.isArray(parsedOpts)) {
+            opts = parsedOpts.map((v) => String(v ?? "").trim()).filter(Boolean);
+          }
+        } catch {
+          opts = [];
+        }
+        const dueMs = q.due_at ? Date.parse(q.due_at) : NaN;
+        const isExpired = Number.isFinite(dueMs) && dueMs < winEndMs;
+        const sit = String(q.situation || "").trim();
+        const qText = String(q.question || "").trim();
+        const summaryParts = [sit || String(q.raised || "").trim(), qText].filter((s, idx, arr) => s && arr.indexOf(s) === idx);
+        const richDetail = summaryParts.join(" · ").slice(0, 320);
+        const anchorStatus: "exact_message" | "exact_room" | "none" = q.shown_message_id
+          ? "exact_message"
+          : (q.task_id ? "exact_room" : "none");
         decisionsRaw.push({
-          id: `task_review:${task.id}`,
-          source_kind: "task_review",
-          source_id: task.id,
-          category: "review_due",
-          category_label: "완료 검토",
-          severity_rank: 4,
-          title: task.title,
-          detail: task.due_at ? `마감: ${task.due_at}` : "완료 승인 대기 중",
-          due_at: task.due_at,
-          room_id: task.room_id,
-          task_id: task.id,
-          bot_id: task.assignees[0] ?? null,
-          unit_id: task.business_unit_id ?? task.org_unit_id ?? null,
-          action_label: "업무 검토",
-          action_target: `/api/tasks/${task.id}`,
-        });
-      }
-    }
-
-    for (const biz of businessRows) {
-      if (biz.review_at && Date.parse(biz.review_at) < winEndMs) {
-        decisionsRaw.push({
-          id: `business_review:${biz.id}`,
-          source_kind: "business_review",
-          source_id: biz.id,
-          category: "review_due",
-          category_label: "평가 기한 도래",
-          severity_rank: 4,
-          title: `${biz.name} 회차 평가 필요`,
-          detail: `평가 예정일: ${biz.review_at}`,
-          due_at: biz.review_at,
+          id: `question:${q.id}`,
+          source_kind: "person_question",
+          source_id: q.id,
+          category: "blocked",
+          category_label: "대표 확인 필요",
+          severity_rank: 2,
+          title: q.title || qText.slice(0, 80) || "확인 질문",
+          detail: richDetail,
+          question: qText,
+          situation: sit,
+          raised: String(q.raised || ""),
+          options: opts,
+          recommend: String(q.recommend || ""),
+          reason: String(q.reason || ""),
+          source: q.source || "",
+          approval_id: q.approval_id ?? null,
+          shown_message_id: q.shown_message_id ?? null,
+          created_at: q.created_at || null,
+          state: q.state || "open",
+          is_expired: isExpired,
+          anchor_status: anchorStatus,
+          has_context_gap: opts.length === 0 || (!sit && !String(q.raised || "").trim()) || anchorStatus === "none",
+          due_at: q.due_at || null,
           room_id: null,
-          task_id: null,
-          bot_id: null,
-          unit_id: biz.id,
-          action_label: "사업 보기",
-          action_target: "/api/hubbot/company",
+          task_id: q.task_id,
+          bot_id: q.bot_id || null,
+          unit_id: null,
+          action_label: opts.length > 0 ? "상세 · 답변" : "상세 · 보완",
+          action_target: `/api/executive-overview/decisions/question:${q.id}`,
         });
       }
+
+      for (const oc of openOrgCases) {
+        if (!oc.decision) continue;
+        decisionsRaw.push({
+          id: `org_case:${oc.key}`,
+          source_kind: "org_case",
+          source_id: oc.key,
+          category: "business_impact",
+          category_label: "조직 결정 필요",
+          severity_rank: 2,
+          title: oc.title || oc.key,
+          detail: (oc.summary || "").slice(0, 320),
+          situation: oc.summary || "",
+          created_at: oc.opened_at || null,
+          state: oc.state || "person",
+          anchor_status: oc.key.startsWith("room:") ? "exact_room" : "none",
+          room_id: oc.key.startsWith("room:") ? oc.key.slice("room:".length) : null,
+          due_at: null,
+          task_id: null,
+          bot_id: oc.bot_id || null,
+          unit_id: null,
+          action_label: "상세 확인",
+          action_target: `/api/executive-overview/decisions/org_case:${encodeURIComponent(oc.key)}`,
+        });
+      }
+
+      for (const task of parsedTasks) {
+        if (task.status === "review") {
+          decisionsRaw.push({
+            id: `task_review:${task.id}`,
+            source_kind: "task_review",
+            source_id: task.id,
+            category: "review_due",
+            category_label: "완료 검토",
+            severity_rank: 4,
+            title: task.title,
+            detail: task.due_at ? `마감: ${task.due_at}` : "완료 승인 대기 중",
+            due_at: task.due_at,
+            room_id: task.room_id,
+            task_id: task.id,
+            bot_id: task.assignees[0] ?? null,
+            unit_id: task.business_unit_id ?? task.org_unit_id ?? null,
+            action_label: "업무 검토",
+            action_target: `/api/tasks/${task.id}`,
+          });
+        }
+      }
+
+      decisionsRaw.sort((a, b) => {
+        if (a.severity_rank !== b.severity_rank) return a.severity_rank - b.severity_rank;
+        if (a.due_at && b.due_at) return a.due_at.localeCompare(b.due_at);
+        if (a.due_at) return -1;
+        if (b.due_at) return 1;
+        return a.id.localeCompare(b.id);
+      });
+
+      decisions = decisionsRaw.map(({ severity_rank: _rank, ...rest }) => rest);
     }
-
-    decisionsRaw.sort((a, b) => {
-      if (a.severity_rank !== b.severity_rank) return a.severity_rank - b.severity_rank;
-      if (a.due_at && b.due_at) return a.due_at.localeCompare(b.due_at);
-      if (a.due_at) return -1;
-      if (b.due_at) return 1;
-      return a.id.localeCompare(b.id);
-    });
-
-    const decisions = decisionsRaw.map(({ severity_rank: _rank, ...rest }) => rest);
 
     // 8. Activity Time Window Summary (true spans only!)
     const registeredAtByPeer = new Map<string, number>();
@@ -1726,17 +1708,33 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         done_in_window_task_ids: doneInWindowTaskIds,
         completion_series: completionSeries,
       },
-      ceo_decisions: {
-        total: decisions.length,
-        approvals_pending: decisions.filter((d) => d.source_kind === "approval").length,
-        questions_open: decisions.filter((d) => d.source_kind === "person_question").length,
-        org_problems: decisions.filter((d) =>
-          d.source_kind === "org_case" || d.source_kind === "task_review" || d.source_kind === "business_review",
-        ).length,
-        operational_alerts: decisions.filter((d) =>
-          d.source_kind === "incident" || d.source_kind === "bot_degraded",
-        ).length,
-      },
+      ceo_decisions: canonicalSummary
+        ? {
+            total: canonicalSummary.canonical_ceo_total,
+            approvals_pending: canonicalSummary.formal_approvals_pending,
+            questions_open: Math.max(0, canonicalSummary.canonical_ceo_total - canonicalSummary.formal_approvals_pending),
+            org_problems: canonicalSummary.ceo_items.filter((d) =>
+              d.source_kind === "org_case" || d.source_kind === "task_review" || d.source_kind === "business_review",
+            ).length,
+            operational_alerts: canonicalSummary.canonical_ops_total,
+            raw_total: canonicalSummary.raw_total,
+            duplicates_collapsed: canonicalSummary.duplicates_collapsed,
+            linked_resolved_excluded: canonicalSummary.linked_resolved_excluded,
+            decisions_revision: canonicalSummary.decisions_revision,
+          }
+        : {
+            total: decisions.length,
+            approvals_pending: decisions.filter((d) => d.source_kind === "approval").length,
+            questions_open: Math.max(0, decisions.length - decisions.filter((d) => d.source_kind === "approval").length),
+            org_problems: decisions.filter((d) =>
+              d.source_kind === "org_case" || d.source_kind === "task_review" || d.source_kind === "business_review",
+            ).length,
+            operational_alerts: openIncidents.length + openOrgCases.filter((c) => !c.decision).length,
+            raw_total: decisions.length + openIncidents.length + openOrgCases.filter((c) => !c.decision).length,
+            duplicates_collapsed: 0,
+            linked_resolved_excluded: 0,
+            decisions_revision: "",
+          },
       bots: {
         online: workingNowBots + waitingNowBots + idleNowBots,
         total: workerPeers.length,

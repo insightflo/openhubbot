@@ -8,12 +8,12 @@
 
 var execDecisionState = {
  mode: 'list', // 'list' | 'detail'
- lane: 'all', // 'all' | 'ceo' | 'ops'
+ lane: 'ceo', // 'ceo' | 'ops' | 'all' (defaults to 'ceo' to match KPI 1:1)
  kind: 'all',
  status: 'open',
  q: '',
  sort: 'priority',
- dedup: false,
+ dedup: true,
  offset: 0,
  limit: 25,
  listData: null,
@@ -31,6 +31,7 @@ var execDecisionState = {
  pendingConfirm: null, // { title, body, confirmLabel, payload }
  actionBusy: false,
  feedback: null, // { kind: 'ok'|'err', text: string }
+ lastSnapshotRevision: '',
 };
 
 function execDecMakeIdemKey(prefix, decisionId) {
@@ -43,77 +44,118 @@ function execDecBuildHash() {
   return '#detail/decisions/' + encodeURIComponent(execDecisionState.selectedId);
  }
  const qs = new URLSearchParams();
- if (execDecisionState.lane && execDecisionState.lane !== 'all') qs.set('lane', execDecisionState.lane);
+ if (execDecisionState.lane && execDecisionState.lane !== 'ceo') qs.set('lane', execDecisionState.lane);
  if (execDecisionState.kind && execDecisionState.kind !== 'all') qs.set('kind', execDecisionState.kind);
  if (execDecisionState.status && execDecisionState.status !== 'open') qs.set('status', execDecisionState.status);
  if (execStr(execDecisionState.q).trim()) qs.set('q', execStr(execDecisionState.q).trim());
  if (execDecisionState.sort && execDecisionState.sort !== 'priority') qs.set('sort', execDecisionState.sort);
- if (execDecisionState.dedup) qs.set('dedup', '1');
+ if (!execDecisionState.dedup) qs.set('dedup', '0');
  const page = Math.floor(execNum(execDecisionState.offset) / Math.max(1, execNum(execDecisionState.limit || 25))) + 1;
  if (page > 1) qs.set('page', String(page));
  const s = qs.toString();
  return '#detail/decisions' + (s ? ('?' + s) : '');
 }
 
-async function fetchExecDecisionList() {
+async function fetchExecDecisionList(opts) {
+ const silent = Boolean(opts && opts.silent);
  const seq = ++execDecisionState.listSeq;
- execDecisionState.listLoading = true;
- execDecisionState.listError = '';
- if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ if (!silent) {
+  execDecisionState.listLoading = true;
+  execDecisionState.listError = '';
+  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ }
  try {
   const qs = new URLSearchParams();
   qs.set('status', execDecisionState.status || 'open');
-  qs.set('lane', execDecisionState.lane || 'all');
+  qs.set('lane', execDecisionState.lane || 'ceo');
   qs.set('kind', execDecisionState.kind || 'all');
   if (execStr(execDecisionState.q).trim()) qs.set('q', execStr(execDecisionState.q).trim());
   qs.set('sort', execDecisionState.sort || 'priority');
-  if (execDecisionState.dedup) qs.set('dedup', '1');
+  qs.set('dedup', execDecisionState.dedup ? '1' : '0');
   qs.set('limit', String(execDecisionState.limit || 25));
   qs.set('offset', String(Math.max(0, execNum(execDecisionState.offset))));
   const res = await api('/api/executive-overview/decisions?' + qs.toString());
   if (seq !== execDecisionState.listSeq) return;
   execDecisionState.listData = res;
   execDecisionState.listLoading = false;
+  if (res && res.decisions_revision) execDecisionState.lastSnapshotRevision = execStr(res.decisions_revision);
  } catch (err) {
   if (seq !== execDecisionState.listSeq) return;
   execDecisionState.listLoading = false;
-  execDecisionState.listError = execStr(err && err.message) || execT('결정 목록을 불러오지 못했습니다.', 'Failed to load decisions.');
+  if (!silent) {
+   execDecisionState.listError = execStr(err && err.message) || execT('결정 목록을 불러오지 못했습니다.', 'Failed to load decisions.');
+  }
  }
  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
 }
 
-async function fetchExecDecisionDetail(decisionId) {
+async function fetchExecDecisionDetail(decisionId, opts) {
+ const silent = Boolean(opts && opts.silent);
  const seq = ++execDecisionState.detailSeq;
  execDecisionState.selectedId = execStr(decisionId);
- execDecisionState.detailLoading = true;
- execDecisionState.detailError = '';
- execDecisionState.feedback = null;
- execDecisionState.selectedOption = '';
- execDecisionState.answerText = '';
- execDecisionState.clarifyNote = '';
- execDecisionState.pendingConfirm = null;
- if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ if (!silent) {
+  execDecisionState.detailLoading = true;
+  execDecisionState.detailError = '';
+  execDecisionState.feedback = null;
+  execDecisionState.selectedOption = '';
+  execDecisionState.answerText = '';
+  execDecisionState.clarifyNote = '';
+  execDecisionState.pendingConfirm = null;
+  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+ }
  try {
   const res = await api('/api/executive-overview/decisions/' + encodeURIComponent(execDecisionState.selectedId));
   if (seq !== execDecisionState.detailSeq) return;
   execDecisionState.detailData = res;
   execDecisionState.detailLoading = false;
-  const opts = res && res.options_and_recommendation && Array.isArray(res.options_and_recommendation.options)
-   ? res.options_and_recommendation.options : [];
-  const rec = res && res.options_and_recommendation ? execStr(res.options_and_recommendation.recommend) : '';
-  if (rec && opts.includes(rec)) execDecisionState.selectedOption = rec;
+  if (!silent) {
+   const optsArr = res && res.options_and_recommendation && Array.isArray(res.options_and_recommendation.options)
+    ? res.options_and_recommendation.options : [];
+   const rec = res && res.options_and_recommendation ? execStr(res.options_and_recommendation.recommend) : '';
+   if (rec && optsArr.includes(rec)) execDecisionState.selectedOption = rec;
+  }
  } catch (err) {
   if (seq !== execDecisionState.detailSeq) return;
   execDecisionState.detailLoading = false;
-  execDecisionState.detailError = execStr(err && err.message) || execT('결정 상세를 불러오지 못했습니다.', 'Failed to load decision detail.');
+  if (!silent) {
+   execDecisionState.detailError = execStr(err && err.message) || execT('결정 상세를 불러오지 못했습니다.', 'Failed to load decision detail.');
+  }
+ }
+ if (silent) {
+  const active = document.activeElement;
+  const host = $('execDetailSpace');
+  const typingInNote = Boolean(active && host && host.contains(active) && (active.tagName === 'TEXTAREA' || active.classList.contains('exec-dec-textarea')));
+  if (typingInNote || execDecisionState.pendingConfirm) return;
  }
  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
+}
+
+function maybeRefreshExecDecisionWorkspaceOnSnapshot(snap) {
+ const rev = execStr(snap && snap.ceo_decisions_revision).trim();
+ if (!rev) return;
+ const prev = execDecisionState.lastSnapshotRevision;
+ if (prev === rev) return;
+ execDecisionState.lastSnapshotRevision = rev;
+ if (!prev) return;
+ if (typeof fetchExecutiveOverviewV4 === 'function' && typeof execV4State !== 'undefined' && execV4State && execV4State.data) {
+  void fetchExecutiveOverviewV4({ window: execV4State.window, force: true });
+ }
+ if (typeof execDetailState === 'undefined' || !execDetailState || !execDetailState.open || execDetailState.routeType !== 'decisions') {
+  return;
+ }
+ if (execDecisionState.mode === 'list') {
+  if (!execDecisionState.listLoading) void fetchExecDecisionList({ silent: true });
+ } else if (execDecisionState.mode === 'detail' && execDecisionState.selectedId) {
+  if (!execDecisionState.detailLoading && !execDecisionState.actionBusy && !execDecisionState.pendingConfirm) {
+   void fetchExecDecisionDetail(execDecisionState.selectedId, { silent: true });
+  }
+ }
 }
 
 function openExecDecisionList(opts, triggerEl) {
  const o = opts || {};
  execDecisionState.mode = 'list';
- if (o.lane !== undefined) execDecisionState.lane = execStr(o.lane || 'all');
+ if (o.lane !== undefined) execDecisionState.lane = execStr(o.lane || 'ceo');
  if (o.kind !== undefined) execDecisionState.kind = execStr(o.kind || 'all');
  if (o.status !== undefined) execDecisionState.status = execStr(o.status || 'open');
  if (o.q !== undefined) execDecisionState.q = execStr(o.q || '');
@@ -216,15 +258,19 @@ function execDwRenderDecisionListView(host) {
  const total = d ? execNum(d.total) : 0;
  const ceoTotal = d ? execNum(d.ceo_decision_total) : 0;
  const opsTotal = d ? execNum(d.ops_issue_total) : 0;
+ const formalApprovals = d ? execNum(d.formal_approvals_pending) : 0;
+ const dupCollapsed = d ? execNum(d.duplicates_collapsed) : 0;
+ const linkedExcluded = d ? execNum(d.linked_resolved_excluded) : 0;
+ const activeAllCount = execDecisionState.dedup && execDecisionState.status === 'open' ? (ceoTotal + opsTotal) : total;
  const filteredTotal = d ? execNum(d.filtered_total) : 0;
  const counts = (d && d.counts_by_kind) || {};
  const flags = (d && d.flags_summary) || {};
  const items = (d && Array.isArray(d.items)) ? d.items : [];
 
  const topBar = execDwMakeTopBar({
-  title: execT('대표님 결정 대기 큐', 'CEO Decision Queue'),
-  badgeText: d ? execT('대표 결정 ' + ceoTotal + ' · 운영 ' + opsTotal + ' (합계 ' + total + ')', 'CEO ' + ceoTotal + ' · Ops ' + opsTotal + ' (' + total + ')') : '…',
-  badgeCls: total > 0 ? 'is-amber' : 'is-teal',
+  title: execT('대표 결정 대기 큐', 'CEO Decision Queue'),
+  badgeText: d ? execT('대표 결정 ' + ceoTotal + ' (승인 ' + formalApprovals + ') · 운영 ' + opsTotal, 'CEO ' + ceoTotal + ' (Appr ' + formalApprovals + ') · Ops ' + opsTotal) : '…',
+  badgeCls: ceoTotal > 0 ? 'is-amber' : 'is-teal',
   rightNodes: [
    execBtn('exec-mini-btn', execT('새로고침', 'Refresh'), () => void fetchExecDecisionList()),
   ],
@@ -236,9 +282,9 @@ function execDwRenderDecisionListView(host) {
  const kindBar = execEl('div', 'exec-dw-toolbar exec-dec-toolbar');
  const laneBar = execEl('div', 'exec-dec-chips');
  for (const [lKey, lLbl, lCnt] of [
-  ['all', execT('전체 스냅샷', 'All Snapshot'), total],
   ['ceo', execT('대표님 결정 필요', 'CEO Decisions'), ceoTotal],
   ['ops', execT('담당 봇 · 운영 이슈', 'Bot / Ops Issues'), opsTotal],
+  ['all', execT('전체 스냅샷', 'All Snapshot'), activeAllCount],
  ]) {
   const lb = execEl('button', 'exec-mini-btn' + (execDecisionState.lane === lKey ? ' is-active' : ''), lLbl + ' ' + lCnt);
   lb.type = 'button';
@@ -254,7 +300,7 @@ function execDwRenderDecisionListView(host) {
  }
  kindBar.append(laneBar);
  const kinds = [
-  ['all', execT('전체', 'All'), total],
+  ['all', execT('전체', 'All'), activeAllCount],
   ['approval', execT('승인 대기', 'Approvals'), execNum(counts.approval)],
   ['person_question', execT('대표 확인', 'Questions'), execNum(counts.person_question)],
   ['org_case', execT('조직 이슈', 'Org Cases'), execNum(counts.org_case)],
@@ -308,8 +354,9 @@ function execDwRenderDecisionListView(host) {
   statusRow.append(sb);
  }
 
- const dedupBtn = execEl('button', 'exec-mini-btn' + (execDecisionState.dedup ? ' is-active' : ''), execT('교차 중복 접기', 'Collapse Duplicates') + (flags.cross_duplicate ? (' (' + flags.cross_duplicate + ')') : ''));
+ const dedupBtn = execEl('button', 'exec-mini-btn' + (execDecisionState.dedup ? ' is-active' : ''), execT('정규화(중복·완료 제외)', 'Canonical Dedup') + ((dupCollapsed + linkedExcluded) > 0 ? (' (' + (dupCollapsed + linkedExcluded) + ')') : ''));
  dedupBtn.type = 'button';
+ dedupBtn.dataset.decDedupToggle = '1';
  dedupBtn.setAttribute('aria-pressed', String(execDecisionState.dedup));
  dedupBtn.addEventListener('click', () => {
   execDecisionState.dedup = !execDecisionState.dedup;
@@ -323,10 +370,18 @@ function execDwRenderDecisionListView(host) {
  shell.append(kindBar);
 
  if (d) {
-  const summaryStrip = execEl('div', 'exec-dec-summary-strip', execT(
-   '표시 ' + items.length + ' / ' + filteredTotal + '건 · 선택지 없음 ' + execNum(flags.missing_options) + ' · 원본 근거 없음 ' + execNum(flags.missing_anchor) + ' · 교차 중복 ' + execNum(flags.cross_duplicate) + ' · 기한 만료 ' + execNum(flags.expired),
-   'Showing ' + items.length + ' of ' + filteredTotal + ' · No options ' + execNum(flags.missing_options) + ' · No anchor ' + execNum(flags.missing_anchor) + ' · Duplicates ' + execNum(flags.cross_duplicate) + ' · Expired ' + execNum(flags.expired),
-  ));
+  const summaryParts = [
+   execT('표시 ' + items.length + ' / ' + filteredTotal + '건', 'Showing ' + items.length + ' of ' + filteredTotal),
+  ];
+  if (dupCollapsed > 0) summaryParts.push(execT('중복 접힘 ' + dupCollapsed + '건', 'Duplicates collapsed ' + dupCollapsed));
+  if (linkedExcluded > 0) summaryParts.push(execT('연결 완료 제외 ' + linkedExcluded + '건', 'Linked resolved excluded ' + linkedExcluded));
+  summaryParts.push(
+   execT('선택지 없음 ' + execNum(flags.missing_options), 'No options ' + execNum(flags.missing_options)),
+   execT('원본 근거 없음 ' + execNum(flags.missing_anchor), 'No anchor ' + execNum(flags.missing_anchor)),
+   execT('기한 만료 ' + execNum(flags.expired), 'Expired ' + execNum(flags.expired)),
+  );
+  const summaryStrip = execEl('div', 'exec-dec-summary-strip', summaryParts.join(' · '));
+  summaryStrip.dataset.decCanonicalSummary = '1';
   shell.append(summaryStrip);
  }
 
@@ -357,7 +412,14 @@ function execDwRenderDecisionListView(host) {
    if (item.duplicate_of_id || (Array.isArray(item.duplicate_title_ids) && item.duplicate_title_ids.length)) {
     typeCell.append(execEl('span', 'exec-tag is-amber', execT('중복 후보', 'Duplicate')));
    }
-   if (item.already_resolved_hint) typeCell.append(execEl('span', 'exec-tag is-teal', execT('해결 의심', 'May be resolved')));
+   if (Array.isArray(item.linked_ids) && item.linked_ids.length) {
+    typeCell.append(execEl('span', 'exec-tag is-teal', execT('연결 +' + item.linked_ids.length, '+' + item.linked_ids.length + ' linked')));
+   }
+   if (item.linked_resolved) {
+    typeCell.append(execEl('span', 'exec-tag is-teal', execT('연결 완료', 'Linked resolved')));
+   } else if (item.already_resolved_hint) {
+    typeCell.append(execEl('span', 'exec-tag is-teal', execT('해결 의심', 'May be resolved')));
+   }
 
    const bodyCell = execEl('div', 'exec-dec-body');
    const titleBtn = execEl('button', 'exec-dec-title-link', execStr(item.title));
@@ -1348,6 +1410,7 @@ if (typeof window !== 'undefined') {
  window.ktmDecisionState = ktmDecisionState;
  window.openExecDecisionList = openExecDecisionList;
  window.openExecDecisionDetail = openExecDecisionDetail;
+ window.maybeRefreshExecDecisionWorkspaceOnSnapshot = maybeRefreshExecDecisionWorkspaceOnSnapshot;
  window.execDwRenderDecisionWorkspace = execDwRenderDecisionWorkspace;
  window.execDecBuildHash = execDecBuildHash;
  window.syncKtmDecisionBarForRoom = syncKtmDecisionBarForRoom;

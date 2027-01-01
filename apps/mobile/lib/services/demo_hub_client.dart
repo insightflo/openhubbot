@@ -7,6 +7,7 @@ import '../models/hubbot_provider_logic.dart';
 import '../widgets/link_safety_sheet.dart';
 import 'hub_api_client.dart';
 
+part 'demo_hub_client/demo_ceo_decisions.dart';
 part 'demo_hub_client/demo_hub_seed_data.dart';
 part 'demo_hub_client/demo_job_cards.dart';
 part 'demo_hub_client/demo_vault_admin_key.dart';
@@ -881,6 +882,13 @@ class DemoHubApiClient extends HubApiClient {
       activity: List<CeoInboxActivityItem>.unmodifiable(activity),
     );
   }
+
+  @override
+  Future<CeoDecisionQueueSnapshot> fetchCeoDecisions({String lane = 'ceo', String status = 'open', bool dedup = true, int limit = 50, int offset = 0}) => _demoFetchCeoDecisions(lane: lane, status: status, dedup: dedup, limit: limit, offset: offset);
+  @override
+  Future<CeoDecisionDetail> fetchCeoDecisionDetail(String decisionId) => _demoFetchCeoDecisionDetail(decisionId);
+  @override
+  Future<CeoDecisionActionResult> actOnCeoDecision(String decisionId, {required String action, required String expectedState, required String expectedRevision, required String idempotencyKey, String? selectedOption, String? note, int? deferHours}) => _demoActOnCeoDecision(decisionId, action: action, expectedState: expectedState, expectedRevision: expectedRevision, idempotencyKey: idempotencyKey, selectedOption: selectedOption, note: note, deferHours: deferHours);
 
   @override
   Future<List<HumanApproval>> fetchApprovals({String status = 'all'}) async {

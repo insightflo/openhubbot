@@ -23298,6 +23298,7 @@ function snapshot() {
       total: number; undelivered: number; per_min: number;
     };
   const archivedGroupRoomIds = readArchivedGroupRoomPrefs().hidden_group_room_ids;
+  const canonicalDecisions = ceoDecisions.getCanonicalSummary();
   const payload: Record<string, unknown> = {
     ts: new Date().toISOString(),
     server_version: HUB_VERSION,
@@ -23335,6 +23336,9 @@ function snapshot() {
     auto_split_task_enabled: isAutoSplitTaskEnabled(),
     approvals: listHumanApprovals(50),
     pending_approvals_count: countPendingApprovals(),
+    ceo_decisions_count: canonicalDecisions.canonical_ceo_total,
+    ceo_ops_issues_count: canonicalDecisions.canonical_ops_total,
+    ceo_decisions_revision: canonicalDecisions.decisions_revision,
     recent_messages: recentMessages(100),
     hubbot: getHubBotSnapshot(hubbotPeers),
     topology_edges: db.query(`SELECT m.from_id, m.to_id,
@@ -27745,6 +27749,7 @@ const executiveOverview = createExecutiveOverviewModule({
       orphan_total: d.orphan_total,
     };
   },
+  getCanonicalDecisionsSummary: () => ceoDecisions.getCanonicalSummary(),
   RequestValidationError,
 });
 

@@ -9,6 +9,7 @@ import '../models/hubbot_provider_logic.dart';
 part 'hub_api_client/hub_api_client_fcm.dart';
 
 part 'hub_api_client/hub_api_client_ask_rules.dart';
+part 'hub_api_client/hub_api_client_ceo_decisions.dart';
 part 'hub_api_client/hub_api_client_vault_admin_key.dart';
 
 class HubApiException implements Exception {
@@ -473,6 +474,14 @@ class HubApiClient {
     );
     return CeoInboxSnapshot.fromJson(data);
   }
+
+  Future<CeoDecisionQueueSnapshot> fetchCeoDecisions({String lane = 'ceo', String status = 'open', bool dedup = true, int limit = 50, int offset = 0}) =>
+      _fetchCeoDecisions(lane: lane, status: status, dedup: dedup, limit: limit, offset: offset);
+
+  Future<CeoDecisionDetail> fetchCeoDecisionDetail(String decisionId) => _fetchCeoDecisionDetail(decisionId);
+
+  Future<CeoDecisionActionResult> actOnCeoDecision(String decisionId, {required String action, required String expectedState, required String expectedRevision, required String idempotencyKey, String? selectedOption, String? note, int? deferHours}) =>
+      _actOnCeoDecision(decisionId, action: action, expectedState: expectedState, expectedRevision: expectedRevision, idempotencyKey: idempotencyKey, selectedOption: selectedOption, note: note, deferHours: deferHours);
 
   Future<List<HumanApproval>> fetchApprovals({String status = 'all'}) async {
     final data = await _requestJson(

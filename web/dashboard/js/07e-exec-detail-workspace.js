@@ -202,12 +202,12 @@ function parseExecDetailRouteHash(hashValue) {
    params: {
     mode: rawId ? 'detail' : 'list',
     id: rawId,
-    lane: qs.get('lane') || 'all',
+    lane: qs.get('lane') || 'ceo',
     kind: qs.get('kind') || 'all',
     status: qs.get('status') || 'open',
     q: qs.get('q') || '',
     sort: qs.get('sort') || 'priority',
-    dedup: qs.get('dedup') === '1',
+    dedup: qs.has('dedup') ? (qs.get('dedup') === '1') : true,
     page: Math.max(1, parseInt(qs.get('page') || '1', 10) || 1),
    },
   };
@@ -291,6 +291,7 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
     execDecisionState.selectedId = execStr(p.id);
    } else {
     execDecisionState.mode = 'list';
+    if (p.lane !== undefined) execDecisionState.lane = execStr(p.lane || 'ceo');
     if (p.kind !== undefined) execDecisionState.kind = execStr(p.kind || 'all');
     if (p.status !== undefined) execDecisionState.status = execStr(p.status || 'open');
     if (p.q !== undefined) execDecisionState.q = execStr(p.q || '');
@@ -1327,7 +1328,7 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }
   table.append(thead, tbody); wrap.append(table); card.append(wrap); shell.append(card);
  } else if (kind === 'kpi_decisions') {
-  if (typeof openExecDecisionList === 'function') { openExecDecisionList({ fromHistory: true }); return; }
+  if (typeof openExecDecisionList === 'function') { openExecDecisionList({ lane: payload.lane || 'ceo', dedup: true, fromHistory: true }); return; }
  } else if (kind === 'kpi_bots' || kind === 'activity_org' || kind === 'activity_bot') {
   const act = data.activity_time || {};
   let botsList = Array.isArray(act.by_bot) ? act.by_bot : [];

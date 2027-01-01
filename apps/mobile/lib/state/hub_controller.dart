@@ -22,6 +22,7 @@ import 'notify_policy.dart';
 import 'ui_mode_prefs.dart';
 
 part 'hub_controller/hub_controller_alerts.dart';
+part 'hub_controller/hub_controller_ceo_decisions.dart';
 part 'hub_controller/hub_controller_hubbot_and_voice.dart';
 part 'hub_controller/hub_controller_vault_admin_key.dart';
 
@@ -815,6 +816,8 @@ class HubController extends ChangeNotifier {
       .where((approval) => approval.isPending)
       .toList(growable: false);
 
+  final _CeoDecisionsState _ceoDecisionsState = _CeoDecisionsState();
+
   CeoInboxSnapshot? _inbox;
   CeoInboxSnapshot? get inbox => _inbox;
 
@@ -823,8 +826,7 @@ class HubController extends ChangeNotifier {
 
   int _inboxRequestGen = 0;
 
-  int get inboxActionCount =>
-      _inbox?.counts.totalAction ?? (pendingApprovals.length + reviewTaskCount);
+  int get inboxActionCount => _inboxActionCountWithCeoDecisions();
 
   Map<String, int> _taskCounts = const {};
   Map<String, int> get taskCounts => _taskCounts;
@@ -2968,9 +2970,7 @@ class HubController extends ChangeNotifier {
     _peers = const [];
     _rooms = const [];
     _tasks = const [];
-    _approvals = const [];
-    _inbox = null;
-    _inboxLoading = false;
+    _resetInboxAndCeoDecisions();
     _taskCounts = const {};
     _resetBotScheduleState();
     _roomMessages.clear();
@@ -3540,9 +3540,7 @@ class HubController extends ChangeNotifier {
     _lastHubBotDream = null;
     _hubBotAuthFlow = null;
     _hubBotWelcomeRequested = false;
-    _approvals = const [];
-    _inbox = null;
-    _inboxLoading = false;
+    _resetInboxAndCeoDecisions();
     _resetBotScheduleState();
     notifyListeners();
 
@@ -3566,7 +3564,7 @@ class HubController extends ChangeNotifier {
       unawaited(checkForUpdates());
       unawaited(refreshVoiceConfig());
       unawaited(refreshTelephonyConfig());
-      unawaited(refreshInbox(silent: true));
+      _scheduleInitialInboxAndCeoDecisions();
     } catch (e) {
       if (epoch != _connectionEpoch) return;
       _lastError = e is HubApiException ? e.message : e.toString();
@@ -3591,11 +3589,12 @@ class HubController extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshInbox({bool silent = true}) async {
+  Future<void> refreshInbox({bool silent = true, bool includeDecisions = true}) async {
     final gen = ++_inboxRequestGen;
     final client = _client;
     final epoch = _connectionEpoch;
     if (client == null) return;
+    if (includeDecisions) unawaited(refreshCeoDecisions(silent: true));
     final viewerId = mePeer?.id.trim();
     if (!_inboxLoading) {
       _inboxLoading = true;
@@ -3675,7 +3674,7 @@ class HubController extends ChangeNotifier {
         unawaited(flushOutbox());
       }
       unawaited(refreshTelephonyConfig());
-      unawaited(refreshInbox(silent: true));
+      _scheduleInboxAndCeoDecisionsRefresh();
     } catch (e) {
       if (epoch != _connectionEpoch) return;
       _lastError = e is HubApiException ? e.message : e.toString();
@@ -4440,6 +4439,7 @@ class HubController extends ChangeNotifier {
       );
     }
 
+    _syncCeoDecisionsFromSnapshot(snap);
     _processSnapshotNotifications(snap);
   }
 
@@ -5101,7 +5101,7 @@ class HubController extends ChangeNotifier {
     } on HubApiException catch (e) {
       if (e.statusCode == 409) {
         unawaited(refresh());
-        unawaited(refreshInbox(silent: true));
+        _scheduleInboxAndCeoDecisionsRefresh();
       }
       rethrow;
     }
@@ -5125,7 +5125,7 @@ class HubController extends ChangeNotifier {
     if (!_isSseLive) {
       await refresh();
     }
-    unawaited(refreshInbox(silent: true));
+    _scheduleInboxAndCeoDecisionsRefresh();
     return updated;
   }
 

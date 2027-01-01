@@ -445,10 +445,12 @@ class Issue500CeoDecisionWorkspaceTests(unittest.TestCase):
         self.assertGreaterEqual(lst["flags_summary"]["duplicate_title"], 2)
 
         # Collapsing duplicates reduces filtered_total cleanly without mutating raw total
+        # (2 cross-links: org_case:request:999 -> Q7 and Q9 -> own_card_approval_id)
         st_d, lst_d = self.req("GET", "/api/executive-overview/decisions?status=open&dedup=1&limit=50")
         self.assertEqual(st_d, 200)
         self.assertEqual(lst_d["total"], 17)
-        self.assertEqual(lst_d["filtered_total"], 16)
+        self.assertEqual(lst_d["duplicates_collapsed"], 2)
+        self.assertEqual(lst_d["filtered_total"], 15)
 
         # Verify generalized vs external-application deadline separation:
         # Q1 (4YFN IR 신청) -> external_deadline_applicable=True; Q12 (서버 백업 주기) -> False!
