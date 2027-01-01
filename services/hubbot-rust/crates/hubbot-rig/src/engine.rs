@@ -8880,7 +8880,14 @@ impl HubBotEngine {
         };
         let is_on = crate::ask_rules::rules(&context.ask_rules)
             .iter()
-            .any(|known| known.id == rule && known.tool == crate::ask_rules::APPROVAL_CARDS);
+            .any(|known| {
+                known.id == rule
+                    && known.tool == crate::ask_rules::APPROVAL_CARDS
+                    && known
+                        .bot_ids
+                        .iter()
+                        .any(|bot| crate::ask_rules::is_hubbot(bot))
+            });
         let picked = decision.options.first().map_or("", String::as_str);
         let bound = Cards(&self.pool).bound(decision.id);
         is_on && decision.options.len() <= 1 && one_plain_act(&bound, picked, &context).is_some()

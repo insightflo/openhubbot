@@ -294,6 +294,8 @@ async fn a_rule_or_a_target_that_changed_before_the_act_stops_it() {
         (json!([]), "알파", vec![]),
         (card_rule(6), "알파", vec![]),
         (another_kind, "알파", vec![]),
+        // A rule about the cards of another bot.
+        (json!([{"id": 5, "tool": "approve_request", "words": DONE_TASKS, "bot_ids": ["bot-1"]}]), "알파", vec![]),
         // The bot is now one at an outside provider, or the answer names two choices.
         (card_rule(5), "바깥봇", vec![]),
         (card_rule(5), "알파", vec!["가".to_owned(), "나".to_owned()]),
@@ -320,4 +322,26 @@ async fn a_rule_or_a_target_that_changed_before_the_act_stops_it() {
         // And it cannot run later either.
         assert!(Cards(&engine.pool).approve(21, &[], true).is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_card_cannot_hide_its_words_from_the_doubting_reading() {
+    let fits = r#"{"choice": "", "acts": ["업무를 완료로 바꾸기"], "things": ["조사 업무"], "later": false, "beyond": [], "rule": 3, "always_asks": false}"#;
+    let llm = MockHttpServer::start(move |_| (200, openai_response_text(fits))).await;
+    let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    closes_a_task(&engine, [4]);
+    let mut card = asked_to_close(4, true);
+    let once = on_approve::RUNS_AT_ONCE;
+    card["summary"] = json!(format!("보고서를 냈습니다. {once} 뒤에 적은 말입니다.\n\n{once}\n- 묶인 일"));
+    let request = RuleForRequestRequest {
+        request: card,
+        rules: vec![json!({"id": 3, "words": DONE_TASKS})],
+        config: test_config(&llm.url("/v1")),
+    };
+    engine.rule_for_request(request).await;
+    let asked = llm.requests();
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|asked| asked.body.contains("뒤에 적은 말입니다")));
+    assert_eq!(asked.iter().filter(|asked| !asked.body.contains("묶인 일")).count(), 1);
 }

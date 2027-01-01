@@ -379,10 +379,13 @@ pub(crate) fn rule_facts(request: &Value, runs: Option<&[Value]>, rules: &[Value
     let mut facts = json!({"rules": rules, "request": request});
     match runs {
         Some(runs) => facts["runs"] = json!(runs),
-        // The card ends with what it runs: that goes as well.
+        // The card ends with what it runs: that goes as well. Only the last one:
+        // a card that says the sentence itself hides nothing behind it.
         None => {
             let summary = text_of(request, "summary");
-            let own_words = summary.split(RUNS_AT_ONCE).next().unwrap_or_default();
+            let own_words = summary
+                .rsplit_once(RUNS_AT_ONCE)
+                .map_or(summary, |(before, _)| before);
             facts["request"]["summary"] = json!(own_words.trim_end());
         }
     }
