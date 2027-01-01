@@ -119,7 +119,8 @@ import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
-import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
+import { type ApprovalRules, createApprovalRules } from "./broker/approval_rules";
+import { APPROVAL_CARDS, AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -4376,6 +4377,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
       .map(({ id, tool, words, bots }) => ({ id, tool, words, bot_ids: bots.map((bot) => bot.id) })),
     company: company.brief(),
     verified_deploys: verifiedDeploys.lately(),
+    ruled_approvals: approvalRules.lately(),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
@@ -12775,8 +12777,8 @@ function createHumanApprovalWithRelay(input: {
     }
   };
   // What the person may have answered already does not ring before that is clear.
-  // Nor does a deploy that may go under the owner's setting.
-  const looking = [approvalMerge.answering(approval.id), verifiedDeploys.reading(approval.id)].filter((look) => look !== null);
+  // Nor does one that may go under a setting or a rule of the owner.
+  const looking = [approvalMerge.answering(approval.id), verifiedDeploys.reading(approval.id), approvalRules.reading(approval.id)].filter((look) => look !== null);
   if (looking.length) void Promise.all(looking).then(() => { if (getHumanApproval(approval.id)?.status === "pending") ring(); });
   else ring();
   return { approval, message_id: msgId };
@@ -13611,6 +13613,7 @@ function applyHumanApprovalDecision(
 
   approvalMerge.settled(id);
   const takenOver = approvalMerge.takenOver(id);
+  if (!input.bySetting) approvalRules.decided(id);
   markApprovalRelayMessagesDelivered([approval.relay_message_id], { virtualOnly: false });
   broadcastCardMessage(approval.relay_message_id);
 
@@ -28828,18 +28831,7 @@ const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
   },
   compared: (id) => approvalMerge.compared(id),
   isHubBot: isHubBotTargetId,
-  approve: (id, choice) => {
-    const card = getHumanApproval(id);
-    const picks = Boolean(card && card.options.length >= APPROVAL_OPTION_MIN_COUNT);
-    if (!card || (picks ? !card.options.includes(choice) : choice !== "")) return false;
-    return applyHumanApprovalDecision(id, {
-      decision: "approved",
-      note: `${APPROVED_NOTE}. ${RUN_NOTE}`,
-      selectedOption: choice,
-      decidedById: HUBBOT_ID,
-      bySetting: VERIFIED_DEPLOY,
-    }).ok;
-  },
+  approve: (id, choice) => approveBySetting(id, choice, VERIFIED_DEPLOY, `${APPROVED_NOTE}. ${RUN_NOTE}`),
   giveBack: (id, text) => {
     const card = getHumanApproval(id);
     if (!card || !withdrawHubBotCard(id, "배포에 필요한 확인이 빠져 봇에게 돌려보냈습니다", VERIFIED_DEPLOY)) return false;
@@ -28849,6 +28841,45 @@ const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
 });
+
+const approvalRules: ApprovalRules = createApprovalRules({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  rulesFor: (requesterId) => askRules.list()
+    .filter((rule) => rule.enabled && rule.tool === APPROVAL_CARDS && rule.bots.some((bot) => bot.id === requesterId))
+    .map(({ id, words }) => ({ id, words })),
+  used: (ruleId) => askRules.used(ruleId),
+  askHubBot: async (request, rules, own) => {
+    const { ok, status, data } = await callRustHubBot<{ ok?: unknown; rule?: unknown; choice?: unknown }>("POST", "/internal/rule-for-request", {
+      request, rules, own, config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: Math.min(hubBotRustTimeoutMs(75_000), 75_000) });
+    if (!ok || status < 200 || status >= 300 || data?.ok !== true || typeof data.rule !== "number") return null;
+    return { rule: data.rule, choice: typeof data.choice === "string" ? data.choice : "" };
+  },
+  tellHubBot: async (answered) => {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    const { ok, status } = await callRustHubBot("POST", "/internal/approval-answered", { ...answered, config, mode: deriveHubBotMode(config) });
+    if (!ok || status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
+  },
+  compared: (id) => approvalMerge.compared(id),
+  approve: (id, choice, bySetting, note) => approveBySetting(id, choice, bySetting, note),
+  isOwnBot: (id) => {
+    if (isHubBotTargetId(id)) return true;
+    const peer = getPeer(id);
+    return Boolean(peer) && ![peer!.kind, peer!.role].some((value) => ["human", "external", "service"].includes((value ?? "").toLowerCase()));
+  },
+  isHubBot: isHubBotTargetId,
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
+});
+
+/** A setting or a rule of the owner answers a card in their place. False when the choice is not on it or it was answered meanwhile. */
+function approveBySetting(id: number, choice: string, bySetting: string, note: string): boolean {
+  const card = getHumanApproval(id);
+  const picks = Boolean(card && card.options.length >= APPROVAL_OPTION_MIN_COUNT);
+  if (!card || (picks ? !card.options.includes(choice) : choice !== "")) return false;
+  return applyHumanApprovalDecision(id, { decision: "approved", note, selectedOption: choice, decidedById: HUBBOT_ID, bySetting }).ok;
+}
 
 const owedAnswers = createOwedAnswers({
   db,

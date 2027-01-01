@@ -1,0 +1,221 @@
+"""Approval requests under a rule of the owner (broker/approval_rules.ts).
+
+A real broker with a mock engine: `/internal/rule-for-request` says which rule
+covers a request, `/internal/approval-answered` is told what the owner answered.
+What HubBot makes of them is tested in `approval_rules.rs` and
+`engine_approval_rules_tests.rs`.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from tests.test_hubbot_ops import _wait_for
+from tests.test_one_card_per_request import Engine, OneCardTestCase
+
+WORDS = "담당 봇이 마쳤다고 보고한 조사 업무를 완료로 바꾸기"
+TITLE = "조사 업무 완료 확인"
+SUMMARY = "담당 봇이 보고서를 냈습니다. 완료로 바꿀까요?"
+PATHS = ("/internal/rule-for-request", "/internal/approval-answered")
+
+
+class RulesEngine(Engine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.read: list[dict[str, Any]] = []
+        self.told: list[dict[str, Any]] = []
+        self.verdict: Any = None
+        self.answer = threading.Event()
+        self.answer.set()
+        outer, handler = self, self.httpd.RequestHandlerClass
+        original = handler.do_POST
+
+        def do_POST(request: Any) -> None:
+            if request.path not in PATHS:
+                original(request)
+                return
+            body = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
+            if request.path == PATHS[1]:
+                outer.told.append(body)
+                request.reply({"ok": True})
+                return
+            outer.read.append(body)
+            outer.answer.wait(20)
+            request.reply(outer.verdict or {"ok": True, "rule": body["rules"][0]["id"], "choice": "진행"})
+
+        handler.do_POST = do_POST
+
+
+class ApprovalRulesTest(OneCardTestCase):
+    engine: RulesEngine
+
+    def make_engine(self) -> RulesEngine:
+        return RulesEngine()
+
+    def sql(self, statement: str, *values: Any) -> None:
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute(statement, values)
+
+    def message(self, from_id: str, to_id: str, text: str, seconds: int) -> int:
+        at = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            return int(db.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, room_id) VALUES (?, ?, ?, ?, 'direct:hubbot')",
+                (from_id, to_id, text, at)).lastrowid or 0)
+
+    def store(self, names: str, bots: list[str], words: str = WORDS) -> tuple[int, dict[str, Any]]:
+        """HubBot's card, the owner's press on it, and HubBot storing the rule."""
+        self.message("hubbot", self.human, f"🔎 실행 전 확인이 필요합니다.\n1. 앞으로 묻지 않기: {words}\n"
+                     f"일의 종류: 승인 카드 승인하기\n대상 봇: {names}\n\n[선택지]\n✅ 확인", 60)
+        press = self.message(self.human, "hubbot", "✅ 확인 · 바로 실행", 1)
+        return self.request("POST", "/api/hubbot/rules", {
+            "actor": "hubbot", "by": "hubbot", "tool": "approve_request", "words": words, "bot_ids": bots,
+            "ceo_confirm_message_id": press})
+
+    def accept(self, names: str = "Lead", bots: list[str] | None = None) -> int:
+        status, payload = self.store(names, bots or [self.lead])
+        self.assertEqual(status, 201, payload)
+        return payload["rule"]["id"]
+
+    def ask(self, bot: str | None = None, title: str = TITLE, summary: str = SUMMARY, **extra: Any) -> dict[str, Any]:
+        return self.raise_card(bot or self.lead, title, summary, **extra)
+
+    def settled(self, card: dict[str, Any], status: str = "approved") -> dict[str, Any]:
+        return _wait_for(lambda: (row := self.approval(card))["status"] == status and row, description=f"the card to be {status}")
+
+    def test_a_request_under_an_accepted_rule_goes_without_ringing(self) -> None:
+        rule = self.accept()
+        card = self.ask()
+        row = self.settled(card)
+        self.assertEqual((row["selected_option"], row["decided_by"]), ("진행", "hubbot"))
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.engine.read[0]["rules"], [{"id": rule, "words": WORDS}])
+        self.assertEqual((self.engine.read[0]["own"], self.engine.read[0]["request"]["title"]), (False, TITLE))
+        # The bot hears on whose word, the card says which rule.
+        told = _wait_for(lambda: [m["text"] for m in self.said(f"direct:{self.lead}") if m["to_id"] == self.lead], description="the bot to hear it")
+        for part in (f"승인 완료 #{card['id']}", "선택: 진행", f"규칙 {rule}번", WORDS):
+            self.assertIn(part, told[0])
+        self.assertIn(f"규칙 {rule}번", self.shown(card["relay_message_id"]))
+        lately = self.request("GET", "/api/hubbot/internal/context")[1]["ruled_approvals"]
+        self.assertEqual([(entry["id"], entry["title"], entry["bot"], entry["rule"]) for entry in lately], [(card["id"], TITLE, "Lead", rule)])
+        listed = self.request("GET", "/api/hubbot/rules")[1]["rules"][0]
+        self.assertEqual((listed["kind"], listed["used_count"]), ("승인 카드 승인하기", 1))
+        # An answer by a rule is no habit of the owner's.
+        time.sleep(0.3)
+        self.assertEqual(self.engine.told, [])
+
+    def test_everything_else_waits_for_the_owner(self) -> None:
+        first = self.ask(title="규칙이 없을 때")
+        rule = self.accept()
+        asked = [first["id"]]
+        for number, verdict in enumerate((
+            {"ok": True, "rule": None}, {"ok": False, "rule": rule, "choice": "진행"}, {"ok": True, "rule": rule + 1, "choice": "진행"},
+            {"ok": True, "rule": rule, "choice": "전부"}, {"ok": True, "rule": rule, "choice": ""})):
+            self.engine.verdict = verdict
+            asked.append(self.ask(title=f"{TITLE} {number}")["id"])
+        _wait_for(lambda: len(self.engine.read) == 5, description="the readings")
+        self.engine.verdict = None
+        # Not even read: another bot, a reason to ask again, a form, several choices.
+        asked.append(self.ask(self.chief, title="다른 봇")["id"])
+        asked.append(self.ask(title="까닭이 있는 것", repeat_reason="처음 것이 되돌려졌습니다")["id"])
+        asked.append(self.ask(title="양식", options=None, fields=[{"id": "when", "label": "언제", "type": "text"}])["id"])
+        asked.append(self.ask(title="여럿 고르기", multi_select=True)["id"])
+        time.sleep(0.5)
+        self.assertEqual(len(self.engine.read), 5)
+        self.assertEqual(self.pending(), asked)
+
+    def test_a_plan_of_the_company_is_the_owners(self) -> None:
+        self.accept()
+        self.engine.answer.clear()
+        card = self.ask()
+        with closing(sqlite3.connect(self.db_path)) as db:
+            needed = [(name, kind) for _, name, kind, notnull, default, key in db.execute("PRAGMA table_info(company_cycles)")
+                      if notnull and default is None and not key and name != "card_json"]
+        names = [name for name, _ in needed]
+        self.sql(f"INSERT INTO company_cycles ({', '.join([*names, 'card_json'])}) VALUES ({', '.join('?' * (len(names) + 1))})",
+                 *[1 if "INT" in kind.upper() else "2027-01-02T00:00:00.000Z" for _, kind in needed], json.dumps({"id": card["id"]}))
+        self.engine.answer.set()
+        self.settled(self.ask(title="다른 것"))
+        self.assertEqual(self.pending(), [card["id"]])
+        self.assertEqual(self.decide(card)[0], 200)
+        time.sleep(0.3)
+        self.assertEqual(self.engine.told, [])
+
+    def test_a_rule_switched_off_while_it_is_read_counts_for_nothing(self) -> None:
+        rule = self.accept()
+        self.engine.answer.clear()
+        card = self.ask()
+        _wait_for(lambda: self.engine.read, description="the reading")
+        self.assertEqual(self.request("PATCH", f"/api/hubbot/rules/{rule}", {"enabled": False})[0], 200)
+        self.engine.answer.set()
+        time.sleep(0.5)
+        self.assertEqual(self.pending(), [card["id"]])
+        self.ask(title="꺼진 뒤")
+        time.sleep(0.3)
+        self.assertEqual(len(self.engine.read), 1)
+
+    def test_a_press_meanwhile_stands(self) -> None:
+        self.accept()
+        self.engine.answer.clear()
+        card = self.ask()
+        _wait_for(lambda: self.engine.read, description="the reading")
+        self.assertEqual(self.decide(card, "보류")[0], 200)
+        self.engine.answer.set()
+        time.sleep(0.5)
+        self.assertEqual(self.approval(card)["selected_option"], "보류")
+
+    def test_a_bot_that_asks_without_end_is_seen(self) -> None:
+        self.accept()
+        card = self.ask()
+        self.settled(card)
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            names = ", ".join(row[1] for row in db.execute("PRAGMA table_info(human_approvals)") if row[1] != "id")
+            for _ in range(9):
+                db.execute(f"INSERT INTO human_approvals ({names}) SELECT {names} FROM human_approvals WHERE id = ?", (card["id"],))
+        read = len(self.engine.read)
+        last = self.ask(title="열한 번째")
+        time.sleep(0.5)
+        self.assertEqual((self.pending(), len(self.engine.read)), ([last["id"]], read))
+
+    def test_hubbots_own_requests_can_have_a_rule(self) -> None:
+        for names, bots in (("Lead", ["hubbot"]), ("정하지 않음", []), ("허브봇", [self.human])):
+            self.assertEqual(self.store(names, bots)[0] // 100, 4, names)
+        self.accept("허브봇", ["hubbot"])
+        listed = self.request("GET", "/api/hubbot/rules")[1]["rules"][0]
+        self.assertEqual(listed["bots"], [{"id": "hubbot", "name": "허브봇"}])
+        self.settled(self.ask("hubbot"))
+        self.assertTrue(self.engine.read[0]["own"])
+        # Only this kind of rule may name HubBot.
+        press = self.message(self.human, "hubbot", "✅ 확인 · 바로 실행", 0)
+        status, payload = self.request("POST", "/api/hubbot/rules", {
+            "actor": "hubbot", "by": "hubbot", "tool": "send_message_to_bot", "words": WORDS, "bot_ids": ["hubbot"], "ceo_confirm_message_id": press})
+        self.assertEqual(status // 100, 4, payload)
+
+    def test_hubbot_hears_what_the_owner_answers_again_and_again(self) -> None:
+        first = self.ask(title="조사 업무 1번 완료 확인")
+        self.decide(first)
+        no = self.ask(title="조사 업무 2번 완료 확인")
+        self.request("POST", f"/api/approvals/{no['id']}/decide", {"decision": "rejected", "decided_by": self.human})
+        self.decide(self.ask(self.chief, title="다른 봇의 일"))
+        old = self.ask(title="조사 업무 3번 완료 확인")
+        self.decide(old)
+        _wait_for(lambda: self.engine.told, description="HubBot to hear of the third")
+        self.sql("UPDATE human_approvals SET decided_at = '2026-01-01T00:00:00.000Z' WHERE id = ?", old["id"])
+        self.engine.told.clear()
+        last = self.ask(title="조사 업무 4번 완료 확인")
+        self.decide(last)
+        told = _wait_for(lambda: self.engine.told, description="HubBot to hear of the last")[0]
+        self.assertEqual((told["person"], told["bot"], told["request"]["id"], told["request"]["yes"], told["request"]["picked"]),
+                         (self.human, self.lead, last["id"], True, "진행"))
+        self.assertEqual([(row["id"], row["yes"]) for row in told["earlier"]], [(no["id"], False), (first["id"], True)])
+        # Words of their own are no plain yes.
+        self.engine.told.clear()
+        self.decide(self.ask(title="조사 업무 5번 완료 확인"), note="이번만 그렇게 하세요")
+        told = _wait_for(lambda: self.engine.told, description="HubBot to hear it")[0]
+        self.assertFalse(told["request"]["yes"])

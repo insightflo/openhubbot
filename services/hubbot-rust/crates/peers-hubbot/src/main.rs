@@ -7,11 +7,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hubbot_rig::approval_rules::RuleForRequestResponse;
 use hubbot_rig::engine::{
-    CancellationToken, OrderCheckRequest, OrgCaseRequest, OrgReviewRequest, OwedAnswersRequest,
-    PersonQuestionsRequest, RoutineRunRequest, RoutineRunResponse, SameRequestsRequest,
-    ScheduleFollowupsRequest, TaskStatusCheckRequest, VerifiedDeployRequest, WatchdogTriageRequest,
-    WatchdogTriageResponse,
+    AnsweredApprovalRequest, CancellationToken, OrderCheckRequest, OrgCaseRequest,
+    OrgReviewRequest, OwedAnswersRequest, PersonQuestionsRequest, RoutineRunRequest,
+    RoutineRunResponse, RuleForRequestRequest, SameRequestsRequest, ScheduleFollowupsRequest,
+    TaskStatusCheckRequest, VerifiedDeployRequest, WatchdogTriageRequest, WatchdogTriageResponse,
 };
 use hubbot_rig::org_case::OrgCaseResponse;
 use hubbot_rig::org_review::OrgReviewResponse;
@@ -205,6 +206,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/person-questions", post(handle_person_questions))
         .route("/same-requests", post(handle_same_requests))
         .route("/verified-deploy", post(handle_verified_deploy))
+        .route("/rule-for-request", post(handle_rule_for_request))
+        .route("/approval-answered", post(handle_approval_answered))
         .route("/org-review", post(handle_org_review))
         .route("/org-case", post(handle_org_case))
         .route("/owed-answers", post(handle_owed_answers))
@@ -426,6 +429,22 @@ async fn handle_verified_deploy(
     Json(request): Json<VerifiedDeployRequest>,
 ) -> Json<VerifiedDeployResponse> {
     Json(state.engine.check_deploy_request(request).await)
+}
+
+async fn handle_rule_for_request(
+    State(state): State<AppState>,
+    Json(request): Json<RuleForRequestRequest>,
+) -> Json<RuleForRequestResponse> {
+    Json(state.engine.rule_for_request(request).await)
+}
+
+/// Answers at once: a proposal that comes of it is a card in the room.
+async fn handle_approval_answered(
+    State(state): State<AppState>,
+    Json(request): Json<AnsweredApprovalRequest>,
+) -> Json<Value> {
+    state.engine.propose_after_approval(request);
+    Json(json!({"ok": true}))
 }
 
 async fn handle_same_requests(

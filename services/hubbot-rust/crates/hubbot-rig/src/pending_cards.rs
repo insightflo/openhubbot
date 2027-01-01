@@ -15,7 +15,7 @@ use crate::tools::HubBotAction;
 /// How long a card can be pressed.
 pub(crate) const CARD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 /// A bare "네" this soon after a card means that card.
-const FRESH_MS: u64 = 10 * 60 * 1000;
+pub(crate) const FRESH_MS: u64 = 10 * 60 * 1000;
 /// Closed cards are kept this long, so a late press gets a true answer.
 const KEEP_MS: u64 = 7 * CARD_LIFETIME_MS;
 /// Below this share of common letter pairs two texts are about different things.
@@ -70,6 +70,8 @@ pub(crate) struct Answer<'a> {
     /// The exact words of the button. Any other yes counts only right under
     /// its card.
     pub(crate) plain: bool,
+    /// The words on the buttons in full, not just a "네".
+    pub(crate) button: bool,
     /// The words of the retry button, which only a retry card has.
     pub(crate) retry: bool,
     /// The message it was pressed on.
@@ -175,6 +177,7 @@ impl Cards<'_> {
             let Some(card) = cards
                 .pop()
                 .filter(|card| card.row.state == OPEN && has_button(card))
+                .filter(|card| answer.button || !card.batch.button_only)
             else {
                 return Press::None;
             };
@@ -292,6 +295,15 @@ impl Cards<'_> {
                     _ => None,
                 },
             )
+            .collect()
+    }
+
+    /// What approving this decision card would run, as long as nobody answered.
+    pub(crate) fn bound(&self, approval_id: i64) -> Vec<PendingBatch> {
+        self.all()
+            .into_iter()
+            .filter(|card| card.row.approval_id == Some(approval_id) && card.row.state == OPEN)
+            .map(|card| card.batch)
             .collect()
     }
 
@@ -509,6 +521,7 @@ mod tests {
             sender,
             room: "direct:hubbot",
             plain,
+            button: plain,
             retry: false,
             quoted,
             above,

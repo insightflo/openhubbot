@@ -7,6 +7,8 @@
 //! orchestrates those primitives into the foreground/background lifecycle.
 
 use crate::activation_gate;
+use crate::approval_rules::{self, RuleForRequestResponse};
+use crate::autonomy;
 use crate::broker_client::{
     BriefingItem, BriefingItemEnqueueInput, BrokerClient, BrokerContext, BrokerError,
     HubBotPostOptions,
@@ -768,6 +770,9 @@ pub struct PendingBatch {
     /// The choice of a decision card that runs this batch; `None` runs it on
     /// any approval of that card.
     pub option: Option<String>,
+    /// A card that came up by itself and may stand under a question: a bare
+    /// "네" in the room is not meant for it.
+    pub button_only: bool,
 }
 
 /// How the person answered a decision card, told by the broker as data.
@@ -1192,6 +1197,31 @@ pub struct SameRequestsRequest {
 pub struct VerifiedDeployRequest {
     pub request: Value,
     pub config: Option<HubBotConfig>,
+}
+
+/// An approval request the person just answered, with what the same bot asked
+/// them lately (see `approval_rules`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnsweredApprovalRequest {
+    pub person: String,
+    /// The bot that asked, `hubbot` for HubBot itself.
+    pub bot: String,
+    pub request: Value,
+    pub earlier: Vec<Value>,
+    pub config: HubBotConfig,
+    pub mode: String,
+}
+
+/// A new approval request and the rules that may speak for it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleForRequestRequest {
+    /// Raised by HubBot itself, so work may be bound to it.
+    pub own: bool,
+    pub request: Value,
+    pub rules: Vec<Value>,
+    pub config: HubBotConfig,
 }
 
 /// One bot's new reports next to the schedule that already stands.
@@ -8769,6 +8799,106 @@ impl HubBotEngine {
         answer
     }
 
+    /// Which rule of the person covers a new approval request (see
+    /// `approval_rules`). Any doubt or failure leaves it to the person.
+    pub async fn rule_for_request(&self, asked: RuleForRequestRequest) -> RuleForRequestResponse {
+        let RuleForRequestRequest {
+            own,
+            request,
+            rules,
+            config,
+        } = asked;
+        let is_cut = ["title_is_cut", "summary_is_cut"]
+            .iter()
+            .any(|key| request[*key] == true);
+        if !request.is_object() || rules.is_empty() || is_cut {
+            return RuleForRequestResponse::for_the_person("cannot be read in full");
+        }
+        if approval_rules::always_asked(&request) {
+            return RuleForRequestResponse::for_the_person("its words");
+        }
+        let llm = match self.background_llm_client(Some(config)).await {
+            Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
+            Err(error) => return RuleForRequestResponse::failed(error),
+        };
+        let started = Instant::now();
+        let messages = [
+            LlmMessage::system(approval_rules::RULE_PROMPT),
+            LlmMessage::user(approval_rules::rule_facts(&request, &rules)),
+        ];
+        let read = || llm.complete(&messages, &[], None, CancellationToken::new());
+        let mut answer = match tokio::try_join!(read(), read()) {
+            Ok((first, second)) => {
+                approval_rules::verdict(&first.text, &second.text, &request, &rules)
+            }
+            Err(error) => return RuleForRequestResponse::failed(error.to_string()),
+        };
+        if answer.rule.is_some()
+            && own
+            && !self.runs_only_plain_work(&request, &answer.choice).await
+        {
+            answer = RuleForRequestResponse::for_the_person("what it runs");
+        }
+        tracing::info!(
+            request = same_request::id_of(&request),
+            rule = answer.rule,
+            reason = answer.reason,
+            ms = started.elapsed().as_millis() as u64,
+            "approval request read against the rules"
+        );
+        answer
+    }
+
+    /// Whether the work bound to this choice of HubBot's own card is of a kind
+    /// that a rule may cover. Read after the model: by then it is stored.
+    async fn runs_only_plain_work(&self, request: &Value, choice: &str) -> bool {
+        let Some(id) = same_request::id_of(request) else {
+            return false;
+        };
+        let bound = Cards(&self.pool).bound(id);
+        let promises = request["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains(on_approve::RUNS_AT_ONCE));
+        if bound.is_empty() {
+            return !promises;
+        }
+        let Ok(context) = self.broker.fetch_context().await else {
+            return false;
+        };
+        let peers = parse_peer_infos(&context.peers);
+        let around = autonomy::Around {
+            peers: &peers,
+            tasks: &context.tasks,
+            person: "",
+            unattended: false,
+            reporter: None,
+        };
+        let redactor = secret_redactor_for_config(&context.config);
+        bound
+            .iter()
+            .filter(|batch| {
+                batch
+                    .option
+                    .as_deref()
+                    .is_none_or(|option| option.trim() == choice)
+            })
+            .flat_map(|batch| &batch.actions)
+            .all(|action| {
+                crate::ask_rules::COVERABLE.contains(&action.tool_name())
+                    && match autonomy::way(action, &around) {
+                        autonomy::Way::Go => true,
+                        // Closing what a person made takes their own word, and
+                        // the rule they accepted for these cards is that.
+                        autonomy::Way::Read(text)
+                        | autonomy::Way::Note(text)
+                        | autonomy::Way::Told(text) => {
+                            !alone::plainly_the_persons(&redactor, &text)
+                        }
+                        autonomy::Way::Ask => false,
+                    }
+            })
+    }
+
     /// Returns when a confirmation card may have changed.
     pub async fn confirm_card_changed(&self) {
         self.pool.confirm_card_changed().await;
@@ -9196,11 +9326,18 @@ impl HubBotEngine {
                         let cards =
                             waiting_cards_block(&Cards(&self.pool).waiting(now, CARD_LEFT_MS), now);
                         let deploys = verified_deploy::briefing_block(&context.verified_deploys);
-                        [items, cards, own_acts_block(&self.pool, now), deploys]
-                            .into_iter()
-                            .filter(|block| !block.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n\n")
+                        let ruled = approval_rules::briefing_block(&context.ruled_approvals);
+                        [
+                            items,
+                            cards,
+                            own_acts_block(&self.pool, now),
+                            deploys,
+                            ruled,
+                        ]
+                        .into_iter()
+                        .filter(|block| !block.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, routine_id = meta.id, "failed to fetch briefing queue items");
@@ -13535,6 +13672,7 @@ impl HubBotEngine {
             preview: preview.clone(),
             created_at_ms: now_ms(),
             option: None,
+            button_only: false,
         };
         if let Err(error) = Cards(&self.pool).stage(&batch) {
             tracing::error!(%error, "confirmation card could not be stored");
@@ -13586,6 +13724,10 @@ impl HubBotEngine {
             sender: &request.sender_id,
             room: request.reply_room_id(),
             plain: plain || is_cancel_text(&request.text),
+            button: matches!(
+                compact_control_text(&request.text).as_str(),
+                "확인바로실행" | "취소"
+            ),
             retry: compact_control_text(&request.text) == "다시시도",
             quoted: request.quoted_text.as_deref(),
             // A spoken card is worded differently in the room than on the card.

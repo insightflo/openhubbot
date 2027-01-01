@@ -24,7 +24,10 @@ use crate::tools::{HubBotAction, PeerInfo, peer_label_for, resolve_peer_id};
 ///
 /// Routines and watchers are not here: their acts often name only a number, and
 /// what they set going runs on with nobody there.
-pub(crate) const COVERABLE: [&str; 11] = [
+///
+/// [`APPROVAL_CARDS`] is no act of HubBot's own: such a rule answers approval
+/// requests (see [`crate::approval_rules`]).
+pub(crate) const COVERABLE: [&str; 12] = [
     "ask_bot_status",
     "send_message_to_bot",
     "broadcast_message",
@@ -36,14 +39,19 @@ pub(crate) const COVERABLE: [&str; 11] = [
     "reconnect_bot",
     "create_room",
     "update_room",
+    APPROVAL_CARDS,
 ];
 
-/// Kinds that say something to a bot: their rule names the bots it reaches.
-const NAMES_ITS_BOTS: [&str; 4] = [
+/// Approval requests of the bots a rule names, HubBot among them.
+pub(crate) const APPROVAL_CARDS: &str = "approve_request";
+
+/// Kinds that say something to a bot, or answer one: their rule names the bots.
+const NAMES_ITS_BOTS: [&str; 5] = [
     "send_message_to_bot",
     "broadcast_message",
     "create_and_assign_task",
     "reassign_task",
+    APPROVAL_CARDS,
 ];
 
 pub(crate) const WORDS_MIN: usize = 4;
@@ -86,6 +94,7 @@ pub(crate) fn kind_label(tool: &str) -> &'static str {
         "reconnect_bot" => "봇 다시 연결하기",
         "create_room" => "대화방 만들기",
         "update_room" => "대화방 이름·참여자 바꾸기",
+        APPROVAL_CARDS => "승인 카드 승인하기",
         _ => "그 밖의 일",
     }
 }
@@ -109,7 +118,7 @@ pub(crate) fn refusal(tool: &str, words: &str, bot_ids: &[String]) -> Option<&'s
     let length = words.trim().chars().count();
     if !COVERABLE.contains(&tool) || crate::autonomy::names_guarded(words) {
         Some(
-            "이 일은 규칙으로 정할 수 없습니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴·감시, 스킬·공유 규칙, 승인 결정은 늘 한 번씩 여쭙습니다. 다른 규칙으로 돌려 올리지 말고 그대로 설명하세요.",
+            "이 일은 규칙으로 정할 수 없습니다. 돈, 삭제, 외부 발행·발송, 배포·재시작, 계정·비밀값, 새 봇, 루틴·감시, 스킬·공유 규칙은 늘 한 번씩 여쭙습니다. 다른 규칙으로 돌려 올리지 말고 그대로 설명하세요.",
         )
     } else if !(WORDS_MIN..=WORDS_MAX).contains(&length)
         || words.contains(['[', ']', '`', '<', '>', '\n'])
@@ -119,7 +128,9 @@ pub(crate) fn refusal(tool: &str, words: &str, bot_ids: &[String]) -> Option<&'s
             "words는 어떤 일을 묻지 않을지 한 줄(4~160자)로 적으세요. 괄호 [ ] < >와 `는 쓸 수 없습니다.",
         )
     } else if NAMES_ITS_BOTS.contains(&tool) && bot_ids.is_empty() {
-        Some("봇에게 말하는 일의 규칙에는 어느 봇인지 bot_ids에 적어야 합니다.")
+        Some(
+            "봇에게 말하거나 봇의 승인 카드에 답하는 일의 규칙에는 어느 봇인지 bot_ids에 적어야 합니다. 허브봇이 올린 카드면 hubbot입니다.",
+        )
     } else {
         None
     }
@@ -280,6 +291,9 @@ pub(crate) fn prompt_block(rules: &[AskRule], peers: &[PeerInfo]) -> String {
                 rule.words
             )
         }));
+        if rules.iter().any(|rule| rule.tool == APPROVAL_CARDS) {
+            lines.push("'승인 카드 승인하기' 규칙은 시스템이 새 승인 요청에 맞춰 봅니다. 그 규칙을 근거로 직접 승인하거나 봇에게 승인됐다고 전하지 마세요.".to_owned());
+        }
     }
     lines.join("\n")
 }
@@ -419,7 +433,8 @@ mod tests {
     #[test]
     fn a_rule_names_known_tools_and_none_that_is_always_asked() {
         for tool in COVERABLE {
-            assert!(TOOL_REGISTRY.iter().any(|spec| spec.name == tool), "{tool}");
+            let known = TOOL_REGISTRY.iter().any(|spec| spec.name == tool);
+            assert_eq!(known, tool != APPROVAL_CARDS, "{tool}");
             assert_ne!(kind_label(tool), "그 밖의 일", "{tool}");
         }
         for tool in [
