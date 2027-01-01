@@ -9,6 +9,17 @@ const BOT_AVATAR_V2_CHARACTER_LIST = Object.freeze([
  'pickle',
 ]);
 const BOT_AVATAR_V2_CHARACTER_IDS = new Set(BOT_AVATAR_V2_CHARACTER_LIST);
+// Only completely uncustomized non-personal service bots auto-default to v2.
+// Personal personas (role=pickle / bui) stay on legacy default unless the user
+// explicitly selects 'v2-pickle' in the avatar picker.
+const BOT_AVATAR_V2_AUTO_CHARACTER_IDS = new Set([
+ 'herdr',
+ 'grokbot',
+ 'hermes',
+ 'muse',
+ 'claude',
+ 'openbot',
+]);
 const BOT_AVATAR_V2_SIZE_PX = Object.freeze({
  xs: 22,
  sm: 28,
@@ -17,9 +28,64 @@ const BOT_AVATAR_V2_SIZE_PX = Object.freeze({
  xl: 76,
 });
 
+function extractBotAvatarV2OptInKey(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ if (!key.startsWith('v2-')) return '';
+ const base = key.slice(3);
+ return BOT_AVATAR_V2_CHARACTER_IDS.has(base) ? base : '';
+}
+
+function isBotAvatarV2OptInCharacter(charId) {
+ return Boolean(extractBotAvatarV2OptInKey(charId));
+}
+
 function isBotAvatarV2Character(charId) {
  const key = String(charId || '').trim().toLowerCase();
- return BOT_AVATAR_V2_CHARACTER_IDS.has(key);
+ return BOT_AVATAR_V2_CHARACTER_IDS.has(key) || isBotAvatarV2OptInCharacter(key);
+}
+
+function isBotAvatarV2AutoCharacter(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_V2_AUTO_CHARACTER_IDS.has(key);
+}
+
+// Single source of truth for deciding whether a peer renders v2 3D clay vs legacy Slime:
+//   Rule D: Explicit 'v2-*' opt-in -> V2Frame honoring user-chosen shape & color tint rim.
+//   Rule A: Any explicit legacy customization (resolved.isCustom && not v2-*) -> legacy Slime!
+//   Rule B: Personal role=pickle / bui personas -> NEVER auto-switched to v2.
+//   Rule C: Uncustomized non-personal service bot in {herdr,grokbot,hermes,muse,claude,openbot}
+//           -> neutral unified V2Frame.
+function resolveBotAvatarV2RenderPlan(peer, resolved, opts = {}) {
+ if (opts && opts.forceSlime) return null;
+ if (!resolved || typeof resolved !== 'object') return null;
+ const charId = String(resolved.character || '').trim().toLowerCase();
+ if (!charId) return null;
+
+ const optInKey = extractBotAvatarV2OptInKey(charId);
+ if (optInKey) {
+  return {
+   assetKey: optInKey,
+   isOptIn: true,
+   applyShapeAndColor: true,
+   shape: String(resolved.shape || 'circle').trim().toLowerCase() || 'circle',
+   color: String(resolved.color || 'slate').trim().toLowerCase() || 'slate',
+  };
+ }
+
+ if (resolved.isCustom) return null;
+
+ const peerRole = String((peer && peer.role) || '').trim().toLowerCase();
+ if (peerRole === 'pickle') return null;
+
+ if (!BOT_AVATAR_V2_AUTO_CHARACTER_IDS.has(charId)) return null;
+
+ return {
+  assetKey: charId,
+  isOptIn: false,
+  applyShapeAndColor: false,
+  shape: '',
+  color: '',
+ };
 }
 
 function botAvatarSizeToPx(size) {
@@ -35,7 +101,8 @@ function botAvatarV2UsesFullVariant(size, opts = {}) {
 }
 
 function getBotAvatarV2ImageUrl(charId, opts = {}) {
- const key = String(charId || '').trim().toLowerCase();
+ const raw = String(charId || '').trim().toLowerCase();
+ const key = extractBotAvatarV2OptInKey(raw) || raw;
  if (!BOT_AVATAR_V2_CHARACTER_IDS.has(key)) return '';
  const useFull = botAvatarV2UsesFullVariant(opts && opts.size, opts);
  return (useFull ? '/assets/bot-avatars/v2-full/' : '/assets/bot-avatars/v2/') + key + '.png';
@@ -83,28 +150,79 @@ function resolveBotRoleBadge(peer) {
 }
 
 function createBotAvatarV2Node(peer, resolved, size, slimeState, seed, opts = {}) {
+ const plan = (opts && opts.v2Plan) || resolveBotAvatarV2RenderPlan(peer, resolved, opts);
+ const assetKey = plan ? plan.assetKey : (extractBotAvatarV2OptInKey(resolved.character) || resolved.character);
+ const applyStyled = Boolean(plan && plan.applyShapeAndColor);
+ const styledShape = applyStyled ? (plan.shape || 'circle') : '';
+ const styledColor = applyStyled ? (plan.color || 'slate') : '';
  const px = opts && Number.isFinite(Number(opts.px)) ? Number(opts.px) : botAvatarSizeToPx(size);
  const useFull = botAvatarV2UsesFullVariant(size, opts);
- const src = getBotAvatarV2ImageUrl(resolved.character, { size, px, full: useFull });
- const frame = el('span', 'bot-av-v2-frame' + (useFull ? ' bot-av-v2-frame--full' : ' bot-av-v2-frame--face') + (slimeState === 'offline' ? ' is-offline' : ''));
- frame.dataset.v2Char = resolved.character;
+ const src = getBotAvatarV2ImageUrl(assetKey, { size, px, full: useFull });
+ const frameCls = [
+  'bot-av-v2-frame',
+  useFull ? 'bot-av-v2-frame--full' : 'bot-av-v2-frame--face',
+  slimeState === 'offline' ? 'is-offline' : '',
+  applyStyled ? 'bot-av-v2-frame--styled' : '',
+  applyStyled ? ('bot-av-v2-shape--' + styledShape) : '',
+  applyStyled ? ('bot-av-v2-color--' + styledColor) : '',
+ ].filter(Boolean).join(' ');
+ const frame = el('span', frameCls);
+ frame.dataset.v2Char = assetKey;
  frame.dataset.v2Variant = useFull ? 'full' : 'face';
+ if (applyStyled) {
+  frame.dataset.v2Styled = 'true';
+  frame.dataset.v2Shape = styledShape;
+  frame.dataset.v2Color = styledColor;
+  const colMeta = (typeof BOT_AVATAR_COLORS !== 'undefined' && Array.isArray(BOT_AVATAR_COLORS))
+   ? BOT_AVATAR_COLORS.find(c => c.id === styledColor)
+   : null;
+  if (colMeta && frame.style && typeof frame.style.setProperty === 'function') {
+   frame.style.setProperty('--v2-rim-dark', colMeta.darkRing);
+   frame.style.setProperty('--v2-rim-light', colMeta.lightRing);
+   frame.style.setProperty('--v2-tint-dark', colMeta.darkBg);
+   frame.style.setProperty('--v2-tint-light', colMeta.lightBg);
+  }
+ }
 
+ const clip = el('span', 'bot-av-v2-clip');
  const img = document.createElement('img');
  img.src = src;
  img.className = 'bot-av-v2-img';
- img.alt = (peer && (peer.alias || peer.display_name || peer.id)) ? String(peer.alias || peer.display_name || peer.id) : resolved.character;
+ img.alt = (peer && (peer.alias || peer.display_name || peer.id)) ? String(peer.alias || peer.display_name || peer.id) : assetKey;
  img.decoding = 'async';
  img.referrerPolicy = 'no-referrer';
  img.addEventListener('error', () => {
   if (!frame.isConnected) return;
   const fallbackWrap = el('span', 'bot-av-inner');
   if (typeof createBotSlimeSvg === 'function') {
-   fallbackWrap.append(createBotSlimeSvg(resolved, { state: slimeState, seed }));
+   const fallbackResolved = Object.assign({}, resolved, { character: assetKey });
+   fallbackWrap.append(createBotSlimeSvg(fallbackResolved, { state: slimeState, seed }));
   }
   frame.replaceWith(fallbackWrap);
  });
- frame.append(img);
+ clip.append(img);
+ frame.append(clip);
+
+ // For hex/badge opt-in shapes, draw a crisp vector rim along the exact canonical silhouette path
+ if (applyStyled && (styledShape === 'hex' || styledShape === 'badge') && typeof svg === 'function' && typeof getSlimeBodyShape === 'function') {
+  const shapeSpec = getSlimeBodyShape(styledShape);
+  if (shapeSpec && shapeSpec.d) {
+   const rimSvg = svg('svg', {
+    class: 'bot-av-v2-rim-svg',
+    viewBox: '0 0 100 100',
+    'aria-hidden': 'true',
+    focusable: 'false',
+   });
+   rimSvg.append(svg('path', {
+    d: shapeSpec.d,
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '3.4',
+    'stroke-linejoin': 'round',
+   }));
+   frame.append(rimSvg);
+  }
+ }
 
  if (px >= 36 && !(opts && opts.hideRoleBadge)) {
   const badgeCode = resolveBotRoleBadge(peer);

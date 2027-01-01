@@ -771,25 +771,19 @@ void main() {
         return cp.painter! as SlimeAvatarPainter;
       }
 
-      // Hermes is a v2 character -> live preview renders v2-full portrait.
-      final previewFinder = find.byKey(const ValueKey('bot-avatar-live-preview'));
-      expect(
-        find.descendant(of: previewFinder, matching: find.byType(BotAvatarV2CharacterFrame)),
-        findsOneWidget,
-      );
-      final previewImg = tester.widget<Image>(
-        find.descendant(of: previewFinder, matching: find.byType(Image)).first,
-      );
-      expect(
-        (previewImg.image as AssetImage).assetName,
-        'assets/bot-avatars/v2-full/hermes.png',
-      );
+      SlimeAvatarPainter previewPainter() =>
+          painterIn(find.byKey(const ValueKey('bot-avatar-live-preview')));
 
-      // Slime character tiles reflect the selected draft shape + draft color immediately.
-      final codexTile = find.byKey(const ValueKey('bot-avatar-char-codex'));
-      await tester.ensureVisible(codexTile);
-      final tilePainter = painterIn(codexTile);
-      expect(tilePainter.character, 'codex');
+      // Explicit legacy 'hermes' selection preserves Slime renderer with hex + ocean!
+      expect(previewPainter().character, 'hermes');
+      expect(previewPainter().shape, 'hex');
+      expect(previewPainter().palette.id, 'ocean');
+
+      // Legacy slime character tiles reflect the selected draft shape + draft color immediately.
+      final openbotTile = find.byKey(const ValueKey('bot-avatar-char-openbot'));
+      await tester.ensureVisible(openbotTile);
+      final tilePainter = painterIn(openbotTile);
+      expect(tilePainter.character, 'openbot');
       expect(tilePainter.shape, 'hex');
       expect(tilePainter.palette.id, 'ocean');
 
@@ -814,15 +808,15 @@ void main() {
 
       await tester.tap(busyChip);
       await tester.pumpAndSettle();
-      expect(tester.widget<BotAvatarWidget>(previewFinder).slimeState, BotSlimeState.busy);
+      expect(previewPainter().slimeState, BotSlimeState.busy);
 
       await tester.tap(sleepChip);
       await tester.pumpAndSettle();
-      expect(tester.widget<BotAvatarWidget>(previewFinder).slimeState, BotSlimeState.offline);
+      expect(previewPainter().slimeState, BotSlimeState.offline);
 
       await tester.tap(onlineChip);
       await tester.pumpAndSettle();
-      expect(tester.widget<BotAvatarWidget>(previewFinder).slimeState, BotSlimeState.online);
+      expect(previewPainter().slimeState, BotSlimeState.online);
 
       // Save
       final saveBtn = find.byKey(const ValueKey('bot-avatar-save-btn'));
@@ -999,21 +993,13 @@ void main() {
 
       for (var i = 0; i < kBotAvatarCharacters.length; i++) {
         final charId = kBotAvatarCharacters[i].id;
-        final key = ValueKey('slime-grid-$charId');
-        if (isBotAvatarV2Character(charId)) {
-          expect(
-            find.descendant(of: find.byKey(key), matching: find.byType(BotAvatarV2CharacterFrame)),
-            findsOneWidget,
-          );
-        } else {
-          final p = painterInside(key);
-          expect(p.character, charId);
-          expect(p.shape, kBotAvatarShapes[i % kBotAvatarShapes.length].id);
-          expect(p.palette.id, kBotAvatarColors[i % kBotAvatarColors.length].id);
-          expect(p.slimeState, BotSlimeState.online);
-          // Default TestWidgetsFlutterBinding skips unbounded ticker for pumpAndSettle safety.
-          expect(p.isAnimating, isFalse);
-        }
+        final p = painterInside(ValueKey('slime-grid-$charId'));
+        expect(p.character, charId);
+        expect(p.shape, kBotAvatarShapes[i % kBotAvatarShapes.length].id);
+        expect(p.palette.id, kBotAvatarColors[i % kBotAvatarColors.length].id);
+        expect(p.slimeState, BotSlimeState.online);
+        // Default TestWidgetsFlutterBinding skips unbounded ticker for pumpAndSettle safety.
+        expect(p.isAnimating, isFalse);
       }
 
       final offlineExplicit = painterInside(

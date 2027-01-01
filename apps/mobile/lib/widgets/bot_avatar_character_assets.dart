@@ -1,6 +1,10 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../theme/app_theme.dart';
 
 /// Live behavioral animation & eye expression state for a slime avatar.
 enum BotSlimeState { online, busy, offline }
@@ -51,7 +55,7 @@ String? hubbotColorOverride(String? avatarColor) {
   return clean.isEmpty ? null : clean;
 }
 
-/// Canonical ordered list of the 7 active Bot Avatar v2 characters.
+/// Canonical ordered list of the 7 bundled Bot Avatar v2 base asset keys.
 /// Removing an ID from this list immediately falls back to the built-in
 /// procedural vector slime renderer (`SlimeAvatarPainter`).
 const List<String> kBotAvatarV2Characters = <String>[
@@ -74,11 +78,196 @@ const Set<String> kBotAvatarV2CharacterIds = <String>{
   'pickle',
 };
 
-/// Returns true when [character] has a bundled v2 3D clay character asset.
-bool isBotAvatarV2Character(String character) =>
-    kBotAvatarV2CharacterIds.contains(character.trim().toLowerCase());
+/// Only completely uncustomized non-personal service bots auto-default to v2.
+/// Personal personas (`role=pickle` / `bui`) stay on legacy default unless the
+/// user explicitly selects `v2-pickle` in the avatar picker.
+const Set<String> kBotAvatarV2AutoCharacterIds = <String>{
+  'herdr',
+  'grokbot',
+  'hermes',
+  'muse',
+  'claude',
+  'openbot',
+};
 
-/// Resolves the bundled v2 PNG asset path for [character], choosing the
+/// Metadata for one of the 7 explicit opt-in Bot Avatar v2 characters (`v2-*`).
+class BotAvatarV2OptInSpec {
+  const BotAvatarV2OptInSpec({
+    required this.id,
+    required this.baseId,
+    required this.nameKo,
+    required this.nameEn,
+  });
+
+  final String id;
+  final String baseId;
+  final String nameKo;
+  final String nameEn;
+
+  String label(AppStrings s) => s.isEnglish ? nameEn : nameKo;
+}
+
+/// Canonical 7 explicit opt-in v2 character IDs (synced 1:1 with Broker & Web).
+const List<BotAvatarV2OptInSpec> kBotAvatarV2OptInCharacters =
+    <BotAvatarV2OptInSpec>[
+      BotAvatarV2OptInSpec(
+        id: 'v2-herdr',
+        baseId: 'herdr',
+        nameKo: 'Herdr · 3D',
+        nameEn: 'Herdr · 3D',
+      ),
+      BotAvatarV2OptInSpec(
+        id: 'v2-grokbot',
+        baseId: 'grokbot',
+        nameKo: 'GrokBot · 3D',
+        nameEn: 'GrokBot · 3D',
+      ),
+      BotAvatarV2OptInSpec(
+        id: 'v2-hermes',
+        baseId: 'hermes',
+        nameKo: '헤르메스 · 3D',
+        nameEn: 'Hermes · 3D',
+      ),
+      BotAvatarV2OptInSpec(
+        id: 'v2-muse',
+        baseId: 'muse',
+        nameKo: 'Muse · 3D',
+        nameEn: 'Muse · 3D',
+      ),
+      BotAvatarV2OptInSpec(
+        id: 'v2-claude',
+        baseId: 'claude',
+        nameKo: 'Claude · 3D',
+        nameEn: 'Claude · 3D',
+      ),
+      BotAvatarV2OptInSpec(
+        id: 'v2-openbot',
+        baseId: 'openbot',
+        nameKo: 'OpenBot · 3D',
+        nameEn: 'OpenBot · 3D',
+      ),
+      BotAvatarV2OptInSpec(
+        id: 'v2-pickle',
+        baseId: 'pickle',
+        nameKo: '피클(Dot) · 3D',
+        nameEn: 'Pickle (Dot) · 3D',
+      ),
+    ];
+
+final Set<String> kBotAvatarV2OptInIds = <String>{
+  for (final c in kBotAvatarV2OptInCharacters) c.id,
+};
+
+/// Returns the base v2 asset key (e.g. `'pickle'`) if [character] is a valid
+/// explicit opt-in ID (`'v2-pickle'`), otherwise `null`.
+String? extractBotAvatarV2OptInKey(String character) {
+  final clean = character.trim().toLowerCase();
+  if (!clean.startsWith('v2-')) return null;
+  final base = clean.substring(3);
+  return kBotAvatarV2CharacterIds.contains(base) ? base : null;
+}
+
+/// True when [character] is an explicit opt-in `v2-*` character ID.
+bool isBotAvatarV2OptInCharacter(String character) =>
+    extractBotAvatarV2OptInKey(character) != null;
+
+/// Strips the `v2-` prefix from an opt-in ID so fallback slime painters and
+/// shape previews inherit the matching character eyes.
+String stripBotAvatarV2Prefix(String character) {
+  final clean = character.trim().toLowerCase();
+  final base = extractBotAvatarV2OptInKey(clean);
+  return base ?? clean;
+}
+
+/// Returns true when [character] (base key or `v2-*` opt-in ID) has a bundled
+/// v2 3D clay character asset.
+bool isBotAvatarV2Character(String character) {
+  final clean = character.trim().toLowerCase();
+  return kBotAvatarV2CharacterIds.contains(clean) ||
+      isBotAvatarV2OptInCharacter(clean);
+}
+
+/// Returns true when [character] is eligible for automatic v2 default rendering
+/// on completely uncustomized non-personal service bots.
+bool isBotAvatarV2AutoCharacter(String character) =>
+    kBotAvatarV2AutoCharacterIds.contains(character.trim().toLowerCase());
+
+BotAvatarV2OptInSpec? findBotAvatarV2OptInCharacter(String id) {
+  final clean = id.trim().toLowerCase();
+  for (final spec in kBotAvatarV2OptInCharacters) {
+    if (spec.id == clean) return spec;
+  }
+  return null;
+}
+
+/// Resolved rendering decision for Bot Avatar v2 vs legacy vector slime.
+class BotAvatarV2RenderPlan {
+  const BotAvatarV2RenderPlan({
+    required this.assetKey,
+    required this.isOptIn,
+    required this.applyShapeAndColor,
+    this.shape = '',
+    this.color = '',
+  });
+
+  final String assetKey;
+  final bool isOptIn;
+  final bool applyShapeAndColor;
+  final String shape;
+  final String color;
+}
+
+/// Single source of truth for deciding whether a bot renders a v2 3D clay
+/// portrait or the legacy vector Slime renderer (1:1 parity with Web):
+/// - **Rule D**: Explicit `v2-*` opt-in -> V2Frame honoring user-chosen `shape`
+///   clip & subtle `color` tint rim.
+/// - **Rule A**: Any explicit legacy customization (`isCustom` or widget
+///   override with non-`v2-*` ID) -> legacy Slime!
+/// - **Rule B**: Personal `role=pickle` / `bui` personas -> never auto-switched.
+/// - **Rule C**: Completely uncustomized non-personal service bots in
+///   `{herdr, grokbot, hermes, muse, claude, openbot}` -> neutral unified V2Frame.
+BotAvatarV2RenderPlan? resolveBotAvatarV2RenderPlan({
+  required String character,
+  required bool isCustom,
+  required String shape,
+  required String color,
+  PeerInfo? peer,
+  bool forceSlime = false,
+  bool hasWidgetOverride = false,
+}) {
+  if (forceSlime) return null;
+  final clean = character.trim().toLowerCase();
+  if (clean.isEmpty) return null;
+
+  final optInKey = extractBotAvatarV2OptInKey(clean);
+  if (optInKey != null) {
+    final cleanShape = shape.trim().toLowerCase();
+    final cleanColor = color.trim().toLowerCase();
+    return BotAvatarV2RenderPlan(
+      assetKey: optInKey,
+      isOptIn: true,
+      applyShapeAndColor: true,
+      shape: cleanShape.isNotEmpty ? cleanShape : 'circle',
+      color: cleanColor.isNotEmpty ? cleanColor : 'slate',
+    );
+  }
+
+  if (isCustom || hasWidgetOverride) return null;
+
+  final peerRole = (peer?.role ?? '').trim().toLowerCase();
+  if (peerRole == 'pickle') return null;
+
+  if (!kBotAvatarV2AutoCharacterIds.contains(clean)) return null;
+
+  return BotAvatarV2RenderPlan(
+    assetKey: clean,
+    isOptIn: false,
+    applyShapeAndColor: false,
+  );
+}
+
+/// Resolves the bundled v2 PNG asset path for [character] (accepts both base
+/// keys like `'herdr'` and opt-in IDs like `'v2-herdr'`), choosing the
 /// full-character portrait (`v2-full/`) for enlarged/profile/picker views
 /// (`>= 64dp` or [preferFullCharacter]) and the tight face-centered crop
 /// (`v2/`) for standard avatar sizes (`<= 52dp`).
@@ -87,7 +276,8 @@ String? botAvatarV2AssetPath(
   required double size,
   bool preferFullCharacter = false,
 }) {
-  final clean = character.trim().toLowerCase();
+  final raw = character.trim().toLowerCase();
+  final clean = extractBotAvatarV2OptInKey(raw) ?? raw;
   if (!kBotAvatarV2CharacterIds.contains(clean)) return null;
   final useFull = preferFullCharacter || size >= 64.0;
   final folder = useFull ? 'v2-full' : 'v2';
@@ -148,12 +338,81 @@ String resolveBotRoleBadge(PeerInfo? peer) {
   return '';
 }
 
-/// Renders one of the 7 bundled Bot Avatar v2 3D clay characters inside a
-/// unified rounded-square neutral frame (`radius 8` at `<= 32dp`, `12` at
-/// `>= 36dp`), with dark/light surface + `1px` rim, optional top-left
-/// same-engine role badge at `>= 36dp`, offline opacity `0.58` preserving full
-/// character identity, zero continuous animation ticker, and graceful fallback
-/// to [fallbackBuilder].
+Path _scaleNormalizedPath(Path normalized100, Size size) {
+  final sx = size.width / 100.0;
+  final sy = size.height / 100.0;
+  final matrix = Float64List.fromList(<double>[
+    sx, 0, 0, 0,
+    0, sy, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
+  ]);
+  return normalized100.transform(matrix);
+}
+
+class _BotAvatarV2ShapeClipper extends CustomClipper<Path> {
+  const _BotAvatarV2ShapeClipper({required this.shapePath});
+
+  final Path shapePath;
+
+  @override
+  Path getClip(Size size) => _scaleNormalizedPath(shapePath, size);
+
+  @override
+  bool shouldReclip(covariant _BotAvatarV2ShapeClipper oldClipper) =>
+      oldClipper.shapePath != shapePath;
+}
+
+class _BotAvatarV2ShapeFramePainter extends CustomPainter {
+  const _BotAvatarV2ShapeFramePainter({
+    required this.shapePath,
+    required this.fillColor,
+    required this.rimColor,
+    required this.strokeWidth,
+  });
+
+  final Path shapePath;
+  final Color fillColor;
+  final Color rimColor;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scaled = _scaleNormalizedPath(shapePath, size);
+    canvas.drawPath(
+      scaled,
+      Paint()
+        ..color = fillColor
+        ..style = PaintingStyle.fill,
+    );
+    canvas.drawPath(
+      scaled,
+      Paint()
+        ..color = rimColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = strokeWidth
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _BotAvatarV2ShapeFramePainter oldDelegate) =>
+      oldDelegate.shapePath != shapePath ||
+      oldDelegate.fillColor != fillColor ||
+      oldDelegate.rimColor != rimColor ||
+      oldDelegate.strokeWidth != strokeWidth;
+}
+
+/// Renders one of the 7 bundled Bot Avatar v2 3D clay characters inside either:
+/// - a unified neutral rounded-square frame (for auto-v2 uncustomized service
+///   bots: `radius 8` at `<= 32dp`, `12` at `>= 36dp`), OR
+/// - a shape-clipped & color-tinted frame (`circle`/`squircle`/`hex`/`badge` +
+///   subtle color tint rim) when the user explicitly opted into a `v2-*`
+///   character in the avatar picker ([applyShapeAndColor] == true).
+///
+/// Includes optional top-left same-engine role badge at `>= 36dp`, offline
+/// opacity `0.58` preserving full character identity, zero continuous animation
+/// ticker, and graceful fallback to [fallbackBuilder].
 class BotAvatarV2CharacterFrame extends StatelessWidget {
   const BotAvatarV2CharacterFrame({
     super.key,
@@ -164,6 +423,12 @@ class BotAvatarV2CharacterFrame extends StatelessWidget {
     this.isOffline = false,
     this.preferFullCharacter = false,
     this.hideRoleBadge = false,
+    this.applyShapeAndColor = false,
+    this.shape = 'circle',
+    this.colorId = '',
+    this.tintSurfaceColor,
+    this.tintRimColor,
+    this.shapePath,
   });
 
   final String character;
@@ -173,6 +438,12 @@ class BotAvatarV2CharacterFrame extends StatelessWidget {
   final bool isOffline;
   final bool preferFullCharacter;
   final bool hideRoleBadge;
+  final bool applyShapeAndColor;
+  final String shape;
+  final String colorId;
+  final Color? tintSurfaceColor;
+  final Color? tintRimColor;
+  final Path? shapePath;
 
   static const Color kDarkSurface = Color(0xFF202938);
   static const Color kDarkRim = Color(0x4794A3B8);
@@ -195,38 +466,98 @@ class BotAvatarV2CharacterFrame extends StatelessWidget {
     if (assetPath == null) return fallbackBuilder();
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final radius = size <= 32.0 ? 8.0 : 12.0;
     final useFull = preferFullCharacter || size >= 64.0;
     final roleBadge = (!hideRoleBadge && size >= 36.0)
         ? resolveBotRoleBadge(peer)
         : '';
 
-    Widget frame = Container(
+    final baseSurface = isDark ? kDarkSurface : kLightSurface;
+    final baseRim = isDark ? kDarkRim : kLightRim;
+    final surfaceColor = (applyShapeAndColor && tintSurfaceColor != null)
+        ? Color.lerp(baseSurface, tintSurfaceColor, isDark ? 0.38 : 0.48)!
+        : baseSurface;
+    final rimColor = (applyShapeAndColor && tintRimColor != null)
+        ? tintRimColor!.withValues(alpha: isDark ? 0.78 : 0.65)
+        : baseRim;
+    final rimWidth = applyShapeAndColor ? 1.5 : 1.0;
+
+    final imageWidget = Image.asset(
+      assetPath,
       width: size,
       height: size,
-      decoration: BoxDecoration(
-        color: isDark ? kDarkSurface : kLightSurface,
-        borderRadius: BorderRadius.circular(radius),
-        border: Border.all(
-          color: isDark ? kDarkRim : kLightRim,
-          width: 1.0,
+      fit: BoxFit.contain,
+      filterQuality: FilterQuality.medium,
+      errorBuilder: (_, _, _) => fallbackBuilder(),
+    );
+
+    Widget frame;
+    if (applyShapeAndColor && shape == 'circle') {
+      frame = Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: surfaceColor,
+          shape: BoxShape.circle,
+          border: Border.all(color: rimColor, width: rimWidth),
         ),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular((radius - 1.0).clamp(0.0, radius)),
-        child: Padding(
-          padding: useFull ? const EdgeInsets.all(2.0) : EdgeInsets.zero,
-          child: Image.asset(
-            assetPath,
-            width: size,
-            height: size,
-            fit: BoxFit.contain,
-            filterQuality: FilterQuality.medium,
-            errorBuilder: (_, _, _) => fallbackBuilder(),
+        child: ClipOval(
+          child: Padding(
+            padding: EdgeInsets.all(useFull ? (size * 0.06) : (size * 0.04)),
+            child: imageWidget,
           ),
         ),
-      ),
-    );
+      );
+    } else if (applyShapeAndColor &&
+        (shape == 'hex' || shape == 'badge') &&
+        shapePath != null) {
+      frame = SizedBox(
+        width: size,
+        height: size,
+        child: CustomPaint(
+          foregroundPainter: _BotAvatarV2ShapeFramePainter(
+            shapePath: shapePath!,
+            fillColor: Colors.transparent,
+            rimColor: rimColor,
+            strokeWidth: rimWidth,
+          ),
+          painter: _BotAvatarV2ShapeFramePainter(
+            shapePath: shapePath!,
+            fillColor: surfaceColor,
+            rimColor: Colors.transparent,
+            strokeWidth: 0,
+          ),
+          child: ClipPath(
+            clipper: _BotAvatarV2ShapeClipper(shapePath: shapePath!),
+            child: Padding(
+              padding: EdgeInsets.all(size * 0.09),
+              child: imageWidget,
+            ),
+          ),
+        ),
+      );
+    } else {
+      final radius = applyShapeAndColor
+          ? (size * 0.26)
+          : (size <= 32.0 ? 8.0 : 12.0);
+      frame = Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: surfaceColor,
+          borderRadius: BorderRadius.circular(radius),
+          border: Border.all(color: rimColor, width: rimWidth),
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(
+            (radius - rimWidth).clamp(0.0, radius),
+          ),
+          child: Padding(
+            padding: useFull ? const EdgeInsets.all(2.0) : EdgeInsets.zero,
+            child: imageWidget,
+          ),
+        ),
+      );
+    }
 
     if (isOffline) {
       frame = Opacity(opacity: 0.58, child: frame);
@@ -274,6 +605,213 @@ class BotAvatarV2CharacterFrame extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Renders the explicit 7-item `3D 캐릭터 (7종)` opt-in grid inside the mobile
+/// avatar picker sheet, keeping `bot_avatar.dart` compact and below its file
+/// size gate.
+class BotAvatarV2OptInPickerSection extends StatelessWidget {
+  const BotAvatarV2OptInPickerSection({
+    super.key,
+    required this.s,
+    required this.selectedCharacter,
+    required this.accentFg,
+    required this.borderCol,
+    required this.cardBg,
+    required this.isDark,
+    required this.textScale,
+    required this.saving,
+    required this.onSelect,
+    required this.avatarBuilder,
+  });
+
+  final AppStrings s;
+  final String selectedCharacter;
+  final Color accentFg;
+  final Color borderCol;
+  final Color cardBg;
+  final bool isDark;
+  final double textScale;
+  final bool saving;
+  final ValueChanged<String> onSelect;
+  final Widget Function(BotAvatarV2OptInSpec spec) avatarBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          s.t('3D 캐릭터 (7종)', '3D Character (7)'),
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 8),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final cols = (constraints.maxWidth / 86).floor().clamp(3, 5);
+            final tileExtent = textScale > 1.15 ? 92.0 : 80.0;
+            return GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: kBotAvatarV2OptInCharacters.length,
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: cols,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                mainAxisExtent: tileExtent,
+              ),
+              itemBuilder: (context, index) {
+                final spec = kBotAvatarV2OptInCharacters[index];
+                final selected = selectedCharacter == spec.id;
+                final label = spec.label(s);
+                return Semantics(
+                  button: true,
+                  selected: selected,
+                  label: label,
+                  child: Material(
+                    color: selected
+                        ? accentFg.withValues(alpha: isDark ? 0.18 : 0.12)
+                        : cardBg,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                    child: InkWell(
+                      key: ValueKey('bot-avatar-char-${spec.id}'),
+                      borderRadius: BorderRadius.circular(AppRadius.sm),
+                      onTap: saving ? null : () => onSelect(spec.id),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                          border: Border.all(
+                            color: selected ? accentFg : borderCol,
+                            width: selected ? 2.0 : 1.0,
+                          ),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 6,
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            avatarBuilder(spec),
+                            const SizedBox(height: 4),
+                            Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: selected ? accentFg : cs.onSurface,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            );
+          },
+        ),
+        const SizedBox(height: 14),
+      ],
+    );
+  }
+}
+
+/// Reusable online/busy/sleep preview state chip for the bot avatar picker.
+class BotAvatarPreviewStateChip extends StatelessWidget {
+  const BotAvatarPreviewStateChip({
+    super.key,
+    required this.s,
+    required this.state,
+    required this.selected,
+    required this.label,
+    required this.dotColor,
+    required this.accentFg,
+    required this.borderCol,
+    required this.isDark,
+    required this.onTap,
+  });
+
+  final AppStrings s;
+  final BotSlimeState state;
+  final bool selected;
+  final String label;
+  final Color dotColor;
+  final Color accentFg;
+  final Color borderCol;
+  final bool isDark;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = selected
+        ? accentFg.withValues(alpha: isDark ? 0.22 : 0.14)
+        : (isDark ? AppColors.darkBg : Colors.white).withValues(alpha: 0.65);
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: s.t('표정 미리보기: $label', 'Preview state: $label'),
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: InkWell(
+          key: ValueKey('bot-avatar-preview-state-${state.name}'),
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                border: Border.all(
+                  color: selected ? accentFg : borderCol,
+                  width: selected ? 1.8 : 1.0,
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: dotColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: selected
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: selected ? accentFg : cs.onSurface,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

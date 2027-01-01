@@ -99,6 +99,8 @@ class BotAvatarV2AssetsAndWebParityTests(unittest.TestCase):
         self.assertIn("CFBundleIconFile", prov)
         self.assertIn("hermes", prov)
         self.assertIn("hubbot-a.png", prov)
+        self.assertIn("NOT itself constitute legal rights clearance", prov)
+        self.assertIn("inspired by", prov)
 
         for name in V2_CHARACTERS:
             for rel in (
@@ -271,18 +273,74 @@ const museOffline = createBotAvatarEl({ id: 'm1', alias: '뮤즈1', status: 'off
 const codexSlime = createBotAvatarEl({ id: 'cx1', alias: 'Codex', status: 'online' }, 'md');
 const hubbotA = createBotAvatarEl({ id: 'hubbot', alias: '허브봇', kind: 'hubbot', status: 'online' }, 'md');
 
+// P1 Rule A: Real A1 explicit customizations MUST stay legacy Slime honoring exact shape & color!
+const a1HermesCustom = createBotAvatarEl({
+  id: 'hermes-a1', alias: 'Hermes-A1', role: 'hermes', status: 'online',
+  avatar_character: 'hermes', avatar_shape: 'hex', avatar_color: 'rose',
+}, 'md');
+const a1OpenbotCustom = createBotAvatarEl({
+  id: 'openbot-mac-sys', alias: 'OpenBot-Mac-시스', role: 'openbot', status: 'online',
+  avatar_character: 'openbot', avatar_shape: '', avatar_color: 'indigo',
+}, 'md');
+const a1PipiCustom = createBotAvatarEl({
+  id: 'pipi-1', alias: 'PiPi', role: 'pickle', status: 'online',
+  avatar_character: 'pickle', avatar_shape: 'squircle', avatar_color: 'indigo',
+}, 'md');
+
+// P1 Rule B: Unselected personal role=pickle peers MUST NOT auto-switch to v2!
+const personalMaradot = createBotAvatarEl({
+  id: 'bik4i087', alias: '마닷', role: 'pickle', status: 'online',
+  avatar_character: '', avatar_shape: '', avatar_color: '',
+}, 'md');
+const personalBui = createBotAvatarEl({
+  id: '2wkjwl4q', alias: '부이', role: 'pickle', status: 'online',
+  avatar_character: '', avatar_shape: '', avatar_color: '',
+}, 'md');
+
+// P1 Rule D: Explicit v2-pickle opt-in renders v2 Dot portrait AND honors explicit shape & color in V2Frame!
+const optInV2PickleHexRose = createBotAvatarEl({
+  id: 'bik4i087', alias: '마닷', role: 'pickle', status: 'online',
+  avatar_character: 'v2-pickle', avatar_shape: 'hex', avatar_color: 'rose',
+}, 'md');
+const optInV2PickleBadgeIndigo = createBotAvatarEl({
+  id: 'bik4i087', alias: '마닷', role: 'pickle', status: 'online',
+  avatar_character: 'v2-pickle', avatar_shape: 'badge', avatar_color: 'indigo',
+}, 'xl');
+
+// Picker payload round-trip checks
+const payloadV2OptIn = buildBotAvatarPayload({ character: 'v2-pickle', shape: 'hex', color: 'rose' });
+const payloadLegacy = buildBotAvatarPayload({ character: 'hermes', shape: 'hex', color: 'rose' });
+
+function findDescendant(node, pred) {
+  if (!node) return null;
+  if (pred(node)) return node;
+  for (const ch of (node.children || [])) {
+    const hit = findDescendant(ch, pred);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function summarize(node) {
   const first = node.children[0];
-  const img = first ? (first.tag === 'img' ? first : (first.children || []).find(c => c.tag === 'img')) : null;
-  const badge = first && first.children ? first.children.find(c => (c.className || '').includes('bot-av-role-badge')) : null;
-  const svgEl = first && first.children ? first.children.find(c => c.tag === 'svg') : null;
+  const img = findDescendant(node, c => c.tag === 'img');
+  const badge = findDescendant(node, c => (c.className || '').includes('bot-av-role-badge'));
+  const svgEl = findDescendant(node, c => c.tag === 'svg' && (c.attrs['class'] || '').includes('slime-svg'));
+  const rimSvg = findDescendant(node, c => c.tag === 'svg' && (c.attrs['class'] || '').includes('bot-av-v2-rim-svg'));
   return {
     wrapClass: node.className,
     v2Attr: node.dataset.botAvatarV2 || '',
     firstClass: first ? first.className : '',
+    v2Styled: first ? (first.dataset.v2Styled || '') : '',
+    v2Shape: first ? (first.dataset.v2Shape || '') : '',
+    v2Color: first ? (first.dataset.v2Color || '') : '',
     imgSrc: img ? img.src : '',
     badgeText: badge ? badge.textContent : '',
     hasSvg: Boolean(svgEl),
+    hasRimSvg: Boolean(rimSvg),
+    slimeChar: svgEl ? svgEl.attrs['data-slime-char'] : '',
+    slimeShape: svgEl ? svgEl.attrs['data-slime-shape'] : '',
+    slimeColor: svgEl ? svgEl.attrs['data-slime-color'] : '',
   };
 }
 
@@ -293,11 +351,21 @@ console.log(JSON.stringify({
   museOffline: summarize(museOffline),
   codexSlime: summarize(codexSlime),
   hubbotA: summarize(hubbotA),
+  a1HermesCustom: summarize(a1HermesCustom),
+  a1OpenbotCustom: summarize(a1OpenbotCustom),
+  a1PipiCustom: summarize(a1PipiCustom),
+  personalMaradot: summarize(personalMaradot),
+  personalBui: summarize(personalBui),
+  optInV2PickleHexRose: summarize(optInV2PickleHexRose),
+  optInV2PickleBadgeIndigo: summarize(optInV2PickleBadgeIndigo),
+  payloadV2OptIn,
+  payloadLegacy,
 }));
 """
         )
         self.assertEqual(res["peersLeadMd"]["imgSrc"], "/assets/bot-avatars/v2/herdr.png")
         self.assertEqual(res["peersLeadMd"]["badgeText"], "P")
+        self.assertEqual(res["peersLeadMd"]["v2Styled"], "")
         self.assertEqual(res["peersLeadSm"]["imgSrc"], "/assets/bot-avatars/v2/herdr.png")
         self.assertEqual(res["peersLeadSm"]["badgeText"], "")
         self.assertEqual(res["grokXl"]["imgSrc"], "/assets/bot-avatars/v2-full/grokbot.png")
@@ -308,6 +376,51 @@ console.log(JSON.stringify({
         self.assertTrue(res["codexSlime"]["hasSvg"])
         self.assertEqual(res["codexSlime"]["imgSrc"], "")
         self.assertEqual(res["hubbotA"]["imgSrc"], "/assets/bot-avatars/hubbot-a.png?v=2")
+
+        # P1 Rule A: All 3 real A1 custom fixtures stay legacy Slime with exact saved shape & color
+        self.assertTrue(res["a1HermesCustom"]["hasSvg"])
+        self.assertEqual(res["a1HermesCustom"]["imgSrc"], "")
+        self.assertEqual(res["a1HermesCustom"]["slimeChar"], "hermes")
+        self.assertEqual(res["a1HermesCustom"]["slimeShape"], "hex")
+        self.assertEqual(res["a1HermesCustom"]["slimeColor"], "rose")
+
+        self.assertTrue(res["a1OpenbotCustom"]["hasSvg"])
+        self.assertEqual(res["a1OpenbotCustom"]["imgSrc"], "")
+        self.assertEqual(res["a1OpenbotCustom"]["slimeChar"], "openbot")
+        self.assertEqual(res["a1OpenbotCustom"]["slimeShape"], "circle")
+        self.assertEqual(res["a1OpenbotCustom"]["slimeColor"], "indigo")
+
+        self.assertTrue(res["a1PipiCustom"]["hasSvg"])
+        self.assertEqual(res["a1PipiCustom"]["imgSrc"], "")
+        self.assertEqual(res["a1PipiCustom"]["slimeChar"], "pickle")
+        self.assertEqual(res["a1PipiCustom"]["slimeShape"], "squircle")
+        self.assertEqual(res["a1PipiCustom"]["slimeColor"], "indigo")
+
+        # P1 Rule B: Personal unselected role=pickle peers stay legacy Slime
+        self.assertTrue(res["personalMaradot"]["hasSvg"])
+        self.assertEqual(res["personalMaradot"]["imgSrc"], "")
+        self.assertEqual(res["personalMaradot"]["slimeChar"], "pickle")
+
+        self.assertTrue(res["personalBui"]["hasSvg"])
+        self.assertEqual(res["personalBui"]["imgSrc"], "")
+        self.assertEqual(res["personalBui"]["slimeChar"], "bui")
+
+        # P1 Rule D: Explicit v2-pickle opt-in renders v2 Dot AND honors explicit shape & color
+        self.assertEqual(res["optInV2PickleHexRose"]["imgSrc"], "/assets/bot-avatars/v2/pickle.png")
+        self.assertEqual(res["optInV2PickleHexRose"]["v2Styled"], "true")
+        self.assertEqual(res["optInV2PickleHexRose"]["v2Shape"], "hex")
+        self.assertEqual(res["optInV2PickleHexRose"]["v2Color"], "rose")
+        self.assertTrue(res["optInV2PickleHexRose"]["hasRimSvg"])
+
+        self.assertEqual(res["optInV2PickleBadgeIndigo"]["imgSrc"], "/assets/bot-avatars/v2-full/pickle.png")
+        self.assertEqual(res["optInV2PickleBadgeIndigo"]["v2Styled"], "true")
+        self.assertEqual(res["optInV2PickleBadgeIndigo"]["v2Shape"], "badge")
+        self.assertEqual(res["optInV2PickleBadgeIndigo"]["v2Color"], "indigo")
+        self.assertTrue(res["optInV2PickleBadgeIndigo"]["hasRimSvg"])
+
+        # Picker payloads round-trip cleanly for both v2-* and legacy
+        self.assertEqual(res["payloadV2OptIn"], {"character": "v2-pickle", "shape": "hex", "color": "rose"})
+        self.assertEqual(res["payloadLegacy"], {"character": "hermes", "shape": "hex", "color": "rose"})
 
 
 class BotAvatarV2BrokerStaticRouteTests(unittest.TestCase):
@@ -415,6 +528,51 @@ class BotAvatarV2BrokerStaticRouteTests(unittest.TestCase):
         st_dotdot, _, b_dotdot = self._raw("GET", "/assets/bot-avatars/v2/../../../etc/passwd")
         self.assertIn(st_dotdot, (400, 401, 404))
         self.assertNotIn(b"root:", b_dotdot)
+
+        # v2-*.png at root must 404 (served under v2/<base>.png & v2-full/<base>.png only)
+        st_root_v2, _, _ = self._raw("GET", "/assets/bot-avatars/v2-pickle.png")
+        self.assertEqual(st_root_v2, 404)
+
+    def test_broker_accepts_explicit_v2_optin_characters_via_avatar_api(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
+        try:
+            reg_body = json.dumps({
+                "pid": 4242,
+                "cwd": "/tmp",
+                "summary": "v2 optin test",
+                "logical_name": "Maradot",
+                "role": "pickle",
+                "bridge_mode": "cloud",
+            })
+            conn.request(
+                "POST",
+                "/register",
+                body=reg_body,
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+            )
+            reg_resp = conn.getresponse()
+            reg = json.loads(reg_resp.read().decode("utf-8"))
+            self.assertEqual(reg_resp.status, 200)
+            peer_id = reg["id"]
+
+            for name in V2_CHARACTERS:
+                opt_in = f"v2-{name}"
+                with self.subTest(opt_in=opt_in):
+                    payload = json.dumps({"character": opt_in, "shape": "hex", "color": "rose"})
+                    conn.request(
+                        "POST",
+                        f"/api/peers/{peer_id}/avatar",
+                        body=payload,
+                        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(parsed["avatar_character"], opt_in)
+                    self.assertEqual(parsed["avatar_shape"], "hex")
+                    self.assertEqual(parsed["avatar_color"], "rose")
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

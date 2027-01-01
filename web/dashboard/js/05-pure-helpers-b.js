@@ -1844,8 +1844,26 @@ const BOT_AVATAR_COLORS = Object.freeze([
  { id: 'slate', nameKo: '슬레이트', nameEn: 'Slate', darkBg: '#1e293b', darkFg: '#e2e8f0', darkRing: '#94a3b8', lightBg: '#e2e8f0', lightFg: '#1e293b', lightRing: '#475569', slime: SLIME_BODY_PALETTES.slate },
 ]);
 const BOT_AVATAR_CHARACTER_IDS = new Set(BOT_AVATAR_CHARACTERS.map(c => c.id));
+const BOT_AVATAR_V2_OPTIN_CHARACTERS = Object.freeze([
+ { id: 'v2-herdr', baseId: 'herdr', nameKo: 'Herdr · 3D', nameEn: 'Herdr · 3D', defaultColor: 'ocean' },
+ { id: 'v2-grokbot', baseId: 'grokbot', nameKo: 'GrokBot · 3D', nameEn: 'GrokBot · 3D', defaultColor: 'indigo' },
+ { id: 'v2-hermes', baseId: 'hermes', nameKo: '헤르메스 · 3D', nameEn: 'Hermes · 3D', defaultColor: 'ocean' },
+ { id: 'v2-muse', baseId: 'muse', nameKo: 'Muse · 3D', nameEn: 'Muse · 3D', defaultColor: 'mint' },
+ { id: 'v2-claude', baseId: 'claude', nameKo: 'Claude · 3D', nameEn: 'Claude · 3D', defaultColor: 'amber' },
+ { id: 'v2-openbot', baseId: 'openbot', nameKo: 'OpenBot · 3D', nameEn: 'OpenBot · 3D', defaultColor: 'coral' },
+ { id: 'v2-pickle', baseId: 'pickle', nameKo: '피클(Dot) · 3D', nameEn: 'Pickle (Dot) · 3D', defaultColor: 'mint' },
+]);
+const BOT_AVATAR_V2_OPTIN_IDS = new Set(BOT_AVATAR_V2_OPTIN_CHARACTERS.map(c => c.id));
 const BOT_AVATAR_SHAPE_IDS = new Set(BOT_AVATAR_SHAPES.map(s => s.id));
 const BOT_AVATAR_COLOR_IDS = new Set(BOT_AVATAR_COLORS.map(c => c.id));
+function isValidBotAvatarCharacterId(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_CHARACTER_IDS.has(key) || BOT_AVATAR_V2_OPTIN_IDS.has(key);
+}
+function stripBotAvatarV2Prefix(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_V2_OPTIN_IDS.has(key) ? key.slice(3) : key;
+}
 function botAvatarHash(seed) {
  const str = String(seed == null ? '' : seed);
  let h = 2166136261;
@@ -1931,18 +1949,21 @@ function resolveBotAvatar(peer) {
  const rawChar = String(peer.avatar_character || '').trim().toLowerCase();
  const rawShape = String(peer.avatar_shape || '').trim().toLowerCase();
  const rawColor = String(peer.avatar_color || '').trim().toLowerCase();
- const explicitCharacter = BOT_AVATAR_CHARACTER_IDS.has(rawChar) ? rawChar : '';
+ const explicitCharacter = isValidBotAvatarCharacterId(rawChar) ? rawChar : '';
  const explicitShape = BOT_AVATAR_SHAPE_IDS.has(rawShape) ? rawShape : '';
  const explicitColor = BOT_AVATAR_COLOR_IDS.has(rawColor) ? rawColor : '';
  const auto = inferDefaultBotAvatar(peer);
  const character = explicitCharacter || auto.character;
  const shape = explicitShape || 'circle';
  const color = explicitColor || auto.color;
+ const imageUrl = BOT_AVATAR_V2_OPTIN_IDS.has(character)
+  ? ('/assets/bot-avatars/v2/' + character.slice(3) + '.png')
+  : ('/assets/bot-avatars/' + character + '.png');
  return {
   character,
   shape,
   color,
-  imageUrl: '/assets/bot-avatars/' + character + '.png',
+  imageUrl,
   isCustom: Boolean(explicitCharacter || explicitShape || explicitColor),
   autoCharacter: auto.character,
   autoShape: 'circle',
@@ -1958,7 +1979,7 @@ function buildBotAvatarPayload(draft = {}) {
  const s = String(d.shape || '').trim().toLowerCase();
  const col = String(d.color || '').trim().toLowerCase();
  return {
-  character: BOT_AVATAR_CHARACTER_IDS.has(c) ? c : '',
+  character: isValidBotAvatarCharacterId(c) ? c : '',
   shape: BOT_AVATAR_SHAPE_IDS.has(s) ? s : '',
   color: BOT_AVATAR_COLOR_IDS.has(col) ? col : '',
  };

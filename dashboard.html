@@ -4292,12 +4292,25 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .bot-avatar-img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 .bot-av--concept-a{padding:0}
 .bot-av--concept-a .bot-av-inner{padding:0}
-.bot-av-v2-frame{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:12px;background:#202938;border:1px solid rgba(148,163,184,.28);box-sizing:border-box;overflow:visible;transition:opacity 120ms ease-out}
-:root[data-theme="light"] .bot-av-v2-frame{background:#F3F5F7;border-color:rgba(15,23,42,.14)}
-.bot-av--xs .bot-av-v2-frame,.bot-av--sm .bot-av-v2-frame,.kt-avatar.has-bot-av .bot-av--v2 .bot-av-v2-frame{border-radius:8px}
-.bot-av--md .bot-av-v2-frame,.bot-av--lg .bot-av-v2-frame,.bot-av--xl .bot-av-v2-frame,.ktm-room-av.has-bot-av .bot-av--v2 .bot-av-v2-frame{border-radius:12px}
+.bot-av-v2-frame{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:12px;background:transparent;border:none;box-sizing:border-box;overflow:visible;transition:opacity 120ms ease-out}
+.bot-av-v2-clip{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:12px;background:#202938;border:1px solid rgba(148,163,184,.28);box-sizing:border-box;overflow:hidden}
+:root[data-theme="light"] .bot-av-v2-clip{background:#F3F5F7;border-color:rgba(15,23,42,.14)}
+.bot-av--xs .bot-av-v2-clip,.bot-av--sm .bot-av-v2-clip,.kt-avatar.has-bot-av .bot-av--v2 .bot-av-v2-clip{border-radius:8px}
+.bot-av--md .bot-av-v2-clip,.bot-av--lg .bot-av-v2-clip,.bot-av--xl .bot-av-v2-clip,.ktm-room-av.has-bot-av .bot-av--v2 .bot-av-v2-clip{border-radius:12px}
+/* Explicit v2-* opt-in styled frames honor user-selected shape clip + subtle color tint rim */
+.bot-av-v2-frame--styled{color:var(--v2-rim-dark,rgba(148,163,184,.65))}
+:root[data-theme="light"] .bot-av-v2-frame--styled{color:var(--v2-rim-light,rgba(15,23,42,.42))}
+.bot-av-v2-frame--styled .bot-av-v2-clip{background:color-mix(in srgb,var(--v2-tint-dark,#202938) 38%,#202938);border:1.5px solid color-mix(in srgb,var(--v2-rim-dark,#94a3b8) 72%,transparent)}
+:root[data-theme="light"] .bot-av-v2-frame--styled .bot-av-v2-clip{background:color-mix(in srgb,var(--v2-tint-light,#F3F5F7) 48%,#F3F5F7);border-color:color-mix(in srgb,var(--v2-rim-light,#475569) 62%,transparent)}
+.bot-av-v2-shape--circle .bot-av-v2-clip{border-radius:50% !important}
+.bot-av-v2-shape--squircle .bot-av-v2-clip{border-radius:26% !important}
+.bot-av-v2-shape--hex .bot-av-v2-clip{border-radius:0 !important;border-color:transparent !important;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,8 C59,8 78,19 85,27 C91,34 91,42 91,50 C91,58 91,66 85,73 C78,81 59,92 50,92 C41,92 22,81 15,73 C9,66 9,58 9,50 C9,42 9,34 15,27 C22,19 41,8 50,8 Z' fill='%23000'/%3E%3C/svg%3E");mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,8 C59,8 78,19 85,27 C91,34 91,42 91,50 C91,58 91,66 85,73 C78,81 59,92 50,92 C41,92 22,81 15,73 C9,66 9,58 9,50 C9,42 9,34 15,27 C22,19 41,8 50,8 Z' fill='%23000'/%3E%3C/svg%3E");-webkit-mask-size:100% 100%;mask-size:100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+.bot-av-v2-shape--badge .bot-av-v2-clip{border-radius:0 !important;border-color:transparent !important;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,9 C59,9 64,15 71,16 C79,17 85,23 85,31 C85,38 91,43 91,50 C91,57 85,62 85,69 C85,77 79,83 71,84 C64,85 59,91 50,91 C41,91 36,85 29,84 C21,83 15,77 15,69 C15,62 9,57 9,50 C9,43 15,38 15,31 C15,23 21,17 29,16 C36,15 41,9 50,9 Z' fill='%23000'/%3E%3C/svg%3E");mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,9 C59,9 64,15 71,16 C79,17 85,23 85,31 C85,38 91,43 91,50 C91,57 85,62 85,69 C85,77 79,83 71,84 C64,85 59,91 50,91 C41,91 36,85 29,84 C21,83 15,77 15,69 C15,62 9,57 9,50 C9,43 15,38 15,31 C15,23 21,17 29,16 C36,15 41,9 50,9 Z' fill='%23000'/%3E%3C/svg%3E");-webkit-mask-size:100% 100%;mask-size:100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+.bot-av-v2-rim-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;opacity:.82}
 .bot-av-v2-img{width:100%;height:100%;object-fit:contain;border-radius:inherit;display:block;pointer-events:none}
 .bot-av-v2-frame--full .bot-av-v2-img{padding:2px;box-sizing:border-box}
+.bot-av-v2-frame--styled.bot-av-v2-shape--hex .bot-av-v2-img,.bot-av-v2-frame--styled.bot-av-v2-shape--badge .bot-av-v2-img{padding:9%;box-sizing:border-box}
+.bot-av-v2-frame--styled.bot-av-v2-shape--circle .bot-av-v2-img{padding:4%;box-sizing:border-box}
 .bot-av-v2-frame.is-offline{opacity:.58}
 .bot-av-role-badge{position:absolute;top:-3px;left:-3px;min-width:15px;height:15px;padding:0 3.5px;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;font-size:9.5px;font-weight:800;line-height:1;letter-spacing:-.02em;background:#0f172a;color:#f8fafc;border:1.5px solid #0b101a;box-sizing:border-box;pointer-events:none;z-index:2}
 :root[data-theme="light"] .bot-av-role-badge{background:#1e293b;color:#ffffff;border-color:#ffffff}
@@ -13515,8 +13528,26 @@ const BOT_AVATAR_COLORS = Object.freeze([
  { id: 'slate', nameKo: '슬레이트', nameEn: 'Slate', darkBg: '#1e293b', darkFg: '#e2e8f0', darkRing: '#94a3b8', lightBg: '#e2e8f0', lightFg: '#1e293b', lightRing: '#475569', slime: SLIME_BODY_PALETTES.slate },
 ]);
 const BOT_AVATAR_CHARACTER_IDS = new Set(BOT_AVATAR_CHARACTERS.map(c => c.id));
+const BOT_AVATAR_V2_OPTIN_CHARACTERS = Object.freeze([
+ { id: 'v2-herdr', baseId: 'herdr', nameKo: 'Herdr · 3D', nameEn: 'Herdr · 3D', defaultColor: 'ocean' },
+ { id: 'v2-grokbot', baseId: 'grokbot', nameKo: 'GrokBot · 3D', nameEn: 'GrokBot · 3D', defaultColor: 'indigo' },
+ { id: 'v2-hermes', baseId: 'hermes', nameKo: '헤르메스 · 3D', nameEn: 'Hermes · 3D', defaultColor: 'ocean' },
+ { id: 'v2-muse', baseId: 'muse', nameKo: 'Muse · 3D', nameEn: 'Muse · 3D', defaultColor: 'mint' },
+ { id: 'v2-claude', baseId: 'claude', nameKo: 'Claude · 3D', nameEn: 'Claude · 3D', defaultColor: 'amber' },
+ { id: 'v2-openbot', baseId: 'openbot', nameKo: 'OpenBot · 3D', nameEn: 'OpenBot · 3D', defaultColor: 'coral' },
+ { id: 'v2-pickle', baseId: 'pickle', nameKo: '피클(Dot) · 3D', nameEn: 'Pickle (Dot) · 3D', defaultColor: 'mint' },
+]);
+const BOT_AVATAR_V2_OPTIN_IDS = new Set(BOT_AVATAR_V2_OPTIN_CHARACTERS.map(c => c.id));
 const BOT_AVATAR_SHAPE_IDS = new Set(BOT_AVATAR_SHAPES.map(s => s.id));
 const BOT_AVATAR_COLOR_IDS = new Set(BOT_AVATAR_COLORS.map(c => c.id));
+function isValidBotAvatarCharacterId(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_CHARACTER_IDS.has(key) || BOT_AVATAR_V2_OPTIN_IDS.has(key);
+}
+function stripBotAvatarV2Prefix(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_V2_OPTIN_IDS.has(key) ? key.slice(3) : key;
+}
 function botAvatarHash(seed) {
  const str = String(seed == null ? '' : seed);
  let h = 2166136261;
@@ -13602,18 +13633,21 @@ function resolveBotAvatar(peer) {
  const rawChar = String(peer.avatar_character || '').trim().toLowerCase();
  const rawShape = String(peer.avatar_shape || '').trim().toLowerCase();
  const rawColor = String(peer.avatar_color || '').trim().toLowerCase();
- const explicitCharacter = BOT_AVATAR_CHARACTER_IDS.has(rawChar) ? rawChar : '';
+ const explicitCharacter = isValidBotAvatarCharacterId(rawChar) ? rawChar : '';
  const explicitShape = BOT_AVATAR_SHAPE_IDS.has(rawShape) ? rawShape : '';
  const explicitColor = BOT_AVATAR_COLOR_IDS.has(rawColor) ? rawColor : '';
  const auto = inferDefaultBotAvatar(peer);
  const character = explicitCharacter || auto.character;
  const shape = explicitShape || 'circle';
  const color = explicitColor || auto.color;
+ const imageUrl = BOT_AVATAR_V2_OPTIN_IDS.has(character)
+  ? ('/assets/bot-avatars/v2/' + character.slice(3) + '.png')
+  : ('/assets/bot-avatars/' + character + '.png');
  return {
   character,
   shape,
   color,
-  imageUrl: '/assets/bot-avatars/' + character + '.png',
+  imageUrl,
   isCustom: Boolean(explicitCharacter || explicitShape || explicitColor),
   autoCharacter: auto.character,
   autoShape: 'circle',
@@ -13629,7 +13663,7 @@ function buildBotAvatarPayload(draft = {}) {
  const s = String(d.shape || '').trim().toLowerCase();
  const col = String(d.color || '').trim().toLowerCase();
  return {
-  character: BOT_AVATAR_CHARACTER_IDS.has(c) ? c : '',
+  character: isValidBotAvatarCharacterId(c) ? c : '',
   shape: BOT_AVATAR_SHAPE_IDS.has(s) ? s : '',
   color: BOT_AVATAR_COLOR_IDS.has(col) ? col : '',
  };
@@ -14060,6 +14094,17 @@ const BOT_AVATAR_V2_CHARACTER_LIST = Object.freeze([
  'pickle',
 ]);
 const BOT_AVATAR_V2_CHARACTER_IDS = new Set(BOT_AVATAR_V2_CHARACTER_LIST);
+// Only completely uncustomized non-personal service bots auto-default to v2.
+// Personal personas (role=pickle / bui) stay on legacy default unless the user
+// explicitly selects 'v2-pickle' in the avatar picker.
+const BOT_AVATAR_V2_AUTO_CHARACTER_IDS = new Set([
+ 'herdr',
+ 'grokbot',
+ 'hermes',
+ 'muse',
+ 'claude',
+ 'openbot',
+]);
 const BOT_AVATAR_V2_SIZE_PX = Object.freeze({
  xs: 22,
  sm: 28,
@@ -14068,9 +14113,64 @@ const BOT_AVATAR_V2_SIZE_PX = Object.freeze({
  xl: 76,
 });
 
+function extractBotAvatarV2OptInKey(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ if (!key.startsWith('v2-')) return '';
+ const base = key.slice(3);
+ return BOT_AVATAR_V2_CHARACTER_IDS.has(base) ? base : '';
+}
+
+function isBotAvatarV2OptInCharacter(charId) {
+ return Boolean(extractBotAvatarV2OptInKey(charId));
+}
+
 function isBotAvatarV2Character(charId) {
  const key = String(charId || '').trim().toLowerCase();
- return BOT_AVATAR_V2_CHARACTER_IDS.has(key);
+ return BOT_AVATAR_V2_CHARACTER_IDS.has(key) || isBotAvatarV2OptInCharacter(key);
+}
+
+function isBotAvatarV2AutoCharacter(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_V2_AUTO_CHARACTER_IDS.has(key);
+}
+
+// Single source of truth for deciding whether a peer renders v2 3D clay vs legacy Slime:
+//   Rule D: Explicit 'v2-*' opt-in -> V2Frame honoring user-chosen shape & color tint rim.
+//   Rule A: Any explicit legacy customization (resolved.isCustom && not v2-*) -> legacy Slime!
+//   Rule B: Personal role=pickle / bui personas -> NEVER auto-switched to v2.
+//   Rule C: Uncustomized non-personal service bot in {herdr,grokbot,hermes,muse,claude,openbot}
+//           -> neutral unified V2Frame.
+function resolveBotAvatarV2RenderPlan(peer, resolved, opts = {}) {
+ if (opts && opts.forceSlime) return null;
+ if (!resolved || typeof resolved !== 'object') return null;
+ const charId = String(resolved.character || '').trim().toLowerCase();
+ if (!charId) return null;
+
+ const optInKey = extractBotAvatarV2OptInKey(charId);
+ if (optInKey) {
+  return {
+   assetKey: optInKey,
+   isOptIn: true,
+   applyShapeAndColor: true,
+   shape: String(resolved.shape || 'circle').trim().toLowerCase() || 'circle',
+   color: String(resolved.color || 'slate').trim().toLowerCase() || 'slate',
+  };
+ }
+
+ if (resolved.isCustom) return null;
+
+ const peerRole = String((peer && peer.role) || '').trim().toLowerCase();
+ if (peerRole === 'pickle') return null;
+
+ if (!BOT_AVATAR_V2_AUTO_CHARACTER_IDS.has(charId)) return null;
+
+ return {
+  assetKey: charId,
+  isOptIn: false,
+  applyShapeAndColor: false,
+  shape: '',
+  color: '',
+ };
 }
 
 function botAvatarSizeToPx(size) {
@@ -14086,7 +14186,8 @@ function botAvatarV2UsesFullVariant(size, opts = {}) {
 }
 
 function getBotAvatarV2ImageUrl(charId, opts = {}) {
- const key = String(charId || '').trim().toLowerCase();
+ const raw = String(charId || '').trim().toLowerCase();
+ const key = extractBotAvatarV2OptInKey(raw) || raw;
  if (!BOT_AVATAR_V2_CHARACTER_IDS.has(key)) return '';
  const useFull = botAvatarV2UsesFullVariant(opts && opts.size, opts);
  return (useFull ? '/assets/bot-avatars/v2-full/' : '/assets/bot-avatars/v2/') + key + '.png';
@@ -14134,28 +14235,79 @@ function resolveBotRoleBadge(peer) {
 }
 
 function createBotAvatarV2Node(peer, resolved, size, slimeState, seed, opts = {}) {
+ const plan = (opts && opts.v2Plan) || resolveBotAvatarV2RenderPlan(peer, resolved, opts);
+ const assetKey = plan ? plan.assetKey : (extractBotAvatarV2OptInKey(resolved.character) || resolved.character);
+ const applyStyled = Boolean(plan && plan.applyShapeAndColor);
+ const styledShape = applyStyled ? (plan.shape || 'circle') : '';
+ const styledColor = applyStyled ? (plan.color || 'slate') : '';
  const px = opts && Number.isFinite(Number(opts.px)) ? Number(opts.px) : botAvatarSizeToPx(size);
  const useFull = botAvatarV2UsesFullVariant(size, opts);
- const src = getBotAvatarV2ImageUrl(resolved.character, { size, px, full: useFull });
- const frame = el('span', 'bot-av-v2-frame' + (useFull ? ' bot-av-v2-frame--full' : ' bot-av-v2-frame--face') + (slimeState === 'offline' ? ' is-offline' : ''));
- frame.dataset.v2Char = resolved.character;
+ const src = getBotAvatarV2ImageUrl(assetKey, { size, px, full: useFull });
+ const frameCls = [
+  'bot-av-v2-frame',
+  useFull ? 'bot-av-v2-frame--full' : 'bot-av-v2-frame--face',
+  slimeState === 'offline' ? 'is-offline' : '',
+  applyStyled ? 'bot-av-v2-frame--styled' : '',
+  applyStyled ? ('bot-av-v2-shape--' + styledShape) : '',
+  applyStyled ? ('bot-av-v2-color--' + styledColor) : '',
+ ].filter(Boolean).join(' ');
+ const frame = el('span', frameCls);
+ frame.dataset.v2Char = assetKey;
  frame.dataset.v2Variant = useFull ? 'full' : 'face';
+ if (applyStyled) {
+  frame.dataset.v2Styled = 'true';
+  frame.dataset.v2Shape = styledShape;
+  frame.dataset.v2Color = styledColor;
+  const colMeta = (typeof BOT_AVATAR_COLORS !== 'undefined' && Array.isArray(BOT_AVATAR_COLORS))
+   ? BOT_AVATAR_COLORS.find(c => c.id === styledColor)
+   : null;
+  if (colMeta && frame.style && typeof frame.style.setProperty === 'function') {
+   frame.style.setProperty('--v2-rim-dark', colMeta.darkRing);
+   frame.style.setProperty('--v2-rim-light', colMeta.lightRing);
+   frame.style.setProperty('--v2-tint-dark', colMeta.darkBg);
+   frame.style.setProperty('--v2-tint-light', colMeta.lightBg);
+  }
+ }
 
+ const clip = el('span', 'bot-av-v2-clip');
  const img = document.createElement('img');
  img.src = src;
  img.className = 'bot-av-v2-img';
- img.alt = (peer && (peer.alias || peer.display_name || peer.id)) ? String(peer.alias || peer.display_name || peer.id) : resolved.character;
+ img.alt = (peer && (peer.alias || peer.display_name || peer.id)) ? String(peer.alias || peer.display_name || peer.id) : assetKey;
  img.decoding = 'async';
  img.referrerPolicy = 'no-referrer';
  img.addEventListener('error', () => {
   if (!frame.isConnected) return;
   const fallbackWrap = el('span', 'bot-av-inner');
   if (typeof createBotSlimeSvg === 'function') {
-   fallbackWrap.append(createBotSlimeSvg(resolved, { state: slimeState, seed }));
+   const fallbackResolved = Object.assign({}, resolved, { character: assetKey });
+   fallbackWrap.append(createBotSlimeSvg(fallbackResolved, { state: slimeState, seed }));
   }
   frame.replaceWith(fallbackWrap);
  });
- frame.append(img);
+ clip.append(img);
+ frame.append(clip);
+
+ // For hex/badge opt-in shapes, draw a crisp vector rim along the exact canonical silhouette path
+ if (applyStyled && (styledShape === 'hex' || styledShape === 'badge') && typeof svg === 'function' && typeof getSlimeBodyShape === 'function') {
+  const shapeSpec = getSlimeBodyShape(styledShape);
+  if (shapeSpec && shapeSpec.d) {
+   const rimSvg = svg('svg', {
+    class: 'bot-av-v2-rim-svg',
+    viewBox: '0 0 100 100',
+    'aria-hidden': 'true',
+    focusable: 'false',
+   });
+   rimSvg.append(svg('path', {
+    d: shapeSpec.d,
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '3.4',
+    'stroke-linejoin': 'round',
+   }));
+   frame.append(rimSvg);
+  }
+ }
 
  if (px >= 36 && !(opts && opts.hideRoleBadge)) {
   const badgeCode = resolveBotRoleBadge(peer);
@@ -56216,7 +56368,7 @@ function syncR5StaticLang() {
  }
 
  function createSlimeSvgEl(charId, colorId, slimeState = 'online', seed = '', shapeId = 'squircle') {
-  const normChar = String(charId || '').trim().toLowerCase();
+  const normChar = typeof stripBotAvatarV2Prefix === 'function' ? stripBotAvatarV2Prefix(charId) : String(charId || '').trim().toLowerCase();
   const normShape = String(shapeId || '').trim().toLowerCase();
   const normColor = String(colorId || '').trim().toLowerCase();
   const safeChar = BOT_AVATAR_CHARACTER_IDS.has(normChar) ? normChar : 'openbot';
@@ -56252,7 +56404,7 @@ function syncR5StaticLang() {
  }
 
  function renderTopologySlime(defsTarget, charId, colorId, slimeState = 'online', seed = '', opts = {}) {
-  const normChar = String(charId || '').trim().toLowerCase();
+  const normChar = typeof stripBotAvatarV2Prefix === 'function' ? stripBotAvatarV2Prefix(charId) : String(charId || '').trim().toLowerCase();
   const normColor = String(colorId || '').trim().toLowerCase();
   const normShape = opts && typeof opts.shape === 'string' ? opts.shape.trim().toLowerCase() : '';
   const safeChar = BOT_AVATAR_CHARACTER_IDS.has(normChar) ? normChar : 'openbot';
@@ -56384,11 +56536,15 @@ function syncR5StaticLang() {
    wrap.append(createHubBotConceptAImg(resolved, slimeState, seed));
    return wrap;
   }
-  if (!(opts && opts.forceSlime) && typeof isBotAvatarV2Character === 'function' && isBotAvatarV2Character(resolved.character) && typeof createBotAvatarV2Node === 'function') {
+  const v2Plan = typeof resolveBotAvatarV2RenderPlan === 'function'
+   ? resolveBotAvatarV2RenderPlan(peer, resolved, opts)
+   : null;
+  if (v2Plan && typeof createBotAvatarV2Node === 'function') {
    const useFull = typeof botAvatarV2UsesFullVariant === 'function' ? botAvatarV2UsesFullVariant(sz, opts) : (sz === 'xl');
    wrap.classList.add('bot-av--v2', useFull ? 'bot-av--v2-full' : 'bot-av--v2-face');
+   if (v2Plan.isOptIn) wrap.classList.add('bot-av--v2-optin');
    wrap.dataset.botAvatarV2 = useFull ? 'full' : 'face';
-   wrap.append(createBotAvatarV2Node(peer, resolved, sz, slimeState, seed, opts));
+   wrap.append(createBotAvatarV2Node(peer, resolved, sz, slimeState, seed, Object.assign({}, opts, { v2Plan })));
    return wrap;
   }
   const inner = el('span', 'bot-av-inner');
@@ -56406,6 +56562,10 @@ function syncR5StaticLang() {
  let botAvSaving = false;
 
  function botAvCharLabel(id) {
+  if (typeof BOT_AVATAR_V2_OPTIN_CHARACTERS !== 'undefined') {
+   const v2 = BOT_AVATAR_V2_OPTIN_CHARACTERS.find(x => x.id === id);
+   if (v2) return t(v2.nameKo, v2.nameEn);
+  }
   const c = BOT_AVATAR_CHARACTERS.find(x => x.id === id);
   return c ? t(c.nameKo, c.nameEn) : id;
  }
@@ -56466,6 +56626,7 @@ function syncR5StaticLang() {
   const shapeRow = $('botAvShapeRow');
   if (shapeRow) {
    shapeRow.replaceChildren();
+   const shapePreviewChar = typeof stripBotAvatarV2Prefix === 'function' ? stripBotAvatarV2Prefix(resolved.character) : resolved.character;
    for (const sh of BOT_AVATAR_SHAPES) {
     const isSel = activeShape === sh.id;
     const btn = el('button', 'bot-av-shape-btn');
@@ -56475,7 +56636,7 @@ function syncR5StaticLang() {
     btn.setAttribute('aria-label', t(sh.nameKo + ' 모양 선택', 'Select ' + sh.nameEn + ' shape'));
     const shapeSlime = el('span', 'bot-av-shape-slime');
     shapeSlime.setAttribute('aria-hidden', 'true');
-    shapeSlime.append(createBotSlimeSvg({ character: resolved.character, shape: sh.id, color: activeColor }, { state: botAvPreviewState, seed: 'shape-btn:' + sh.id }));
+    shapeSlime.append(createBotSlimeSvg({ character: shapePreviewChar, shape: sh.id, color: activeColor }, { state: botAvPreviewState, seed: 'shape-btn:' + sh.id }));
     btn.append(shapeSlime, el('span', '', t(sh.nameKo, sh.nameEn)));
     btn.addEventListener('click', () => {
      botAvDraft.shape = sh.id;
@@ -56489,18 +56650,13 @@ function syncR5StaticLang() {
   if (charGrid) {
    charGrid.replaceChildren();
    const autoSelected = !botAvDraft.character;
+   const autoPeer = Object.assign({}, peer, { avatar_character: '', avatar_shape: '', avatar_color: '' });
    const autoTile = el('button', 'bot-av-char-tile');
    autoTile.type = 'button';
    autoTile.dataset.avChar = '';
    autoTile.setAttribute('aria-pressed', String(autoSelected));
    autoTile.setAttribute('aria-label', t('자동 캐릭터 선택 (' + botAvCharLabel(resolved.autoCharacter) + ')', 'Auto character (' + botAvCharLabel(resolved.autoCharacter) + ')'));
-   const autoAv = createBotAvatarEl(peer, 'lg', {
-    resolved: Object.assign({}, resolved, {
-     character: resolved.autoCharacter,
-     shape: activeShape,
-     color: activeColor,
-     imageUrl: '/assets/bot-avatars/' + resolved.autoCharacter + '.png',
-    }),
+   const autoAv = createBotAvatarEl(autoPeer, 'lg', {
     state: botAvPreviewState,
     full: true,
     hideRoleBadge: true,
@@ -56513,6 +56669,38 @@ function syncR5StaticLang() {
    });
    charGrid.append(autoTile);
 
+   if (typeof BOT_AVATAR_V2_OPTIN_CHARACTERS !== 'undefined') {
+    for (const v2Ch of BOT_AVATAR_V2_OPTIN_CHARACTERS) {
+     const isSel = botAvDraft.character === v2Ch.id;
+     const tile = el('button', 'bot-av-char-tile bot-av-char-tile--v2');
+     tile.type = 'button';
+     tile.dataset.avChar = v2Ch.id;
+     tile.setAttribute('aria-pressed', String(isSel));
+     tile.setAttribute('aria-label', t(v2Ch.nameKo + ' 3D 캐릭터 선택', 'Select ' + v2Ch.nameEn + ' 3D character'));
+     const tileWrap = el('span', 'bot-av-char-slime');
+     tileWrap.setAttribute('aria-hidden', 'true');
+     const v2TileAv = createBotAvatarEl(peer, 'lg', {
+      resolved: Object.assign({}, resolved, {
+       character: v2Ch.id,
+       shape: activeShape,
+       color: activeColor,
+       isCustom: true,
+       explicitCharacter: v2Ch.id,
+      }),
+      state: botAvPreviewState,
+      full: true,
+      hideRoleBadge: true,
+     });
+     if (v2TileAv) tileWrap.append(v2TileAv);
+     tile.append(tileWrap, el('span', 'bot-av-char-name', t(v2Ch.nameKo, v2Ch.nameEn)));
+     tile.addEventListener('click', () => {
+      botAvDraft.character = v2Ch.id;
+      renderBotAvatarDialog(true, '[data-av-char="' + v2Ch.id + '"]');
+     });
+     charGrid.append(tile);
+    }
+   }
+
    for (const ch of BOT_AVATAR_CHARACTERS) {
     const isSel = botAvDraft.character === ch.id;
     const tile = el('button', 'bot-av-char-tile');
@@ -56522,17 +56710,7 @@ function syncR5StaticLang() {
     tile.setAttribute('aria-label', t(ch.nameKo + ' 캐릭터 선택', 'Select ' + ch.nameEn + ' character'));
     const slimeWrap = el('span', 'bot-av-char-slime');
     slimeWrap.setAttribute('aria-hidden', 'true');
-    if (typeof isBotAvatarV2Character === 'function' && isBotAvatarV2Character(ch.id)) {
-     const v2TileAv = createBotAvatarEl(peer, 'lg', {
-      resolved: Object.assign({}, resolved, { character: ch.id, shape: activeShape, color: activeColor }),
-      state: botAvPreviewState,
-      full: true,
-      hideRoleBadge: true,
-     });
-     if (v2TileAv) slimeWrap.append(v2TileAv);
-    } else {
-     slimeWrap.append(createBotSlimeSvg({ character: ch.id, shape: activeShape, color: activeColor }, { state: botAvPreviewState, seed: 'picker:' + ch.id }));
-    }
+    slimeWrap.append(createBotSlimeSvg({ character: ch.id, shape: activeShape, color: activeColor }, { state: botAvPreviewState, seed: 'picker:' + ch.id }));
     tile.append(slimeWrap, el('span', 'bot-av-char-name', t(ch.nameKo, ch.nameEn)));
     tile.addEventListener('click', () => {
      botAvDraft.character = ch.id;
@@ -56589,8 +56767,9 @@ function syncR5StaticLang() {
   const peer = peers().find(p => p.id === peerId);
   if (!peer || isHuman(peer)) return;
   botAvPeerId = peer.id;
+  const rawPeerChar = text(peer.avatar_character).trim().toLowerCase();
   botAvDraft = {
-   character: BOT_AVATAR_CHARACTER_IDS.has(text(peer.avatar_character).trim().toLowerCase()) ? text(peer.avatar_character).trim().toLowerCase() : '',
+   character: isValidBotAvatarCharacterId(rawPeerChar) ? rawPeerChar : '',
    shape: BOT_AVATAR_SHAPE_IDS.has(text(peer.avatar_shape).trim().toLowerCase()) ? text(peer.avatar_shape).trim().toLowerCase() : '',
    color: BOT_AVATAR_COLOR_IDS.has(text(peer.avatar_color).trim().toLowerCase()) ? text(peer.avatar_color).trim().toLowerCase() : '',
   };
