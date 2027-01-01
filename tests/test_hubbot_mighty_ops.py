@@ -1960,7 +1960,16 @@ class BotReportDigestionTests(MightyOpsTestCase):
         self.create_peer("ceo", role="human")
         bot = self.create_peer("Hunter")
         self.rust.bot_report_status = 503
-        self.rust.bot_report_payload = {"ok": False, "error": "boom"}
+        # Explicit typed G1-B Rust 503 backpressure rejection proves the sidecar
+        # did not stage the report (untyped proxy 503s stay in durable `unknown`
+        # reconciliation so a proxy error after stage commit never double-relays).
+        self.rust.bot_report_payload = {
+            "ok": False,
+            "accepted": False,
+            "staged": False,
+            "digested": False,
+            "reason": "backpressure_capacity",
+        }
         outreach_id = self.outreach(bot)
 
         self.bot_reply(bot, outreach_id, "Task #8은 완료했습니다.")
