@@ -408,6 +408,49 @@ class Issue516RoomsHiddenFilterTests(unittest.TestCase):
             {done_unlisted_room, done_listed_room, active_room},
         )
 
+    def test_a_reopened_room_is_listed_again_though_its_id_is_still_hidden(self) -> None:
+        human_id = self._create_human("Reopener516")
+        bot_id = self._register_bot("ReopenBot516", pid=51604)
+        by_message = self._create_task(title="말로 다시 연 업무", assignees=[bot_id], status="done", open_room=True)
+        by_status = self._create_task(title="상태로 다시 연 업무", assignees=[bot_id], status="done", open_room=True)
+        rooms = [f"task:{item['task']['id']}" for item in (by_message, by_status)]
+        status, hidden = self._req("POST", "/rooms/hide-completed", {})
+        self.assertEqual(status, 200, hidden)
+        self.assertEqual(self._rooms_by_id("/rooms?kind=task"), {})
+
+        status, sent = self._req(
+            "POST", "/api/messages", {"from_id": human_id, "to_id": bot_id, "text": "이거 다시 봐 줘", "room_id": rooms[0]}
+        )
+        self.assertEqual(status, 201, sent)
+        status, patched = self._req("POST", "/update-task", {"id": by_status["task"]["id"], "status": "in_progress"})
+        self.assertEqual(status, 200, patched)
+
+        status, prefs = self._req("GET", "/rooms/hidden")
+        self.assertEqual(sorted(prefs["hidden_room_ids"]), sorted(rooms))
+        self.assertEqual(set(self._rooms_by_id("/rooms?kind=task")), set(rooms))
+        status, listed = self._req("POST", "/list-rooms", {"kind": "task"})
+        self.assertEqual({room["id"] for room in listed["rooms"]}, set(rooms))
+        listed = self._mcp_tool(bot_id, 1, "list_rooms", {"kind": "task"})
+        self.assertEqual({room["id"] for room in listed["rooms"]}, set(rooms))
+        status, snap = self._req("GET", "/api/snapshot")
+        self.assertLessEqual(set(rooms), {room["id"] for room in snap["rooms"]})
+
+    def test_restoring_one_room_does_not_bring_old_finished_rooms_back_as_active(self) -> None:
+        bot_id = self._register_bot("RestoreBot516", pid=51605)
+        self._seed_239_hidden_rooms_and_active_rooms(bot_id)
+        # 1..49 were hidden by the switch alone. Restoring one room in the app
+        # turns the switch off and pins only the finished rooms the app knows.
+        pinned = [f"task:{idx}" for idx in range(50, 239)]
+        status, saved = self._req("PUT", "/rooms/hidden", {"hidden_room_ids": pinned, "auto_hide_completed": False})
+        self.assertEqual(status, 200, saved)
+        status, snap = self._req("GET", "/api/snapshot")
+        self.assertEqual(status, 200, snap)
+        known = {f"task:{task['id']}" for task in snap["tasks"]}
+        task_rooms = {room["id"] for room in snap["rooms"] if room["id"].startswith("task:")}
+        self.assertEqual(task_rooms - known, set())
+        self.assertIn("task:239", task_rooms)
+        self.assertLessEqual({"task:240", "task:241", "task:242"}, task_rooms)
+
     def test_is_ghost_metadata_preserved_for_visible_and_hidden_ghost_rooms(self) -> None:
         human_id = self._create_human()
         bot_id = self._register_bot("GhostFilterBot516", pid=51603)

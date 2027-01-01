@@ -8138,9 +8138,10 @@ function isHiddenTaskRoom(
   prefs: HiddenTaskRoomPrefs,
   hiddenIds: ReadonlySet<string>,
 ): boolean {
-  if (!room.id.startsWith("task:")) return false;
-  if (hiddenIds.has(room.id)) return true;
-  return prefs.auto_hide_completed === true && isCompletedTaskRoomPublic(room);
+  // A finished room keeps its id in hidden_room_ids when the work is reopened,
+  // so the id alone never hides a room: the clients check both, and so does the hub.
+  if (!isCompletedTaskRoomPublic(room)) return false;
+  return prefs.auto_hide_completed === true || hiddenIds.has(room.id);
 }
 
 function excludeHiddenTaskRooms(rooms: ChatRoomPublic[]): ChatRoomPublic[] {
@@ -8151,19 +8152,14 @@ function excludeHiddenTaskRooms(rooms: ChatRoomPublic[]): ChatRoomPublic[] {
 }
 
 /**
- * Snapshot room projection for Web/Mobile clients: excludes hidden `task:*`
- * rooms whose task has fallen outside the bounded `snapshot().tasks` window
- * (otherwise clients calling `taskForRoom(id)` cannot recognize them as done
- * and resurrect them as active), while preserving in-window hidden completed
- * task rooms so existing restore / auto-hide controls keep working.
+ * Snapshot rooms for the web and phone clients. They tell a finished room only
+ * by its task in `snapshot().tasks`, which holds 120. A finished room whose task
+ * is not among them would show as active, so it stays out, hidden or not. The
+ * finished rooms that do have their task stay in for the restore controls.
  */
 function listSnapshotRooms(snapshotTaskIds: ReadonlySet<number>): ChatRoomPublic[] {
-  const rooms = listChatRooms();
-  const prefs = readHiddenTaskRoomPrefs();
-  if (!prefs.auto_hide_completed && prefs.hidden_room_ids.length === 0) return rooms;
-  const hiddenIds = new Set(prefs.hidden_room_ids);
-  return rooms.filter((room) => {
-    if (!isHiddenTaskRoom(room, prefs, hiddenIds)) return true;
+  return listChatRooms().filter((room) => {
+    if (!isCompletedTaskRoomPublic(room)) return true;
     const taskId = parseTaskRoomId(room.id);
     return taskId !== null && snapshotTaskIds.has(taskId);
   });
