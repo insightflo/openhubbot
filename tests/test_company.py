@@ -225,6 +225,7 @@ class RoundTests(CompanyCase):
     def test_work_its_bot_finished_counts_while_a_later_check_keeps_the_task_open(self) -> None:
         bet, asked = self.finished_round("글을 모두 준비했습니다")
         self.assertEqual((bet["outcome"], bet["finished"]["quote"]), ("answered", "글을 모두 준비했습니다"))
+        self.assertEqual(bet["outcome_label"], f"끝났다고 보고받음, 결과는 {self.day(30)}에 보임", "a report, not something that was checked")
         self.assertIn("다섯 명의 글이 준비됨", asked[0], "it is held against what was to be done")
         self.assertIn('끝냈다고 함: "글을 모두 준비했습니다"', asked[1])
 
