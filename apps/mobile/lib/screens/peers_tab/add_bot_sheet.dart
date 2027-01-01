@@ -176,10 +176,10 @@ class _AddBotSheetState extends State<_AddBotSheet> {
       );
       return;
     }
+    final again = _once != null;
     setState(() {
       _busy = true;
       _error = null;
-      _once = null;
       _copied = null;
     });
     try {
@@ -190,6 +190,7 @@ class _AddBotSheetState extends State<_AddBotSheet> {
       final once = await widget.controller.createConnectCommand(
         bot.id,
         lang: s.languageCode,
+        again: again,
       );
       if (!mounted) return;
       setState(() {

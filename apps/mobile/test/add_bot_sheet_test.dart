@@ -166,6 +166,7 @@ class _FakeHub {
   Map<String, dynamic>? created;
   int registered = 0;
   int pairings = 0;
+  final List<Object?> reconnects = [];
   bool pairingFails = false;
   final List<StreamController<List<int>>> _streams = [];
 
@@ -212,6 +213,7 @@ class _FakeHub {
       if (path.endsWith('/api/peers/created/pairing')) {
         if (pairingFails) return _json({'error': 'busy'}, 500);
         pairings++;
+        reconnects.add((jsonDecode(text) as Map)['reconnect']);
         return _json({
           'ok': true,
           'peer_id': 'created',
@@ -495,6 +497,7 @@ void main() {
     await _tap(tester, 'add-bot-remake-command-btn');
     await _tap(tester, 'add-bot-copy-command-btn');
     expect(copies.last, contains('code-2'));
+    expect(hub.reconnects, [false, true]);
     expect(hub.registered, 1);
   });
 

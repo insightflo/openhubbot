@@ -250,15 +250,55 @@ class OneTimeCommandTests(unittest.TestCase):
             ["sh", "-c", command], env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
         )
 
-    def test_it_connects_one_bot_once_and_leaves_the_rest_alone(self) -> None:
+    def add_bot(self, alias: str) -> dict:
         status, bot = self.req("POST", "/api/peers", {
-            "alias": "맥 비서", "role": "cli", "kind": "service",
+            "alias": alias, "role": "cli", "kind": "service",
             "service_config": {"adapter": "mcp", "provider": "cli"},
         })
         self.assertIn(status, (200, 201), bot)
-        status, made = self.req("POST", f"/api/peers/{bot['id']}/pairing", {"adapter_kind": "cli_sse"})
+        return bot
+
+    def command_for(self, bot: dict, *, again: bool = False) -> str:
+        status, made = self.req("POST", f"/api/peers/{bot['id']}/pairing", {"adapter_kind": "cli_sse", "reconnect": again})
         self.assertEqual(status, 201, made)
-        command = made["connect_command"]
+        return made["connect_command"]
+
+    def tokens_of(self, bot: dict) -> list[dict]:
+        return self.req("GET", f"/api/peers/{bot['id']}/tokens")[1]["tokens"]
+
+    def test_a_token_that_works_is_kept_and_a_revoked_one_needs_a_new_command(self) -> None:
+        bot = self.add_bot("revoked")
+        first = self.command_for(bot)
+        home = Path(self.files.name, "revoked-home")
+        env_file = home / ".peers-bridge" / f"{bot['id']}.env"
+        self.assertEqual(self.run_in(home, first).returncode, 0)
+        kept = env_file.read_text()
+
+        # A token that works stays, also with a newer command: nothing new is issued.
+        for command in (first, self.command_for(bot, again=True)):
+            self.assertEqual(self.run_in(home, command).returncode, 0)
+            self.assertEqual(env_file.read_text(), kept)
+        self.assertEqual(len(self.tokens_of(bot)), 1)
+
+        token_id = self.tokens_of(bot)[0]["id"]
+        self.assertEqual(self.req("DELETE", f"/api/peers/{bot['id']}/tokens/{token_id}")[0], 200)
+        starts = (home / "ran").read_text()
+        # The spent command does not undo the owner's revocation, and says what to do.
+        stopped = self.run_in(home, first)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("앱에서 새로 만들어 주세요", stopped.stderr)
+        self.assertEqual((home / "ran").read_text(), starts)
+
+        again = self.run_in(home, self.command_for(bot, again=True))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotEqual(env_file.read_text(), kept)
+        self.assertEqual(env_file.stat().st_mode & 0o777, 0o600)
+        fresh = env_file.read_text().split("CLAUDE_PEERS_BROKER_AUTH=")[1].strip()
+        self.assertEqual(self.req("GET", "/api/peers", token=fresh)[0], 200)
+
+    def test_it_connects_one_bot_once_and_leaves_the_rest_alone(self) -> None:
+        bot = self.add_bot("맥 비서")
+        command = self.command_for(bot)
         self.assertNotIn(self.hub_token, command)
         self.assertNotRegex(command, r"ohb_pt_[A-Za-z0-9]{20}")
 

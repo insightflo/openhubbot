@@ -15,9 +15,10 @@ extension HubControllerBotDiscoveryExt on HubController {
   Future<({String command, int minutes})> createConnectCommand(
     String peerId, {
     required String lang,
+    bool again = false,
   }) {
     final c = _client;
     if (c == null) throw HubApiException('허브에 연결되지 않았습니다.');
-    return c.createConnectCommand(peerId, lang: lang);
+    return c.createConnectCommand(peerId, lang: lang, again: again);
   }
 }

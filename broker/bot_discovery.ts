@@ -422,26 +422,29 @@ const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")
  * What a person pastes into the terminal of one coding bot. It holds a pairing
  * code that works once and runs out, never a token: the computer trades it for
  * a token that is good for this bot only. The bot gets an env file of its own,
- * so a hub.env that other bots there use stays as it is, and running the same
- * command again just starts the bot.
+ * so a hub.env that other bots there use stays as it is. Run again, it keeps a
+ * saved token that the hub still takes and just starts the bot. Only when the
+ * hub answers 401 (revoked, or the bot was removed) is the code tried, so a
+ * revoked bot comes back with a new command from the owner and never by itself.
  */
 export function pairedConnectCommand(
   bot: { hubUrl: string; code: string; peerId: string; alias: string; lang: DiscoveryLang },
 ): string {
   const used = bot.lang === "en"
-    ? "This command was already used or has run out. Make a new one in the app."
-    : "이미 썼거나 시간이 지난 명령이에요. 앱에서 새로 만들어 주세요.";
+    ? "This bot is not connected: the command was already used or has run out. Make a new one in the app."
+    : "봇을 연결하지 못했어요. 이미 썼거나 시간이 지난 명령이에요. 앱에서 새로 만들어 주세요.";
   return String.raw`(
 set -e
 HUB=${shellQuote(bot.hubUrl)}
 BOT_ENV="$HOME/.peers-bridge/"${shellQuote(`${bot.peerId}.env`)}
 mkdir -p "$HOME/.peers-bridge"
-if [ ! -s "$BOT_ENV" ]; then
+as_bot() { sed -n 's/^CLAUDE_PEERS_BROKER_AUTH=\(.*\)/header = "Authorization: Bearer \1"/p' "$BOT_ENV" | curl --config - "$@"; }
+if [ ! -s "$BOT_ENV" ] || [ "$(as_bot -s -o /dev/null -w '%{http_code}' "$HUB/api/peers")" = 401 ]; then
   KEY="$(curl -fsS -X POST "$HUB/api/pairing/claim" -H 'Content-Type: application/json' -d '{"code":"${bot.code}"}' | sed -n 's/.*"broker_auth":"\(ohb_pt_[A-Za-z0-9_-]*\)".*/\1/p')"
   [ -n "$KEY" ] || { echo ${shellQuote(used)} >&2; exit 1; }
   (umask 077; printf 'CLAUDE_PEERS_BROKER_URL=%s\nCLAUDE_PEERS_BROKER_AUTH=%s\n' "$HUB" "$KEY" > "$BOT_ENV")
 fi
-sed -n 's/^CLAUDE_PEERS_BROKER_AUTH=\(.*\)/header = "Authorization: Bearer \1"/p' "$BOT_ENV" | curl -fsSL --config - "$HUB/api/bundle/install.sh" -o "$BOT_ENV.install"
+as_bot -fsSL "$HUB/api/bundle/install.sh" -o "$BOT_ENV.install"
 PEERS_ENV_FILE="$BOT_ENV" sh "$BOT_ENV.install"
 rm -f "$BOT_ENV.install"
 PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")"
