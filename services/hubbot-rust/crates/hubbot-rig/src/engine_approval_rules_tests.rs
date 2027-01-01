@@ -6,7 +6,7 @@ const DONE_TASKS: &str = "담당 봇이 마쳤다고 보고한 조사 업무를 
 
 fn asked_to_close(id: i64, yes: bool) -> Value {
     json!({
-        "id": id, "title": format!("조사 업무 {id}번 완료 확인"), "summary": "담당 봇이 보고서를 냈습니다.",
+        "id": id, "title": format!("조사 업무 {id}번 완료 확인"), "summary": format!("담당 봇이 보고서를 냈습니다.\n\n{}", on_approve::RUNS_AT_ONCE),
         "choices": [], "answer": if yes { "승인" } else { "거절" }, "yes": yes, "picked": "",
     })
 }
@@ -203,9 +203,9 @@ async fn a_rule_answers_only_a_card_that_runs_one_plain_act() {
     closes_a_task(&engine, [4]);
     let answer = engine.rule_for_request(asks(asked_to_close(4, true))).await;
     assert_eq!((answer.ok, answer.rule), (true, Some(3)), "{answer:?}");
-    // The model sees the act itself, next to what the card says of it.
-    let asked = llm.requests().remove(0).body;
-    assert!(asked.contains("runs") && asked.contains("#4"), "{asked}");
+    // One reading sees the act itself, the doubting one the card alone.
+    let seen: Vec<bool> = llm.requests().iter().map(|asked| asked.body.contains("\\\"runs\\\"")).collect();
+    assert_eq!(seen.iter().filter(|seen| **seen).count(), 1, "{seen:?}");
 
     // Words that are the person's, or that were cut, and a card that runs
     // nothing by itself are not even read.
@@ -222,7 +222,8 @@ async fn a_rule_answers_only_a_card_that_runs_one_plain_act() {
     }
     assert_eq!(side_questions(&llm), read);
 
-    // The words fit, and the act does not: another kind, an order to deploy, two at once.
+    // The words fit, and the act does not: another kind, an order to deploy, two at
+    // once, closing a task and handing it on.
     binds(&engine, 11, "decide_approval", json!({"approval_id": 3, "decision": "approve"}));
     binds(&engine, 12, "send_message_to_bot", json!({"bot_id": "알파", "text": "새 버전을 배포해 주세요"}));
     closes_a_task(&engine, [13]);
@@ -231,8 +232,48 @@ async fn a_rule_answers_only_a_card_that_runs_one_plain_act() {
         ..old_card("bound-13-more", 0)
     };
     Cards(&engine.pool).bind(13, &[second]).unwrap();
-    for id in [11, 12, 13] {
+    binds(&engine, 14, "update_task", json!({"task_id": 8, "status": "done", "assignees": ["알파"]}));
+    for id in [11, 12, 13, 14] {
         let answer = engine.rule_for_request(asks(asked_to_close(id, true))).await;
         assert_eq!((answer.ok, answer.rule), (true, None), "#{id}: {answer:?}");
     }
+}
+
+#[tokio::test]
+async fn a_turn_by_a_rule_ends_with_the_act_and_is_no_yes_of_the_person() {
+    let llm = rule_model(vec![tell_alpha("다음 일도 시작해 주세요")], WORTH_IT).await;
+    let broker = rule_hub(json!([]), Vec::new(), Some(&llm)).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = proposing(engine);
+    let config = test_config(&llm.url("/v1"));
+    for id in [21, 22, 23] {
+        binds(&engine, id, "send_message_to_bot", json!({"bot_id": "알파", "text": format!("조사 {id}의 표를 고쳐 주세요")}));
+        let turn = engine
+            .handle_turn(HubBotTurnRequest {
+                approval_decision: Some(ApprovalDecision {
+                    id,
+                    approved: true,
+                    card: "표 고치기".to_owned(),
+                    by_rule: true,
+                    ..ApprovalDecision::default()
+                }),
+                ..turn_request("✅ [승인 완료]", config.clone())
+            })
+            .await;
+        assert!(!turn.staged, "{turn:?}");
+    }
+    sleep(Duration::from_millis(200)).await;
+    // The bound acts ran, HubBot said nothing more, and nobody's habit grew.
+    assert_eq!(sent(&broker).len(), 3);
+    assert!(llm.requests().is_empty());
+    assert!(proposals(&broker).is_empty());
+    assert!(Cards(&engine.pool).answered("human").is_empty());
+
+    // Nothing bound: nothing happens either.
+    let nothing = HubBotTurnRequest {
+        approval_decision: Some(ApprovalDecision { id: 99, approved: true, by_rule: true, ..ApprovalDecision::default() }),
+        ..turn_request("✅ [승인 완료]", config)
+    };
+    assert!(engine.handle_turn(nothing).await.text.contains("아무것도 하지 않았습니다"));
+    assert!(llm.requests().is_empty());
 }

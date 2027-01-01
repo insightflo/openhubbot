@@ -18,6 +18,8 @@ pub(crate) const CARD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) const FRESH_MS: u64 = 10 * 60 * 1000;
 /// Closed cards are kept this long, so a late press gets a true answer.
 const KEEP_MS: u64 = 7 * CARD_LIFETIME_MS;
+/// What became of a card that a rule answered: no yes of the person.
+pub(crate) const BY_RULE: &str = "by_rule";
 /// Below this share of common letter pairs two texts are about different things.
 const SAME_TEXT: f64 = 0.45;
 /// What a card says before its buttons.
@@ -288,6 +290,7 @@ impl Cards<'_> {
         self.all()
             .into_iter()
             .filter(|card| card.row.approval_id.is_some() || card.row.sender_id == sender)
+            .filter(|card| card.row.outcome.as_deref() != Some(BY_RULE))
             .filter_map(
                 |card| match (card.row.state.as_str(), card.row.approval_id) {
                     (DONE, _) => Some((card.batch, true)),

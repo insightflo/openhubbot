@@ -89,7 +89,11 @@ impl HubBotEngine {
         let Some(delay) = self.propose_after_turn else {
             return;
         };
-        if request.voice_call || !request.message_id.is_some_and(|id| id > 0) {
+        let by_rule = request
+            .approval_decision
+            .as_ref()
+            .is_some_and(|d| d.by_rule);
+        if request.voice_call || by_rule || !request.message_id.is_some_and(|id| id > 0) {
             return;
         }
         // A press on a card has run when its answer is no card itself.
