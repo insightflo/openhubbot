@@ -81,6 +81,7 @@ import {
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createCeoDecisionsModule } from "./broker/ceo_decisions";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
+import { discoverBot } from "./broker/bot_discovery";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
 import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema, withReason } from "./broker/approval_merge";
 import { type SettledCards, createSettledCards, ensureSettledCardsSchema } from "./broker/settled_cards";
@@ -25111,6 +25112,28 @@ function inferPublicOrigin(req: Request, url: URL): string {
   return `${proto}://${host || url.host}`;
 }
 
+/** The address another app can reach this hub at, or "" when the request only shows a loopback one (HubBot's own calls). */
+function discoveryHubUrl(req: Request, url: URL): string {
+  const configured = (process.env.CLAUDE_PEERS_PUBLIC_URL ?? process.env.PEERS_PUBLIC_URL ?? "").trim();
+  const origin = /^https?:\/\//i.test(configured) ? new URL(configured).origin : inferPublicOrigin(req, url);
+  return /^https?:\/\/(?:127\.|localhost|\[::1\]|0\.0\.0\.0)/i.test(origin) ? "" : origin;
+}
+
+/** Which setup path fits a bot. Read only: registers nothing and never returns a token. */
+async function handleBotDiscovery(req: Request, url: URL): Promise<Response> {
+  if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+  const input = req.method === "POST" ? await readJsonObject(req, { allowEmpty: true }) : {};
+  const names = db.query("SELECT alias FROM peers WHERE alias IS NOT NULL").all() as { alias: string }[];
+  const found = discoverBot({
+    reply: input.reply,
+    answers: input.answers,
+    lang: input.lang ?? url.searchParams.get("lang"),
+    hubUrl: discoveryHubUrl(req, url),
+    aliases: names.map((row) => row.alias),
+  });
+  return Response.json(found, { headers: { "Cache-Control": "no-store" } });
+}
+
 /**
  * Best-effort public origin for text that has no incoming request to infer from
  * (e.g. HubBot's `update_peer` tool). `CLAUDE_PEERS_PUBLIC_ORIGIN` wins; the
@@ -29990,6 +30013,9 @@ async function route(req: Request, url: URL): Promise<Response> {
       const markdown = url.searchParams.get("format") === "md" || quality("text/markdown") > quality("application/json");
       if (markdown) return new Response(String(guide.markdown), { headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" } });
       return Response.json(guide, { headers: { "Cache-Control": "no-store" } });
+    }
+    if ((method === "GET" || method === "POST") && path === "/api/bot-discovery") {
+      return await handleBotDiscovery(req, url);
     }
     if (method === "GET" && path === "/api/guide/issue-manager") {
       // Operator-private playbook: env override first, then the default private
