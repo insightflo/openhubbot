@@ -105,21 +105,21 @@ class BotAvatarV2AssetsAndWebParityTests(unittest.TestCase):
         self.assertIn("CFBundleIconFile", prov)
         self.assertIn("hermes", prov)
         self.assertIn("hubbot-a.png", prov)
-        self.assertIn("NOT itself constitute legal rights clearance", prov)
-        self.assertIn("inspired by", prov)
+        self.assertIn("OpenHubBot-slime-v7-approved-20270102.png", prov)
+        self.assertIn("6d68e99eddca30351889476b79776e777f325f035b7af26bac6e9b9a3c90ea0d", prov)
+        self.assertIn("ZERO external", prov)
 
         for name in V2_CHARACTERS:
-            for rel in (
-                Path("assets/bot-avatars/v2") / f"{name}.png",
-                Path("assets/bot-avatars/v2-full") / f"{name}.png",
-                Path("apps/mobile/assets/bot-avatars/v2") / f"{name}.png",
-                Path("apps/mobile/assets/bot-avatars/v2-full") / f"{name}.png",
-            ):
-                full = REPO_ROOT / rel
-                self.assertTrue(full.exists(), f"Missing asset: {rel}")
-                raw = full.read_bytes()
-                self.assertTrue(raw.startswith(PNG_MAGIC), f"Invalid PNG magic: {rel}")
-                self.assertGreater(len(raw), 1000)
+            for variant in ("v2", "v2-full"):
+                web_path = REPO_ROOT / "assets" / "bot-avatars" / variant / f"{name}.png"
+                mob_path = REPO_ROOT / "apps" / "mobile" / "assets" / "bot-avatars" / variant / f"{name}.png"
+                self.assertTrue(web_path.exists(), f"Missing web asset: {web_path}")
+                self.assertTrue(mob_path.exists(), f"Missing mobile asset: {mob_path}")
+                web_raw = web_path.read_bytes()
+                mob_raw = mob_path.read_bytes()
+                self.assertTrue(web_raw.startswith(PNG_MAGIC), f"Invalid PNG magic: {web_path}")
+                self.assertGreater(len(web_raw), 1000)
+                self.assertEqual(web_raw, mob_raw, f"Web/Mobile byte mismatch for {variant}/{name}.png")
 
         hubbot_v2 = REPO_ROOT / "assets/bot-avatars/full/hubbot-v2.png"
         self.assertTrue(hubbot_v2.exists())
