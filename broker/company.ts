@@ -108,7 +108,7 @@ export interface Bet {
   /** How often it could not be handed out. */
   tries?: number;
   /** The bot's own words that it is finished, for work whose task is still open. */
-  finished?: { quote: string; ref: string };
+  finished?: { quote: string; ref: string; by: string };
   outcome?: Outcome; before?: number | null; after?: number | null;
 }
 export interface CycleRow {
@@ -565,38 +565,60 @@ export function createCompanyModule(deps: CompanyDeps) {
   // -- Judge ---------------------------------------------------------------
 
   const isClosed = (bet: Bet): boolean => ["done", "review"].includes(String(one("SELECT status FROM tasks WHERE id = ?", bet.task_id ?? 0)?.status ?? ""));
+  /** The end of a report often holds its result, so a long one keeps both ends. */
+  const bothEnds = (raw: unknown): string => { const line = flat(raw); return line.length <= 1500 ? line : `${line.slice(0, 900)} … ${line.slice(-580)}`; };
 
-  /** What the bots on this work wrote about it in this round, oldest first. */
-  function wordsOn(bet: Bet, since: string): Array<{ ref: string; text: string }> {
+  /**
+   * What was written about this work in this round, oldest first. `own`: by a bot
+   * that had the work when it wrote. The rest, like a handover or a person who
+   * sends the work back, is there so that an old report is not read alone.
+   */
+  function wordsOn(bet: Bet, since: string): Array<{ ref: string; by: string; own: boolean; text: string }> {
     const task = one("SELECT assignees_json, updates_json FROM tasks WHERE id = ?", bet.task_id ?? 0);
     if (!task) return [];
-    const bots = [...new Set([bet.bot_id, ...parse<string[]>(task.assignees_json, [])])].filter((id) => id !== deps.hubBotId);
-    const room = all("SELECT id, text, sent_at AS at FROM messages WHERE room_id = ? AND sent_at >= ? AND from_id IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 10", `task:${bet.task_id}`, since, JSON.stringify(bots)).map((row) => ({ ref: `message:${row.id}`, text: row.text, at: String(row.at) }));
-    // The task's log holds a short cut of the same messages, so it is only read where there is no room.
-    const log = room.length ? [] : parse<Row[]>(task.updates_json, []).filter((entry) => entry.kind === "reply" && bots.includes(entry.by) && entry.at >= since).slice(-6).map((entry) => ({ ref: `task:${bet.task_id}`, text: entry.text, at: String(entry.at) }));
-    const ledger = all("SELECT id, summary, updated_at AS at FROM shared_states WHERE task_id = ? AND updated_at >= ? AND superseded_by IS NULL AND poison_flagged = 0 AND bot_id IN (SELECT value FROM json_each(?)) ORDER BY updated_at DESC LIMIT 3", bet.task_id, since, JSON.stringify(bots)).map((row) => ({ ref: `state:${row.id}`, text: row.summary, at: String(row.at) }));
-    return [...room, ...log, ...ledger].sort((a, b) => a.at.localeCompare(b.at)).map((row) => ({ ref: row.ref, text: clip(row.text, 1500) })).filter((row) => row.text);
+    const log = parse<Row[]>(task.updates_json, []).filter((entry) => entry.at >= since);
+    // The hub logs a reply only for a bot that had the task at that time.
+    const bots = new Set([bet.bot_id, ...parse<string[]>(task.assignees_json, []), ...log.filter((entry) => entry.kind === "reply").map((entry) => String(entry.by))]);
+    bots.delete(deps.hubBotId);
+    const sent = new Map<number, Row>();
+    for (const row of all("SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? AND sent_at >= ? AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 12", `task:${bet.task_id}`, since)) sent.set(row.id, row);
+    const lines: Array<{ ref: string; by: string; own: boolean; text: string; at: string }> = [];
+    for (const entry of log.slice(-12)) {
+      // The log holds only the start of a reply. The message itself may stand in another room.
+      const start = flat(entry.text).replace(/…$/, "").slice(0, 60), around = Date.parse(entry.at);
+      const whole = entry.kind !== "reply" || !start || !Number.isFinite(around) ? undefined
+        : all("SELECT id, from_id, text, sent_at FROM messages WHERE from_id = ? AND sent_at BETWEEN ? AND ? ORDER BY id DESC LIMIT 5", entry.by, iso(around - MINUTE_MS), iso(around + MINUTE_MS)).find((row) => flat(row.text).startsWith(start));
+      if (whole) sent.set(whole.id, whole);
+      else lines.push({ ref: `task:${bet.task_id}`, by: entry.by, own: entry.kind === "reply" && bots.has(entry.by), text: entry.text, at: entry.at });
+    }
+    for (const row of sent.values()) lines.push({ ref: `message:${row.id}`, by: row.from_id, own: bots.has(row.from_id), text: row.text, at: row.sent_at });
+    for (const row of all("SELECT id, bot_id, status, summary, next_action, needs_ceo_decision, updated_at FROM shared_states WHERE task_id = ? AND updated_at >= ? AND superseded_by IS NULL AND poison_flagged = 0 ORDER BY updated_at DESC LIMIT 4", bet.task_id, since)) {
+      lines.push({ ref: `state:${row.id}`, by: row.bot_id, own: bots.has(row.bot_id), at: row.updated_at, text: `[원장 ${row.status}${row.needs_ceo_decision ? ", 사람의 결정을 기다림" : ""}] ${bothEnds(row.summary)}${flat(row.next_action) ? ` / 다음: ${row.next_action}` : ""}` });
+    }
+    return lines.sort((a, b) => String(a.at).localeCompare(String(b.at))).map(({ ref, by, own, text }) => ({ ref, by, own, text: bothEnds(text) })).filter((row) => row.text).slice(-16);
   }
 
   /**
    * A check that is booked for later keeps a task open although its work is done.
    * HubBot finds the bot's words for it, and code checks that they stand there.
-   * Without an answer the work counts as unfinished, as its task says.
+   * Without an answer the work counts as unfinished, as its task says. Nothing is
+   * written here: when the judging fails, the next try reads anew.
    */
   async function hearFinished(unit: UnitRow, cycle: CycleRow): Promise<void> {
     const bets = betsOf(cycle);
-    const open_ = bets.filter((bet) => bet.task_id !== undefined && !bet.held && !bet.finished && bet.outcome !== "dropped" && !isClosed(bet)).map((bet) => ({ bet, words: wordsOn(bet, cycle.started_at) })).filter((item) => item.words.length);
+    const open_ = bets.filter((bet) => bet.task_id !== undefined && !bet.held && bet.outcome !== "dropped" && !isClosed(bet)).map((bet) => ({ bet, words: wordsOn(bet, cycle.started_at) })).filter((item) => item.words.some((row) => row.own));
     if (!open_.length) return;
-    const answer = await deps.ask("company_finished", JSON.stringify({ works: open_.map(({ bet, words }) => ({ task: bet.task_id, title: bet.title, done_when: bet.done_when, words: words.map((row, index) => ({ n: index + 1, text: row.text })) })) })).catch(() => null);
+    const answer = await deps.ask("company_finished", JSON.stringify({ works: open_.map(({ bet, words }) => ({
+      task: bet.task_id, title: bet.title, done_when: bet.done_when, words: words.map((row, index) => ({ n: index + 1, by: who(row.by), worker: row.own, text: row.text })) })) })).catch(() => null);
     talked(unit, "finished", answer?.tokens ?? 0, answer ? "" : "no answer");
     const rows = answer ? jsonIn(answer.text).finished : null;
     for (const row of Array.isArray(rows) ? rows as Row[] : []) {
-      const item = open_.find((one_) => one_.bet.task_id === row?.task);
+      const item = open_.find((one_) => one_.bet.task_id === Number(row?.task));
       const from = item?.words[Number(row?.n) - 1];
-      const quote = flat(row?.quote);
-      if (item && from && quote.length >= 4 && flat(from.text).includes(quote)) item.bet.finished = { quote: clip(quote, 160), ref: from.ref };
+      const quote = typeof row?.quote === "string" ? flat(row.quote) : "";
+      if (item && from?.own && quote.length >= 4 && from.text.includes(quote)) item.bet.finished = { quote: clip(quote, 160), ref: from.ref, by: from.by };
     }
-    if (bets.some((bet) => bet.finished)) saveBets(cycle, bets);
+    cycle.bets_json = JSON.stringify(bets);
   }
 
   /** What each piece of work did to its measure. Plain arithmetic. */
@@ -623,7 +645,7 @@ export function createCompanyModule(deps: CompanyDeps) {
   const outcomeLabel = (bet: Bet): string => !bet.outcome ? "" : bet.outcome === "answered" && bet.shows_by ? `끝냄, 결과는 ${bet.shows_by}에 보임` : OUTCOME_LABEL[bet.outcome];
   const betLine = (bet: Bet): string => {
     const measure = measureOf(bet.measure_id);
-    return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.shows_by && !bet.outcome ? ` (결과는 ${bet.shows_by}에 보임)` : ""}${bet.outcome ? `, 결과 ${outcomeLabel(bet)}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}${bet.finished ? `, 업무는 열려 있지만 담당이 끝냈다고 함: "${bet.finished.quote}"` : ""}`;
+    return `${bet.task_id ? `task:${bet.task_id} ` : ""}[${BET_LABEL[bet.kind]}] ${bet.title} (${who(bet.bot_id)}): "${measure?.name ?? ""}" ${bet.expect > 0 ? "+" : ""}${bet.expect} 기대${bet.shows_by && !bet.outcome ? ` (결과는 ${bet.shows_by}에 보임)` : ""}${bet.outcome ? `, 결과 ${outcomeLabel(bet)}${measure && bet.before !== undefined ? ` (${said(measure, bet.before ?? null)} → ${said(measure, bet.after ?? null)})` : ""}` : ""}${bet.finished ? `, 업무는 열려 있지만 ${who(bet.finished.by)}이(가) 끝냈다고 함: "${bet.finished.quote}"` : ""}`;
   };
   /** A window longer than the round still holds days from before it, so a change shows late. */
   const windowLine = (measure: MeasureRow): string => measure.window === "28d" ? ", 최근 28일 합계라 회차보다 앞선 날도 섞여 있음" : measure.window === "7d" ? ", 최근 7일" : measure.window === "day" ? ", 하루" : "";
