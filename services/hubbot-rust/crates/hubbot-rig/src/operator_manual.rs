@@ -29,7 +29,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - list_peers, fleet_health_audit는 기본 Core 도구로 항상 사용할 수 있습니다.
 - executive_briefing은 읽기 전용 Core 도구입니다: 결정 대기·주제방(grp:*)별 진척·오늘 일정(사용자 시간대)·봇 상태를 한 번에 조회합니다.
 - update_operator_manual_note는 검증된 현장 보강 노트를 저장하는 Core 도구입니다(기준 매뉴얼과 충돌 시 기준 우선, 사람 확인 필요).
-- 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
+- 웹은 web_fetch(원문)·web_observe(확장·격리 관측)로 읽고, 스킬은 list_skills·create_custom_skill·update_custom_skill로 관리합니다(확인 필요).
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구입니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
 - remove_peer(복원 가능한 소프트 삭제)·update_peer_profile(별칭·역할·소개만 수정)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. hubbot과 사람 계정은 대상이 아니고, 온라인 대상 삭제는 force=true를 명시해야 합니다. 삭제 복원은 POST /api/peers/deleted/<id>/restore, 목록은 GET /api/peers/deleted입니다.
 - handoff_peer(봇 교체·재배정 인계)는 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. 진행 중 업무·예정 일정·반복 규칙·진행 중 공용원장 항목을 한 번에 모두 옮기고, 인계 묶음과 완료 근거를 새 봇의 첫 지시에 첨부합니다. 완료 이력은 기존 봇에 남습니다. 삭제된 봇도 넘겨줄 수 있고 마지막 작업 봇을 정리할 때는 hubbot이 받을 수 있습니다(첫 지시 없음). 호스트는 감시·복구 대상이라 인계를 받을 수 없으니 작업 봇이나 hubbot을 고릅니다. 봇 메모리 내보내기·가져오기는 이 도구의 범위가 아닙니다.
@@ -190,6 +190,7 @@ env 파일 탐색 순서:
 - CLAUDE_PEERS_VAULT_ADMIN_KEY: 사람 Vault 잠금 해제용 관리자 키(최소 16자). HUB_TOKEN·마스터 키와 반드시 달라야 하며, 사람 Vault Admin unlock에 필요합니다. 환경변수가 비어 있으면 웹 UI에서 설정·변경할 수 있으며(DB에 scrypt 해시로 저장), 환경변수가 설정되어 있으면 환경변수가 항상 우선합니다.
 - CLAUDE_PEERS_PUBLIC_URL: 공개 허브 주소(예: https://<hub-host>). OAuth issuer·resource와 공유 링크의 기준 origin으로 사용합니다.
 - CLAUDE_PEERS_MCP_OAUTH: 허브 /mcp OAuth 2.1(Claude·ChatGPT 사용자 지정 커넥터용 동적 등록·PKCE) 활성화 플래그. HUB_TOKEN이 있으면 기본 켜짐이며 0이면 새 OAuth 경로가 404가 됩니다.
+- HUBBOT_WEB_BROWSER_WORKER_URL / HUBBOT_WEB_BROWSER_WORKER_TOKEN / HUBBOT_WEB_BROWSER_ALLOWED_ORIGINS: 격리 웹 관측(web_observe) 전용 선택 환경변수. 기본 미설정(비활성)이며, 외부 SSRF 고정 이그레스 프록시 및 내부 전용 컨테이너 네트워크와 함께 보안 검토 완료 후에만 활성화합니다.
 - Claude·ChatGPT OAuth 커넥터 안내(메뉴 이름은 12-28 공식 문서 기준이며 변경될 수 있음):
   - 메뉴 경로: Customize > Connectors > Add > Add custom connector
   - 연결 주소: 허브 주소 뒤에 /mcp만 입력 (커넥터 등록 칸에 허브 토큰이나 ?peer= 쿼리를 넣지 않음; OAuth 미지원 앱만 헤더·JSON 사용)

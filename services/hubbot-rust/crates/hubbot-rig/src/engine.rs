@@ -91,7 +91,7 @@ use crate::tools::{
     ToolSpec, action_live_preflight_error, action_live_preflight_pinning_alias,
     action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
     classify_peer_info, denial_message, evaluate_action, execute_broker_action_with_jobs,
-    execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
+    execute_broker_action_with_jobs_cancellable, execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
     hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
     parse_peer_infos, parse_tool_call, report_answer, resolve_internal_agent_peer, resolve_peer,
     resolve_peer_id, resolve_requester_display_label, resolve_room_display_label,
@@ -2034,6 +2034,7 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::SearchLedger { .. }
             | HubBotAction::WebSearch { .. }
             | HubBotAction::WebFetch { .. }
+            | HubBotAction::WebObserve { .. }
             | HubBotAction::FleetHealthAudit
             | HubBotAction::ExecutiveBriefing
             | HubBotAction::OpsSelfAudit
@@ -12477,13 +12478,14 @@ impl HubBotEngine {
                             )
                             .await
                         } else {
-                            execute_broker_action_with_jobs(
+                            execute_broker_action_with_jobs_cancellable(
                                 &action,
                                 &self.broker,
                                 context,
                                 &request.sender_id,
                                 Some(&handler),
                                 Some(progress_context.clone()),
+                                Some(&cancellation),
                             )
                             .await
                         };
@@ -12689,23 +12691,41 @@ impl HubBotEngine {
                     let ctx_snapshot = Arc::clone(&ctx_snapshot);
                     let actor_id = actor_id.clone();
                     let handler = handler.clone();
+                    let task_cancel = cancellation.clone();
                     track_tool_start(&telemetry, &action);
                     read_tasks.spawn(async move {
-                        let result = execute_broker_action_with_jobs(
+                        let result = execute_broker_action_with_jobs_cancellable(
                             &action,
                             &broker,
                             &ctx_snapshot,
                             &actor_id,
                             Some(&handler),
                             None,
+                            Some(&task_cancel),
                         )
                         .await;
                         (order, group_calls, action, read_key, result)
                     });
                 }
                 let mut joined_reads = Vec::with_capacity(read_tasks.len());
-                while let Some(joined) = read_tasks.join_next().await {
-                    joined_reads.push(joined.expect("concurrent read-only broker task"));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
+                            read_tasks.abort_all();
+                            return Err(TurnExecutionError::Cancelled);
+                        }
+                        joined = read_tasks.join_next() => {
+                            match joined {
+                                Some(Ok(item)) => joined_reads.push(item),
+                                Some(Err(err)) if err.is_cancelled() => {
+                                    return Err(TurnExecutionError::Cancelled);
+                                }
+                                Some(Err(err)) => panic!("concurrent read-only broker task: {err}"),
+                                None => break,
+                            }
+                        }
+                    }
                 }
                 // Reassemble deterministically in the original call order so
                 // summaries and logs stay stable regardless of completion order.

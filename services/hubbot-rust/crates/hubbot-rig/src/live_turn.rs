@@ -644,7 +644,7 @@ pub(crate) fn tool_activity(tool_name: Option<&str>) -> &'static str {
         Some("search_messages" | "read_room_messages") => "history",
         Some("list_shared_states" | "search_ledger") => "ledger",
         Some("ask_bot_status" | "send_message_to_bot") => "bot",
-        Some("web_fetch" | "web_search") => "web",
+        Some("web_fetch" | "web_observe" | "web_search") => "web",
         Some("todo_write") => "planning",
         Some(_) => "working",
     }
@@ -659,6 +659,7 @@ pub fn tool_phase_label(tool_name: &str) -> String {
         "ask_bot_status" | "send_message_to_bot" => "타 봇 확인 요청".to_owned(),
         "share_files" => "파일 붙이기".to_owned(),
         "web_fetch" | "web_search" => "웹 자료 조회".to_owned(),
+        "web_observe" => "격리 웹 관측".to_owned(),
         other => clean_fragment(other, 40),
     }
 }

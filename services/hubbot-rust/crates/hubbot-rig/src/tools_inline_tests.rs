@@ -6809,11 +6809,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_81_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        80,
-        "TOOL_REGISTRY must cover exactly 80 tools"
+        81,
+        "TOOL_REGISTRY must cover exactly 81 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6827,8 +6827,8 @@ fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        80,
-        "tool definitions must expose 80 tools"
+        81,
+        "tool definitions must expose 81 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -8838,6 +8838,175 @@ async fn web_fetch_unknown_error_502_is_broker_error() {
 }
 
 #[test]
+fn web_observe_is_extended_read_only_with_budget_weight_2_and_not_routine_allowed() {
+    let spec = tool_spec("web_observe").expect("web_observe spec");
+    assert_eq!(spec.surface, ToolSurface::Extended);
+    assert_eq!(spec.action_kind, ACTION_READ);
+    assert_eq!(spec.budget_weight, 2);
+    assert!(spec.is_read_only_inspection);
+    assert!(is_read_only_inspection_tool("web_observe"));
+    assert!(!spec.routine_base_allowed);
+    assert!(!routine_tool_allowed("web_observe", false));
+    assert!(!routine_tool_allowed("web_observe", true));
+}
+
+#[test]
+fn web_observe_parse_rejects_mutating_and_credentialed_fields() {
+    for forbidden in [
+        "actions",
+        "evaluate",
+        "cookies",
+        "headers",
+        "storage_state",
+        "download",
+        "login",
+        "proxy",
+    ] {
+        let mut obj = serde_json::Map::new();
+        obj.insert("url".to_owned(), json!("https://example.com"));
+        obj.insert(forbidden.to_owned(), json!(true));
+        let err = parse_tool_call("web_observe", &Value::Object(obj))
+            .expect_err("forbidden field must be rejected");
+        assert!(err.contains(forbidden), "{err}");
+    }
+    assert!(
+        parse_tool_call(
+            "web_observe",
+            &json!({"url": "https://example.com", "mode": "click"})
+        )
+        .is_err()
+    );
+    assert!(
+        parse_tool_call("web_observe", &json!({"url": "file:///etc/passwd"})).is_err()
+    );
+    let ok = parse_tool_call(
+        "web_observe",
+        &json!({"url": "https://example.com/path?token=CANARY_QUERY_SECRET", "mode": "extract_links"}),
+    )
+    .expect("valid web_observe");
+    let summary = action_summary(&ok, &[]);
+    assert!(
+        !summary.contains("CANARY_QUERY_SECRET"),
+        "summary must strip query string: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn web_observe_known_rejections_are_ok_false_without_broker_error() {
+    for code in crate::broker_client::WEB_OBSERVE_ERROR_CODES {
+        let (client, server) = client_and_server(move |request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/internal/web-observe");
+            (
+                422,
+                json!({
+                    "ok": false,
+                    "error": code,
+                    "message": "expected policy rejection"
+                }),
+            )
+        })
+        .await;
+        let action = HubBotAction::WebObserve {
+            url: "https://example.com".to_owned(),
+            mode: "extract_text".to_owned(),
+            max_chars: None,
+            timeout_ms: None,
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+        assert!(!result.ok, "{code}: {:?}", result);
+        assert_eq!(result.data["ok"], json!(false));
+        assert_eq!(result.data["error"], json!(code));
+        assert!(
+            !is_broker_error_result(&result),
+            "{code} must never leak as a broker defect: {:?}",
+            result
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn web_observe_unknown_error_502_is_broker_error() {
+    let (client, _server) = client_and_server(|_| {
+        (
+            502,
+            json!({"ok": false, "error": "unexpected_boom", "message": "boom"}),
+        )
+    })
+    .await;
+    let action = HubBotAction::WebObserve {
+        url: "https://example.com".to_owned(),
+        mode: "extract_text".to_owned(),
+        max_chars: None,
+        timeout_ms: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!result.ok);
+    assert!(is_broker_error_result(&result));
+}
+
+#[tokio::test]
+async fn web_observe_active_cancellation_token_aborts_inflight_call_promptly() {
+    use crate::execute_broker_action_with_jobs_cancellable;
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    // Raw TCP listener that accepts the request and stalls forever without replying.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let client = BrokerClient::new(format!("http://{addr}"), "test-token").expect("client");
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let action = HubBotAction::WebObserve {
+        url: "https://example.com/slow".to_owned(),
+        mode: "extract_text".to_owned(),
+        max_chars: None,
+        timeout_ms: Some(20_000),
+    };
+    let result = execute_broker_action_with_jobs_cancellable(
+        &action,
+        &client,
+        &context(),
+        "human",
+        None,
+        None,
+        Some(&cancel),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    server_task.abort();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancelled web_observe must abort promptly, took {elapsed:?}"
+    );
+    assert!(!result.ok);
+    assert_eq!(result.data["error"], json!("cancelled"));
+    assert!(
+        !is_broker_error_result(&result),
+        "cancellation must be non-defect Rejected: {:?}",
+        result
+    );
+}
+
+#[test]
 fn custom_skill_shapes_accept_2000_and_reject_invalid_unicode_and_single_line_breaks() {
     let peers = peers();
     let create =
@@ -9936,7 +10105,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (57, 23, 80)
+        (57, 24, 81)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);

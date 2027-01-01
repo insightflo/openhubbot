@@ -1,0 +1,1532 @@
+/**
+ * Standalone minimal-privilege SSRF-pinning HTTP / HTTPS CONNECT / WebSocket
+ * egress proxy.
+ *
+ * ZERO imports of Hub DB, Hub tokens, or Hub admin server — designed to run as
+ * an independent minimal-privilege process outside untrusted browser workers
+ * (NEVER inside the A1 broker process).
+ *
+ * Fail-closed with ZERO direct fallback:
+ *  - Plain HTTP: optional `allowedMethods` filtering, manual redirect
+ *    re-validation, response byte cap, hop-by-hop & credential header stripping,
+ *    DNS-pinned TCP dialing.
+ *  - HTTPS `CONNECT`: carries opaque encrypted TLS, so this proxy CANNOT inspect
+ *    HTTP methods inside `CONNECT` tunnels (never claim GET/HEAD-only for HTTPS
+ *    CONNECT). Instead, `CONNECT` enforces:
+ *      1) Port 443 only by default (`connectAllowedPorts`),
+ *      2) Final pinned IP validation (blocking private/loopback/IMDS/non-2000::/3
+ *         IPv6 AND explicit public Hub / internal service host & IP denylist),
+ *      3) Proxy auth / anti-open-proxy control (`proxyAuthToken`, stripping
+ *         `Proxy-Authorization` and credentials),
+ *      4) Hard byte cap (`maxTunnelBytes`), hard duration cap (`maxTunnelDurationMs`),
+ *         and concurrent connection cap (`maxConnections`),
+ *      5) Fail-closed on any DNS/policy/auth/socket error.
+ *  - Zero-query audit logging: logs ONLY `scheme + host + port + pathname`
+ *    (NEVER `?query=...`, `#fragment`, cookies, or secrets).
+ */
+
+import { timingSafeEqual } from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+
+export class EgressPolicyError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "EgressPolicyError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface DnsLookupEntry {
+  address: string;
+  family: 4 | 6;
+}
+
+export type EgressDnsLookupFn = (hostname: string) => Promise<DnsLookupEntry[]>;
+
+export interface ValidatedEgressTarget {
+  host: string;
+  port: number;
+  address: string;
+  family: 4 | 6;
+}
+
+export interface EgressValidationOptions {
+  allowedPorts?: number[];
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  blockedHosts?: string[];
+  blockedIps?: string[];
+  protocol?: "http:" | "https:" | "ws:" | "wss:";
+  lookupFn?: EgressDnsLookupFn;
+}
+
+export interface EgressAuditEvent {
+  ts: string;
+  kind: "http" | "connect" | "ws";
+  method: string;
+  scheme: string;
+  host: string;
+  port: number;
+  pathname: string;
+  resolved_ip: string | null;
+  decision: "allow" | "deny";
+  reason?: string;
+  status?: number;
+  duration_ms: number;
+  bytes?: number;
+}
+
+export interface WebEgressProxyOptions {
+  listenHost?: string;
+  listenPort?: number;
+  allowedPorts?: number[];
+  /** Ports allowed for HTTPS `CONNECT` tunneling (defaults strictly to `[443]`). */
+  connectAllowedPorts?: number[];
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  /** Optional method allowlist for plain HTTP only (cannot inspect inside TLS CONNECT). */
+  allowedMethods?: string[];
+  blockedHosts?: string[];
+  blockedIps?: string[];
+  /** Optional proxy authentication token (prevents open-proxy abuse; constant-time verified). */
+  proxyAuthToken?: string;
+  maxResponseBytes?: number;
+  maxTunnelBytes?: number;
+  maxTunnelDurationMs?: number;
+  maxConnections?: number;
+  maxRedirects?: number;
+  followRedirects?: boolean;
+  requestTimeoutMs?: number;
+  lookupFn?: EgressDnsLookupFn;
+  /**
+   * Optional test-only dial override invoked strictly AFTER the production IP
+   * blocklist and DNS validation have succeeded. Never weakens production IP checks.
+   */
+  connectOverrideFn?: (target: ValidatedEgressTarget) => { host: string; port: number } | null;
+  onAudit?: (event: EgressAuditEvent) => void;
+}
+
+export interface WebEgressProxyHandle {
+  server: http.Server;
+  host: string;
+  port: number;
+  url: string;
+  close: () => Promise<void>;
+}
+
+export const DEFAULT_ALLOWED_PORTS = Object.freeze([80, 443]);
+export const DEFAULT_CONNECT_ALLOWED_PORTS = Object.freeze([443]);
+export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_MAX_TUNNEL_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAX_TUNNEL_DURATION_MS = 25_000;
+export const DEFAULT_MAX_CONNECTIONS = 32;
+export const DEFAULT_MAX_REDIRECTS = 5;
+
+const STRIPPED_HEADERS = new Set([
+  "proxy-authorization",
+  "proxy-authenticate",
+  "proxy-connection",
+  "connection",
+  "keep-alive",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-real-ip",
+  "x-hub-token",
+  "x-vault-bot-key",
+  "x-peers-id",
+  "x-peers-auth",
+]);
+
+function parseStrictIpv4Octets(ip: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!match) return null;
+  const parts = [match[1], match[2], match[3], match[4]];
+  // Reject leading-zero octal ambiguity like 0177.0.0.1.
+  if (parts.some((p) => p.length > 1 && p.startsWith("0"))) return null;
+  const octets = parts.map((p) => Number(p)) as [number, number, number, number];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+/** Self-contained IPv6 parser (8 x 16-bit words, supports `::` and trailing IPv4). */
+function parseIpv6WordsLocal(raw: string): number[] | null {
+  let ip = String(raw ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!ip) return null;
+  const zoneIndex = ip.indexOf("%");
+  if (zoneIndex >= 0) ip = ip.slice(0, zoneIndex);
+  if (!ip.includes(":")) return null;
+  const doubleColonCount = ip.split("::").length - 1;
+  if (doubleColonCount > 1) return null;
+  const parts = ip.split("::");
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+
+  const expandLastIpv4 = (tokens: string[]): string[] | null => {
+    if (!tokens.length) return tokens;
+    const last = tokens[tokens.length - 1];
+    if (!last.includes(".")) return tokens;
+    const octets = parseStrictIpv4Octets(last);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    return [...tokens.slice(0, -1), hi, lo];
+  };
+
+  let headTokens: string[];
+  let tailTokens: string[];
+  if (parts.length === 2) {
+    const expandedTail = expandLastIpv4(tail);
+    if (!expandedTail) return null;
+    headTokens = head;
+    tailTokens = expandedTail;
+  } else {
+    const expandedHead = expandLastIpv4(head);
+    if (!expandedHead) return null;
+    headTokens = expandedHead;
+    tailTokens = [];
+  }
+
+  const parseWord = (token: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+    return parseInt(token, 16);
+  };
+  const headWords: number[] = [];
+  for (const token of headTokens) {
+    const word = parseWord(token);
+    if (word === null) return null;
+    headWords.push(word);
+  }
+  const tailWords: number[] = [];
+  for (const token of tailTokens) {
+    const word = parseWord(token);
+    if (word === null) return null;
+    tailWords.push(word);
+  }
+
+  if (parts.length === 1) {
+    return headWords.length === 8 ? headWords : null;
+  }
+  if (headWords.length + tailWords.length > 7) return null;
+  const missing = 8 - headWords.length - tailWords.length;
+  return [...headWords, ...new Array<number>(missing).fill(0), ...tailWords];
+}
+
+function isBlockedIpv4Octets(octets: [number, number, number, number]): boolean {
+  const [a, b, c, d] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale / Alibaba IMDS)
+  if (a === 127) return true; // 127.0.0.0/8
+  if (a === 168 && b === 63 && c === 129 && d === 16) return true; // 168.63.129.16/32 (Azure wire server)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (AWS/GCP/OCI IMDS / Link-Local)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (OCI metadata / IETF)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 relay anycast)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (Benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function normalizeIpForComparison(raw: string): string | null {
+  const cleaned = String(raw ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!cleaned) return null;
+  if (!cleaned.includes(":")) {
+    const octets = parseStrictIpv4Octets(cleaned);
+    return octets ? octets.join(".") : null;
+  }
+  const words = parseIpv6WordsLocal(cleaned);
+  if (!words) return null;
+  if (
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0xffff
+  ) {
+    return `${(words[6] >> 8) & 0xff}.${words[6] & 0xff}.${(words[7] >> 8) & 0xff}.${words[7] & 0xff}`;
+  }
+  return words.map((w) => w.toString(16).padStart(4, "0")).join(":");
+}
+
+/**
+ * Returns `true` if `ip` belongs to any private, loopback, link-local,
+ * metadata, multicast, reserved, non-global IPv6, or caller-blocked IP range.
+ * Fails closed on malformed/ambiguous literals.
+ */
+export function isBlockedEgressIp(ip: string, extraBlockedIps?: Iterable<string>): boolean {
+  const lower = String(ip ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!lower) return true;
+
+  if (extraBlockedIps) {
+    const normTarget = normalizeIpForComparison(lower);
+    if (!normTarget) return true;
+    for (const blocked of extraBlockedIps) {
+      const normBlocked = normalizeIpForComparison(blocked);
+      if (normBlocked && normBlocked === normTarget) return true;
+    }
+  }
+
+  if (!lower.includes(":")) {
+    const octets = parseStrictIpv4Octets(lower);
+    if (!octets) return true;
+    return isBlockedIpv4Octets(octets);
+  }
+
+  const words = parseIpv6WordsLocal(lower);
+  if (!words) return true;
+
+  // Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> check IPv4 blocklist.
+  if (
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0xffff
+  ) {
+    const octets: [number, number, number, number] = [
+      (words[6] >> 8) & 0xff,
+      words[6] & 0xff,
+      (words[7] >> 8) & 0xff,
+      words[7] & 0xff,
+    ];
+    return isBlockedIpv4Octets(octets);
+  }
+
+  // Unwrap deprecated IPv4-compatible IPv6 (`::a.b.c.d`) -> always block.
+  if (
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0
+  ) {
+    return true;
+  }
+
+  // Unwrap NAT64 well-known prefix (`64:ff9b::/96`) -> always block.
+  if (
+    words[0] === 0x0064 &&
+    words[1] === 0xff9b &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0
+  ) {
+    return true;
+  }
+
+  // Permit ONLY global unicast 2000::/3 (blocks ::, ::1, fc00::/7, fe80::/10, ff00::/8, etc.).
+  if ((words[0] & 0xe000) !== 0x2000) return true;
+
+  // Inside 2000::/3, reject special-purpose / tunneling / documentation prefixes:
+  if (words[0] === 0x2001 && (words[1] & 0xfe00) === 0x0000) return true; // 2001::/23 (Teredo / IETF)
+  if (words[0] === 0x2001 && words[1] === 0x0db8) return true; // 2001:db8::/32 (documentation)
+  if (words[0] === 0x2002) return true; // 2002::/16 (6to4)
+  if (words[0] === 0x3fff && (words[1] & 0xf000) === 0x0000) return true; // 3fff::/20 (RFC 9637 docs)
+
+  return false;
+}
+
+function normalizeHost(rawHost: string): string {
+  return String(rawHost ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+}
+
+function looksLikeNumericOrIpLiteral(host: string): boolean {
+  if (!host) return false;
+  if (host.includes(":")) return true;
+  if (/^[\d.]+$/.test(host)) return true;
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) return true;
+  if (host.split(".").every((part) => /^(?:0x[0-9a-f]+|\d+)$/i.test(part))) return true;
+  return false;
+}
+
+function hostMatchesRule(host: string, ruleRaw: string): boolean {
+  const rule = normalizeHost(ruleRaw);
+  if (!rule) return false;
+  if (rule.startsWith("*.")) {
+    const suffix = rule.slice(1);
+    return host.endsWith(suffix) && host.length > suffix.length;
+  }
+  if (rule.startsWith(".")) {
+    return host.endsWith(rule) && host.length > rule.length;
+  }
+  return host === rule;
+}
+
+function buildOriginKey(protocol: string, host: string, port: number): string {
+  const normProto = protocol.toLowerCase();
+  const isDefaultPort =
+    ((normProto === "http:" || normProto === "ws:") && port === 80) ||
+    ((normProto === "https:" || normProto === "wss:") && port === 443);
+  const formattedHost = host.includes(":") ? `[${host}]` : host;
+  return isDefaultPort
+    ? `${normProto}//${formattedHost}`
+    : `${normProto}//${formattedHost}:${port}`;
+}
+
+function normalizeAllowedOrigin(raw: string): { origin: string; host: string; port: number } | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      parsed.protocol !== "http:" &&
+      parsed.protocol !== "https:" &&
+      parsed.protocol !== "ws:" &&
+      parsed.protocol !== "wss:"
+    ) {
+      return null;
+    }
+    const host = normalizeHost(parsed.hostname);
+    const port = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === "https:" || parsed.protocol === "wss:"
+        ? 443
+        : 80;
+    return { origin: buildOriginKey(parsed.protocol, host, port), host, port };
+  } catch {
+    return null;
+  }
+}
+
+async function defaultDnsLookup(hostname: string): Promise<DnsLookupEntry[]> {
+  const rows = await dnsLookup(hostname, { all: true }).catch(() => []);
+  return rows.map((row) => ({
+    address: row.address,
+    family: row.family === 6 ? 6 : 4,
+  }));
+}
+
+function constantTimeTokenMatch(expected: string, candidate: string): boolean {
+  const a = Buffer.from(expected, "utf-8");
+  const b = Buffer.from(candidate, "utf-8");
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(a, b);
+}
+
+function verifyProxyAuth(req: http.IncomingMessage, requiredToken: string | undefined): boolean {
+  if (!requiredToken) return true;
+  const raw = String(req.headers["proxy-authorization"] ?? "").trim();
+  if (!raw) return false;
+  if (raw.startsWith("Bearer ")) {
+    return constantTimeTokenMatch(requiredToken, raw.slice(7).trim());
+  }
+  if (raw.startsWith("Basic ")) {
+    try {
+      const decoded = Buffer.from(raw.slice(6).trim(), "base64").toString("utf-8");
+      const colonIdx = decoded.indexOf(":");
+      const password = colonIdx >= 0 ? decoded.slice(colonIdx + 1) : decoded;
+      return constantTimeTokenMatch(requiredToken, password);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates hostname, port, origin/host allow/deny lists, resolves DNS, and
+ * ensures EVERY resolved address passes `isBlockedEgressIp`. Returns the pinned
+ * IP address to dial directly (preventing DNS rebinding).
+ */
+export async function resolveAndValidateEgressTarget(
+  rawHost: string,
+  rawPort: number,
+  opts: EgressValidationOptions = {},
+): Promise<ValidatedEgressTarget> {
+  const host = normalizeHost(rawHost);
+  if (!host || host.length > 253 || /[\s/\\@?#]/.test(host)) {
+    throw new EgressPolicyError(400, "invalid_url", "유효하지 않은 대상 호스트입니다.");
+  }
+
+  const port = Math.trunc(Number(rawPort));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new EgressPolicyError(403, "port_not_allowed", "허용되지 않은 포트입니다.");
+  }
+  const allowedPorts = opts.allowedPorts && opts.allowedPorts.length > 0
+    ? opts.allowedPorts
+    : [...DEFAULT_ALLOWED_PORTS];
+  if (!allowedPorts.includes(port)) {
+    throw new EgressPolicyError(403, "port_not_allowed", "허용되지 않은 포트입니다.");
+  }
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+  ) {
+    throw new EgressPolicyError(403, "private_address_blocked", "내부 또는 로컬 호스트는 차단됩니다.");
+  }
+
+  if (opts.blockedHosts && opts.blockedHosts.some((rule) => hostMatchesRule(host, rule))) {
+    throw new EgressPolicyError(403, "private_address_blocked", "차단된 대상 호스트입니다.");
+  }
+
+  if (opts.allowedHosts && opts.allowedHosts.length > 0) {
+    if (!opts.allowedHosts.some((rule) => hostMatchesRule(host, rule))) {
+      throw new EgressPolicyError(403, "origin_not_allowed", "허용 목록에 없는 호스트입니다.");
+    }
+  }
+
+  if (opts.allowedOrigins && opts.allowedOrigins.length > 0) {
+    const parsedAllowed = opts.allowedOrigins
+      .map(normalizeAllowedOrigin)
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    if (parsedAllowed.length === 0) {
+      throw new EgressPolicyError(403, "origin_not_allowed", "허용 오리진 설정이 비어 있습니다.");
+    }
+    const protocol = opts.protocol;
+    const matched = protocol
+      ? parsedAllowed.some((entry) => {
+          const candidateOrigin = buildOriginKey(protocol, host, port);
+          const mappedProto =
+            protocol === "ws:" ? "http:" : protocol === "wss:" ? "https:" : protocol;
+          const mappedOrigin = buildOriginKey(mappedProto, host, port);
+          return entry.origin === candidateOrigin || entry.origin === mappedOrigin;
+        })
+      : parsedAllowed.some((entry) => entry.host === host && entry.port === port);
+    if (!matched) {
+      throw new EgressPolicyError(403, "origin_not_allowed", "허용 목록에 없는 오리진입니다.");
+    }
+  }
+
+  if (looksLikeNumericOrIpLiteral(host)) {
+    if (isBlockedEgressIp(host, opts.blockedIps)) {
+      throw new EgressPolicyError(403, "private_address_blocked", "비공개 또는 예약된 IP 주소는 차단됩니다.");
+    }
+    const family: 4 | 6 = host.includes(":") ? 6 : 4;
+    return { host, port, address: host, family };
+  }
+
+  const lookupFn = opts.lookupFn ?? defaultDnsLookup;
+  const entries = await lookupFn(host).catch(() => []);
+  if (!entries.length) {
+    throw new EgressPolicyError(502, "dns_resolution_failed", "대상 호스트를 해석할 수 없습니다.");
+  }
+  for (const entry of entries) {
+    if (!entry?.address || isBlockedEgressIp(entry.address, opts.blockedIps)) {
+      throw new EgressPolicyError(403, "private_address_blocked", "대상이 비공개 또는 차단된 주소로 해석되었습니다.");
+    }
+  }
+  const chosen = entries[0];
+  return {
+    host,
+    port,
+    address: chosen.address,
+    family: chosen.family === 6 ? 6 : 4,
+  };
+}
+
+function stripRequestHeaders(
+  rawHeaders: http.IncomingHttpHeaders,
+  keepUpgrade: boolean,
+): Record<string, string | string[]> {
+  const connectionTokens = new Set<string>();
+  const connVal = rawHeaders["connection"];
+  if (typeof connVal === "string") {
+    for (const tok of connVal.split(",")) {
+      const cleaned = tok.trim().toLowerCase();
+      if (cleaned) connectionTokens.add(cleaned);
+    }
+  }
+
+  const out: Record<string, string | string[]> = {};
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    const lower = key.toLowerCase();
+    if (keepUpgrade && (lower === "connection" || lower === "upgrade")) {
+      out[key] = value;
+      continue;
+    }
+    if (STRIPPED_HEADERS.has(lower)) continue;
+    if (lower.startsWith("proxy-")) continue;
+    if (connectionTokens.has(lower) && !(keepUpgrade && lower === "upgrade")) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function parseAuthority(authority: string, defaultPort: number): { host: string; port: number } | null {
+  const trimmed = authority.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx < 0) return null;
+    const host = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest) return { host, port: defaultPort };
+    if (!rest.startsWith(":")) return null;
+    const port = Number(rest.slice(1));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host, port };
+  }
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon < 0) return { host: trimmed, port: defaultPort };
+  const host = trimmed.slice(0, lastColon);
+  const port = Number(trimmed.slice(lastColon + 1));
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+function writeSocketError(
+  socket: net.Socket | import("node:stream").Duplex,
+  status: number,
+  code: string,
+  message: string,
+): void {
+  const statusText =
+    status === 407
+      ? "Proxy Authentication Required"
+      : status === 403
+        ? "Forbidden"
+        : status === 400
+          ? "Bad Request"
+          : status === 503
+            ? "Service Unavailable"
+            : status === 504
+              ? "Gateway Timeout"
+              : "Bad Gateway";
+  const body = JSON.stringify({ ok: false, error: code, message });
+  const extraHeader = status === 407 ? `Proxy-Authenticate: Basic realm="openhubbot-egress"\r\n` : "";
+  try {
+    socket.write(
+      `HTTP/1.1 ${status} ${statusText}\r\n` +
+        extraHeader +
+        `Content-Type: application/json\r\n` +
+        `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+        `Connection: close\r\n\r\n` +
+        body,
+    );
+  } catch {
+    /* Best effort. */
+  }
+  try {
+    socket.destroy();
+  } catch {
+    /* Best effort. */
+  }
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function parseProxyHttpUrl(req: http.IncomingMessage): URL {
+  const rawUrl = String(req.url ?? "").trim();
+  if (!rawUrl) {
+    throw new EgressPolicyError(400, "invalid_url", "요청 URL이 비어 있습니다.");
+  }
+  let parsed: URL;
+  try {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl)) {
+      parsed = new URL(rawUrl);
+    } else {
+      const hostHeader = String(req.headers.host ?? "").trim();
+      if (!hostHeader) {
+        throw new EgressPolicyError(400, "invalid_url", "대상 Host 헤더가 없습니다.");
+      }
+      parsed = new URL(`http://${hostHeader}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`);
+    }
+  } catch (error) {
+    if (error instanceof EgressPolicyError) throw error;
+    throw new EgressPolicyError(400, "invalid_url", "요청 URL 형식이 올바르지 않습니다.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new EgressPolicyError(403, "invalid_url", "http 또는 https 스킴만 허용됩니다.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new EgressPolicyError(403, "invalid_url", "URL에 자격증명을 포함할 수 없습니다.");
+  }
+  return parsed;
+}
+
+async function readIncomingBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new EgressPolicyError(413, "request_too_large", "요청 본문이 너무 큽니다.");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+interface ForwardedResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+}
+
+function sendPinnedHttpOnce(
+  target: ValidatedEgressTarget,
+  parsedUrl: URL,
+  method: string,
+  headers: Record<string, string | string[]>,
+  body: Buffer,
+  timeoutMs: number,
+  maxResponseBytes: number,
+  connectOverrideFn?: WebEgressProxyOptions["connectOverrideFn"],
+): Promise<ForwardedResponse> {
+  return new Promise((resolve, reject) => {
+    const isHttps = parsedUrl.protocol === "https:";
+    const dial = connectOverrideFn?.(target) ?? { host: target.address, port: target.port };
+    const mod = isHttps ? https : http;
+
+    const reqHeaders: Record<string, string | string[]> = {
+      ...headers,
+      host: parsedUrl.host,
+    };
+    if (body.length > 0 && !("content-length" in reqHeaders)) {
+      reqHeaders["content-length"] = String(body.length);
+    }
+
+    let settled = false;
+    let upstreamReq: http.ClientRequest | null = null;
+    const timer = setTimeout(() => {
+      try { upstreamReq?.destroy(); } catch { /* Best effort. */ }
+      if (!settled) {
+        settled = true;
+        reject(new EgressPolicyError(504, "upstream_timeout", "대상 서버 응답 시간이 초과되었습니다."));
+      }
+    }, Math.max(1, timeoutMs));
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+
+    const dialFamily = dial.host.includes(":") ? 6 : 4;
+    const pinnedLookup = (
+      (_h: string, o: unknown, cb: unknown) => {
+        if (typeof o === "function") {
+          (o as (err: null, addr: string, fam: number) => void)(null, dial.host, dialFamily);
+        } else if (o && typeof o === "object" && (o as { all?: boolean }).all) {
+          (cb as (err: null, list: Array<{ address: string; family: number }>) => void)(null, [
+            { address: dial.host, family: dialFamily },
+          ]);
+        } else {
+          (cb as (err: null, addr: string, fam: number) => void)(null, dial.host, dialFamily);
+        }
+      }
+    ) as never;
+
+    const requestOptions: http.RequestOptions = {
+      method,
+      host: dial.host,
+      port: dial.port,
+      path: `${parsedUrl.pathname}${parsedUrl.search}`,
+      headers: reqHeaders,
+      agent: false,
+      lookup: pinnedLookup,
+    };
+    if (isHttps) {
+      (requestOptions as https.RequestOptions).servername = target.host;
+    }
+
+    try {
+      upstreamReq = mod.request(requestOptions, (res) => {
+        const status = res.statusCode ?? 502;
+        const contentLenHeader = res.headers["content-length"];
+        const declaredLen = typeof contentLenHeader === "string" ? Number(contentLenHeader) : NaN;
+        if (Number.isFinite(declaredLen) && declaredLen > maxResponseBytes) {
+          res.destroy();
+          finish(() =>
+            reject(new EgressPolicyError(502, "response_too_large", "응답 크기가 허용 상한을 초과했습니다.")),
+          );
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer | string) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > maxResponseBytes) {
+            res.destroy();
+            finish(() =>
+              reject(new EgressPolicyError(502, "response_too_large", "응답 크기가 허용 상한을 초과했습니다.")),
+            );
+            return;
+          }
+          chunks.push(buf);
+        });
+        res.on("end", () => {
+          finish(() => resolve({ status, headers: res.headers, body: Buffer.concat(chunks) }));
+        });
+        res.on("error", () => {
+          finish(() =>
+            reject(new EgressPolicyError(502, "upstream_fetch_failed", "대상 서버 응답을 읽지 못했습니다.")),
+          );
+        });
+      });
+    } catch {
+      finish(() => reject(new EgressPolicyError(502, "upstream_fetch_failed", "대상 서버에 연결하지 못했습니다.")));
+      return;
+    }
+
+    upstreamReq.on("error", (error: NodeJS.ErrnoException) => {
+      if (error?.code === "ETIMEDOUT") {
+        finish(() =>
+          reject(new EgressPolicyError(504, "upstream_timeout", "대상 서버 응답 시간이 초과되었습니다.")),
+        );
+      } else {
+        finish(() =>
+          reject(new EgressPolicyError(502, "upstream_fetch_failed", "대상 서버에 연결하지 못했습니다.")),
+        );
+      }
+    });
+
+    if (body.length > 0) upstreamReq.write(body);
+    upstreamReq.end();
+  });
+}
+
+function pipeWithByteLimit(
+  src: net.Socket | import("node:stream").Duplex,
+  dst: net.Socket | import("node:stream").Duplex,
+  maxBytes: number,
+  onTotal: (delta: number) => void,
+  onExceeded: () => void,
+): void {
+  let transferred = 0;
+  src.on("data", (chunk: Buffer | string) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    transferred += buf.length;
+    onTotal(buf.length);
+    if (transferred > maxBytes) {
+      onExceeded();
+      return;
+    }
+    if (!dst.destroyed) {
+      const ok = dst.write(buf);
+      if (!ok) {
+        src.pause();
+        dst.once("drain", () => {
+          if (!src.destroyed) src.resume();
+        });
+      }
+    }
+  });
+  src.on("end", () => {
+    if (!dst.destroyed) dst.end();
+  });
+}
+
+/**
+ * Create and start a standalone external SSRF-pinning egress proxy server.
+ */
+export async function createWebEgressProxyServer(
+  opts: WebEgressProxyOptions = {},
+): Promise<WebEgressProxyHandle> {
+  const listenHost = opts.listenHost ?? "127.0.0.1";
+  const listenPort = opts.listenPort ?? 0;
+  const maxResponseBytes = Math.max(1024, opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES);
+  const maxTunnelBytes = Math.max(1024, opts.maxTunnelBytes ?? DEFAULT_MAX_TUNNEL_BYTES);
+  const requestTimeoutMs = Math.max(100, opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+  const maxTunnelDurationMs = Math.max(
+    100,
+    opts.maxTunnelDurationMs ?? Math.max(requestTimeoutMs, DEFAULT_MAX_TUNNEL_DURATION_MS),
+  );
+  const maxConnections = Math.max(1, opts.maxConnections ?? DEFAULT_MAX_CONNECTIONS);
+  const maxRedirects = Math.max(0, opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS);
+  const followRedirects = opts.followRedirects !== false;
+  const connectAllowedPorts = opts.connectAllowedPorts && opts.connectAllowedPorts.length > 0
+    ? opts.connectAllowedPorts
+    : [...DEFAULT_CONNECT_ALLOWED_PORTS];
+  const proxyAuthToken = (opts.proxyAuthToken ?? "").trim() || undefined;
+  const allowedMethods = opts.allowedMethods
+    ? new Set(opts.allowedMethods.map((m) => m.trim().toUpperCase()).filter(Boolean))
+    : null;
+
+  let activeConnections = 0;
+
+  const emitAudit = (event: EgressAuditEvent) => {
+    try {
+      opts.onAudit?.(event);
+    } catch {
+      /* Never break proxy flow on audit hook failure. */
+    }
+  };
+
+  const validationBase: EgressValidationOptions = {
+    allowedPorts: opts.allowedPorts,
+    allowedHosts: opts.allowedHosts,
+    allowedOrigins: opts.allowedOrigins,
+    blockedHosts: opts.blockedHosts,
+    blockedIps: opts.blockedIps,
+    lookupFn: opts.lookupFn,
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const started = Date.now();
+    const method = String(req.method ?? "GET").toUpperCase();
+    let auditScheme = "http:";
+    let auditHost = "";
+    let auditPort = 80;
+    let auditPathname = "/";
+    let resolvedIp: string | null = null;
+
+    const sendJsonError = (status: number, code: string, message: string) => {
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "http",
+        method,
+        scheme: auditScheme,
+        host: auditHost,
+        port: auditPort,
+        pathname: auditPathname,
+        resolved_ip: resolvedIp,
+        decision: "deny",
+        reason: code,
+        status,
+        duration_ms: Date.now() - started,
+      });
+      if (!res.headersSent) {
+        const body = JSON.stringify({ ok: false, error: code, message });
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(body)),
+          "Cache-Control": "no-store",
+        };
+        if (status === 407) {
+          headers["Proxy-Authenticate"] = 'Basic realm="openhubbot-egress"';
+        }
+        res.writeHead(status, headers);
+        res.end(body);
+      } else {
+        try { res.destroy(); } catch { /* Best effort. */ }
+      }
+    };
+
+    if (!verifyProxyAuth(req, proxyAuthToken)) {
+      sendJsonError(407, "proxy_auth_required", "프록시 인증이 필요합니다.");
+      return;
+    }
+
+    if (activeConnections >= maxConnections) {
+      sendJsonError(503, "proxy_busy", "프록시 동시 연결 상한에 도달했습니다.");
+      return;
+    }
+    activeConnections += 1;
+
+    try {
+      if (allowedMethods && !allowedMethods.has(method)) {
+        sendJsonError(405, "method_not_allowed", "허용되지 않은 HTTP 메서드입니다.");
+        return;
+      }
+
+      let currentUrl = parseProxyHttpUrl(req);
+      auditScheme = currentUrl.protocol;
+      auditHost = normalizeHost(currentUrl.hostname);
+      auditPort = currentUrl.port
+        ? Number(currentUrl.port)
+        : currentUrl.protocol === "https:"
+          ? 443
+          : 80;
+      auditPathname = currentUrl.pathname || "/";
+
+      const body = method === "GET" || method === "HEAD"
+        ? Buffer.alloc(0)
+        : await readIncomingBody(req, maxResponseBytes);
+
+      const cleanHeaders = stripRequestHeaders(req.headers, false);
+      const deadline = Date.now() + requestTimeoutMs;
+      let currentMethod = method;
+      let currentBody = body;
+      let redirects = 0;
+
+      while (true) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new EgressPolicyError(504, "upstream_timeout", "요청 시간이 초과되었습니다.");
+        }
+        const hopPort = currentUrl.port
+          ? Number(currentUrl.port)
+          : currentUrl.protocol === "https:"
+            ? 443
+            : 80;
+        auditScheme = currentUrl.protocol;
+        auditHost = normalizeHost(currentUrl.hostname);
+        auditPort = hopPort;
+        auditPathname = currentUrl.pathname || "/";
+
+        const target = await resolveAndValidateEgressTarget(currentUrl.hostname, hopPort, {
+          ...validationBase,
+          protocol: currentUrl.protocol as "http:" | "https:",
+        });
+        resolvedIp = target.address;
+
+        const upstream = await sendPinnedHttpOnce(
+          target,
+          currentUrl,
+          currentMethod,
+          cleanHeaders,
+          currentBody,
+          remaining,
+          maxResponseBytes,
+          opts.connectOverrideFn,
+        );
+
+        if (isRedirectStatus(upstream.status) && upstream.headers.location) {
+          const locRaw = String(upstream.headers.location);
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(locRaw, currentUrl);
+          } catch {
+            throw new EgressPolicyError(403, "invalid_url", "리다이렉트 URL이 올바르지 않습니다.");
+          }
+          if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+            throw new EgressPolicyError(403, "invalid_url", "허용되지 않은 리다이렉트 스킴입니다.");
+          }
+          if (nextUrl.username || nextUrl.password) {
+            throw new EgressPolicyError(403, "invalid_url", "리다이렉트 URL에 자격증명이 포함되었습니다.");
+          }
+          const nextPort = nextUrl.port
+            ? Number(nextUrl.port)
+            : nextUrl.protocol === "https:"
+              ? 443
+              : 80;
+          await resolveAndValidateEgressTarget(nextUrl.hostname, nextPort, {
+            ...validationBase,
+            protocol: nextUrl.protocol as "http:" | "https:",
+          });
+
+          if (followRedirects && (currentMethod === "GET" || currentMethod === "HEAD" || upstream.status === 303)) {
+            if (redirects >= maxRedirects) {
+              throw new EgressPolicyError(502, "too_many_redirects", "리다이렉트 횟수 상한을 초과했습니다.");
+            }
+            if (upstream.status === 303 && currentMethod !== "HEAD") {
+              currentMethod = "GET";
+              currentBody = Buffer.alloc(0);
+            }
+            currentUrl = nextUrl;
+            redirects += 1;
+            continue;
+          }
+        }
+
+        const outHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(upstream.headers)) {
+          if (v === undefined) continue;
+          const lower = k.toLowerCase();
+          if (lower === "transfer-encoding" || lower === "connection" || lower === "keep-alive") continue;
+          outHeaders[k] = v;
+        }
+        outHeaders["content-length"] = String(upstream.body.length);
+
+        emitAudit({
+          ts: new Date().toISOString(),
+          kind: "http",
+          method: currentMethod,
+          scheme: auditScheme,
+          host: target.host,
+          port: target.port,
+          pathname: auditPathname,
+          resolved_ip: target.address,
+          decision: "allow",
+          status: upstream.status,
+          duration_ms: Date.now() - started,
+          bytes: upstream.body.length,
+        });
+
+        res.writeHead(upstream.status, outHeaders);
+        res.end(currentMethod === "HEAD" ? undefined : upstream.body);
+        return;
+      }
+    } catch (error) {
+      if (error instanceof EgressPolicyError) {
+        sendJsonError(error.status, error.code, error.message);
+      } else {
+        sendJsonError(502, "upstream_fetch_failed", "프록시 요청 처리에 실패했습니다.");
+      }
+    } finally {
+      activeConnections = Math.max(0, activeConnections - 1);
+    }
+  });
+
+  // HTTPS CONNECT tunneling via pinned TCP connect (port 443 default, opaque TLS:
+  // enforces pinned IP, proxy auth, byte/duration/connection caps, fail-closed).
+  server.on("connect", async (req, clientSocket, head) => {
+    const started = Date.now();
+    const authority = parseAuthority(String(req.url ?? ""), 443);
+
+    if (!verifyProxyAuth(req, proxyAuthToken)) {
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "connect",
+        method: "CONNECT",
+        scheme: "https:",
+        host: authority ? normalizeHost(authority.host) : "",
+        port: authority ? authority.port : 0,
+        pathname: "/",
+        resolved_ip: null,
+        decision: "deny",
+        reason: "proxy_auth_required",
+        status: 407,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, 407, "proxy_auth_required", "프록시 인증이 필요합니다.");
+      return;
+    }
+
+    if (!authority) {
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "connect",
+        method: "CONNECT",
+        scheme: "https:",
+        host: "",
+        port: 0,
+        pathname: "/",
+        resolved_ip: null,
+        decision: "deny",
+        reason: "invalid_url",
+        status: 400,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, 400, "invalid_url", "유효하지 않은 CONNECT 대상입니다.");
+      return;
+    }
+
+    if (activeConnections >= maxConnections) {
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "connect",
+        method: "CONNECT",
+        scheme: "https:",
+        host: normalizeHost(authority.host),
+        port: authority.port,
+        pathname: "/",
+        resolved_ip: null,
+        decision: "deny",
+        reason: "proxy_busy",
+        status: 503,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, 503, "proxy_busy", "프록시 동시 연결 상한에 도달했습니다.");
+      return;
+    }
+
+    activeConnections += 1;
+    let released = false;
+    const releaseConn = () => {
+      if (released) return;
+      released = true;
+      activeConnections = Math.max(0, activeConnections - 1);
+    };
+
+    try {
+      const target = await resolveAndValidateEgressTarget(authority.host, authority.port, {
+        ...validationBase,
+        allowedPorts: connectAllowedPorts,
+        protocol: "https:",
+      });
+      const dial = opts.connectOverrideFn?.(target) ?? { host: target.address, port: target.port };
+      const upstreamSocket = net.connect({ host: dial.host, port: dial.port });
+
+      let connected = false;
+      let totalBytes = 0;
+      const teardown = () => {
+        clearTimeout(connectTimer);
+        clearTimeout(hardLifetimeTimer);
+        releaseConn();
+        try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+      };
+
+      const connectTimer = setTimeout(() => {
+        if (!connected) {
+          releaseConn();
+          try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
+          writeSocketError(clientSocket, 504, "upstream_timeout", "CONNECT 연결 시간이 초과되었습니다.");
+        }
+      }, requestTimeoutMs);
+
+      const hardLifetimeTimer = setTimeout(teardown, maxTunnelDurationMs);
+      upstreamSocket.setTimeout(requestTimeoutMs, teardown);
+
+      upstreamSocket.once("connect", () => {
+        connected = true;
+        clearTimeout(connectTimer);
+        emitAudit({
+          ts: new Date().toISOString(),
+          kind: "connect",
+          method: "CONNECT",
+          scheme: "https:",
+          host: target.host,
+          port: target.port,
+          pathname: "/",
+          resolved_ip: target.address,
+          decision: "allow",
+          status: 200,
+          duration_ms: Date.now() - started,
+        });
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head && head.length > 0) {
+          totalBytes += head.length;
+          if (totalBytes > maxTunnelBytes) {
+            teardown();
+            return;
+          }
+          upstreamSocket.write(head);
+        }
+        const checkTotal = (delta: number) => {
+          totalBytes += delta;
+          if (totalBytes > maxTunnelBytes) teardown();
+        };
+        pipeWithByteLimit(upstreamSocket, clientSocket, maxTunnelBytes, checkTotal, teardown);
+        pipeWithByteLimit(clientSocket, upstreamSocket, maxTunnelBytes, checkTotal, teardown);
+      });
+
+      upstreamSocket.on("error", () => {
+        clearTimeout(connectTimer);
+        clearTimeout(hardLifetimeTimer);
+        releaseConn();
+        if (!connected) {
+          writeSocketError(clientSocket, 502, "upstream_fetch_failed", "대상 터널 연결에 실패했습니다.");
+        } else {
+          try { clientSocket.destroy(); } catch { /* Best effort. */ }
+        }
+      });
+      upstreamSocket.on("close", teardown);
+      clientSocket.on("error", teardown);
+      clientSocket.on("close", teardown);
+    } catch (error) {
+      releaseConn();
+      const err =
+        error instanceof EgressPolicyError
+          ? error
+          : new EgressPolicyError(403, "private_address_blocked", "CONNECT 대상이 차단되었습니다.");
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "connect",
+        method: "CONNECT",
+        scheme: "https:",
+        host: normalizeHost(authority.host),
+        port: authority.port,
+        pathname: "/",
+        resolved_ip: null,
+        decision: "deny",
+        reason: err.code,
+        status: err.status,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, err.status, err.code, err.message);
+    }
+  });
+
+  // WebSocket Upgrade forwarding via pinned TCP connect (no second DNS lookup).
+  server.on("upgrade", async (req, clientSocket, head) => {
+    const started = Date.now();
+    const method = String(req.method ?? "GET").toUpperCase();
+
+    if (!verifyProxyAuth(req, proxyAuthToken)) {
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "ws",
+        method,
+        scheme: "ws:",
+        host: "",
+        port: 0,
+        pathname: "/",
+        resolved_ip: null,
+        decision: "deny",
+        reason: "proxy_auth_required",
+        status: 407,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, 407, "proxy_auth_required", "프록시 인증이 필요합니다.");
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      const rawUrl = String(req.url ?? "").trim();
+      if (/^(?:http|https|ws|wss):\/\//i.test(rawUrl)) {
+        parsed = new URL(rawUrl);
+      } else {
+        const hostHeader = String(req.headers.host ?? "").trim();
+        if (!hostHeader) {
+          throw new EgressPolicyError(400, "invalid_url", "WebSocket Host 헤더가 없습니다.");
+        }
+        parsed = new URL(`ws://${hostHeader}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`);
+      }
+      if (
+        parsed.protocol !== "ws:" &&
+        parsed.protocol !== "wss:" &&
+        parsed.protocol !== "http:" &&
+        parsed.protocol !== "https:"
+      ) {
+        throw new EgressPolicyError(403, "invalid_url", "허용되지 않은 WebSocket 스킴입니다.");
+      }
+      if (parsed.username || parsed.password) {
+        throw new EgressPolicyError(403, "invalid_url", "WebSocket URL에 자격증명을 포함할 수 없습니다.");
+      }
+    } catch (error) {
+      const err =
+        error instanceof EgressPolicyError
+          ? error
+          : new EgressPolicyError(400, "invalid_url", "유효하지 않은 WebSocket URL입니다.");
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "ws",
+        method,
+        scheme: "ws:",
+        host: "",
+        port: 0,
+        pathname: "/",
+        resolved_ip: null,
+        decision: "deny",
+        reason: err.code,
+        status: err.status,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, err.status, err.code, err.message);
+      return;
+    }
+
+    const port = parsed.port
+      ? Number(parsed.port)
+      : parsed.protocol === "wss:" || parsed.protocol === "https:"
+        ? 443
+        : 80;
+    const proto: "ws:" | "wss:" =
+      parsed.protocol === "wss:" || parsed.protocol === "https:" ? "wss:" : "ws:";
+    const pathname = parsed.pathname || "/";
+
+    if (activeConnections >= maxConnections) {
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "ws",
+        method,
+        scheme: proto,
+        host: normalizeHost(parsed.hostname),
+        port,
+        pathname,
+        resolved_ip: null,
+        decision: "deny",
+        reason: "proxy_busy",
+        status: 503,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, 503, "proxy_busy", "프록시 동시 연결 상한에 도달했습니다.");
+      return;
+    }
+
+    activeConnections += 1;
+    let released = false;
+    const releaseConn = () => {
+      if (released) return;
+      released = true;
+      activeConnections = Math.max(0, activeConnections - 1);
+    };
+
+    try {
+      const target = await resolveAndValidateEgressTarget(parsed.hostname, port, {
+        ...validationBase,
+        protocol: proto,
+      });
+      const dial = opts.connectOverrideFn?.(target) ?? { host: target.address, port: target.port };
+      const upstreamSocket = net.connect({ host: dial.host, port: dial.port });
+
+      let connected = false;
+      let totalBytes = 0;
+      const teardown = () => {
+        clearTimeout(connectTimer);
+        clearTimeout(hardLifetimeTimer);
+        releaseConn();
+        try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+      };
+
+      const connectTimer = setTimeout(() => {
+        if (!connected) {
+          releaseConn();
+          try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
+          writeSocketError(clientSocket, 504, "upstream_timeout", "WebSocket 연결 시간이 초과되었습니다.");
+        }
+      }, requestTimeoutMs);
+      const hardLifetimeTimer = setTimeout(teardown, maxTunnelDurationMs);
+      upstreamSocket.setTimeout(requestTimeoutMs, teardown);
+
+      upstreamSocket.once("connect", () => {
+        connected = true;
+        clearTimeout(connectTimer);
+        emitAudit({
+          ts: new Date().toISOString(),
+          kind: "ws",
+          method,
+          scheme: proto,
+          host: target.host,
+          port: target.port,
+          pathname,
+          resolved_ip: target.address,
+          decision: "allow",
+          status: 101,
+          duration_ms: Date.now() - started,
+        });
+
+        const cleanHeaders = stripRequestHeaders(req.headers, true);
+        cleanHeaders["host"] = parsed.host;
+        const lines: string[] = [`${method} ${parsed.pathname}${parsed.search} HTTP/1.1`];
+        for (const [k, v] of Object.entries(cleanHeaders)) {
+          if (Array.isArray(v)) {
+            for (const item of v) lines.push(`${k}: ${item}`);
+          } else {
+            lines.push(`${k}: ${v}`);
+          }
+        }
+        lines.push("", "");
+        upstreamSocket.write(lines.join("\r\n"));
+        if (head && head.length > 0) upstreamSocket.write(head);
+        const checkTotal = (delta: number) => {
+          totalBytes += delta;
+          if (totalBytes > maxTunnelBytes) teardown();
+        };
+        pipeWithByteLimit(upstreamSocket, clientSocket, maxTunnelBytes, checkTotal, teardown);
+        pipeWithByteLimit(clientSocket, upstreamSocket, maxTunnelBytes, checkTotal, teardown);
+      });
+
+      upstreamSocket.on("error", () => {
+        clearTimeout(connectTimer);
+        clearTimeout(hardLifetimeTimer);
+        releaseConn();
+        if (!connected) {
+          writeSocketError(clientSocket, 502, "upstream_fetch_failed", "WebSocket 업스트림 연결에 실패했습니다.");
+        } else {
+          try { clientSocket.destroy(); } catch { /* Best effort. */ }
+        }
+      });
+      upstreamSocket.on("close", teardown);
+      clientSocket.on("error", teardown);
+      clientSocket.on("close", teardown);
+    } catch (error) {
+      releaseConn();
+      const err =
+        error instanceof EgressPolicyError
+          ? error
+          : new EgressPolicyError(403, "private_address_blocked", "WebSocket 대상이 차단되었습니다.");
+      emitAudit({
+        ts: new Date().toISOString(),
+        kind: "ws",
+        method,
+        scheme: proto,
+        host: normalizeHost(parsed.hostname),
+        port,
+        pathname,
+        resolved_ip: null,
+        decision: "deny",
+        reason: err.code,
+        status: err.status,
+        duration_ms: Date.now() - started,
+      });
+      writeSocketError(clientSocket, err.status, err.code, err.message);
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(listenPort, listenHost, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const boundPort = typeof addr === "object" && addr ? addr.port : listenPort;
+  const boundHost = typeof addr === "object" && addr ? addr.address : listenHost;
+  const formattedHost = boundHost.includes(":") ? `[${boundHost}]` : boundHost;
+
+  return {
+    server,
+    host: boundHost,
+    port: boundPort,
+    url: `http://${formattedHost}:${boundPort}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        if (typeof (server as { closeAllConnections?: () => void }).closeAllConnections === "function") {
+          (server as { closeAllConnections: () => void }).closeAllConnections();
+        }
+      }),
+  };
+}
+
+function parseCsvEnv(raw: string | undefined): string[] | undefined {
+  const list = String(raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+function parseIntEnv(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+if (import.meta.main) {
+  const listenHost = (process.env.WEB_EGRESS_PROXY_HOST ?? "127.0.0.1").trim();
+  const listenPort = parseIntEnv(process.env.WEB_EGRESS_PROXY_PORT, 18081);
+
+  createWebEgressProxyServer({
+    listenHost,
+    listenPort,
+    allowedOrigins: parseCsvEnv(process.env.WEB_EGRESS_PROXY_ALLOWED_ORIGINS),
+    allowedHosts: parseCsvEnv(process.env.WEB_EGRESS_PROXY_ALLOWED_HOSTS),
+    allowedMethods: parseCsvEnv(process.env.WEB_EGRESS_PROXY_ALLOWED_METHODS),
+    blockedHosts: parseCsvEnv(process.env.WEB_EGRESS_PROXY_BLOCKED_HOSTS),
+    blockedIps: parseCsvEnv(process.env.WEB_EGRESS_PROXY_BLOCKED_IPS),
+    proxyAuthToken: (process.env.WEB_EGRESS_PROXY_AUTH_TOKEN ?? "").trim() || undefined,
+    maxResponseBytes: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_MAX_RESPONSE_BYTES,
+      DEFAULT_MAX_RESPONSE_BYTES,
+    ),
+    maxTunnelBytes: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_MAX_TUNNEL_BYTES,
+      DEFAULT_MAX_TUNNEL_BYTES,
+    ),
+    maxConnections: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_MAX_CONNECTIONS,
+      DEFAULT_MAX_CONNECTIONS,
+    ),
+    requestTimeoutMs: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_TIMEOUT_MS,
+      DEFAULT_REQUEST_TIMEOUT_MS,
+    ),
+    onAudit: (ev) => {
+      console.error(JSON.stringify({ component: "web_egress_proxy", ...ev }));
+    },
+  }).then((handle) => {
+    console.error(JSON.stringify({ component: "web_egress_proxy", event: "listening", url: handle.url }));
+  });
+}

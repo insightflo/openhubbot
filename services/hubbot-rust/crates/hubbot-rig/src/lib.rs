@@ -45,7 +45,10 @@ pub mod tools;
 pub mod verified_deploy;
 mod working_notes;
 
-pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};
+pub use broker_client::{
+    BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery, WEB_OBSERVE_ERROR_CODES,
+    WebObserveLink, WebObserveOutcome, WebObserveResult,
+};
 pub use compaction::{
     TokenCompactionConfig, TokenCompactionOutcome, TokenCompactionPlan, adjust_safe_cut_index,
     apply_token_compaction, build_pi_compaction_summary, estimate_message_tokens,
@@ -96,7 +99,8 @@ pub use tools::{
     ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
     action_preview_lines, action_summary, action_targets_unknown_peer, approval_preflight_error,
     classify_target_peer, coalesce_actions, denial_message, evaluate_action, execute_broker_action,
-    execute_broker_action_with_jobs, hubbot_tool_definitions, is_broker_error_result,
+    execute_broker_action_with_jobs, execute_broker_action_with_jobs_cancellable,
+    hubbot_tool_definitions, is_broker_error_result,
     parse_peer_infos, parse_tool_call, resolve_peer, unknown_peer_target,
 };
 pub use verified_deploy::VerifiedDeployResponse;
