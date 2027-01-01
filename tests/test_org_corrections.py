@@ -638,3 +638,123 @@ console.log("OK");
         self.assertEqual(done.returncode, 0, f"stdout={done.stdout}\nstderr={done.stderr}")
         self.assertEqual(done.stdout.strip(), "OK")
 
+    def test_simulated_crash_between_set_slot_and_update_is_idempotent_across_restart(self) -> None:
+        bun = shutil.which("bun")
+        self.assertIsNotNone(bun, "bun is required to run broker unit assertions")
+        module_path = (Path(__file__).resolve().parents[1] / "broker" / "org_corrections.ts").as_posix()
+        script = f"""
+import {{ Database }} from "bun:sqlite";
+import {{ createOrgCorrections, ensureOrgCorrectionsSchema }} from {json.dumps(module_path)};
+
+const nowMs = Date.parse("2027-01-01T18:00:00.000Z");
+const nowIso = new Date(nowMs).toISOString();
+const oldIso = new Date(nowMs - 30 * 3600_000).toISOString();
+const atIso = new Date(nowMs - 3600_000).toISOString();
+const spokeIso = new Date(nowMs - 10_000).toISOString();
+const dueIso = new Date(nowMs - 60_000).toISOString();
+
+const db = new Database(":memory:");
+ensureOrgCorrectionsSchema(db);
+db.run("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, status TEXT, assignees_json TEXT, auto_created INTEGER, status_changed_by TEXT)");
+db.run("CREATE TABLE bot_schedules (id INTEGER PRIMARY KEY, bot_id TEXT, status TEXT, scheduled_at TEXT, updated_at TEXT, updated_by TEXT, last_wakeup_reply_message_id INTEGER, wakeup_count INTEGER, last_wakeup_skip_reason TEXT)");
+db.run("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT, sent_at TEXT, from_kind TEXT)");
+db.run("CREATE TABLE shared_states (bot_id TEXT, updated_at TEXT)");
+db.run("CREATE TABLE activity_events (object_key TEXT, actor_id TEXT, created_at TEXT)");
+db.run("INSERT INTO tasks VALUES (1, '배치', 'in_progress', '[\\"w1\\"]', 1, NULL)");
+db.run("INSERT INTO bot_schedules VALUES (10, 'w1', 'pending', ?, ?, 'hubbot', NULL, 3, 'max_wakeups_reached')", [oldIso, oldIso]);
+db.run("INSERT INTO messages (from_id, sent_at, from_kind) VALUES ('w1', ?, 'bot')", [spokeIso]);
+db.run("INSERT INTO org_corrections (case_key, act, task_id, slot_id, bot_id, title, before_json, quote, reason, at, state, check_at) VALUES ('task:1', 'reconnect', 1, 10, 'w1', '배치', '{{\\"status\\":\\"in_progress\\"}}', 'q', 'r', ?, 'watching', ?)", [atIso, dueIso]);
+
+function makeDeps(setSlot) {{
+  return {{
+    db,
+    mayAct: () => true,
+    listBots: () => [],
+    isHuman: () => false,
+    peerLabel: (id) => id,
+    closeTask: () => false,
+    setSlot,
+    bookSlot: () => null,
+    moveTask: () => false,
+    reconnect: () => true,
+    sendToBot: () => null,
+    hubBotId: "hubbot",
+  }};
+}}
+
+// 1. Pre-crash run: setSlot commits bot_schedules update, then crashes before org_corrections UPDATE runs.
+const ocBeforeCrash = createOrgCorrections(makeDeps((slotId, patch) => {{
+  db.run(
+    "UPDATE bot_schedules SET status = ?, scheduled_at = ?, wakeup_count = 0, last_wakeup_skip_reason = NULL WHERE id = ?",
+    [patch.status, patch.scheduled_at, slotId],
+  );
+  throw new Error("simulated crash before org_corrections UPDATE");
+}}));
+
+let crashed = false;
+try {{
+  ocBeforeCrash.check(nowMs);
+}} catch (err) {{
+  crashed = String(err).includes("simulated crash");
+}}
+if (!crashed) throw new Error("expected simulated crash");
+
+// Confirm crash boundary: bot_schedules already woken, org_corrections not yet updated.
+const slotAfterCrash = db.query("SELECT scheduled_at, wakeup_count, last_wakeup_skip_reason FROM bot_schedules WHERE id = 10").get();
+const corrAfterCrash = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+if (slotAfterCrash.scheduled_at !== nowIso || slotAfterCrash.wakeup_count !== 0 || slotAfterCrash.last_wakeup_skip_reason !== null) {{
+  throw new Error("expected bot_schedules already updated before crash");
+}}
+if (corrAfterCrash.state !== "watching" || corrAfterCrash.outcome !== "" || JSON.parse(corrAfterCrash.before_json).woken_again) {{
+  throw new Error("expected org_corrections untouched at crash boundary");
+}}
+
+// 2. Restart: new OrgCorrections instance retries check(nowMs + 1000).
+let setSlotCalls = 0;
+const ocAfterRestart = createOrgCorrections(makeDeps((slotId, patch) => {{
+  setSlotCalls += 1;
+  db.run(
+    "UPDATE bot_schedules SET status = ?, scheduled_at = ?, wakeup_count = 0, last_wakeup_skip_reason = NULL WHERE id = ?",
+    [patch.status, patch.scheduled_at, slotId],
+  );
+  return true;
+}}));
+
+ocAfterRestart.check(nowMs + 1000);
+
+const slotCount = db.query("SELECT COUNT(*) AS n FROM bot_schedules").get().n;
+const corrCount = db.query("SELECT COUNT(*) AS n FROM org_corrections").get().n;
+const slotAfterRetry = db.query("SELECT scheduled_at, wakeup_count, last_wakeup_skip_reason FROM bot_schedules WHERE id = 10").get();
+const corrAfterRetry = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+const beforeAfterRetry = JSON.parse(corrAfterRetry.before_json);
+const expectedWokenIso = new Date(nowMs + 1000).toISOString();
+
+if (setSlotCalls !== 1) throw new Error(`expected 1 setSlot call on restart retry, got ${{setSlotCalls}}`);
+if (slotCount !== 1 || corrCount !== 1) throw new Error(`expected no duplicate rows, got slots=${{slotCount}}, corrs=${{corrCount}}`);
+if (slotAfterRetry.scheduled_at !== nowIso || slotAfterRetry.wakeup_count !== 0 || slotAfterRetry.last_wakeup_skip_reason !== null) {{
+  throw new Error("expected bot_schedules to stay cleanly woken with preserved scheduled_at");
+}}
+if (corrAfterRetry.state !== "watching" || !corrAfterRetry.outcome.includes("다시 깨움")) {{
+  throw new Error(`expected converged wake outcome, got ${{JSON.stringify(corrAfterRetry)}}`);
+}}
+if (beforeAfterRetry.status !== "in_progress" || beforeAfterRetry.woken_again !== expectedWokenIso) {{
+  throw new Error(`expected preserved before_json + woken_again, got ${{corrAfterRetry.before_json}}`);
+}}
+
+// 3. Subsequent checks (both normal and forced-due) must NOT re-call setSlot once woken_again is recorded.
+ocAfterRestart.check(nowMs + 2000);
+db.run("UPDATE org_corrections SET check_at = ? WHERE id = 1", [new Date(nowMs + 1500).toISOString()]);
+ocAfterRestart.check(nowMs + 2000);
+
+if (setSlotCalls !== 1) throw new Error(`expected setSlot NOT to be re-called after woken_again, got ${{setSlotCalls}}`);
+const corrAfterSecond = db.query("SELECT state, outcome, before_json FROM org_corrections WHERE id = 1").get();
+if (corrAfterSecond.state !== "watching" || !corrAfterSecond.outcome.includes("다시 깨움") || JSON.parse(corrAfterSecond.before_json).woken_again !== expectedWokenIso) {{
+  throw new Error(`expected stable state on subsequent check, got ${{JSON.stringify(corrAfterSecond)}}`);
+}}
+
+console.log("OK");
+"""
+        done = subprocess.run([bun, "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, 0, f"stdout={done.stdout}\nstderr={done.stderr}")
+        self.assertEqual(done.stdout.strip(), "OK")
+

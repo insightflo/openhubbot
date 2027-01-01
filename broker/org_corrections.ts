@@ -332,6 +332,8 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
       let again = found.again;
       let beforeJson = row.before_json;
       if (found.wake) {
+        // Run setSlot first (it commits bot_schedules and emits SSE outside SQLite); if a crash happens
+        // before the atomic org_corrections UPDATE below, retrying check() after restart is idempotent.
         if (wakeAgainSlot(found.wake, nowMs)) {
           beforeJson = JSON.stringify({ ...beforeOf(row), woken_again: iso(nowMs) });
         } else {
