@@ -1533,6 +1533,8 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                   "markdown",
                   "https://public.test/docs",
                   "--block-private-networks",
+                  "--allow-origin",
+                  "https://public.test",
                   "--timeout",
                   "12000",
                   "--proxy",
@@ -1544,13 +1546,15 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                 }}
 
                 const linksCmd = buildBloodBrowserV0114Command(
-                  {{ url: "https://public.test/links", mode: "extract_links", timeoutMs: 9_000 }},
+                  {{ url: "https://public.test:8443/links", mode: "extract_links", timeoutMs: 9_000 }},
                   {{ httpProxy: PROXY, httpsProxy: PROXY, homeDir: "/tmp" }}
                 );
                 const expectedLinksArgs = [
                   "links",
-                  "https://public.test/links",
+                  "https://public.test:8443/links",
                   "--block-private-networks",
+                  "--allow-origin",
+                  "https://public.test:8443",
                   "--timeout",
                   "9000",
                   "--proxy",
@@ -1573,6 +1577,8 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                   "--format",
                   "png",
                   "--block-private-networks",
+                  "--allow-origin",
+                  "https://public.test",
                   "--timeout",
                   "15000",
                   "--proxy",
@@ -2110,6 +2116,62 @@ sys.exit(2)
                     throw new Error(`Unexpected podman /health: ${{JSON.stringify(h)}}`);
                   }}
 
+                // 0b. Supervisor literal private/loopback/IMDS/reserved IP & local hostname pre-check:
+                  //     MUST reject with HTTP 422 private_address_blocked BEFORE spawning any container (0 podman run calls)!
+                  const preBlockedUrls = [
+                    "http://127.0.0.1:18999/secret",
+                    "http://169.254.169.254/latest/meta-data/",
+                    "http://10.0.0.1/",
+                    "http://10.89.1.2:8080/page",
+                    "http://10.89.0.1/",
+                    "http://100.64.0.1/",
+                    "http://168.63.129.16/",
+                    "http://0.0.0.0/",
+                    "http://172.16.0.1/",
+                    "http://192.168.1.1/",
+                    "http://[::1]/",
+                    "http://[::ffff:127.0.0.1]/",
+                    "http://[fe80::1]/",
+                    "http://[fc00::1]/",
+                    "http://[fd00::1]/",
+                    "http://[::]/",
+                    "http://0x7f000001/",
+                    "http://0177.0.0.1/",
+                    "http://2130706433/",
+                    "http://localhost/",
+                    "http://api.localhost/",
+                    "http://printer.local/",
+                    "http://metadata.google.internal/",
+                  ];
+                  for (let idx = 0; idx < preBlockedUrls.length; idx += 1) {{
+                    const blockedUrl = preBlockedUrls[idx];
+                    const r = await fetch(`${{supervisor.url}}/v1/observe`, {{
+                      method: "POST",
+                      headers: {{
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                      }},
+                      body: JSON.stringify({{
+                        job_id: `precheck-blocked-${{idx}}`,
+                        job_session_id: `precheck-sess-${{idx}}`,
+                        owner_actor_id: "hubbot",
+                        url: blockedUrl,
+                        mode: "extract_text",
+                      }}),
+                    }});
+                    const rb = await r.json();
+                    if (r.status !== 422 || rb.ok !== false || rb.error !== "private_address_blocked") {{
+                      throw new Error(`Expected 422 private_address_blocked for ${{blockedUrl}}, got status=${{r.status}} body=${{JSON.stringify(rb)}}`);
+                    }}
+                  }}
+                  const invPath = path.join(STATE_DIR, "invocations.jsonl");
+                  const preCheckRunCalls = fs.existsSync(invPath)
+                    ? fs.readFileSync(invPath, "utf-8").trim().split("\\n").filter(Boolean).map((l) => JSON.parse(l)).filter((x) => x.sub === "run")
+                    : [];
+                  if (preCheckRunCalls.length !== 0) {{
+                    throw new Error(`Expected 0 podman run calls for private_address_blocked URLs, got ${{preCheckRunCalls.length}}`);
+                  }}
+
                   // 1. All 3 modes through PodmanPerJobContainerRunner!
                   const md = await observeWebPage({{ url: "https://public.test/md", mode: "extract_text" }}, deps);
                   if (!md.ok || !md.content.includes("Isolated Container Markdown OK")) {{
@@ -2206,6 +2268,7 @@ sys.exit(2)
                       "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
                       "BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1",
                       "--block-private-networks",
+                      "--allow-origin https://public.test",
                     ]) {{
                       if (!joined.includes(mustHave)) {{
                         throw new Error(`Missing required isolation flag '${{mustHave}}' in: ${{joined}}`);
@@ -2252,6 +2315,226 @@ sys.exit(2)
             data = _run_bun_script(script)
             self.assertTrue(data["ok"])
             self.assertGreaterEqual(data["podman_runs"], 6)
+
+    def test_podman_constrained_host_pin_and_default_single_concurrency(self) -> None:
+        """Verify constrained single-host public-IP pin & Podman default concurrency=1:
+        - `parseConstrainedHostPinsEnv` rejects private/loopback/IMDS/TEST-NET/Azure/ULA/IPv4-mapped
+          IPs, IP-literal keys, `egress-proxy`, and local/internal hosts fail-closed!
+        - `parseConstrainedHostPinsEnv("synth.example=198.51.101.1")` accepts valid public-form pin.
+        - `PodmanPerJobContainerRunner` injects `--add-host=synth.example:198.51.101.1` ONLY for
+          `http://synth.example/...` (NEVER for other hosts like `https://public.test/...`),
+          while ALWAYS keeping `--dns=none`, `--block-private-networks`, and `--allow-origin <origin>`!
+        - `constrainedHostPinResolver` rejects non-public IPs with HTTP 422 `private_address_blocked`
+          and 0 `podman run` calls.
+        - Podman driver defaults `max_concurrent_jobs === 1` when `maxConcurrentJobs` is omitted,
+          preventing sibling browser containers from sharing `hubbot-web-internal`!
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-podman-pin-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+            fake_podman = self._write_fake_podman(Path(tmpdir), state_dir)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{
+                  DEFAULT_PODMAN_MAX_CONCURRENT_JOBS,
+                  createWorkerSupervisorServer,
+                  isStrictlyPublicIp,
+                  parseConstrainedHostPinsEnv,
+                }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const FAKE_PODMAN = {json.dumps(str(fake_podman))};
+                const WORKER_TOKEN = "PODMAN_PIN_SECRET";
+                const PROXY_URL = "http://worker:tok@egress-proxy:3128";
+
+                if (DEFAULT_PODMAN_MAX_CONCURRENT_JOBS !== 1) {{
+                  throw new Error(`Expected DEFAULT_PODMAN_MAX_CONCURRENT_JOBS=1, got ${{DEFAULT_PODMAN_MAX_CONCURRENT_JOBS}}`);
+                }}
+
+                // 1. Strict public-IP & pin-parser fail-closed matrix!
+                const badPinSpecs = [
+                  "synth.example=127.0.0.1",
+                  "synth.example=10.89.1.2",
+                  "synth.example=169.254.169.254",
+                  "synth.example=100.64.0.1",
+                  "synth.example=168.63.129.16",
+                  "synth.example=172.16.0.1",
+                  "synth.example=192.168.1.1",
+                  "synth.example=192.0.2.1",
+                  "synth.example=198.18.0.1",
+                  "synth.example=198.51.100.1",
+                  "synth.example=203.0.113.1",
+                  "synth.example=0.0.0.1",
+                  "synth.example=224.0.0.1",
+                  "synth.example=::1",
+                  "synth.example=::ffff:127.0.0.1",
+                  "synth.example=fe80::1",
+                  "synth.example=fc00::1",
+                  "synth.example=fd00::1",
+                  "synth.example=2001:db8::1",
+                  "198.51.101.1=198.51.101.1",
+                  "localhost=198.51.101.1",
+                  "foo.local=198.51.101.1",
+                  "foo.internal=198.51.101.1",
+                  "egress-proxy=198.51.101.1",
+                  "bad_entry_without_equals",
+                ];
+                for (const bad of badPinSpecs) {{
+                  let threw = false;
+                  try {{
+                    parseConstrainedHostPinsEnv(bad);
+                  }} catch {{
+                    threw = true;
+                  }}
+                  if (!threw) {{
+                    throw new Error(`Expected parseConstrainedHostPinsEnv to reject '${{bad}}' fail-closed!`);
+                  }}
+                }}
+
+                if (!isStrictlyPublicIp("198.51.101.1") || !isStrictlyPublicIp("93.184.216.34")) {{
+                  throw new Error("Expected 198.51.101.1 and 93.184.216.34 to pass isStrictlyPublicIp()");
+                }}
+                const parsedPin = parseConstrainedHostPinsEnv("Synth.Example=198.51.101.1");
+                if (parsedPin["synth.example"] !== "198.51.101.1") {{
+                  throw new Error(`Unexpected parsedPin: ${{JSON.stringify(parsedPin)}}`);
+                }}
+
+                // 2. Podman supervisor with omitted maxConcurrentJobs defaults to 1,
+                //    injects --add-host ONLY for matching pinned host, and keeps --dns=none & --block-private-networks!
+                const supervisor = await createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  podman: {{
+                    podmanBin: FAKE_PODMAN,
+                    pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                    internalNetwork: "hubbot-web-internal",
+                    egressProxyIp: "10.89.0.2",
+                    httpProxy: PROXY_URL,
+                    httpsProxy: PROXY_URL,
+                    constrainedHostPins: parsedPin,
+                    constrainedHostPinResolver: async (host) => {{
+                      if (host === "evil-rebind.example") return "169.254.169.254";
+                      return null;
+                    }},
+                  }},
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 400,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                const postObserve = async (jobId: string, url: string) => {{
+                  const resp = await fetch(`${{supervisor.url}}/v1/observe`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: jobId,
+                      job_session_id: `sess-${{jobId}}`,
+                      owner_actor_id: "hubbot",
+                      url,
+                      mode: "extract_text",
+                    }}),
+                  }});
+                  return {{ status: resp.status, body: await resp.json() }};
+                }};
+
+                try {{
+                  // 2a. Verify default max_concurrent_jobs === 1 on /health!
+                  const h = await (await fetch(`${{supervisor.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }})).json();
+                  if (h.max_concurrent_jobs !== 1) {{
+                    throw new Error(`Expected Podman default max_concurrent_jobs=1, got ${{JSON.stringify(h)}}`);
+                  }}
+
+                  // 2b. Matching pinned host gets --add-host=synth.example:198.51.101.1 + --dns=none + --block-private-networks + --allow-origin!
+                  const rPinned = await postObserve("pin-match-1", "http://synth.example/page");
+                  if (rPinned.status !== 200 || !rPinned.body.ok) {{
+                    throw new Error(`Pinned host observe failed: ${{JSON.stringify(rPinned)}}`);
+                  }}
+
+                  // 2c. Non-matching host gets NO synth.example pin!
+                  const rOther = await postObserve("pin-other-1", "https://public.test/page");
+                  if (rOther.status !== 200 || !rOther.body.ok) {{
+                    throw new Error(`Other host observe failed: ${{JSON.stringify(rOther)}}`);
+                  }}
+
+                  // 2d. Resolver returning non-public IP (169.254.169.254) fails closed 422 private_address_blocked (0 podman runs)!
+                  const rBadPin = await postObserve("pin-bad-resolver", "https://evil-rebind.example/page");
+                  if (rBadPin.status !== 422 || rBadPin.body.error !== "private_address_blocked") {{
+                    throw new Error(`Expected 422 private_address_blocked from non-public resolver pin, got ${{JSON.stringify(rBadPin)}}`);
+                  }}
+
+                  // 2e. Verify concurrency=1 blocks a 2nd concurrent job with 429 worker_busy!
+                  const pHang = postObserve("conc-hang-1", "http://synth.example/hang-clean");
+                  await new Promise((r) => setTimeout(r, 150));
+                  const rBusy = await postObserve("conc-second-2", "http://synth.example/page");
+                  if (rBusy.status !== 429 || rBusy.body.error !== "worker_busy") {{
+                    throw new Error(`Expected 429 worker_busy on 2nd concurrent Podman job, got ${{JSON.stringify(rBusy)}}`);
+                  }}
+                  await fetch(`${{supervisor.url}}/v1/jobs/conc-hang-1/cancel`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: "conc-hang-1",
+                      job_session_id: "sess-conc-hang-1",
+                      owner_actor_id: "hubbot",
+                    }}),
+                  }});
+                  await pHang;
+
+                  // Inspect recorded podman run argv for exact --add-host & flags!
+                  const invs = fs
+                    .readFileSync(path.join(STATE_DIR, "invocations.jsonl"), "utf-8")
+                    .trim()
+                    .split("\\n")
+                    .map((l) => JSON.parse(l))
+                    .filter((x) => x.sub === "run");
+                  if (invs.length !== 3) {{
+                    throw new Error(`Expected exactly 3 podman run calls (pin-match, pin-other, conc-hang), got ${{invs.length}}`);
+                  }}
+                  const synthRun = invs[0].args.join(" ");
+                  if (
+                    !synthRun.includes("--dns=none") ||
+                    !synthRun.includes("--add-host=egress-proxy:10.89.0.2") ||
+                    !synthRun.includes("--add-host=synth.example:198.51.101.1") ||
+                    !synthRun.includes("--block-private-networks") ||
+                    !synthRun.includes("--allow-origin http://synth.example")
+                  ) {{
+                    throw new Error(`Unexpected synth.example podman args: ${{synthRun}}`);
+                  }}
+                  const otherRun = invs[1].args.join(" ");
+                  if (
+                    !otherRun.includes("--dns=none") ||
+                    otherRun.includes("--add-host=synth.example:") ||
+                    !otherRun.includes("--block-private-networks") ||
+                    !otherRun.includes("--allow-origin https://public.test")
+                  ) {{
+                    throw new Error(`Unexpected public.test podman args: ${{otherRun}}`);
+                  }}
+
+                  console.log(JSON.stringify({{ ok: true, podman_runs: invs.length }}));
+                }} finally {{
+                  await supervisor.close().catch(() => {{}});
+                }}
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["podman_runs"], 3)
 
     def test_podman_daemon_outage_exit_125_and_error_stderr_quarantines_slot(self) -> None:
         """Adversarial container-termination proof tests:

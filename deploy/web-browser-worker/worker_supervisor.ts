@@ -26,10 +26,20 @@
  *
  * Exact `blood-browser v0.1.14` (`f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa`)
  * CLI mapping verified against upstream `pkg/app/cli.blood`, `pkg/app/api.blood`,
- * `pkg/app/job.blood`, `pkg/app/render.blood`, and `pkg/extract/extract.blood`:
- *   - `extract_text`  -> `markdown <url> --block-private-networks --timeout <ms> [--proxy <url>] --json`
- *   - `extract_links` -> `links <url> --block-private-networks --timeout <ms> [--proxy <url>] --json`
- *   - `screenshot`    -> `screenshot <url> -o <out.png> --format png --block-private-networks --timeout <ms> [--proxy <url>]`
+ * `pkg/app/job.blood`, `pkg/app/render.blood`, `pkg/extract/extract.blood`,
+ * `pkg/net/policy.blood`, and `pkg/netio/conn.blood`:
+ *   - `extract_text`  -> `markdown <url> --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>] --json`
+ *   - `extract_links` -> `links <url> --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>] --json`
+ *   - `screenshot`    -> `screenshot <url> -o <out.png> --format png --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>]`
+ *
+ *   Both `--block-private-networks` AND `--allow-origin <origin>` are ALWAYS
+ *   enabled (`--block-private-networks` is NEVER removed). In `v0.1.14`
+ *   `pkg/netio/conn.blood:132, 207-216`, `--block-private-networks` + `--proxy`
+ *   performs a pre-dial `.AskTarget` lookup and validates `is_public(a)` before
+ *   sending the hostname to `egress-proxy:3128`. Under `--dns=none`, Layer 1
+ *   injects ONLY a constrained single-host strictly-public IP pin
+ *   (`--add-host=<target_host>:<verified_public_ip>`) when configured/resolved,
+ *   preserving `--dns=none`, `--block-private-networks`, and `--allow-origin`.
  *
  * Synthetic test driver (`WEB_WORKER_ENGINE_DRIVER=synthetic-test-only`) is
  * STRICTLY opt-in for local contract tests without a Podman daemon — NEVER the
@@ -103,6 +113,9 @@ const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB stdout cap
 const DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
 const DEFAULT_MAX_CONCURRENT_JOBS = 2;
+/** Podman default concurrency is 1 so at most ONE job container + egress-proxy
+ *  ever share `hubbot-web-internal` (prevents sibling-worker lateral movement). */
+export const DEFAULT_PODMAN_MAX_CONCURRENT_JOBS = 1;
 const DEFAULT_MAX_LIFETIME_MS = 25_000;
 const DEFAULT_CANCEL_GRACE_MS = 2_000;
 const MAX_HISTORY_ENTRIES = 256;
@@ -190,6 +203,24 @@ export interface PodmanPerJobRunConfig {
   cpus?: string;
   tmpfsSpec?: string;
   containerUser?: string;
+  /**
+   * Optional constrained single-host public-IP pin table (`hostname -> public_ip`),
+   * e.g. from `HUBBOT_WEB_CONSTRAINED_HOST_PIN=synth.example=198.51.101.1`.
+   * ONLY an exact target hostname match gets `--add-host=<host>:<ip>`, and every
+   * IP MUST pass `isStrictlyPublicIp()` (fail-closed otherwise).
+   */
+  constrainedHostPins?: Record<string, string>;
+  /**
+   * Optional external single-host pre-resolver callback for isolated non-synthetic VMs.
+   * Resolves ONLY the requested target domain once outside the container and returns
+   * a single verified strictly-public IP (or null); non-public IPs fail closed.
+   */
+  constrainedHostPinResolver?: (hostname: string) => Promise<string | null> | string | null;
+}
+
+export interface TargetHostPublicPin {
+  host: string;
+  ip: string;
 }
 
 export interface WorkerSupervisorOptions {
@@ -388,11 +419,16 @@ export function buildMinimalPodmanClientEnv(
  *
  * Verified against upstream `context-dot-dev/blood-browser` tag `v0.1.14`
  * (`f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa`), `pkg/app/cli.blood`,
- * `pkg/app/api.blood`, `pkg/app/job.blood`, `pkg/app/render.blood`, and
- * `pkg/app/update_notice.blood`:
+ * `pkg/app/api.blood`, `pkg/app/job.blood`, `pkg/app/render.blood`,
+ * `pkg/net/policy.blood`, `pkg/netio/conn.blood`, and `pkg/app/update_notice.blood`:
  *   - Subcommands (`what_of`): `markdown`, `links`, `screenshot`
  *   - Verified flags (`page_spec_with_intro`):
- *     * `--block-private-networks` (sets `allow_private = false`, `allow_file = false`)
+ *     * `--block-private-networks` (ALWAYS enabled — NEVER omitted; sets
+ *       `allow_private = false`, `allow_file = false`)
+ *     * `--allow-origin <parsed.origin>` (ALWAYS enabled alongside
+ *       `--block-private-networks`; enforces strict single-origin POC boundary
+ *       via `origin_allowed` in `pkg/net/policy.blood:123` and keeps
+ *       `allow_file = false` per `pkg/app/cli.blood:249-251`)
  *     * `--timeout <ms>` (timeout in ms, `1..=3600000`)
  *     * `--proxy <url>` (HTTP(S)/SOCKS5 proxy URL when configured)
  *     * `--json` (for `markdown` & `links` stdout envelope; NEVER with `screenshot -o`
@@ -432,6 +468,8 @@ export function buildBloodBrowserV0114Command(
 
   const commonFlags: string[] = [
     "--block-private-networks",
+    "--allow-origin",
+    parsed.origin,
     "--timeout",
     String(timeoutMs),
   ];
@@ -838,8 +876,18 @@ export function buildPodmanPerJobRunArgs(params: {
   config: PodmanPerJobRunConfig;
   hostOutDir: string;
   bloodCmd: BloodBrowserV0114CommandSpec;
+  targetHostPin?: TargetHostPublicPin;
 }): string[] {
-  const { containerName, jobId, jobSessionId, cidFilePath, config, hostOutDir, bloodCmd } = params;
+  const {
+    containerName,
+    jobId,
+    jobSessionId,
+    cidFilePath,
+    config,
+    hostOutDir,
+    bloodCmd,
+    targetHostPin,
+  } = params;
   if (!SAFE_CONTAINER_NAME_RE.test(containerName)) {
     throw new Error("Unsafe Podman container name");
   }
@@ -900,6 +948,36 @@ export function buildPodmanPerJobRunArgs(params: {
     internalNetwork,
     "--dns=none",
     `--add-host=egress-proxy:${egressProxyIp}`,
+  ];
+
+  // Optional constrained single-host strictly-public IP pin for target domain ONLY.
+  // Allows blood-browser v0.1.14's `.AskTarget` public-IP check (under
+  // `--block-private-networks` + `--proxy` + `--dns=none`) to resolve ONLY the
+  // requested target hostname to a verified strictly-public IP without opening DNS.
+  if (targetHostPin) {
+    const pinHost = normalizeSupervisorHost(targetHostPin.host);
+    const pinIp = String(targetHostPin.ip ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!isValidConstrainedPinHostname(pinHost)) {
+      throw new Error(`Invalid constrained pin hostname: ${pinHost}`);
+    }
+    if (!isStrictlyPublicIp(pinIp)) {
+      throw new Error(`Constrained pin IP is not strictly public: ${pinIp}`);
+    }
+    // Enforce exact match with the target URL hostname in bloodCmd.args[1].
+    const cmdTargetUrl = bloodCmd.args[1] ?? "";
+    let cmdHost = "";
+    try {
+      cmdHost = normalizeSupervisorHost(new URL(cmdTargetUrl).hostname);
+    } catch {
+      cmdHost = "";
+    }
+    if (!cmdHost || cmdHost !== pinHost) {
+      throw new Error(`Constrained pin host '${pinHost}' does not match target URL host '${cmdHost}'`);
+    }
+    args.push(`--add-host=${pinHost}:${pinIp}`);
+  }
+
+  args.push(
     "--read-only",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
@@ -913,7 +991,7 @@ export function buildPodmanPerJobRunArgs(params: {
     tmpfsSpec,
     "-v",
     `${hostOutDir}:/out:rw,Z`,
-  ];
+  );
 
   // Pass ONLY explicit minimal env vars — NEVER WORKER_TOKEN or parent env!
   const allowedContainerEnvKeys = [
@@ -1188,10 +1266,17 @@ export async function confirmPodmanContainerAbsent(
 export class PodmanPerJobContainerRunner {
   readonly podmanBin: string;
   readonly config: PodmanPerJobRunConfig;
+  readonly constrainedHostPins: Record<string, string>;
 
   constructor(config: PodmanPerJobRunConfig) {
     this.podmanBin = (config.podmanBin ?? process.env.PODMAN_BIN ?? "podman").trim() || "podman";
-    this.config = { ...config, podmanBin: this.podmanBin };
+    // Fail-closed validation of any configured constrained single-host public-IP pins.
+    this.constrainedHostPins = validateConstrainedHostPinsMap(config.constrainedHostPins);
+    this.config = {
+      ...config,
+      podmanBin: this.podmanBin,
+      constrainedHostPins: this.constrainedHostPins,
+    };
     // Fail-closed config validation up front.
     buildPodmanPerJobRunArgs({
       containerName: "hubbot-web-job-preflight",
@@ -1205,6 +1290,49 @@ export class PodmanPerJobContainerRunner {
         { httpProxy: this.config.httpProxy, httpsProxy: this.config.httpsProxy, homeDir: "/tmp" },
       ),
     });
+  }
+
+  /**
+   * Resolve an optional constrained single-host public-IP pin for `rawUrl`.
+   * Returns `{ host, ip }` ONLY when `hostname` is a valid domain name matching
+   * an exact configured pin or returned by `constrainedHostPinResolver` AND the
+   * IP passes `isStrictlyPublicIp()`. Fails closed if a resolver yields a
+   * private/reserved/non-public IP.
+   */
+  async resolveTargetHostPin(rawUrl: string): Promise<TargetHostPublicPin | undefined> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return undefined;
+    }
+    const host = normalizeSupervisorHost(parsed.hostname);
+    if (!isValidConstrainedPinHostname(host)) {
+      return undefined;
+    }
+    const staticPinIp = this.constrainedHostPins[host];
+    if (staticPinIp) {
+      return { host, ip: staticPinIp };
+    }
+    if (this.config.constrainedHostPinResolver) {
+      const resolved = await this.config.constrainedHostPinResolver(host);
+      if (resolved === null || resolved === undefined) {
+        return undefined;
+      }
+      const cleanIp = String(resolved).trim().toLowerCase().replace(/^\[|\]$/g, "");
+      if (!cleanIp) {
+        return undefined;
+      }
+      if (!isStrictlyPublicIp(cleanIp)) {
+        throw {
+          status: 422,
+          code: "private_address_blocked",
+          message: "Constrained target host pin IP is not strictly public",
+        };
+      }
+      return { host, ip: cleanIp };
+    }
+    return undefined;
   }
 
   async confirmPodmanContainerAbsent(
@@ -1603,6 +1731,262 @@ function disposeSessionDir(sessionDir: string): void {
   }
 }
 
+const STRICT_PIN_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function normalizeSupervisorHost(rawHost: string): string {
+  return String(rawHost ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+}
+
+function parseStrictIpv4OctetsSupervisor(ip: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!match) return null;
+  const parts = [match[1], match[2], match[3], match[4]];
+  if (parts.some((p) => p.length > 1 && p.startsWith("0"))) return null;
+  const octets = parts.map((p) => Number(p)) as [number, number, number, number];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function parseIpv6WordsSupervisor(raw: string, allowZoneId = false): number[] | null {
+  let ip = String(raw ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!ip) return null;
+  const zoneIndex = ip.indexOf("%");
+  if (zoneIndex >= 0) {
+    if (!allowZoneId) return null;
+    ip = ip.slice(0, zoneIndex);
+  }
+  if (!ip.includes(":")) return null;
+  const doubleColonCount = ip.split("::").length - 1;
+  if (doubleColonCount > 1) return null;
+  const parts = ip.split("::");
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+
+  const expandLastIpv4 = (tokens: string[]): string[] | null => {
+    if (!tokens.length) return tokens;
+    const last = tokens[tokens.length - 1];
+    if (!last.includes(".")) return tokens;
+    const octets = parseStrictIpv4OctetsSupervisor(last);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    return [...tokens.slice(0, -1), hi, lo];
+  };
+
+  let headTokens: string[];
+  let tailTokens: string[];
+  if (parts.length === 2) {
+    const expandedTail = expandLastIpv4(tail);
+    if (!expandedTail) return null;
+    headTokens = head;
+    tailTokens = expandedTail;
+  } else {
+    const expandedHead = expandLastIpv4(head);
+    if (!expandedHead) return null;
+    headTokens = expandedHead;
+    tailTokens = [];
+  }
+
+  const parseWord = (token: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+    return parseInt(token, 16);
+  };
+  const headWords: number[] = [];
+  for (const token of headTokens) {
+    const word = parseWord(token);
+    if (word === null) return null;
+    headWords.push(word);
+  }
+  const tailWords: number[] = [];
+  for (const token of tailTokens) {
+    const word = parseWord(token);
+    if (word === null) return null;
+    tailWords.push(word);
+  }
+
+  if (parts.length === 1) {
+    return headWords.length === 8 ? headWords : null;
+  }
+  if (headWords.length + tailWords.length > 7) return null;
+  const missing = 8 - headWords.length - tailWords.length;
+  return [...headWords, ...new Array<number>(missing).fill(0), ...tailWords];
+}
+
+function isBlockedIpv4OctetsSupervisor(octets: [number, number, number, number]): boolean {
+  const [a, b, c, d] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918 / Podman bridges)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale / Alibaba IMDS)
+  if (a === 127) return true; // 127.0.0.0/8 (Loopback)
+  if (a === 168 && b === 63 && c === 129 && d === 16) return true; // 168.63.129.16/32 (Azure wire server)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (IMDS / Link-Local)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (OCI metadata / IETF)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 relay)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (Benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function isBlockedIpv6WordsSupervisor(words: number[]): boolean {
+  // Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d` / `::ffff:7f00:1`) -> check IPv4 blocklist.
+  if (
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0xffff
+  ) {
+    const octets: [number, number, number, number] = [
+      (words[6] >> 8) & 0xff,
+      words[6] & 0xff,
+      (words[7] >> 8) & 0xff,
+      words[7] & 0xff,
+    ];
+    return isBlockedIpv4OctetsSupervisor(octets);
+  }
+  // Deprecated IPv4-compatible IPv6 (`::/96`, includes `::` and `::1`) -> always block.
+  if (
+    words[0] === 0 &&
+    words[1] === 0 &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0
+  ) {
+    return true;
+  }
+  // NAT64 well-known prefix (`64:ff9b::/96`) -> always block.
+  if (
+    words[0] === 0x0064 &&
+    words[1] === 0xff9b &&
+    words[2] === 0 &&
+    words[3] === 0 &&
+    words[4] === 0 &&
+    words[5] === 0
+  ) {
+    return true;
+  }
+  // Permit ONLY global unicast 2000::/3 (blocks ::, ::1, fc00::/7, fe80::/10, ff00::/8, etc.).
+  if ((words[0] & 0xe000) !== 0x2000) return true;
+  if (words[0] === 0x2001 && (words[1] & 0xfe00) === 0x0000) return true; // 2001::/23
+  if (words[0] === 0x2001 && words[1] === 0x0db8) return true; // 2001:db8::/32
+  if (words[0] === 0x2002) return true; // 2002::/16 (6to4)
+  if (words[0] === 0x3fff && (words[1] & 0xf000) === 0x0000) return true; // 3fff::/20
+  return false;
+}
+
+function looksLikeNumericOrIpLiteralSupervisor(host: string): boolean {
+  if (!host) return false;
+  if (host.includes(":")) return true;
+  if (/^[\d.]+$/.test(host)) return true;
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) return true;
+  if (host.split(".").every((part) => /^(?:0x[0-9a-f]+|\d+)$/i.test(part))) return true;
+  return false;
+}
+
+/**
+ * Returns `true` ONLY if `rawIp` is a canonical strict IPv4 or IPv6 literal
+ * outside EVERY private, loopback, link-local, IMDS, CGNAT, RFC1918, TEST-NET,
+ * benchmarking, Azure wire-server, multicast, ULA, IPv4-mapped, and reserved range
+ * (matching `blood-browser v0.1.14` `pkg/net/policy.blood` `V4_BLOCKS` & `is_public_v6`).
+ */
+export function isStrictlyPublicIp(rawIp: string): boolean {
+  const cleaned = String(rawIp ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!cleaned || /\s/.test(cleaned) || cleaned.includes("%")) return false;
+  if (cleaned.includes(":")) {
+    const words = parseIpv6WordsSupervisor(cleaned, false);
+    if (!words) return false;
+    return !isBlockedIpv6WordsSupervisor(words);
+  }
+  const octets = parseStrictIpv4OctetsSupervisor(cleaned);
+  if (!octets) return false;
+  return !isBlockedIpv4OctetsSupervisor(octets);
+}
+
+/**
+ * Fail-closed literal private/loopback/link-local/IMDS/RFC1918/CGNAT/ULA/reserved
+ * IP and local/internal hostname check enforced BEFORE spawning any container.
+ */
+export function isBlockedSupervisorLiteralHost(rawHost: string): boolean {
+  const host = normalizeSupervisorHost(rawHost);
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+  if (!looksLikeNumericOrIpLiteralSupervisor(host)) {
+    return false;
+  }
+  return !isStrictlyPublicIp(host);
+}
+
+export function isValidConstrainedPinHostname(rawHost: string): boolean {
+  const host = normalizeSupervisorHost(rawHost);
+  if (!host || host.length > 253) return false;
+  if (host === "egress-proxy") return false;
+  if (isBlockedSupervisorLiteralHost(host)) return false;
+  if (looksLikeNumericOrIpLiteralSupervisor(host)) return false;
+  return STRICT_PIN_DOMAIN_RE.test(host);
+}
+
+export function validateConstrainedHostPinsMap(
+  pins?: Record<string, string>,
+): Record<string, string> {
+  const validated: Record<string, string> = {};
+  if (!pins) return validated;
+  for (const [rawHost, rawIp] of Object.entries(pins)) {
+    const host = normalizeSupervisorHost(rawHost);
+    const ip = String(rawIp ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!isValidConstrainedPinHostname(host)) {
+      throw new Error(`Invalid constrained host pin domain '${rawHost}'`);
+    }
+    if (!isStrictlyPublicIp(ip)) {
+      throw new Error(`Constrained host pin for '${host}' rejected non-public IP '${rawIp}'`);
+    }
+    validated[host] = ip;
+  }
+  return validated;
+}
+
+/**
+ * Parse `HUBBOT_WEB_CONSTRAINED_HOST_PIN` (`host=public_ip[,host2=public_ip2]`).
+ * Fails closed (throws) on any malformed entry, IP-literal key, local/internal
+ * host, `egress-proxy`, or private/IMDS/TEST-NET/reserved IP!
+ */
+export function parseConstrainedHostPinsEnv(raw: string | undefined): Record<string, string> {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return {};
+  const map: Record<string, string> = {};
+  for (const entry of trimmed.split(",")) {
+    const pair = entry.trim();
+    if (!pair) continue;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx <= 0 || eqIdx !== pair.lastIndexOf("=")) {
+      throw new Error(`Malformed HUBBOT_WEB_CONSTRAINED_HOST_PIN entry '${pair}'`);
+    }
+    const host = pair.slice(0, eqIdx).trim();
+    const ip = pair.slice(eqIdx + 1).trim();
+    map[host] = ip;
+  }
+  return validateConstrainedHostPinsMap(map);
+}
+
 function validateObserveRequest(
   body: Record<string, unknown>,
   maxLifetimeMs: number,
@@ -1647,6 +2031,13 @@ function validateObserveRequest(
   }
   if (parsedUrl.username || parsedUrl.password) {
     throw { status: 400, code: "invalid_url", message: "Embedded credentials disallowed" };
+  }
+  if (isBlockedSupervisorLiteralHost(parsedUrl.hostname)) {
+    throw {
+      status: 422,
+      code: "private_address_blocked",
+      message: "Private/loopback/reserved host blocked",
+    };
   }
 
   const mode = typeof body.mode === "string" ? body.mode.trim() : "";
@@ -1735,7 +2126,14 @@ export async function createWorkerSupervisorServer(
     "blood-browser-v0.1.14";
   const httpProxy = (opts.httpProxy ?? "").trim() || undefined;
   const httpsProxy = (opts.httpsProxy ?? "").trim() || undefined;
-  const maxConcurrentJobs = Math.max(1, Math.floor(opts.maxConcurrentJobs ?? DEFAULT_MAX_CONCURRENT_JOBS));
+  const defaultMaxConcurrent =
+    engineDriver === "podman-blood-browser-v0.1.14"
+      ? DEFAULT_PODMAN_MAX_CONCURRENT_JOBS
+      : DEFAULT_MAX_CONCURRENT_JOBS;
+  const maxConcurrentJobs = Math.max(
+    1,
+    Math.floor(opts.maxConcurrentJobs ?? defaultMaxConcurrent),
+  );
   const maxLifetimeMs = Math.max(1_000, Math.floor(opts.maxLifetimeMs ?? DEFAULT_MAX_LIFETIME_MS));
   const maxOutputBytes = Math.max(1024, Math.floor(opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES));
   const cancelGraceMs = Math.max(100, Math.floor(opts.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS));
@@ -1765,6 +2163,11 @@ export async function createWorkerSupervisorServer(
       cpus: opts.podman?.cpus ?? "1",
       tmpfsSpec: opts.podman?.tmpfsSpec ?? "/tmp:rw,noexec,nosuid,size=64m",
       containerUser: opts.podman?.containerUser ?? "65534:65534",
+      constrainedHostPins:
+        opts.podman?.constrainedHostPins !== undefined
+          ? opts.podman.constrainedHostPins
+          : parseConstrainedHostPinsEnv(process.env.HUBBOT_WEB_CONSTRAINED_HOST_PIN),
+      constrainedHostPinResolver: opts.podman?.constrainedHostPinResolver,
     };
     podmanRunner = new PodmanPerJobContainerRunner(podmanCfg);
   }
@@ -1881,7 +2284,10 @@ export async function createWorkerSupervisorServer(
     return responseBody;
   }
 
-  function spawnJob(params: ValidatedObserveRequest): RunningJobHandle {
+  function spawnJob(
+    params: ValidatedObserveRequest,
+    targetHostPin?: TargetHostPublicPin,
+  ): RunningJobHandle {
     const startedAtMs = Date.now();
     const urlLog = summarizeUrlForSupervisorLog(params.url);
     fs.mkdirSync(sessionRootDir, { recursive: true, mode: 0o700 });
@@ -2574,6 +2980,7 @@ export async function createWorkerSupervisorServer(
           config: podmanRunner.config,
           hostOutDir: outDir,
           bloodCmd,
+          targetHostPin,
         });
         child = spawn(podmanRunner.podmanBin, podmanArgs, {
           env: buildMinimalPodmanClientEnv(),
@@ -2844,7 +3251,22 @@ export async function createWorkerSupervisorServer(
         return;
       }
 
-      const entry = spawnJob(validated);
+      let targetHostPin: TargetHostPublicPin | undefined;
+      if (podmanRunner) {
+        try {
+          targetHostPin = await podmanRunner.resolveTargetHostPin(validated.url);
+        } catch (err: unknown) {
+          const e = err as { status?: number; code?: string; message?: string };
+          sendJson(res, e.status ?? 422, {
+            ok: false,
+            error: e.code ?? "private_address_blocked",
+            message: e.message ?? "Constrained target host pin rejected",
+          });
+          return;
+        }
+      }
+
+      const entry = spawnJob(validated, targetHostPin);
       const outcome = await entry.resultPromise;
       sendJson(res, outcome.status, outcome.body);
       return;
@@ -3125,6 +3547,27 @@ if (import.meta.main) {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const defaultCliMaxConcurrent =
+    engineDriver === "podman-blood-browser-v0.1.14"
+      ? DEFAULT_PODMAN_MAX_CONCURRENT_JOBS
+      : DEFAULT_MAX_CONCURRENT_JOBS;
+  let constrainedHostPins: Record<string, string>;
+  try {
+    constrainedHostPins = parseConstrainedHostPinsEnv(
+      process.env.HUBBOT_WEB_CONSTRAINED_HOST_PIN,
+    );
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        component: "web_browser_worker_supervisor",
+        event: "startup_refused",
+        error: "invalid_constrained_host_pin",
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    process.exit(2);
+  }
+
   createWorkerSupervisorServer({
     listenHost,
     listenPort,
@@ -3139,6 +3582,7 @@ if (import.meta.main) {
         process.env.HUBBOT_WEB_WORKER_INTERNAL_NET ?? "hubbot-web-internal"
       ).trim(),
       egressProxyIp: (process.env.HUBBOT_WEB_EGRESS_PROXY_IP ?? "").trim(),
+      constrainedHostPins,
     },
     engineBin: (process.env.WORKER_ENGINE_BIN ?? "/opt/blood-browser/blood-browser").trim(),
     engineArgs,
@@ -3150,7 +3594,7 @@ if (import.meta.main) {
     httpsProxy: (process.env.HTTPS_PROXY ?? "").trim() || undefined,
     maxConcurrentJobs: parseIntEnv(
       process.env.WORKER_MAX_CONCURRENT_JOBS,
-      DEFAULT_MAX_CONCURRENT_JOBS,
+      defaultCliMaxConcurrent,
     ),
     maxLifetimeMs: parseIntEnv(process.env.WORKER_MAX_LIFETIME_MS, DEFAULT_MAX_LIFETIME_MS),
     maxOutputBytes: parseIntEnv(process.env.WORKER_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES),
