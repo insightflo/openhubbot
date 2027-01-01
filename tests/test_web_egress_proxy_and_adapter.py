@@ -603,6 +603,756 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertGreater(data["audit_events"], 15)
 
+    def test_egress_proxy_raw_http_parser_smuggling_framing_stall_and_cancel_hardening(self) -> None:
+        """Security audit verification for the raw `net.createServer` HTTP/1.1 parser
+        in `broker/web_egress_proxy.ts`:
+        - Malformed framing & smuggling defenses (TE+CL conflict -> 400, duplicate CL
+          identical & conflicting -> 400, any TE alone -> 501, non-zero/invalid CL on
+          GET/HEAD/CONNECT -> 400, bare LF/CR, obs-fold, space before colon, NUL/CTL,
+          invalid HTTP version, duplicate/missing Host, pipelined trailing bytes -> 400)
+        - Header size cap (> 16 KiB) & header count cap (> 64 headers) -> 431
+        - Slowloris / stall incomplete header timeout -> 408 + prompt close
+        - Mid-header, mid-upstream-request, mid-CONNECT, and mid-DNS client abort
+          boundaries with `maxConnections: 1` proving zero leaked slots/sockets/timers
+        - Valid edge cases (split-chunk CRLF, `Content-Length: 0` on GET, CONNECT
+          post-`\\r\\n\\r\\n` payload) continue to work cleanly with zero raw URL logs.
+        """
+        proxy_mod = json.dumps(str(REPO_ROOT / "broker/web_egress_proxy.ts"))
+        script = textwrap.dedent(
+            r"""
+            import net from "node:net";
+            import {
+              createWebEgressProxyServer,
+              type EgressAuditEvent,
+            } from __PROXY_MOD__;
+
+            let originHits = 0;
+            let slowUpstreamClosedAt = 0;
+            let slowUpstreamStartedAt = 0;
+            const originSockets = new Set<net.Socket>();
+            const originServer = net.createServer((socket) => {
+              originSockets.add(socket);
+              socket.once("close", () => originSockets.delete(socket));
+              socket.on("error", () => {});
+              let buf = Buffer.alloc(0);
+              const onData = (chunk: Buffer) => {
+                buf = Buffer.concat([buf, chunk]);
+                const endIdx = buf.indexOf("\r\n\r\n");
+                if (endIdx < 0) return;
+                socket.removeListener("data", onData);
+                const reqLine = buf.subarray(0, endIdx).toString("latin1").split("\r\n")[0] ?? "";
+                const targetPath = reqLine.split(" ")[1] ?? "/";
+                originHits += 1;
+                if (targetPath.startsWith("/slow")) {
+                  slowUpstreamStartedAt = Date.now();
+                  const holdTimer = setTimeout(() => {
+                    if (!socket.destroyed) {
+                      const body = "LATE_SLOW_BODY";
+                      socket.end(
+                        "HTTP/1.1 200 OK\r\n" +
+                        `Content-Length: ${body.length}\r\n` +
+                        "Connection: close\r\n\r\n" +
+                        body
+                      );
+                    }
+                  }, 5000);
+                  socket.once("close", () => {
+                    clearTimeout(holdTimer);
+                    slowUpstreamClosedAt = Date.now();
+                  });
+                  return;
+                }
+                const body = "HARDENED_OK";
+                socket.end(
+                  "HTTP/1.1 200 OK\r\n" +
+                  "Content-Type: text/plain\r\n" +
+                  `Content-Length: ${body.length}\r\n` +
+                  "Connection: close\r\n\r\n" +
+                  body
+                );
+              };
+              socket.on("data", onData);
+            });
+            await new Promise<void>((resolve) => originServer.listen(0, "127.0.0.1", () => resolve()));
+            const originPort = (originServer.address() as net.AddressInfo).port;
+
+            let tunnelConnects = 0;
+            let lastTunnelClosedAt = 0;
+            const tunnelSockets = new Set<net.Socket>();
+            const tunnelTarget = net.createServer((sock) => {
+              tunnelConnects += 1;
+              tunnelSockets.add(sock);
+              sock.on("error", () => {});
+              sock.once("close", () => {
+                tunnelSockets.delete(sock);
+                lastTunnelClosedAt = Date.now();
+              });
+              sock.on("data", (chunk) => {
+                sock.write(Buffer.concat([Buffer.from("TUNNEL:"), chunk]));
+              });
+            });
+            await new Promise<void>((resolve) => tunnelTarget.listen(0, "127.0.0.1", () => resolve()));
+            const tunnelPort = (tunnelTarget.address() as net.AddressInfo).port;
+
+            const PROXY_AUTH = "hardened-proxy-secret-123";
+            const authHeader = "Basic " + Buffer.from(`worker:${PROXY_AUTH}`).toString("base64");
+            const auditEvents: EgressAuditEvent[] = [];
+
+            const proxy = await createWebEgressProxyServer({
+              listenHost: "127.0.0.1",
+              listenPort: 0,
+              allowedMethods: ["GET", "HEAD"],
+              proxyAuthToken: PROXY_AUTH,
+              maxConnections: 1,
+              headerTimeoutMs: 220,
+              requestTimeoutMs: 4000,
+              lookupFn: async (host) => {
+                if (host === "public.test") {
+                  return [{ address: "93.184.216.34", family: 4 }];
+                }
+                if (host === "slowdns.test") {
+                  await new Promise((r) => setTimeout(r, 180));
+                  return [{ address: "93.184.216.34", family: 4 }];
+                }
+                return [];
+              },
+              connectOverrideFn: (target) => {
+                if (target.address === "93.184.216.34") {
+                  return { host: "127.0.0.1", port: target.port === 443 ? tunnelPort : originPort };
+                }
+                return null;
+              },
+              onAudit: (ev) => auditEvents.push(ev),
+            });
+
+            function sendRaw(
+              raw: string | Buffer,
+              opts: { timeoutMs?: number } = {},
+            ): Promise<{ status: number; raw: string; closedMs: number }> {
+              return new Promise((resolve, reject) => {
+                const started = Date.now();
+                let settled = false;
+                const chunks: Buffer[] = [];
+                const sock = net.connect({ host: proxy.host, port: proxy.port });
+                const timer = setTimeout(() => {
+                  if (!settled) {
+                    settled = true;
+                    sock.destroy();
+                    reject(new Error(`sendRaw timed out; partial=${Buffer.concat(chunks).toString("utf-8")}`));
+                  }
+                }, opts.timeoutMs ?? 2000);
+                const finish = () => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(timer);
+                  const text = Buffer.concat(chunks).toString("utf-8");
+                  const m = /^HTTP\/1\.[01] (\d{3})\b/.exec(text);
+                  resolve({ status: m ? Number(m[1]) : 0, raw: text, closedMs: Date.now() - started });
+                };
+                sock.on("connect", () => {
+                  if (raw.length > 0) sock.write(raw);
+                });
+                sock.on("data", (d) => chunks.push(d));
+                sock.on("end", finish);
+                sock.on("close", finish);
+                sock.on("error", (err) => {
+                  if (chunks.length > 0) {
+                    finish();
+                  } else if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(err);
+                  }
+                });
+              });
+            }
+
+            try {
+              // --------------------------------------------------------------
+              // 1. Malformed Framing & Request Smuggling Rejection Matrix
+              // --------------------------------------------------------------
+              const cases: Array<{ name: string; raw: string | Buffer; allowedStatuses: number[] }> = [
+                {
+                  name: "TE + CL conflict (TE first)",
+                  raw:
+                    `GET http://public.test/invite/CANARY_SECRET?k=CANARY_Q HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Transfer-Encoding: chunked\r\n` +
+                    `Content-Length: 0\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "CL + TE conflict (CL first)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 5\r\n` +
+                    `Transfer-Encoding: chunked\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Duplicate identical Content-Length (0, 0)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 0\r\n` +
+                    `Content-Length: 0\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Duplicate conflicting Content-Length (0, 5)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 0\r\n` +
+                    `Content-Length: 5\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Comma-separated Content-Length (0, 0)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 0, 0\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Transfer-Encoding: chunked alone on GET",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Transfer-Encoding: chunked\r\n\r\n`,
+                  allowedStatuses: [400, 501],
+                },
+                {
+                  name: "Transfer-Encoding: chunked alone on CONNECT",
+                  raw:
+                    `CONNECT public.test:443 HTTP/1.1\r\n` +
+                    `Host: public.test:443\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Transfer-Encoding: chunked\r\n\r\n`,
+                  allowedStatuses: [400, 501],
+                },
+                {
+                  name: "Transfer-Encoding: gzip alone",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Transfer-Encoding: gzip\r\n\r\n`,
+                  allowedStatuses: [400, 501],
+                },
+                {
+                  name: "Non-zero Content-Length on GET",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 5\r\n\r\nhello`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Non-zero Content-Length on HEAD",
+                  raw:
+                    `HEAD http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 5\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Non-zero Content-Length on CONNECT",
+                  raw:
+                    `CONNECT public.test:443 HTTP/1.1\r\n` +
+                    `Host: public.test:443\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n` +
+                    `Content-Length: 5\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Negative Content-Length",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Content-Length: -1\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Leading plus Content-Length",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Content-Length: +0\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Non-digit Content-Length",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Content-Length: abc\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Bare LF inside header block",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\nX-Smuggle: 1\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Bare LF only (no CRLF at all - must reject 400 immediately, not 408)",
+                  raw: `GET http://public.test/a HTTP/1.1\nHost: public.test\n\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Bare CR inside header block",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\rX-Smuggle: 1\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Bare CR before CRLFCRLF",
+                  raw: `GET http://public.test/a HTTP/1.1\r\nHost: public.test\r\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "obs-fold leading space",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    ` folded-continuation\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "obs-fold leading tab",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `\tfolded-tab\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Space before colon in header name",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host : public.test\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Invalid header name token",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Bad@Header: 1\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Invalid HTTP version 2.0",
+                  raw: `GET http://public.test/a HTTP/2.0\r\nHost: public.test\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Invalid HTTP version 1.2",
+                  raw: `GET http://public.test/a HTTP/1.2\r\nHost: public.test\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Extra space in request-line",
+                  raw: `GET  http://public.test/a HTTP/1.1\r\nHost: public.test\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "NUL byte in request-line",
+                  raw: Buffer.from("GET http://public.test/\x00a HTTP/1.1\r\nHost: public.test\r\n\r\n", "latin1"),
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Control char in header value",
+                  raw: Buffer.from("GET http://public.test/a HTTP/1.1\r\nHost: public.test\r\nX-Ctl: a\x07b\r\n\r\n", "latin1"),
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Duplicate Host header (identical)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Host: public.test\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Duplicate Host header (conflicting)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Host: evil.test\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Missing Host header on HTTP/1.1",
+                  raw: `GET http://public.test/a HTTP/1.1\r\nProxy-Authorization: ${authHeader}\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Pipelined trailing smuggled request on GET",
+                  raw:
+                    `GET http://public.test/ok HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n\r\n` +
+                    `GET http://127.0.0.1/admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`,
+                  allowedStatuses: [400],
+                },
+                {
+                  name: "Oversized headers (> 16 KiB) with terminator",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `X-Big: ${"A".repeat(17 * 1024)}\r\n\r\n`,
+                  allowedStatuses: [431],
+                },
+                {
+                  name: "Oversized headers (> 16 KiB) without terminator",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `X-Big: ${"B".repeat(18 * 1024)}`,
+                  allowedStatuses: [431],
+                },
+                {
+                  name: "Too many headers (65 > 64)",
+                  raw:
+                    `GET http://public.test/a HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    Array.from({ length: 64 }, (_, i) => `X-H-${i}: v`).join("\r\n") +
+                    `\r\n\r\n`,
+                  allowedStatuses: [431],
+                },
+              ];
+
+              for (const tc of cases) {
+                const res = await sendRaw(tc.raw);
+                if (!tc.allowedStatuses.includes(res.status)) {
+                  throw new Error(
+                    `Case '${tc.name}' expected status in ${JSON.stringify(tc.allowedStatuses)}, got ${res.status}; raw=${res.raw}`
+                  );
+                }
+                if (!/^connection:\s*close$/im.test(res.raw)) {
+                  throw new Error(`Case '${tc.name}' missing 'Connection: close' header: ${res.raw}`);
+                }
+              }
+              if (originHits !== 0 || tunnelConnects !== 0) {
+                throw new Error(
+                  `Malformed/smuggled requests MUST NOT reach upstream! originHits=${originHits} tunnelConnects=${tunnelConnects}`
+                );
+              }
+
+              // Valid edge cases: Content-Length: 0 on GET & split-chunk CRLF MUST pass!
+              const clZeroRes = await sendRaw(
+                `GET http://public.test/ok HTTP/1.1\r\n` +
+                `Host: public.test\r\n` +
+                `Proxy-Authorization: ${authHeader}\r\n` +
+                `Content-Length: 0\r\n\r\n`
+              );
+              if (clZeroRes.status !== 200 || !clZeroRes.raw.includes("HARDENED_OK")) {
+                throw new Error(`Expected 200 for valid GET with Content-Length: 0, got: ${clZeroRes.raw}`);
+              }
+
+              // Split \r and \n across two TCP writes must NOT falsely fail CRLF validation!
+              const splitCrlfRes = await new Promise<string>((resolve, reject) => {
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                const chunks: Buffer[] = [];
+                s.setTimeout(2000, () => {
+                  s.destroy();
+                  reject(new Error("split CRLF request timed out"));
+                });
+                s.on("connect", () => {
+                  s.write("GET http://public.test/ok HTTP/1.1\r");
+                  setTimeout(() => {
+                    s.write(`\nHost: public.test\r\nProxy-Authorization: ${authHeader}\r\n\r`);
+                    setTimeout(() => s.write("\n"), 15);
+                  }, 15);
+                });
+                s.on("data", (d) => chunks.push(d));
+                s.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+                s.on("error", reject);
+              });
+              if (!splitCrlfRes.startsWith("HTTP/1.1 200") || !splitCrlfRes.includes("HARDENED_OK")) {
+                throw new Error(`Expected 200 for split-chunk valid CRLF, got: ${splitCrlfRes}`);
+              }
+
+              // Valid CONNECT with post-\r\n\r\n payload forwards ONLY bytes after \r\n\r\n once connected.
+              const connectPayloadEcho = await new Promise<string>((resolve, reject) => {
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                let text = "";
+                const timer = setTimeout(() => {
+                  s.destroy();
+                  reject(new Error(`CONNECT post-head payload timed out; partial=${text}`));
+                }, 2000);
+                s.on("connect", () => {
+                  s.write(
+                    `CONNECT public.test:443 HTTP/1.1\r\n` +
+                    `Host: public.test:443\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n\r\n` +
+                    `EARLY_HELLO`
+                  );
+                });
+                s.on("data", (d) => {
+                  text += d.toString("utf-8");
+                  if (text.includes("HTTP/1.1 200 Connection Established\r\n\r\n") && text.includes("TUNNEL:EARLY_HELLO")) {
+                    clearTimeout(timer);
+                    s.destroy();
+                    resolve(text);
+                  }
+                });
+                s.on("error", (err) => {
+                  clearTimeout(timer);
+                  reject(err);
+                });
+              });
+              if (!connectPayloadEcho.includes("TUNNEL:EARLY_HELLO")) {
+                throw new Error(`CONNECT post-header payload failed: ${connectPayloadEcho}`);
+              }
+              // Give close event a tick so maxConnections=1 slot releases before next checks.
+              await new Promise((r) => setTimeout(r, 30));
+
+              // --------------------------------------------------------------
+              // 2. Slowloris / Stall Header Timeout -> 408 + prompt close
+              // --------------------------------------------------------------
+              // 2a. Stalled incomplete headers
+              const stallPartial = await sendRaw(
+                "GET http://public.test/stall HTTP/1.1\r\nHost: public.test\r\n",
+                { timeoutMs: 1500 },
+              );
+              if (stallPartial.status !== 408 || stallPartial.closedMs > 1200) {
+                throw new Error(
+                  `Expected prompt 408 on stalled incomplete headers, got status=${stallPartial.status} closedMs=${stallPartial.closedMs} raw=${stallPartial.raw}`
+                );
+              }
+
+              // 2b. Idle 0-byte connection stall
+              const stallIdle = await sendRaw("", { timeoutMs: 1500 });
+              if (stallIdle.status !== 408 || stallIdle.closedMs > 1200) {
+                throw new Error(
+                  `Expected prompt 408 on idle connection, got status=${stallIdle.status} closedMs=${stallIdle.closedMs}`
+                );
+              }
+
+              // 2c. Trickle Slowloris (1 byte every 40ms must still expire at total headerTimeoutMs=220ms)
+              const stallTrickle = await new Promise<{ status: number; closedMs: number }>((resolve, reject) => {
+                const started = Date.now();
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                const chunks: Buffer[] = [];
+                let iv: ReturnType<typeof setInterval> | null = null;
+                let settled = false;
+                const done = () => {
+                  if (settled) return;
+                  settled = true;
+                  if (iv) clearInterval(iv);
+                  clearTimeout(hardTimer);
+                  const text = Buffer.concat(chunks).toString("utf-8");
+                  const m = /^HTTP\/1\.[01] (\d{3})\b/.exec(text);
+                  resolve({ status: m ? Number(m[1]) : 0, closedMs: Date.now() - started });
+                };
+                const hardTimer = setTimeout(() => {
+                  s.destroy();
+                  reject(new Error("Slowloris trickle test timed out without 408"));
+                }, 1500);
+                s.on("connect", () => {
+                  s.write("GET http://public.test/trickle HTTP/1.1\r\n");
+                  let idx = 0;
+                  iv = setInterval(() => {
+                    if (!s.destroyed && s.writable) {
+                      try { s.write(`X-T-${idx++}: a\r\n`); } catch {}
+                    }
+                  }, 40);
+                });
+                s.on("data", (d) => chunks.push(d));
+                s.on("end", done);
+                s.on("close", done);
+                s.on("error", done);
+              });
+              if (stallTrickle.status !== 408 || stallTrickle.closedMs > 1200) {
+                throw new Error(
+                  `Expected prompt 408 on Slowloris trickle, got status=${stallTrickle.status} closedMs=${stallTrickle.closedMs}`
+                );
+              }
+
+              // --------------------------------------------------------------
+              // 3. Abrupt Client Abort / Cancel Boundaries (maxConnections: 1!)
+              // --------------------------------------------------------------
+              // 3a. Mid-header abrupt client abort
+              await new Promise<void>((resolve) => {
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                s.on("connect", () => {
+                  s.write("GET http://public.test/partial");
+                  setTimeout(() => {
+                    s.destroy();
+                    resolve();
+                  }, 25);
+                });
+                s.on("error", () => resolve());
+              });
+              await new Promise((r) => setTimeout(r, 30));
+
+              const afterMidHeaderAbort = await sendRaw(
+                `GET http://public.test/ok HTTP/1.1\r\nHost: public.test\r\nProxy-Authorization: ${authHeader}\r\n\r\n`
+              );
+              if (afterMidHeaderAbort.status !== 200 || !afterMidHeaderAbort.raw.includes("HARDENED_OK")) {
+                throw new Error(`Proxy unhealthy after mid-header abort: ${afterMidHeaderAbort.raw}`);
+              }
+
+              // 3b. Mid-upstream-request abrupt client abort -> must cancel upstream promptly & free slot!
+              slowUpstreamStartedAt = 0;
+              slowUpstreamClosedAt = 0;
+              await new Promise<void>((resolve) => {
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                s.on("connect", () => {
+                  s.write(
+                    `GET http://public.test/slow HTTP/1.1\r\n` +
+                    `Host: public.test\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n\r\n`
+                  );
+                  const waitAndDestroy = () => {
+                    if (slowUpstreamStartedAt > 0) {
+                      s.destroy();
+                      resolve();
+                    } else {
+                      setTimeout(waitAndDestroy, 15);
+                    }
+                  };
+                  setTimeout(waitAndDestroy, 20);
+                });
+                s.on("error", () => resolve());
+              });
+              const abortCheckStart = Date.now();
+              while (slowUpstreamClosedAt === 0 && Date.now() - abortCheckStart < 1000) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              if (slowUpstreamClosedAt === 0 || slowUpstreamClosedAt - slowUpstreamStartedAt > 1000) {
+                throw new Error(
+                  `Expected upstream HTTP request to abort promptly on client cancel; started=${slowUpstreamStartedAt} closed=${slowUpstreamClosedAt}`
+                );
+              }
+              // With maxConnections: 1, immediate next request proves activeConnections was NOT leaked!
+              const afterMidUpstreamAbort = await sendRaw(
+                `GET http://public.test/ok HTTP/1.1\r\nHost: public.test\r\nProxy-Authorization: ${authHeader}\r\n\r\n`
+              );
+              if (afterMidUpstreamAbort.status !== 200 || !afterMidUpstreamAbort.raw.includes("HARDENED_OK")) {
+                throw new Error(`Proxy slot leaked or unhealthy after mid-upstream abort: ${afterMidUpstreamAbort.raw}`);
+              }
+
+              // 3c. Mid-CONNECT tunnel abrupt client abort -> must close upstream tunnel promptly & free slot!
+              lastTunnelClosedAt = 0;
+              let connectAbortedAt = 0;
+              await new Promise<void>((resolve, reject) => {
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                let stage = 0;
+                let text = "";
+                const timer = setTimeout(() => {
+                  s.destroy();
+                  reject(new Error("CONNECT mid-tunnel test timed out"));
+                }, 2000);
+                s.on("connect", () => {
+                  s.write(
+                    `CONNECT public.test:443 HTTP/1.1\r\n` +
+                    `Host: public.test:443\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n\r\n`
+                  );
+                });
+                s.on("data", (d) => {
+                  text += d.toString("utf-8");
+                  if (stage === 0 && text.includes("200 Connection Established")) {
+                    stage = 1;
+                    text = "";
+                    s.write("MID_TUNNEL_PING");
+                  } else if (stage === 1 && text.includes("TUNNEL:MID_TUNNEL_PING")) {
+                    clearTimeout(timer);
+                    connectAbortedAt = Date.now();
+                    s.destroy();
+                    resolve();
+                  }
+                });
+                s.on("error", (err) => {
+                  clearTimeout(timer);
+                  reject(err);
+                });
+              });
+              const tunnelWaitStart = Date.now();
+              while (lastTunnelClosedAt === 0 && Date.now() - tunnelWaitStart < 1000) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              if (lastTunnelClosedAt === 0 || lastTunnelClosedAt - connectAbortedAt > 1000) {
+                throw new Error(
+                  `Expected CONNECT upstream tunnel to tear down promptly on client abort; aborted=${connectAbortedAt} closed=${lastTunnelClosedAt}`
+                );
+              }
+              const afterMidConnectAbort = await sendRaw(
+                `GET http://public.test/ok HTTP/1.1\r\nHost: public.test\r\nProxy-Authorization: ${authHeader}\r\n\r\n`
+              );
+              if (afterMidConnectAbort.status !== 200 || !afterMidConnectAbort.raw.includes("HARDENED_OK")) {
+                throw new Error(`Proxy slot leaked or unhealthy after mid-CONNECT abort: ${afterMidConnectAbort.raw}`);
+              }
+
+              // 3d. Client aborts CONNECT while DNS resolution is still pending -> ZERO upstream dial & slot freed!
+              const connectsBeforeSlowDnsAbort = tunnelConnects;
+              await new Promise<void>((resolve) => {
+                const s = net.connect({ host: proxy.host, port: proxy.port });
+                s.on("connect", () => {
+                  s.write(
+                    `CONNECT slowdns.test:443 HTTP/1.1\r\n` +
+                    `Host: slowdns.test:443\r\n` +
+                    `Proxy-Authorization: ${authHeader}\r\n\r\n`
+                  );
+                  setTimeout(() => {
+                    s.destroy();
+                    resolve();
+                  }, 40);
+                });
+                s.on("error", () => resolve());
+              });
+              // Wait past the 180ms synthetic DNS delay and confirm upstream tunnel was NEVER dialed.
+              await new Promise((r) => setTimeout(r, 240));
+              if (tunnelConnects !== connectsBeforeSlowDnsAbort) {
+                throw new Error(
+                  `CONNECT aborted during DNS MUST NOT dial upstream! before=${connectsBeforeSlowDnsAbort} after=${tunnelConnects}`
+                );
+              }
+              const afterSlowDnsAbort = await sendRaw(
+                `GET http://public.test/ok HTTP/1.1\r\nHost: public.test\r\nProxy-Authorization: ${authHeader}\r\n\r\n`
+              );
+              if (afterSlowDnsAbort.status !== 200 || !afterSlowDnsAbort.raw.includes("HARDENED_OK")) {
+                throw new Error(`Proxy slot leaked after mid-DNS CONNECT abort: ${afterSlowDnsAbort.raw}`);
+              }
+
+              // Zero raw URL path/query/secrets in all audit logs!
+              const auditBlob = JSON.stringify(auditEvents);
+              for (const forbidden of ["CANARY_SECRET", "CANARY_Q", PROXY_AUTH, "/invite/", "/stall", "/trickle"]) {
+                if (auditBlob.includes(forbidden)) {
+                  throw new Error(`Forbidden canary '${forbidden}' leaked into proxy audit events: ${auditBlob}`);
+                }
+              }
+
+              console.log(JSON.stringify({ ok: true, framing_cases: cases.length, audit_events: auditEvents.length }));
+            } finally {
+              await proxy.close().catch(() => {});
+              for (const s of originSockets) s.destroy();
+              for (const s of tunnelSockets) s.destroy();
+              originServer.close();
+              tunnelTarget.close();
+            }
+            """
+        ).replace("__PROXY_MOD__", proxy_mod)
+        data = _run_bun_script(script)
+        self.assertTrue(data["ok"])
+        self.assertGreaterEqual(data["framing_cases"], 30)
+
     def test_real_worker_supervisor_e2e_with_proxy_adapter_grandchild_kill_and_idempotency(self) -> None:
         """Real E2E test launching the ACTUAL `deploy/web-browser-worker/worker_supervisor.ts`
         wired with a synthetic engine script, real `web_egress_proxy.ts`, and

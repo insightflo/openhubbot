@@ -109,6 +109,12 @@ export interface WebEgressProxyOptions {
   maxRedirects?: number;
   followRedirects?: boolean;
   requestTimeoutMs?: number;
+  /** Maximum time allowed to receive a complete HTTP request header block (Slowloris defense). */
+  headerTimeoutMs?: number;
+  /** Maximum byte length of the raw HTTP request-line + headers block (default 16 KiB). */
+  maxHeaderBytes?: number;
+  /** Maximum number of HTTP request header lines (default 64). */
+  maxHeaders?: number;
   lookupFn?: EgressDnsLookupFn;
   /**
    * Optional test-only dial override invoked strictly AFTER the production IP
@@ -126,7 +132,9 @@ export interface WebEgressProxyHandle {
   close: () => Promise<void>;
 }
 
-const MAX_REQUEST_HEADER_BYTES = 64 * 1024;
+export const DEFAULT_MAX_REQUEST_HEADER_BYTES = 16 * 1024; // 16 KiB
+export const DEFAULT_MAX_REQUEST_HEADERS = 64;
+export const DEFAULT_HEADER_TIMEOUT_MS = 5_000;
 
 export const DEFAULT_ALLOWED_PORTS = Object.freeze([80, 443]);
 export const DEFAULT_CONNECT_ALLOWED_PORTS = Object.freeze([443]);
@@ -615,24 +623,35 @@ function httpStatusText(status: number): string {
     http.STATUS_CODES[status] ??
     (status === 407
       ? "Proxy Authentication Required"
-      : status === 403
-        ? "Forbidden"
-        : status === 400
-          ? "Bad Request"
-          : status === 503
-            ? "Service Unavailable"
-            : status === 504
-              ? "Gateway Timeout"
-              : "Bad Gateway")
+      : status === 408
+        ? "Request Timeout"
+        : status === 431
+          ? "Request Header Fields Too Large"
+          : status === 501
+            ? "Not Implemented"
+            : status === 403
+              ? "Forbidden"
+              : status === 400
+                ? "Bad Request"
+                : status === 503
+                  ? "Service Unavailable"
+                  : status === 504
+                    ? "Gateway Timeout"
+                    : "Bad Gateway")
   );
 }
 
 function endSocketCleanly(
   socket: net.Socket | import("node:stream").Duplex,
   payload: Buffer | string,
+  destroyDelayMs = 200,
 ): void {
   if (socket.listenerCount("error") === 0) {
     socket.on("error", () => {});
+  }
+  // Drain any unread trailing bytes so closing does not emit TCP RST before the peer reads the response.
+  if (!socket.destroyed && typeof socket.resume === "function") {
+    socket.resume();
   }
   let ended = false;
   try {
@@ -657,7 +676,7 @@ function endSocketCleanly(
     } catch {
       /* Best effort. */
     }
-  }, 250);
+  }, Math.max(20, destroyDelayMs));
   if (typeof destroyTimer.unref === "function") {
     destroyTimer.unref();
   }
@@ -669,6 +688,7 @@ function writeRawHttpResponse(
   status: number,
   headers: Record<string, string | string[]>,
   body?: Buffer,
+  destroyDelayMs?: number,
 ): void {
   const safeStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 502;
   const lines: string[] = [`HTTP/1.1 ${safeStatus} ${httpStatusText(safeStatus)}`];
@@ -694,7 +714,7 @@ function writeRawHttpResponse(
   lines.push("", "");
   const headBuf = Buffer.from(lines.join("\r\n"), "latin1");
   const fullPayload = body && body.length > 0 ? Buffer.concat([headBuf, body]) : headBuf;
-  endSocketCleanly(socket, fullPayload);
+  endSocketCleanly(socket, fullPayload, destroyDelayMs);
 }
 
 function writeSocketError(
@@ -702,6 +722,7 @@ function writeSocketError(
   status: number,
   code: string,
   message: string,
+  destroyDelayMs?: number,
 ): void {
   const body = Buffer.from(
     JSON.stringify({
@@ -722,7 +743,7 @@ function writeSocketError(
   if (status === 407) {
     headers["Proxy-Authenticate"] = 'Basic realm="openhubbot-egress"';
   }
-  writeRawHttpResponse(socket, status, headers, body);
+  writeRawHttpResponse(socket, status, headers, body, destroyDelayMs);
 }
 
 function connectionHasToken(headerVal: string | string[] | undefined, token: string): boolean {
@@ -743,38 +764,94 @@ function isUpgradeRequest(headers: http.IncomingHttpHeaders): boolean {
   return hasUpgrade && connectionHasToken(headers["connection"], "upgrade");
 }
 
-function parseRawHttpHeadBlock(headText: string): IncomingProxyRequest {
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const REQUEST_LINE_CTL_RE = /[\x00-\x1f\x7f]/;
+const HEADER_VALUE_CTL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+
+function validateRawHeaderPrefixBytes(buf: Buffer, scanLimit: number, isCompleteHead: boolean): void {
+  for (let i = 0; i < scanLimit; i += 1) {
+    const b = buf[i];
+    if (b === 0x0a) {
+      if (i === 0 || buf[i - 1] !== 0x0d) {
+        throw new EgressPolicyError(400, "invalid_request", "단독 LF(\\n)는 허용되지 않습니다.");
+      }
+      continue;
+    }
+    if (b === 0x0d) {
+      if (i + 1 < scanLimit) {
+        if (buf[i + 1] !== 0x0a) {
+          throw new EgressPolicyError(400, "invalid_request", "단독 CR(\\r)는 허용되지 않습니다.");
+        }
+      } else if (isCompleteHead) {
+        throw new EgressPolicyError(400, "invalid_request", "단독 CR(\\r)는 허용되지 않습니다.");
+      }
+      continue;
+    }
+    if (b === 0x00 || (b < 0x20 && b !== 0x09) || b === 0x7f) {
+      throw new EgressPolicyError(400, "invalid_request", "요청 헤더에 허용되지 않은 제어 문자가 포함되어 있습니다.");
+    }
+  }
+}
+
+function parseRawHttpHeadBlock(
+  headText: string,
+  maxHeaders: number = DEFAULT_MAX_REQUEST_HEADERS,
+): IncomingProxyRequest {
+  if (!headText) {
+    throw new EgressPolicyError(400, "invalid_request", "HTTP 요청 헤더가 비어 있습니다.");
+  }
   const lines = headText.split("\r\n");
   const requestLine = lines[0] ?? "";
+  if (!requestLine || REQUEST_LINE_CTL_RE.test(requestLine)) {
+    throw new EgressPolicyError(400, "invalid_request", "HTTP 요청 라인 형식이 올바르지 않습니다.");
+  }
   const parts = requestLine.split(" ");
   if (parts.length !== 3 || !parts[0] || !parts[1] || !/^HTTP\/1\.[01]$/.test(parts[2])) {
-    throw new EgressPolicyError(400, "invalid_url", "HTTP 요청 형식이 올바르지 않습니다.");
+    throw new EgressPolicyError(400, "invalid_request", "HTTP 요청 형식이 올바르지 않습니다.");
+  }
+  if (!HTTP_TOKEN_RE.test(parts[0])) {
+    throw new EgressPolicyError(400, "invalid_request", "HTTP 메서드가 올바르지 않습니다.");
   }
   const method = parts[0].toUpperCase();
-  if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method)) {
-    throw new EgressPolicyError(400, "invalid_url", "HTTP 메서드가 올바르지 않습니다.");
-  }
   const url = parts[1];
   const httpVersion = parts[2].slice(5);
+
+  const headerCount = lines.length - 1;
+  if (headerCount > maxHeaders) {
+    throw new EgressPolicyError(431, "request_too_large", "요청 헤더 개수가 허용 상한을 초과했습니다.");
+  }
+
   const headers: http.IncomingHttpHeaders = {};
   let seenContentLength: string | null = null;
   let hasTransferEncoding = false;
 
   for (let i = 1; i < lines.length; i += 1) {
     const line = lines[i];
-    if (!line) continue;
+    if (!line) {
+      throw new EgressPolicyError(400, "invalid_request", "HTTP 헤더에 빈 줄이 포함되어 있습니다.");
+    }
+    // RFC 9112 §5.2: obs-fold leading whitespace is strictly rejected.
+    if (line[0] === " " || line[0] === "\t") {
+      throw new EgressPolicyError(400, "invalid_request", "obs-fold 헤더 연속 줄은 허용되지 않습니다.");
+    }
+    // Reject bare CR/LF, NUL, and control characters (HTAB 0x09 permitted in header values).
+    if (HEADER_VALUE_CTL_RE.test(line)) {
+      throw new EgressPolicyError(400, "invalid_request", "HTTP 헤더에 허용되지 않은 제어 문자가 포함되어 있습니다.");
+    }
     const colonIdx = line.indexOf(":");
     if (colonIdx <= 0) {
-      throw new EgressPolicyError(400, "invalid_url", "HTTP 헤더 형식이 올바르지 않습니다.");
+      throw new EgressPolicyError(400, "invalid_request", "HTTP 헤더 형식이 올바르지 않습니다.");
     }
-    const name = line.slice(0, colonIdx).toLowerCase();
-    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
-      throw new EgressPolicyError(400, "invalid_url", "HTTP 헤더 이름이 올바르지 않습니다.");
+    const rawName = line.slice(0, colonIdx);
+    // Rejects any whitespace before colon and any non-token character.
+    if (!HTTP_TOKEN_RE.test(rawName)) {
+      throw new EgressPolicyError(400, "invalid_request", "HTTP 헤더 이름이 올바르지 않습니다.");
     }
-    const value = line.slice(colonIdx + 1).trim();
+    const name = rawName.toLowerCase();
+    const value = line.slice(colonIdx + 1).replace(/^[ \t]+|[ \t]+$/g, "");
     if (name === "content-length") {
-      if (seenContentLength !== null && seenContentLength !== value) {
-        throw new EgressPolicyError(400, "invalid_url", "중복된 Content-Length 헤더는 허용되지 않습니다.");
+      if (seenContentLength !== null) {
+        throw new EgressPolicyError(400, "invalid_request", "중복된 Content-Length 헤더는 허용되지 않습니다.");
       }
       seenContentLength = value;
       headers[name] = value;
@@ -792,7 +869,7 @@ function parseRawHttpHeadBlock(headText: string): IncomingProxyRequest {
       name === "authorization" ||
       name === "upgrade"
     ) {
-      throw new EgressPolicyError(400, "invalid_url", `중복된 ${name} 헤더는 허용되지 않습니다.`);
+      throw new EgressPolicyError(400, "invalid_request", `중복된 ${name} 헤더는 허용되지 않습니다.`);
     } else if (Array.isArray(existing)) {
       existing.push(value);
     } else {
@@ -800,8 +877,34 @@ function parseRawHttpHeadBlock(headText: string): IncomingProxyRequest {
     }
   }
 
+  // RFC 9112 §6.3 request-smuggling defenses:
+  // 1) Transfer-Encoding + Content-Length conflict MUST be rejected with 400 + close.
   if (hasTransferEncoding && seenContentLength !== null) {
-    throw new EgressPolicyError(400, "invalid_url", "Transfer-Encoding과 Content-Length를 함께 사용할 수 없습니다.");
+    throw new EgressPolicyError(400, "invalid_request", "Transfer-Encoding과 Content-Length를 함께 사용할 수 없습니다.");
+  }
+  // 2) Any Transfer-Encoding is unsupported on this proxy (reject 501 + close).
+  if (hasTransferEncoding) {
+    throw new EgressPolicyError(501, "transfer_encoding_not_supported", "Transfer-Encoding 요청은 지원하지 않습니다.");
+  }
+  // 3) Strict Content-Length validation + reject non-zero Content-Length on GET/HEAD/CONNECT.
+  if (seenContentLength !== null) {
+    if (!/^\d+$/.test(seenContentLength)) {
+      throw new EgressPolicyError(400, "invalid_request", "Content-Length 형식이 올바르지 않습니다.");
+    }
+    const parsedLength = Number(seenContentLength);
+    if (!Number.isSafeInteger(parsedLength) || parsedLength < 0) {
+      throw new EgressPolicyError(400, "invalid_request", "Content-Length 값이 올바르지 않습니다.");
+    }
+    if ((method === "GET" || method === "HEAD" || method === "CONNECT") && parsedLength > 0) {
+      throw new EgressPolicyError(400, "invalid_request", `${method} 요청에는 0보다 큰 Content-Length를 허용하지 않습니다.`);
+    }
+  }
+  // 4) RFC 9112 §3.2: HTTP/1.1 requests MUST carry a non-empty Host header.
+  if (httpVersion === "1.1") {
+    const hostVal = typeof headers["host"] === "string" ? headers["host"].trim() : "";
+    if (!hostVal) {
+      throw new EgressPolicyError(400, "invalid_request", "HTTP/1.1 요청에는 Host 헤더가 필요합니다.");
+    }
   }
 
   return { method, url, httpVersion, headers };
@@ -809,8 +912,9 @@ function parseRawHttpHeadBlock(headText: string): IncomingProxyRequest {
 
 function readRawHttpRequestHead(
   socket: net.Socket,
-  timeoutMs: number,
+  headerTimeoutMs: number,
   maxHeaderBytes: number,
+  maxHeaders: number,
 ): Promise<{ req: IncomingProxyRequest; head: Buffer } | null> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -838,8 +942,8 @@ function readRawHttpRequestHead(
     };
 
     const timer = setTimeout(() => {
-      finishReject(new EgressPolicyError(408, "upstream_timeout", "요청 헤더 수신 시간이 초과되었습니다."));
-    }, Math.max(100, timeoutMs));
+      finishReject(new EgressPolicyError(408, "header_timeout", "요청 헤더 수신 시간이 초과되었습니다."));
+    }, Math.max(20, headerTimeoutMs));
 
     const onData = (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -853,7 +957,11 @@ function readRawHttpRequestHead(
           return;
         }
         try {
-          const req = parseRawHttpHeadBlock(combined.subarray(0, delimIdx).toString("latin1"));
+          validateRawHeaderPrefixBytes(combined, delimIdx, true);
+          const req = parseRawHttpHeadBlock(
+            combined.subarray(0, delimIdx).toString("latin1"),
+            maxHeaders,
+          );
           const head = combined.subarray(delimIdx + 4);
           finishResolve({ req, head });
         } catch (err) {
@@ -863,6 +971,12 @@ function readRawHttpRequestHead(
       }
       if (total > maxHeaderBytes) {
         finishReject(new EgressPolicyError(431, "request_too_large", "요청 헤더가 너무 큽니다."));
+        return;
+      }
+      try {
+        validateRawHeaderPrefixBytes(combined, combined.length, false);
+      } catch (err) {
+        finishReject(err);
       }
     };
 
@@ -870,15 +984,11 @@ function readRawHttpRequestHead(
       if (total === 0) {
         finishResolve(null);
       } else {
-        finishReject(new EgressPolicyError(400, "invalid_url", "불완전한 HTTP 요청입니다."));
+        finishReject(new EgressPolicyError(400, "invalid_request", "불완전한 HTTP 요청입니다."));
       }
     };
     const onClose = () => {
-      if (total === 0) {
-        finishResolve(null);
-      } else {
-        finishReject(new EgressPolicyError(400, "invalid_url", "연결이 요청 완료 전에 종료되었습니다."));
-      }
+      finishResolve(null);
     };
     const onError = () => {
       finishResolve(null);
@@ -897,86 +1007,53 @@ function readRawHttpBody(
   initialHead: Buffer,
   maxBytes: number,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
-  const teRaw = headers["transfer-encoding"];
-  const te = Array.isArray(teRaw) ? teRaw.join(",") : String(teRaw ?? "");
-  const isChunked = te
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .includes("chunked");
+  if (headers["transfer-encoding"] !== undefined) {
+    return Promise.reject(
+      new EgressPolicyError(501, "transfer_encoding_not_supported", "Transfer-Encoding 요청은 지원하지 않습니다."),
+    );
+  }
   const clRaw = typeof headers["content-length"] === "string" ? headers["content-length"].trim() : "";
 
-  if (!isChunked && !clRaw) {
+  if (!clRaw) {
+    if (initialHead.length > 0) {
+      return Promise.reject(
+        new EgressPolicyError(400, "invalid_request", "본문이 없는 요청 뒤에 추가 바이트가 포함되었습니다."),
+      );
+    }
     return Promise.resolve(Buffer.alloc(0));
   }
 
-  if (!isChunked) {
-    if (!/^\d+$/.test(clRaw)) {
-      return Promise.reject(new EgressPolicyError(400, "invalid_url", "Content-Length 형식이 올바르지 않습니다."));
-    }
-    const declared = Number(clRaw);
-    if (!Number.isSafeInteger(declared) || declared < 0) {
-      return Promise.reject(new EgressPolicyError(400, "invalid_url", "Content-Length 값이 올바르지 않습니다."));
-    }
-    if (declared > maxBytes) {
-      return Promise.reject(new EgressPolicyError(413, "request_too_large", "요청 본문이 너무 큽니다."));
-    }
-    if (declared === 0) {
-      return Promise.resolve(Buffer.alloc(0));
-    }
-    if (initialHead.length >= declared) {
-      return Promise.resolve(initialHead.subarray(0, declared));
-    }
-
-    return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = initialHead.length > 0 ? [initialHead] : [];
-      let total = initialHead.length;
-      let settled = false;
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        socket.removeListener("data", onData);
-        socket.removeListener("end", onPrematureEnd);
-        socket.removeListener("close", onPrematureEnd);
-        socket.removeListener("error", onPrematureEnd);
-      };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new EgressPolicyError(408, "upstream_timeout", "요청 본문 수신 시간이 초과되었습니다."));
-      }, Math.max(100, timeoutMs));
-
-      const onData = (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        chunks.push(buf);
-        total += buf.length;
-        if (total >= declared) {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(Buffer.concat(chunks).subarray(0, declared));
-        }
-      };
-      const onPrematureEnd = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new EgressPolicyError(400, "invalid_url", "요청 본문이 불완전합니다."));
-      };
-
-      socket.on("data", onData);
-      socket.on("end", onPrematureEnd);
-      socket.on("close", onPrematureEnd);
-      socket.on("error", onPrematureEnd);
-    });
+  if (!/^\d+$/.test(clRaw)) {
+    return Promise.reject(new EgressPolicyError(400, "invalid_request", "Content-Length 형식이 올바르지 않습니다."));
+  }
+  const declared = Number(clRaw);
+  if (!Number.isSafeInteger(declared) || declared < 0) {
+    return Promise.reject(new EgressPolicyError(400, "invalid_request", "Content-Length 값이 올바르지 않습니다."));
+  }
+  if (declared > maxBytes) {
+    return Promise.reject(new EgressPolicyError(413, "request_too_large", "요청 본문이 너무 큽니다."));
+  }
+  if (initialHead.length > declared) {
+    return Promise.reject(
+      new EgressPolicyError(400, "invalid_request", "Content-Length를 초과하는 파이프라이닝 바이트는 허용되지 않습니다."),
+    );
+  }
+  if (declared === 0) {
+    return Promise.resolve(Buffer.alloc(0));
+  }
+  if (initialHead.length === declared) {
+    return Promise.resolve(initialHead);
   }
 
-  // Chunked transfer-encoding decoder (bounded to maxBytes).
   return new Promise((resolve, reject) => {
-    let pending = initialHead;
-    const outChunks: Buffer[] = [];
-    let outTotal = 0;
+    if (signal?.aborted) {
+      reject(new EgressPolicyError(499, "client_aborted", "클라이언트 연결이 중단되었습니다."));
+      return;
+    }
+    const chunks: Buffer[] = initialHead.length > 0 ? [initialHead] : [];
+    let total = initialHead.length;
     let settled = false;
 
     const cleanup = () => {
@@ -985,6 +1062,7 @@ function readRawHttpBody(
       socket.removeListener("end", onPrematureEnd);
       socket.removeListener("close", onPrematureEnd);
       socket.removeListener("error", onPrematureEnd);
+      signal?.removeEventListener("abort", onAbort);
     };
     const finishOk = (buf: Buffer) => {
       if (settled) return;
@@ -999,66 +1077,35 @@ function readRawHttpBody(
       reject(err);
     };
     const timer = setTimeout(() => {
-      finishErr(new EgressPolicyError(408, "upstream_timeout", "청크 본문 수신 시간이 초과되었습니다."));
-    }, Math.max(100, timeoutMs));
+      finishErr(new EgressPolicyError(408, "upstream_timeout", "요청 본문 수신 시간이 초과되었습니다."));
+    }, Math.max(20, timeoutMs));
 
-    const drain = () => {
-      while (true) {
-        const lineEnd = pending.indexOf("\r\n");
-        if (lineEnd < 0) return;
-        const sizeLine = pending.subarray(0, lineEnd).toString("latin1").split(";")[0].trim();
-        if (!/^[0-9a-fA-F]+$/.test(sizeLine)) {
-          finishErr(new EgressPolicyError(400, "invalid_url", "잘못된 청크 크기입니다."));
-          return;
-        }
-        const chunkLen = parseInt(sizeLine, 16);
-        if (!Number.isSafeInteger(chunkLen) || chunkLen < 0) {
-          finishErr(new EgressPolicyError(400, "invalid_url", "잘못된 청크 크기입니다."));
-          return;
-        }
-        if (chunkLen === 0) {
-          const rest = pending.subarray(lineEnd + 2);
-          if (rest.length < 2) return;
-          if (rest[0] === 0x0d && rest[1] === 0x0a) {
-            finishOk(Buffer.concat(outChunks));
-            return;
-          }
-          const trailerEnd = rest.indexOf("\r\n\r\n");
-          if (trailerEnd < 0) return;
-          finishOk(Buffer.concat(outChunks));
-          return;
-        }
-        if (outTotal + chunkLen > maxBytes) {
-          finishErr(new EgressPolicyError(413, "request_too_large", "요청 본문이 너무 큽니다."));
-          return;
-        }
-        const needed = lineEnd + 2 + chunkLen + 2;
-        if (pending.length < needed) return;
-        const dataSlice = pending.subarray(lineEnd + 2, lineEnd + 2 + chunkLen);
-        if (pending[lineEnd + 2 + chunkLen] !== 0x0d || pending[lineEnd + 2 + chunkLen + 1] !== 0x0a) {
-          finishErr(new EgressPolicyError(400, "invalid_url", "청크 종결 형식이 올바르지 않습니다."));
-          return;
-        }
-        outChunks.push(dataSlice);
-        outTotal += chunkLen;
-        pending = pending.subarray(needed);
-      }
+    const onAbort = () => {
+      finishErr(new EgressPolicyError(499, "client_aborted", "클라이언트 연결이 중단되었습니다."));
     };
-
     const onData = (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      pending = pending.length > 0 ? Buffer.concat([pending, buf]) : buf;
-      drain();
+      chunks.push(buf);
+      total += buf.length;
+      if (total > declared) {
+        finishErr(
+          new EgressPolicyError(400, "invalid_request", "Content-Length를 초과하는 파이프라이닝 바이트는 허용되지 않습니다."),
+        );
+        return;
+      }
+      if (total === declared) {
+        finishOk(Buffer.concat(chunks));
+      }
     };
     const onPrematureEnd = () => {
-      finishErr(new EgressPolicyError(400, "invalid_url", "청크 요청 본문이 불완전합니다."));
+      finishErr(new EgressPolicyError(400, "invalid_request", "요청 본문이 불완전합니다."));
     };
 
+    signal?.addEventListener("abort", onAbort, { once: true });
     socket.on("data", onData);
     socket.on("end", onPrematureEnd);
     socket.on("close", onPrematureEnd);
     socket.on("error", onPrematureEnd);
-    drain();
   });
 }
 
@@ -1110,8 +1157,14 @@ function sendPinnedHttpOnce(
   timeoutMs: number,
   maxResponseBytes: number,
   connectOverrideFn?: WebEgressProxyOptions["connectOverrideFn"],
+  signal?: AbortSignal,
 ): Promise<ForwardedResponse> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new EgressPolicyError(499, "client_aborted", "클라이언트 연결이 중단되었습니다."));
+      return;
+    }
+
     const isHttps = parsedUrl.protocol === "https:";
     const dial = connectOverrideFn?.(target) ?? { host: target.address, port: target.port };
     const mod = isHttps ? https : http;
@@ -1126,20 +1179,32 @@ function sendPinnedHttpOnce(
 
     let settled = false;
     let upstreamReq: http.ClientRequest | null = null;
-    const timer = setTimeout(() => {
-      try { upstreamReq?.destroy(); } catch { /* Best effort. */ }
-      if (!settled) {
-        settled = true;
-        reject(new EgressPolicyError(504, "upstream_timeout", "대상 서버 응답 시간이 초과되었습니다."));
-      }
-    }, Math.max(1, timeoutMs));
+    let upstreamRes: http.IncomingMessage | null = null;
 
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       fn();
     };
+
+    const onAbort = () => {
+      try { upstreamRes?.destroy(); } catch { /* Best effort. */ }
+      try { upstreamReq?.destroy(); } catch { /* Best effort. */ }
+      finish(() =>
+        reject(new EgressPolicyError(499, "client_aborted", "클라이언트 연결이 중단되었습니다.")),
+      );
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      try { upstreamRes?.destroy(); } catch { /* Best effort. */ }
+      try { upstreamReq?.destroy(); } catch { /* Best effort. */ }
+      finish(() =>
+        reject(new EgressPolicyError(504, "upstream_timeout", "대상 서버 응답 시간이 초과되었습니다.")),
+      );
+    }, Math.max(1, timeoutMs));
 
     const dialFamily = dial.host.includes(":") ? 6 : 4;
     const pinnedLookup = (
@@ -1171,6 +1236,11 @@ function sendPinnedHttpOnce(
 
     try {
       upstreamReq = mod.request(requestOptions, (res) => {
+        upstreamRes = res;
+        if (settled || signal?.aborted) {
+          res.destroy();
+          return;
+        }
         const status = res.statusCode ?? 502;
         const contentLenHeader = res.headers["content-length"];
         const declaredLen = typeof contentLenHeader === "string" ? Number(contentLenHeader) : NaN;
@@ -1269,6 +1339,9 @@ export async function createWebEgressProxyServer(
   const maxResponseBytes = Math.max(1024, opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES);
   const maxTunnelBytes = Math.max(1024, opts.maxTunnelBytes ?? DEFAULT_MAX_TUNNEL_BYTES);
   const requestTimeoutMs = Math.max(100, opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+  const headerTimeoutMs = Math.max(20, opts.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS);
+  const maxHeaderBytes = Math.max(256, opts.maxHeaderBytes ?? DEFAULT_MAX_REQUEST_HEADER_BYTES);
+  const maxHeaders = Math.max(1, opts.maxHeaders ?? DEFAULT_MAX_REQUEST_HEADERS);
   const maxTunnelDurationMs = Math.max(
     100,
     opts.maxTunnelDurationMs ?? Math.max(requestTimeoutMs, DEFAULT_MAX_TUNNEL_DURATION_MS),
@@ -1342,6 +1415,12 @@ export async function createWebEgressProxyServer(
       }
     };
 
+    // Reject pipelined or smuggled trailing bytes after GET/HEAD header block.
+    if ((method === "GET" || method === "HEAD") && initialHead.length > 0) {
+      sendJsonError(400, "invalid_request", "GET/HEAD 요청 뒤에 파이프라이닝 또는 추가 바이트를 포함할 수 없습니다.");
+      return;
+    }
+
     if (!verifyProxyAuth(req, proxyAuthToken)) {
       sendJsonError(407, "proxy_auth_required", "프록시 인증이 필요합니다.");
       return;
@@ -1352,6 +1431,28 @@ export async function createWebEgressProxyServer(
       return;
     }
     activeConnections += 1;
+
+    const requestAbort = new AbortController();
+    let unexpectedPipelinedData = false;
+    const onClientAbort = () => {
+      if (!responseSent && !requestAbort.signal.aborted) {
+        requestAbort.abort();
+      }
+    };
+    const onUnexpectedPipelinedData = () => {
+      if (!responseSent && !requestAbort.signal.aborted) {
+        unexpectedPipelinedData = true;
+        requestAbort.abort();
+      }
+    };
+    clientSocket.once("close", onClientAbort);
+    clientSocket.once("error", onClientAbort);
+    if (method === "GET" || method === "HEAD") {
+      clientSocket.on("data", onUnexpectedPipelinedData);
+    }
+    if (clientSocket.destroyed) {
+      requestAbort.abort();
+    }
 
     try {
       if (allowedMethods && !allowedMethods.has(method)) {
@@ -1377,6 +1478,7 @@ export async function createWebEgressProxyServer(
             initialHead,
             maxResponseBytes,
             requestTimeoutMs,
+            requestAbort.signal,
           );
 
       const cleanHeaders = stripRequestHeaders(req.headers, false);
@@ -1386,6 +1488,9 @@ export async function createWebEgressProxyServer(
       let redirects = 0;
 
       while (true) {
+        if (requestAbort.signal.aborted || clientSocket.destroyed) {
+          throw new EgressPolicyError(499, "client_aborted", "클라이언트 연결이 중단되었습니다.");
+        }
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
           throw new EgressPolicyError(504, "upstream_timeout", "요청 시간이 초과되었습니다.");
@@ -1405,6 +1510,9 @@ export async function createWebEgressProxyServer(
           protocol: currentUrl.protocol as "http:" | "https:",
         });
         resolvedIp = target.address;
+        if (requestAbort.signal.aborted || clientSocket.destroyed) {
+          throw new EgressPolicyError(499, "client_aborted", "클라이언트 연결이 중단되었습니다.");
+        }
 
         const upstream = await sendPinnedHttpOnce(
           target,
@@ -1415,6 +1523,7 @@ export async function createWebEgressProxyServer(
           remaining,
           maxResponseBytes,
           opts.connectOverrideFn,
+          requestAbort.signal,
         );
 
         if (isRedirectStatus(upstream.status) && upstream.headers.location) {
@@ -1490,12 +1599,33 @@ export async function createWebEgressProxyServer(
         return;
       }
     } catch (error) {
-      if (error instanceof EgressPolicyError) {
+      if (unexpectedPipelinedData && !clientSocket.destroyed) {
+        sendJsonError(400, "invalid_request", "GET/HEAD 요청 뒤에 파이프라이닝 또는 추가 바이트를 포함할 수 없습니다.");
+      } else if (error instanceof EgressPolicyError && error.code === "client_aborted") {
+        emitAudit({
+          ts: new Date().toISOString(),
+          kind: "http",
+          method,
+          scheme: auditScheme,
+          host: auditHost,
+          port: auditPort,
+          path_hash: auditPathHash,
+          resolved_ip: resolvedIp,
+          decision: "deny",
+          reason: "client_aborted",
+          status: 499,
+          duration_ms: Date.now() - started,
+        });
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+      } else if (error instanceof EgressPolicyError) {
         sendJsonError(error.status, error.code, error.message);
       } else {
         sendJsonError(502, "upstream_fetch_failed", "프록시 요청 처리에 실패했습니다.");
       }
     } finally {
+      clientSocket.removeListener("close", onClientAbort);
+      clientSocket.removeListener("error", onClientAbort);
+      clientSocket.removeListener("data", onUnexpectedPipelinedData);
       activeConnections = Math.max(0, activeConnections - 1);
     }
   };
@@ -1575,28 +1705,76 @@ export async function createWebEgressProxyServer(
       activeConnections = Math.max(0, activeConnections - 1);
     };
 
+    let clientAborted = clientSocket.destroyed;
+    const preConnectChunks: Buffer[] = head && head.length > 0 ? [head] : [];
+    let preConnectBytes = head ? head.length : 0;
+    const onPreConnectData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      preConnectBytes += buf.length;
+      if (preConnectBytes > maxTunnelBytes) {
+        clientAborted = true;
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+        return;
+      }
+      preConnectChunks.push(buf);
+    };
+    const onPreConnectAbort = () => {
+      clientAborted = true;
+    };
+    const cleanupPreConnect = () => {
+      clientSocket.removeListener("data", onPreConnectData);
+      clientSocket.removeListener("close", onPreConnectAbort);
+      clientSocket.removeListener("error", onPreConnectAbort);
+    };
+    clientSocket.on("data", onPreConnectData);
+    clientSocket.once("close", onPreConnectAbort);
+    clientSocket.once("error", onPreConnectAbort);
+
+    if (preConnectBytes > maxTunnelBytes || clientAborted) {
+      cleanupPreConnect();
+      releaseConn();
+      try { clientSocket.destroy(); } catch { /* Best effort. */ }
+      return;
+    }
+
     try {
       const target = await resolveAndValidateEgressTarget(authority.host, authority.port, {
         ...validationBase,
         allowedPorts: connectAllowedPorts,
         protocol: "https:",
       });
+      if (clientAborted || clientSocket.destroyed) {
+        cleanupPreConnect();
+        releaseConn();
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+        return;
+      }
+
       const dial = opts.connectOverrideFn?.(target) ?? { host: target.address, port: target.port };
       const upstreamSocket = net.connect({ host: dial.host, port: dial.port });
 
       let connected = false;
+      let tornDown = false;
       let totalBytes = 0;
       const teardown = () => {
+        if (tornDown) return;
+        tornDown = true;
+        cleanupPreConnect();
         clearTimeout(connectTimer);
         clearTimeout(hardLifetimeTimer);
         releaseConn();
+        try { upstreamSocket.setTimeout(0); } catch { /* Best effort. */ }
         try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
         try { clientSocket.destroy(); } catch { /* Best effort. */ }
       };
 
       const connectTimer = setTimeout(() => {
-        if (!connected) {
+        if (!connected && !tornDown) {
+          tornDown = true;
+          cleanupPreConnect();
+          clearTimeout(hardLifetimeTimer);
           releaseConn();
+          try { upstreamSocket.setTimeout(0); } catch { /* Best effort. */ }
           try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
           writeSocketError(clientSocket, 504, "upstream_timeout", "CONNECT 연결 시간이 초과되었습니다.");
         }
@@ -1606,8 +1784,13 @@ export async function createWebEgressProxyServer(
       upstreamSocket.setTimeout(requestTimeoutMs, teardown);
 
       upstreamSocket.once("connect", () => {
+        if (tornDown || clientAborted || clientSocket.destroyed) {
+          teardown();
+          return;
+        }
         connected = true;
         clearTimeout(connectTimer);
+        cleanupPreConnect();
         emitAudit({
           ts: new Date().toISOString(),
           kind: "connect",
@@ -1622,13 +1805,17 @@ export async function createWebEgressProxyServer(
           duration_ms: Date.now() - started,
         });
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        if (head && head.length > 0) {
-          totalBytes += head.length;
+        if (preConnectChunks.length > 0) {
+          const initialPayload = preConnectChunks.length === 1
+            ? preConnectChunks[0]
+            : Buffer.concat(preConnectChunks);
+          preConnectChunks.length = 0;
+          totalBytes += initialPayload.length;
           if (totalBytes > maxTunnelBytes) {
             teardown();
             return;
           }
-          upstreamSocket.write(head);
+          upstreamSocket.write(initialPayload);
         }
         const checkTotal = (delta: number) => {
           totalBytes += delta;
@@ -1639,9 +1826,13 @@ export async function createWebEgressProxyServer(
       });
 
       upstreamSocket.on("error", () => {
+        if (tornDown) return;
+        tornDown = true;
+        cleanupPreConnect();
         clearTimeout(connectTimer);
         clearTimeout(hardLifetimeTimer);
         releaseConn();
+        try { upstreamSocket.setTimeout(0); } catch { /* Best effort. */ }
         if (!connected) {
           writeSocketError(clientSocket, 502, "upstream_fetch_failed", "대상 터널 연결에 실패했습니다.");
         } else {
@@ -1651,7 +1842,11 @@ export async function createWebEgressProxyServer(
       upstreamSocket.on("close", teardown);
       clientSocket.on("error", teardown);
       clientSocket.on("close", teardown);
+      if (clientAborted || clientSocket.destroyed) {
+        teardown();
+      }
     } catch (error) {
+      cleanupPreConnect();
       releaseConn();
       const err =
         error instanceof EgressPolicyError
@@ -1785,27 +1980,75 @@ export async function createWebEgressProxyServer(
       activeConnections = Math.max(0, activeConnections - 1);
     };
 
+    let clientAborted = clientSocket.destroyed;
+    const preConnectChunks: Buffer[] = head && head.length > 0 ? [head] : [];
+    let preConnectBytes = head ? head.length : 0;
+    const onPreConnectData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      preConnectBytes += buf.length;
+      if (preConnectBytes > maxTunnelBytes) {
+        clientAborted = true;
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+        return;
+      }
+      preConnectChunks.push(buf);
+    };
+    const onPreConnectAbort = () => {
+      clientAborted = true;
+    };
+    const cleanupPreConnect = () => {
+      clientSocket.removeListener("data", onPreConnectData);
+      clientSocket.removeListener("close", onPreConnectAbort);
+      clientSocket.removeListener("error", onPreConnectAbort);
+    };
+    clientSocket.on("data", onPreConnectData);
+    clientSocket.once("close", onPreConnectAbort);
+    clientSocket.once("error", onPreConnectAbort);
+
+    if (preConnectBytes > maxTunnelBytes || clientAborted) {
+      cleanupPreConnect();
+      releaseConn();
+      try { clientSocket.destroy(); } catch { /* Best effort. */ }
+      return;
+    }
+
     try {
       const target = await resolveAndValidateEgressTarget(parsed.hostname, port, {
         ...validationBase,
         protocol: proto,
       });
+      if (clientAborted || clientSocket.destroyed) {
+        cleanupPreConnect();
+        releaseConn();
+        try { clientSocket.destroy(); } catch { /* Best effort. */ }
+        return;
+      }
+
       const dial = opts.connectOverrideFn?.(target) ?? { host: target.address, port: target.port };
       const upstreamSocket = net.connect({ host: dial.host, port: dial.port });
 
       let connected = false;
+      let tornDown = false;
       let totalBytes = 0;
       const teardown = () => {
+        if (tornDown) return;
+        tornDown = true;
+        cleanupPreConnect();
         clearTimeout(connectTimer);
         clearTimeout(hardLifetimeTimer);
         releaseConn();
+        try { upstreamSocket.setTimeout(0); } catch { /* Best effort. */ }
         try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
         try { clientSocket.destroy(); } catch { /* Best effort. */ }
       };
 
       const connectTimer = setTimeout(() => {
-        if (!connected) {
+        if (!connected && !tornDown) {
+          tornDown = true;
+          cleanupPreConnect();
+          clearTimeout(hardLifetimeTimer);
           releaseConn();
+          try { upstreamSocket.setTimeout(0); } catch { /* Best effort. */ }
           try { upstreamSocket.destroy(); } catch { /* Best effort. */ }
           writeSocketError(clientSocket, 504, "upstream_timeout", "WebSocket 연결 시간이 초과되었습니다.");
         }
@@ -1814,8 +2057,13 @@ export async function createWebEgressProxyServer(
       upstreamSocket.setTimeout(requestTimeoutMs, teardown);
 
       upstreamSocket.once("connect", () => {
+        if (tornDown || clientAborted || clientSocket.destroyed) {
+          teardown();
+          return;
+        }
         connected = true;
         clearTimeout(connectTimer);
+        cleanupPreConnect();
         emitAudit({
           ts: new Date().toISOString(),
           kind: "ws",
@@ -1842,7 +2090,18 @@ export async function createWebEgressProxyServer(
         }
         lines.push("", "");
         upstreamSocket.write(lines.join("\r\n"));
-        if (head && head.length > 0) upstreamSocket.write(head);
+        if (preConnectChunks.length > 0) {
+          const initialPayload = preConnectChunks.length === 1
+            ? preConnectChunks[0]
+            : Buffer.concat(preConnectChunks);
+          preConnectChunks.length = 0;
+          totalBytes += initialPayload.length;
+          if (totalBytes > maxTunnelBytes) {
+            teardown();
+            return;
+          }
+          upstreamSocket.write(initialPayload);
+        }
         const checkTotal = (delta: number) => {
           totalBytes += delta;
           if (totalBytes > maxTunnelBytes) teardown();
@@ -1852,9 +2111,13 @@ export async function createWebEgressProxyServer(
       });
 
       upstreamSocket.on("error", () => {
+        if (tornDown) return;
+        tornDown = true;
+        cleanupPreConnect();
         clearTimeout(connectTimer);
         clearTimeout(hardLifetimeTimer);
         releaseConn();
+        try { upstreamSocket.setTimeout(0); } catch { /* Best effort. */ }
         if (!connected) {
           writeSocketError(clientSocket, 502, "upstream_fetch_failed", "WebSocket 업스트림 연결에 실패했습니다.");
         } else {
@@ -1864,7 +2127,11 @@ export async function createWebEgressProxyServer(
       upstreamSocket.on("close", teardown);
       clientSocket.on("error", teardown);
       clientSocket.on("close", teardown);
+      if (clientAborted || clientSocket.destroyed) {
+        teardown();
+      }
     } catch (error) {
+      cleanupPreConnect();
       releaseConn();
       const err =
         error instanceof EgressPolicyError
@@ -1901,22 +2168,51 @@ export async function createWebEgressProxyServer(
     });
 
     void (async () => {
+      const headStarted = Date.now();
       let parsed: { req: IncomingProxyRequest; head: Buffer } | null;
       try {
         parsed = await readRawHttpRequestHead(
           clientSocket,
-          requestTimeoutMs,
-          MAX_REQUEST_HEADER_BYTES,
+          headerTimeoutMs,
+          maxHeaderBytes,
+          maxHeaders,
         );
       } catch (error) {
         const err =
           error instanceof EgressPolicyError
             ? error
-            : new EgressPolicyError(400, "invalid_url", "HTTP 요청 형식이 올바르지 않습니다.");
-        writeSocketError(clientSocket, err.status, err.code, err.message);
+            : new EgressPolicyError(400, "invalid_request", "HTTP 요청 형식이 올바르지 않습니다.");
+        emitAudit({
+          ts: new Date().toISOString(),
+          kind: "http",
+          method: "INVALID",
+          scheme: "http:",
+          host: "",
+          port: 0,
+          path_hash: hashEgressPathForLog("/"),
+          resolved_ip: null,
+          decision: "deny",
+          reason: err.code,
+          status: err.status,
+          duration_ms: Date.now() - headStarted,
+        });
+        writeSocketError(
+          clientSocket,
+          err.status,
+          err.code,
+          err.message,
+          err.status === 408 ? 80 : 200,
+        );
         return;
       }
-      if (!parsed) return;
+      if (!parsed) {
+        try {
+          if (!clientSocket.destroyed) clientSocket.destroy();
+        } catch {
+          /* Best effort. */
+        }
+        return;
+      }
       const { req, head } = parsed;
       if (req.method === "CONNECT") {
         await handleConnectRequest(req, clientSocket, head);
@@ -1998,6 +2294,18 @@ if (import.meta.main) {
     requestTimeoutMs: parseIntEnv(
       process.env.WEB_EGRESS_PROXY_TIMEOUT_MS,
       DEFAULT_REQUEST_TIMEOUT_MS,
+    ),
+    headerTimeoutMs: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_HEADER_TIMEOUT_MS,
+      DEFAULT_HEADER_TIMEOUT_MS,
+    ),
+    maxHeaderBytes: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_MAX_HEADER_BYTES,
+      DEFAULT_MAX_REQUEST_HEADER_BYTES,
+    ),
+    maxHeaders: parseIntEnv(
+      process.env.WEB_EGRESS_PROXY_MAX_HEADERS,
+      DEFAULT_MAX_REQUEST_HEADERS,
     ),
     onAudit: (ev) => {
       console.error(JSON.stringify({ component: "web_egress_proxy", ...ev }));
