@@ -8881,14 +8881,89 @@ fn web_observe_parse_rejects_mutating_and_credentialed_fields() {
     );
     let ok = parse_tool_call(
         "web_observe",
-        &json!({"url": "https://example.com/path?token=CANARY_QUERY_SECRET", "mode": "extract_links"}),
+        &json!({
+            "url": "https://example.com:8443/invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET",
+            "mode": "extract_links"
+        }),
     )
     .expect("valid web_observe");
     let summary = action_summary(&ok, &[]);
     assert!(
+        !summary.contains("CANARY_PATH_SECRET"),
+        "summary must strip raw URL path segments: {summary}"
+    );
+    assert!(
         !summary.contains("CANARY_QUERY_SECRET"),
         "summary must strip query string: {summary}"
     );
+    assert!(
+        summary.contains("https://example.com:8443"),
+        "summary should retain origin (scheme+host+port): {summary}"
+    );
+}
+
+#[tokio::test]
+async fn web_observe_zero_raw_path_in_success_and_error_outputs() {
+    // 1. Rejected broker message echoing raw path & query must have BOTH stripped.
+    let (client, _server) = client_and_server(|_| {
+        (
+            422,
+            json!({
+                "ok": false,
+                "error": "origin_not_allowed",
+                "message": "blocked /invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET"
+            }),
+        )
+    })
+    .await;
+    let action = HubBotAction::WebObserve {
+        url: "https://example.com/invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET".to_owned(),
+        mode: "extract_text".to_owned(),
+        max_chars: None,
+        timeout_ms: None,
+    };
+    let rejected = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!rejected.ok);
+    assert!(
+        !rejected.message.contains("CANARY_PATH_SECRET")
+            && !rejected.message.contains("CANARY_QUERY_SECRET"),
+        "error message must never leak raw path or query: {}",
+        rejected.message
+    );
+
+    // 2. Success result must strip raw path/query from final_url header & data.
+    let (ok_client, _ok_server) = client_and_server(|_| {
+        (
+            200,
+            json!({
+                "ok": true,
+                "job_id": "job-1",
+                "owner_actor_id": "hubbot",
+                "url": "https://example.com",
+                "final_url": "https://example.com/invite/CANARY_PATH_SECRET?token=CANARY_QUERY_SECRET",
+                "mode": "extract_text",
+                "engine": "blood-browser-v0.1.14",
+                "observed_at": "2027-01-01T00:00:00.000Z",
+                "session_id": "sess-1",
+                "title": "Public Page",
+                "content": "Safe page body"
+            }),
+        )
+    })
+    .await;
+    let ok_res = execute_broker_action(&action, &ok_client, &context(), "human").await;
+    assert!(ok_res.ok, "{ok_res:?}");
+    let serialized = serde_json::to_string(&ok_res.data).unwrap_or_default();
+    assert!(
+        !ok_res.message.contains("CANARY_PATH_SECRET")
+            && !ok_res.message.contains("CANARY_QUERY_SECRET")
+            && !serialized.contains("CANARY_PATH_SECRET")
+            && !serialized.contains("CANARY_QUERY_SECRET"),
+        "success output must strip raw path/query from final_url: msg={} data={}",
+        ok_res.message,
+        serialized
+    );
+    assert_eq!(ok_res.data["final_url"], json!("https://example.com"));
 }
 
 #[tokio::test]

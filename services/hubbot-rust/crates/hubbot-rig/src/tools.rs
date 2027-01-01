@@ -6271,7 +6271,7 @@ fn action_summary_plain(
             format!("웹페이지 '{}'의 원문을 읽습니다", clip_chars(url, 80))
         }
         HubBotAction::WebObserve { url, mode, .. } => {
-            let safe_url = strip_url_query_and_fragment(url);
+            let safe_url = sanitize_url_origin_only(url);
             format!(
                 "격리 브라우저로 '{}'을(를) 관측합니다 ({})",
                 clip_chars(&safe_url, 80),
@@ -8099,14 +8099,24 @@ fn web_fetch_rejected_result(code: &str, message: &str) -> ActionExecutionResult
     ActionExecutionResult::failure_with_data(text, json!({"ok": false, "error": code}))
 }
 
-/// Strip query string (`?...`) and fragment (`#...`) from a URL so summaries,
-/// logs, trace spans, and observation outputs never echo query-borne secrets.
-fn strip_url_query_and_fragment(url: &str) -> String {
+/// Return ONLY `scheme://host[:port]` so summaries, logs, trace spans, and
+/// observation headers NEVER log raw URL path segments (e.g. `/invite/SECRET`)
+/// or query strings (`?token=SECRET`).
+fn sanitize_url_origin_only(url: &str) -> String {
     let trimmed = url.trim();
-    let end = trimmed
-        .find(['?', '#'])
-        .unwrap_or(trimmed.len());
-    trimmed[..end].to_owned()
+    match reqwest::Url::parse(trimmed) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+            if let Some(host) = parsed.host_str() {
+                match parsed.port() {
+                    Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                    None => format!("{}://{host}", parsed.scheme()),
+                }
+            } else {
+                "[invalid-url]".to_owned()
+            }
+        }
+        _ => "[invalid-url]".to_owned(),
+    }
 }
 
 fn web_observe_success_result(res: &WebObserveResult) -> ActionExecutionResult {
@@ -8115,7 +8125,7 @@ fn web_observe_success_result(res: &WebObserveResult) -> ActionExecutionResult {
     } else {
         res.untrusted_fence.trim()
     };
-    let safe_final = strip_url_query_and_fragment(&res.final_url);
+    let safe_final = sanitize_url_origin_only(&res.final_url);
     let final_url = clip_chars(&safe_final, 240);
     let title = clip_chars(&res.title, 120);
     let engine = clip_chars(&res.engine, 48);

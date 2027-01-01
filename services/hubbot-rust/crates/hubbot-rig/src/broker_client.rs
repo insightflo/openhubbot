@@ -1455,12 +1455,24 @@ impl BrokerClient {
                         });
                     }
                     res = send_fut => res
-                        .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?,
+                        .map_err(|error| {
+                            BrokerError::Transport(sanitize_web_observe_message(
+                                &error.to_string(),
+                                url,
+                                &self.redactor,
+                            ))
+                        })?,
                 }
             }
             None => send_fut
                 .await
-                .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?,
+                .map_err(|error| {
+                    BrokerError::Transport(sanitize_web_observe_message(
+                        &error.to_string(),
+                        url,
+                        &self.redactor,
+                    ))
+                })?,
         };
 
         let status = response.status().as_u16();
@@ -1475,13 +1487,25 @@ impl BrokerClient {
                         });
                     }
                     res = response.bytes() => res
-                        .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?,
+                        .map_err(|error| {
+                            BrokerError::Transport(sanitize_web_observe_message(
+                                &error.to_string(),
+                                url,
+                                &self.redactor,
+                            ))
+                        })?,
                 }
             }
             None => response
                 .bytes()
                 .await
-                .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?,
+                .map_err(|error| {
+                    BrokerError::Transport(sanitize_web_observe_message(
+                        &error.to_string(),
+                        url,
+                        &self.redactor,
+                    ))
+                })?,
         };
 
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
@@ -1495,7 +1519,7 @@ impl BrokerClient {
                         .unwrap_or_default();
                     return Ok(WebObserveOutcome::Rejected {
                         code: code.to_owned(),
-                        message: sanitize_web_fetch_message(message, url, &self.redactor),
+                        message: sanitize_web_observe_message(message, url, &self.redactor),
                     });
                 }
                 if !(200..300).contains(&status) {
@@ -2597,6 +2621,33 @@ fn sanitize_web_fetch_message(
         redacted.replace(trimmed_url, "[URL]")
     };
     without_url.trim().to_owned()
+}
+
+/// Sanitize `web_observe` error messages so neither the full URL nor any raw
+/// path segments (e.g. `/invite/SECRET`) or query strings (`?token=SECRET`)
+/// can ever appear in returned error strings or logs.
+fn sanitize_web_observe_message(
+    message: &str,
+    request_url: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    let mut cleaned = sanitize_web_fetch_message(message, request_url, redactor);
+    if let Ok(parsed) = reqwest::Url::parse(request_url.trim()) {
+        let path = parsed.path();
+        if let Some(query) = parsed.query()
+            && !query.is_empty()
+        {
+            if !path.is_empty() && path != "/" {
+                cleaned = cleaned.replace(&format!("{path}?{query}"), "[PATH]");
+            }
+            cleaned = cleaned.replace(&format!("?{query}"), "[QUERY]");
+            cleaned = cleaned.replace(query, "[QUERY]");
+        }
+        if !path.is_empty() && path != "/" {
+            cleaned = cleaned.replace(path, "[PATH]");
+        }
+    }
+    cleaned.trim().to_owned()
 }
 
 fn validate_loopback_base_url(raw: &str) -> Result<(), BrokerError> {

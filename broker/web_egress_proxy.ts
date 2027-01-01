@@ -21,11 +21,12 @@
  *      4) Hard byte cap (`maxTunnelBytes`), hard duration cap (`maxTunnelDurationMs`),
  *         and concurrent connection cap (`maxConnections`),
  *      5) Fail-closed on any DNS/policy/auth/socket error.
- *  - Zero-query audit logging: logs ONLY `scheme + host + port + pathname`
- *    (NEVER `?query=...`, `#fragment`, cookies, or secrets).
+ *  - Zero raw URL path/query audit logging: logs ONLY
+ *    `scheme + host + port + path_hash` (first 8 hex chars of SHA-256(pathname))
+ *    — NEVER raw pathname, `?query=...`, `#fragment`, cookies, or secrets.
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -74,13 +75,17 @@ export interface EgressAuditEvent {
   scheme: string;
   host: string;
   port: number;
-  pathname: string;
+  path_hash: string;
   resolved_ip: string | null;
   decision: "allow" | "deny";
   reason?: string;
   status?: number;
   duration_ms: number;
   bytes?: number;
+}
+
+export function hashEgressPathForLog(pathname: string): string {
+  return createHash("sha256").update(pathname || "/").digest("hex").slice(0, 8);
 }
 
 export interface WebEgressProxyOptions {
@@ -892,7 +897,7 @@ export async function createWebEgressProxyServer(
     let auditScheme = "http:";
     let auditHost = "";
     let auditPort = 80;
-    let auditPathname = "/";
+    let auditPathHash = hashEgressPathForLog("/");
     let resolvedIp: string | null = null;
 
     const sendJsonError = (status: number, code: string, message: string) => {
@@ -903,7 +908,7 @@ export async function createWebEgressProxyServer(
         scheme: auditScheme,
         host: auditHost,
         port: auditPort,
-        pathname: auditPathname,
+        path_hash: auditPathHash,
         resolved_ip: resolvedIp,
         decision: "deny",
         reason: code,
@@ -952,7 +957,7 @@ export async function createWebEgressProxyServer(
         : currentUrl.protocol === "https:"
           ? 443
           : 80;
-      auditPathname = currentUrl.pathname || "/";
+      auditPathHash = hashEgressPathForLog(currentUrl.pathname || "/");
 
       const body = method === "GET" || method === "HEAD"
         ? Buffer.alloc(0)
@@ -977,7 +982,7 @@ export async function createWebEgressProxyServer(
         auditScheme = currentUrl.protocol;
         auditHost = normalizeHost(currentUrl.hostname);
         auditPort = hopPort;
-        auditPathname = currentUrl.pathname || "/";
+        auditPathHash = hashEgressPathForLog(currentUrl.pathname || "/");
 
         const target = await resolveAndValidateEgressTarget(currentUrl.hostname, hopPort, {
           ...validationBase,
@@ -1050,7 +1055,7 @@ export async function createWebEgressProxyServer(
           scheme: auditScheme,
           host: target.host,
           port: target.port,
-          pathname: auditPathname,
+          path_hash: auditPathHash,
           resolved_ip: target.address,
           decision: "allow",
           status: upstream.status,
@@ -1087,7 +1092,7 @@ export async function createWebEgressProxyServer(
         scheme: "https:",
         host: authority ? normalizeHost(authority.host) : "",
         port: authority ? authority.port : 0,
-        pathname: "/",
+        path_hash: hashEgressPathForLog("/"),
         resolved_ip: null,
         decision: "deny",
         reason: "proxy_auth_required",
@@ -1106,7 +1111,7 @@ export async function createWebEgressProxyServer(
         scheme: "https:",
         host: "",
         port: 0,
-        pathname: "/",
+        path_hash: hashEgressPathForLog("/"),
         resolved_ip: null,
         decision: "deny",
         reason: "invalid_url",
@@ -1125,7 +1130,7 @@ export async function createWebEgressProxyServer(
         scheme: "https:",
         host: normalizeHost(authority.host),
         port: authority.port,
-        pathname: "/",
+        path_hash: hashEgressPathForLog("/"),
         resolved_ip: null,
         decision: "deny",
         reason: "proxy_busy",
@@ -1184,7 +1189,7 @@ export async function createWebEgressProxyServer(
           scheme: "https:",
           host: target.host,
           port: target.port,
-          pathname: "/",
+          path_hash: hashEgressPathForLog("/"),
           resolved_ip: target.address,
           decision: "allow",
           status: 200,
@@ -1233,7 +1238,7 @@ export async function createWebEgressProxyServer(
         scheme: "https:",
         host: normalizeHost(authority.host),
         port: authority.port,
-        pathname: "/",
+        path_hash: hashEgressPathForLog("/"),
         resolved_ip: null,
         decision: "deny",
         reason: err.code,
@@ -1257,7 +1262,7 @@ export async function createWebEgressProxyServer(
         scheme: "ws:",
         host: "",
         port: 0,
-        pathname: "/",
+        path_hash: hashEgressPathForLog("/"),
         resolved_ip: null,
         decision: "deny",
         reason: "proxy_auth_required",
@@ -1303,7 +1308,7 @@ export async function createWebEgressProxyServer(
         scheme: "ws:",
         host: "",
         port: 0,
-        pathname: "/",
+        path_hash: hashEgressPathForLog("/"),
         resolved_ip: null,
         decision: "deny",
         reason: err.code,
@@ -1321,7 +1326,7 @@ export async function createWebEgressProxyServer(
         : 80;
     const proto: "ws:" | "wss:" =
       parsed.protocol === "wss:" || parsed.protocol === "https:" ? "wss:" : "ws:";
-    const pathname = parsed.pathname || "/";
+    const pathHash = hashEgressPathForLog(parsed.pathname || "/");
 
     if (activeConnections >= maxConnections) {
       emitAudit({
@@ -1331,7 +1336,7 @@ export async function createWebEgressProxyServer(
         scheme: proto,
         host: normalizeHost(parsed.hostname),
         port,
-        pathname,
+        path_hash: pathHash,
         resolved_ip: null,
         decision: "deny",
         reason: "proxy_busy",
@@ -1388,7 +1393,7 @@ export async function createWebEgressProxyServer(
           scheme: proto,
           host: target.host,
           port: target.port,
-          pathname,
+          path_hash: pathHash,
           resolved_ip: target.address,
           decision: "allow",
           status: 101,
@@ -1442,7 +1447,7 @@ export async function createWebEgressProxyServer(
         scheme: proto,
         host: normalizeHost(parsed.hostname),
         port,
-        pathname,
+        path_hash: pathHash,
         resolved_ip: null,
         decision: "deny",
         reason: err.code,
