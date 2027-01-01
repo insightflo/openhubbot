@@ -128,6 +128,7 @@ export interface WebEgressProxyHandle {
 
 export const DEFAULT_ALLOWED_PORTS = Object.freeze([80, 443]);
 export const DEFAULT_CONNECT_ALLOWED_PORTS = Object.freeze([443]);
+export const WEB_EGRESS_PROXY_MARKER = "openhubbot-web-egress-proxy";
 export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_MAX_TUNNEL_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
@@ -615,12 +616,18 @@ function writeSocketError(
             : status === 504
               ? "Gateway Timeout"
               : "Bad Gateway";
-  const body = JSON.stringify({ ok: false, error: code, message });
+  const body = JSON.stringify({
+    ok: false,
+    proxy: WEB_EGRESS_PROXY_MARKER,
+    error: code,
+    message,
+  });
   const extraHeader = status === 407 ? `Proxy-Authenticate: Basic realm="openhubbot-egress"\r\n` : "";
   try {
     socket.write(
       `HTTP/1.1 ${status} ${statusText}\r\n` +
         extraHeader +
+        `X-OpenHubBot-Egress-Denied: ${code}\r\n` +
         `Content-Type: application/json\r\n` +
         `Content-Length: ${Buffer.byteLength(body)}\r\n` +
         `Connection: close\r\n\r\n` +
@@ -916,11 +923,17 @@ export async function createWebEgressProxyServer(
         duration_ms: Date.now() - started,
       });
       if (!res.headersSent) {
-        const body = JSON.stringify({ ok: false, error: code, message });
+        const body = JSON.stringify({
+          ok: false,
+          proxy: WEB_EGRESS_PROXY_MARKER,
+          error: code,
+          message,
+        });
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
           "Content-Length": String(Buffer.byteLength(body)),
           "Cache-Control": "no-store",
+          "X-OpenHubBot-Egress-Denied": code,
         };
         if (status === 407) {
           headers["Proxy-Authenticate"] = 'Basic realm="openhubbot-egress"';

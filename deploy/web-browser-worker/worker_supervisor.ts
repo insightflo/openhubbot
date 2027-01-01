@@ -204,6 +204,14 @@ export interface PodmanPerJobRunConfig {
   tmpfsSpec?: string;
   containerUser?: string;
   /**
+   * Pass `--userns=keep-id:uid=65534,gid=65534` on `screenshot` mode (when
+   * `/out` is written to the host `0700` bind mount) so rootless Podman maps
+   * container `65534:65534` to the invoking host UID/GID without weakening the
+   * host directory mode (`0700`). Defaults to `true` when rootless
+   * (`process.getuid?.() !== 0`). Never passed on `markdown` / `links` modes.
+   */
+  podmanUsernsKeepId?: boolean;
+  /**
    * Optional constrained single-host public-IP pin table (`hostname -> public_ip`),
    * e.g. from `HUBBOT_WEB_CONSTRAINED_HOST_PIN=synth.example=198.51.101.1`.
    * ONLY an exact target hostname match gets `--add-host=<host>:<ip>`, and every
@@ -525,6 +533,112 @@ export function buildBloodBrowserV0114Command(
   throw new Error(`Unsupported mode for blood-browser v0.1.14: ${String(req.mode)}`);
 }
 
+const WEB_EGRESS_PROXY_MARKER = "openhubbot-web-egress-proxy";
+
+const KNOWN_EGRESS_PROXY_DENIAL_CODES = new Set([
+  "port_not_allowed",
+  "origin_not_allowed",
+  "private_address_blocked",
+  "dns_failed",
+  "dns_resolution_failed",
+  "host_denied",
+  "redirect_blocked",
+  "method_not_allowed",
+  "scheme_not_allowed",
+  "invalid_url",
+]);
+
+function mapEgressProxyDenialCode(rawCode: string): { status: number; error: string } {
+  const code = rawCode.trim().toLowerCase();
+  if (code === "response_too_large" || code === "request_too_large") {
+    return { status: 413, error: "response_too_large" };
+  }
+  if (code === "upstream_timeout") {
+    return { status: 504, error: "worker_timeout" };
+  }
+  if (
+    code === "private_address_blocked" ||
+    code === "port_not_allowed" ||
+    code === "origin_not_allowed" ||
+    code === "host_denied" ||
+    code === "redirect_blocked" ||
+    code === "dns_failed" ||
+    code === "dns_resolution_failed" ||
+    code === "method_not_allowed" ||
+    code === "scheme_not_allowed" ||
+    code === "invalid_url"
+  ) {
+    return { status: 422, error: "private_address_blocked" };
+  }
+  return { status: 422, error: "private_address_blocked" };
+}
+
+function tryParseJsonBody(rawText: string): Record<string, unknown> | null {
+  let candidate = rawText.trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("```")) {
+    const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(candidate);
+    if (fenced) {
+      candidate = fenced[1].trim();
+    }
+  }
+  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return null;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* Not JSON. */
+  }
+  return null;
+}
+
+/**
+ * Detect when `blood-browser` exited `0` with a JSON envelope whose upstream
+ * response was actually a `403` (or error) denial emitted by
+ * `web_egress_proxy.ts` (for example after an upstream HTTP 302 redirect to
+ * loopback/IMDS or a disallowed port/origin). Fails closed so the supervisor
+ * NEVER returns HTTP `200 ok: true` with a proxy denial JSON as page content,
+ * while leaving arbitrary upstream website 403 HTML/JSON pages untouched.
+ */
+function detectWebEgressProxyDenial(
+  httpStatus: unknown,
+  content: unknown,
+  opts?: { contentType?: unknown; emptyLinksWithoutTitle?: boolean },
+): { status: number; error: string } | null {
+  const statusNum = typeof httpStatus === "number" ? httpStatus : Number(httpStatus);
+  if (!Number.isFinite(statusNum) || statusNum < 400) {
+    return null;
+  }
+
+  if (typeof content === "string") {
+    const bodyObj = tryParseJsonBody(content);
+    if (bodyObj && bodyObj.ok === false && typeof bodyObj.error === "string") {
+      const code = bodyObj.error.trim().toLowerCase();
+      if (bodyObj.proxy === WEB_EGRESS_PROXY_MARKER) {
+        return mapEgressProxyDenialCode(code);
+      }
+      if (statusNum === 403 && KNOWN_EGRESS_PROXY_DENIAL_CODES.has(code)) {
+        return mapEgressProxyDenialCode(code);
+      }
+    }
+  }
+
+  // `blood-browser links --json` strips non-HTML JSON bodies (`data: []`, no `content` field);
+  // fail closed if the proxy returned a 403 `application/json` response with empty title/links.
+  if (
+    statusNum === 403 &&
+    opts?.emptyLinksWithoutTitle &&
+    typeof opts.contentType === "string" &&
+    opts.contentType.toLowerCase().split(";")[0].trim() === "application/json"
+  ) {
+    return { status: 422, error: "private_address_blocked" };
+  }
+
+  return null;
+}
+
 function mapBloodBrowserFailCode(
   code: string,
   exitCode?: number | null,
@@ -761,6 +875,12 @@ export function parseBloodBrowserV0114Output(
           typeof parsed.content === "string" &&
           typeof parsed.content_type === "string"
         ) {
+          const proxyDenial = detectWebEgressProxyDenial(parsed.status, parsed.content, {
+            contentType: parsed.content_type,
+          });
+          if (proxyDenial) {
+            return { ok: false, status: proxyDenial.status, error: proxyDenial.error };
+          }
           const fullText = parsed.content;
           const truncated = fullText.length > safeMaxChars;
           return {
@@ -809,15 +929,23 @@ export function parseBloodBrowserV0114Output(
       };
     }
 
-    // Case 2: `blood-browser links <url> --json` envelope -> `{ url, title, data: Link[] }`.
+    // Case 2: `blood-browser links <url> --json` envelope -> `{ url, status, title, data: Link[] }`.
     if (parsed && typeof parsed === "object") {
       const envObj = parsed as Record<string, unknown>;
       if (Array.isArray(envObj.data)) {
+        const titleStr = typeof envObj.title === "string" ? envObj.title : "";
+        const proxyDenial = detectWebEgressProxyDenial(envObj.status, envObj.content, {
+          contentType: envObj.content_type,
+          emptyLinksWithoutTitle: envObj.data.length === 0 && titleStr.trim() === "",
+        });
+        if (proxyDenial) {
+          return { ok: false, status: proxyDenial.status, error: proxyDenial.error };
+        }
         const bounded = boundExtractedLinks(envObj.data, safeMaxChars);
         return {
           ok: true,
           final_url: validateFinalUrlFromEngine(envObj.url, fallbackUrl),
-          title: typeof envObj.title === "string" ? envObj.title : "",
+          title: titleStr,
           links: bounded.links,
           truncated: bounded.truncated,
         };
@@ -992,6 +1120,21 @@ export function buildPodmanPerJobRunArgs(params: {
     "-v",
     `${hostOutDir}:/out:rw,Z`,
   );
+
+  // Under rootless Podman, `screenshot` writes `/out/screenshot.png` into the
+  // host `0700` bind mount as container UID/GID 65534:65534. Mapping 65534:65534
+  // to the invoking host UID/GID via `--userns=keep-id:uid=65534,gid=65534` lets
+  // the container write a host-readable PNG while keeping host dir mode `0700`
+  // (never `0777`). Applied ONLY to `screenshot` so `markdown`/`links` avoid
+  // keep-id layer chown overhead.
+  const isRootlessHost = typeof process.getuid === "function" ? process.getuid() !== 0 : false;
+  const useKeepId = bloodCmd.subcommand === "screenshot" && (config.podmanUsernsKeepId ?? isRootlessHost);
+  if (useKeepId) {
+    const uidGidMatch = /^(\d+):(\d+)$/.exec(containerUser);
+    const keepUid = uidGidMatch ? uidGidMatch[1] : "65534";
+    const keepGid = uidGidMatch ? uidGidMatch[2] : "65534";
+    args.push(`--userns=keep-id:uid=${keepUid},gid=${keepGid}`);
+  }
 
   // Pass ONLY explicit minimal env vars — NEVER WORKER_TOKEN or parent env!
   const allowedContainerEnvKeys = [
@@ -2163,6 +2306,7 @@ export async function createWorkerSupervisorServer(
       cpus: opts.podman?.cpus ?? "1",
       tmpfsSpec: opts.podman?.tmpfsSpec ?? "/tmp:rw,noexec,nosuid,size=64m",
       containerUser: opts.podman?.containerUser ?? "65534:65534",
+      podmanUsernsKeepId: opts.podman?.podmanUsernsKeepId,
       constrainedHostPins:
         opts.podman?.constrainedHostPins !== undefined
           ? opts.podman.constrainedHostPins
@@ -2295,6 +2439,7 @@ export async function createWorkerSupervisorServer(
     fs.chmodSync(sessionDir, 0o700);
     const outDir = path.join(sessionDir, "out");
     fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(outDir, 0o700);
     // Keep per-job metadata (including container.cid) strictly OUTSIDE /out so
     // the untrusted browser container can NEVER see or tamper with its cidfile!
     const metaDir = path.join(sessionDir, "meta");
@@ -2790,7 +2935,7 @@ export async function createWorkerSupervisorServer(
             recordedAtMs: Date.now(),
           });
           emitAudit({
-            event: "observe_malformed_output",
+            event: errStatus === 422 ? "observe_egress_denied" : "observe_malformed_output",
             job_id: params.jobId,
             job_session_id: params.jobSessionId,
             owner_actor_id: params.ownerActorId,

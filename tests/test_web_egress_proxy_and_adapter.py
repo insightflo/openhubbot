@@ -1981,29 +1981,97 @@ if sub == "run":
         sys.exit(1)
 
     # Normal short-lived container: create cidfile, run, then remove before exit 0 (`--rm`).
+    if out_host_dir and os.path.isdir(out_host_dir):
+        with (STATE_DIR / "out_dir_modes.jsonl").open("a", encoding="utf-8") as mfh:
+            mfh.write(json.dumps({{
+                "blood_sub": blood_sub,
+                "mode_octal": oct(os.stat(out_host_dir).st_mode & 0o777),
+                "has_userns_keep_id": "--userns=keep-id:uid=65534,gid=65534" in args,
+            }}) + "\\n")
     register_running(sticky=False)
     try:
         if blood_sub == "markdown":
-            print(json.dumps({{
-                "url": target_url,
-                "status": 200,
-                "title": "Podman MD Title",
-                "content_type": "text/markdown; charset=utf-8",
-                "content": "# Isolated Container Markdown OK",
-                "notes": [],
-            }}))
+            if "/proxy-denied-port" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 403,
+                    "title": "",
+                    "content_type": "application/json",
+                    "content": json.dumps({{
+                        "ok": False,
+                        "proxy": "openhubbot-web-egress-proxy",
+                        "error": "port_not_allowed",
+                        "message": "허용되지 않은 포트입니다.",
+                    }}),
+                    "notes": [],
+                }}))
+            elif "/proxy-denied-origin" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 403,
+                    "title": "",
+                    "content_type": "application/json",
+                    "content": json.dumps({{
+                        "ok": False,
+                        "proxy": "openhubbot-web-egress-proxy",
+                        "error": "origin_not_allowed",
+                        "message": "허용 목록에 없는 오리진입니다.",
+                    }}),
+                    "notes": [],
+                }}))
+            elif "/upstream-403-html" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 403,
+                    "title": "403 Forbidden",
+                    "content_type": "text/html; charset=utf-8",
+                    "content": "# 403 Forbidden\\n\\nUpstream website denied access.",
+                    "notes": [],
+                }}))
+            elif "/upstream-403-json" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 403,
+                    "title": "",
+                    "content_type": "application/json",
+                    "content": json.dumps({{
+                        "ok": False,
+                        "error": "subscription_required",
+                        "message": "Upgrade plan to view this resource.",
+                    }}),
+                    "notes": [],
+                }}))
+            else:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 200,
+                    "title": "Podman MD Title",
+                    "content_type": "text/markdown; charset=utf-8",
+                    "content": "# Isolated Container Markdown OK",
+                    "notes": [],
+                }}))
         elif blood_sub == "links":
-            print(json.dumps({{
-                "url": target_url,
-                "status": 200,
-                "title": "Podman Links Title",
-                "content_type": "application/json",
-                "data": [
-                    {{"url": "https://public.test/one", "text": "One", "rel": "", "internal": True}},
-                    {{"url": "javascript:void(0)", "text": "Bad", "rel": "", "internal": False}},
-                ],
-                "notes": [],
-            }}))
+            if "/proxy-denied-links" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 403,
+                    "title": "",
+                    "content_type": "application/json",
+                    "data": [],
+                    "notes": [],
+                }}))
+            else:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 200,
+                    "title": "Podman Links Title",
+                    "content_type": "application/json",
+                    "data": [
+                        {{"url": "https://public.test/one", "text": "One", "rel": "", "internal": True}},
+                        {{"url": "javascript:void(0)", "text": "Bad", "rel": "", "internal": False}},
+                    ],
+                    "notes": [],
+                }}))
         elif blood_sub == "screenshot":
             out_png = pathlib.Path(out_host_dir) / "screenshot.png"
             if "/evil-symlink" in target_url:
@@ -2535,6 +2603,282 @@ sys.exit(2)
             data = _run_bun_script(script)
             self.assertTrue(data["ok"])
             self.assertEqual(data["podman_runs"], 3)
+
+    def test_rootless_screenshot_keep_id_and_proxy_403_denial_translation(self) -> None:
+        """Regression tests for the 2 real-engine defects caught in Smoke Run #2:
+        1. Rootless Podman `screenshot` passes `--userns=keep-id:uid=65534,gid=65534`
+           while keeping host `outDir` mode strictly `0o700` (NO `0777`), whereas
+           `markdown` and `links` do NOT pass `--userns=keep-id` (zero keep-id
+           overhead), and `podmanUsernsKeepId: false` omits it explicitly.
+        2. `web_egress_proxy.ts` stamps `X-OpenHubBot-Egress-Denied: <code>` +
+           `proxy: "openhubbot-web-egress-proxy"` on denial responses; and
+           `worker_supervisor.ts` translates `blood-browser` exit-0 `status: 403`
+           proxy denial JSON envelopes (`port_not_allowed`, `origin_not_allowed`,
+           `private_address_blocked`, etc.) into fail-closed HTTP `422` (`ok: false`,
+           `error: "private_address_blocked"`), while NOT misclassifying normal
+           upstream website `403` HTML/JSON pages or `200` pages!
+        """
+        proxy_mod = json.dumps(str(REPO_ROOT / "broker/web_egress_proxy.ts"))
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-fix2-regression-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+            fake_podman = self._write_fake_podman(Path(tmpdir), state_dir)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import http from "node:http";
+                import net from "node:net";
+                import path from "node:path";
+                import {{
+                  WEB_EGRESS_PROXY_MARKER,
+                  createWebEgressProxyServer,
+                }} from {proxy_mod};
+                import {{
+                  buildBloodBrowserV0114Command,
+                  buildPodmanPerJobRunArgs,
+                  createWorkerSupervisorServer,
+                  parseBloodBrowserV0114Output,
+                }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const FAKE_PODMAN = {json.dumps(str(fake_podman))};
+                const WORKER_TOKEN = "FIX2_REGRESSION_TOKEN";
+                const PROXY_URL = "http://worker:tok@egress-proxy:3128";
+
+                // --------------------------------------------------------------
+                // A. Unit check: buildPodmanPerJobRunArgs keep-id gating
+                // --------------------------------------------------------------
+                const baseCfg = {{
+                  pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                  internalNetwork: "hubbot-web-internal",
+                  egressProxyIp: "10.89.0.2",
+                  httpProxy: PROXY_URL,
+                  httpsProxy: PROXY_URL,
+                }};
+                const makeArgs = (mode: "extract_text" | "extract_links" | "screenshot", keepId?: boolean) =>
+                  buildPodmanPerJobRunArgs({{
+                    containerName: `hubbot-web-job-test-${{mode}}`,
+                    jobId: `job-${{mode}}`,
+                    jobSessionId: `sess-${{mode}}`,
+                    cidFilePath: "/tmp/meta/container.cid",
+                    config: {{ ...baseCfg, podmanUsernsKeepId: keepId }},
+                    hostOutDir: "/tmp/out",
+                    bloodCmd: buildBloodBrowserV0114Command(
+                      {{ url: "https://public.test/page", mode, timeoutMs: 5000 }},
+                      {{ httpProxy: PROXY_URL, httpsProxy: PROXY_URL, homeDir: "/tmp" }},
+                    ),
+                  }});
+
+                const shotRootlessArgs = makeArgs("screenshot", true);
+                if (!shotRootlessArgs.includes("--userns=keep-id:uid=65534,gid=65534")) {{
+                  throw new Error(`Expected --userns=keep-id:uid=65534,gid=65534 for rootless screenshot: ${{shotRootlessArgs.join(" ")}}`);
+                }}
+                const shotOptOutArgs = makeArgs("screenshot", false);
+                if (shotOptOutArgs.some((a) => a.startsWith("--userns=keep-id"))) {{
+                  throw new Error(`Expected no --userns=keep-id when podmanUsernsKeepId=false: ${{shotOptOutArgs.join(" ")}}`);
+                }}
+                for (const fastMode of ["extract_text", "extract_links"] as const) {{
+                  const fastArgs = makeArgs(fastMode, true);
+                  if (fastArgs.some((a) => a.startsWith("--userns=keep-id"))) {{
+                    throw new Error(`Expected NO --userns=keep-id on ${{fastMode}}: ${{fastArgs.join(" ")}}`);
+                  }}
+                }}
+
+                // --------------------------------------------------------------
+                // B. Live web_egress_proxy.ts header + marker check on 302 block
+                // --------------------------------------------------------------
+                const origin = http.createServer((req, res) => {{
+                  if (req.url === "/redirect-loopback") {{
+                    res.writeHead(302, {{ Location: "http://127.0.0.1:18999/secret" }});
+                    res.end();
+                    return;
+                  }}
+                  res.writeHead(200, {{ "Content-Type": "text/plain" }});
+                  res.end("OK");
+                }});
+                await new Promise<void>((r) => origin.listen(0, "127.0.0.1", () => r()));
+                const originPort = (origin.address() as net.AddressInfo).port;
+                const proxy = await createWebEgressProxyServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  lookupFn: async () => [{{ address: "93.184.216.34", family: 4 as const }}],
+                  connectOverrideFn: () => ({{ host: "127.0.0.1", port: originPort }}),
+                }});
+                try {{
+                  const rawRedirectResp = await new Promise<string>((resolve, reject) => {{
+                    const sock = net.connect({{ host: proxy.host, port: proxy.port }});
+                    const chunks: Buffer[] = [];
+                    sock.on("connect", () => {{
+                      sock.write(
+                        "GET http://public.test/redirect-loopback HTTP/1.1\\r\\n" +
+                        "Host: public.test\\r\\n" +
+                        "Connection: close\\r\\n\\r\\n"
+                      );
+                    }});
+                    sock.on("data", (d) => chunks.push(d));
+                    sock.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+                    sock.on("error", reject);
+                  }});
+                  const [rawHead, rawBody] = rawRedirectResp.split("\\r\\n\\r\\n", 2);
+                  if (
+                    !rawHead.startsWith("HTTP/1.1 403") ||
+                    !/^x-openhubbot-egress-denied:\s*port_not_allowed$/im.test(rawHead)
+                  ) {{
+                    throw new Error(`Expected 403 + X-OpenHubBot-Egress-Denied header, got: ${{rawHead}}`);
+                  }}
+                  const bodyJson = JSON.parse(rawBody.trim());
+                  if (
+                    bodyJson.ok !== false ||
+                    bodyJson.proxy !== WEB_EGRESS_PROXY_MARKER ||
+                    bodyJson.error !== "port_not_allowed"
+                  ) {{
+                    throw new Error(`Unexpected proxy denial JSON body: ${{rawBody}}`);
+                  }}
+                }} finally {{
+                  await proxy.close().catch(() => {{}});
+                  origin.close();
+                }}
+
+                // --------------------------------------------------------------
+                // C. Unit check: parseBloodBrowserV0114Output proxy 403 vs normal 403/200
+                // --------------------------------------------------------------
+                const legacyProxy403 = parseBloodBrowserV0114Output(
+                  "extract_text",
+                  JSON.stringify({{
+                    url: "http://synth.example/redirect-loopback",
+                    status: 403,
+                    title: "",
+                    content_type: "application/json",
+                    content: JSON.stringify({{ ok: false, error: "port_not_allowed", message: "blocked" }}),
+                  }}),
+                  undefined,
+                  2000,
+                );
+                if (legacyProxy403.ok || legacyProxy403.status !== 422 || legacyProxy403.error !== "private_address_blocked") {{
+                  throw new Error(`Expected 422 private_address_blocked for legacy proxy 403, got ${{JSON.stringify(legacyProxy403)}}`);
+                }}
+
+                const normal200QuotingProxy = parseBloodBrowserV0114Output(
+                  "extract_text",
+                  JSON.stringify({{
+                    url: "https://public.test/docs",
+                    status: 200,
+                    title: "Docs",
+                    content_type: "text/markdown",
+                    content: JSON.stringify({{ ok: false, proxy: WEB_EGRESS_PROXY_MARKER, error: "port_not_allowed" }}),
+                  }}),
+                  undefined,
+                  2000,
+                );
+                if (!normal200QuotingProxy.ok) {{
+                  throw new Error(`Normal HTTP 200 quoting proxy JSON must NOT be blocked: ${{JSON.stringify(normal200QuotingProxy)}}`);
+                }}
+
+                // --------------------------------------------------------------
+                // D. End-to-end live worker_supervisor.ts + fake-podman checks
+                // --------------------------------------------------------------
+                const supervisor = await createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  podman: {{
+                    podmanBin: FAKE_PODMAN,
+                    pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                    internalNetwork: "hubbot-web-internal",
+                    egressProxyIp: "10.89.0.2",
+                    httpProxy: PROXY_URL,
+                    httpsProxy: PROXY_URL,
+                    podmanUsernsKeepId: true,
+                  }},
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 400,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                const postObserve = async (jobId: string, url: string, mode: string) => {{
+                  const resp = await fetch(`${{supervisor.url}}/v1/observe`, {{
+                    method: "POST",
+                    headers: {{
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${{WORKER_TOKEN}}`,
+                    }},
+                    body: JSON.stringify({{
+                      job_id: jobId,
+                      job_session_id: `sess-${{jobId}}`,
+                      owner_actor_id: "hubbot",
+                      url,
+                      mode,
+                    }}),
+                  }});
+                  return {{ status: resp.status, body: await resp.json() }};
+                }};
+
+                try {{
+                  // 1. Run markdown, links, and screenshot and check outDir 0o700 + keep-id gating!
+                  const rMd = await postObserve("fix2-md", "https://public.test/md", "extract_text");
+                  const rLk = await postObserve("fix2-lk", "https://public.test/lk", "extract_links");
+                  const rSh = await postObserve("fix2-sh", "https://public.test/sh", "screenshot");
+                  if (rMd.status !== 200 || rLk.status !== 200 || rSh.status !== 200) {{
+                    throw new Error(`Expected 200 for normal md/lk/sh: md=${{rMd.status}} lk=${{rLk.status}} sh=${{rSh.status}}`);
+                  }}
+                  const modeLogs = fs
+                    .readFileSync(path.join(STATE_DIR, "out_dir_modes.jsonl"), "utf-8")
+                    .trim()
+                    .split("\\n")
+                    .map((l) => JSON.parse(l));
+                  const bySub = Object.fromEntries(modeLogs.map((x) => [x.blood_sub, x]));
+                  if (
+                    bySub.markdown?.mode_octal !== "0o700" ||
+                    bySub.markdown?.has_userns_keep_id !== false ||
+                    bySub.links?.mode_octal !== "0o700" ||
+                    bySub.links?.has_userns_keep_id !== false ||
+                    bySub.screenshot?.mode_octal !== "0o700" ||
+                    bySub.screenshot?.has_userns_keep_id !== true
+                  ) {{
+                    throw new Error(`Unexpected outDir mode / keep-id matrix: ${{JSON.stringify(bySub)}}`);
+                  }}
+
+                  // 2. Proxy 403 denials (`port_not_allowed`, `origin_not_allowed`, links 403 json) -> HTTP 422 ok: false!
+                  const rPort = await postObserve("fix2-proxy-port", "https://public.test/proxy-denied-port", "extract_text");
+                  if (rPort.status !== 422 || rPort.body.ok !== false || rPort.body.error !== "private_address_blocked") {{
+                    throw new Error(`Expected 422 private_address_blocked for proxy port denial, got ${{JSON.stringify(rPort)}}`);
+                  }}
+                  const rOrig = await postObserve("fix2-proxy-origin", "https://public.test/proxy-denied-origin", "extract_text");
+                  if (rOrig.status !== 422 || rOrig.body.ok !== false || rOrig.body.error !== "private_address_blocked") {{
+                    throw new Error(`Expected 422 private_address_blocked for proxy origin denial, got ${{JSON.stringify(rOrig)}}`);
+                  }}
+                  const rLinksDeny = await postObserve("fix2-proxy-links", "https://public.test/proxy-denied-links", "extract_links");
+                  if (rLinksDeny.status !== 422 || rLinksDeny.body.ok !== false || rLinksDeny.body.error !== "private_address_blocked") {{
+                    throw new Error(`Expected 422 private_address_blocked for proxy links 403 JSON, got ${{JSON.stringify(rLinksDeny)}}`);
+                  }}
+
+                  // 3. Normal upstream website 403 HTML & non-proxy 403 JSON MUST NOT be misclassified!
+                  const rUpHtml = await postObserve("fix2-up-403-html", "https://public.test/upstream-403-html", "extract_text");
+                  if (rUpHtml.status !== 200 || rUpHtml.body.ok !== true || !String(rUpHtml.body.text || "").includes("403 Forbidden")) {{
+                    throw new Error(`Normal upstream 403 HTML must return 200 ok: true, got ${{JSON.stringify(rUpHtml)}}`);
+                  }}
+                  const rUpJson = await postObserve("fix2-up-403-json", "https://public.test/upstream-403-json", "extract_text");
+                  if (rUpJson.status !== 200 || rUpJson.body.ok !== true || !String(rUpJson.body.text || "").includes("subscription_required")) {{
+                    throw new Error(`Normal upstream 403 JSON must return 200 ok: true, got ${{JSON.stringify(rUpJson)}}`);
+                  }}
+
+                  console.log(JSON.stringify({{ ok: true, out_dir_matrix: bySub }}));
+                }} finally {{
+                  await supervisor.close().catch(() => {{}});
+                }}
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["out_dir_matrix"]["screenshot"]["mode_octal"], "0o700")
+            self.assertTrue(data["out_dir_matrix"]["screenshot"]["has_userns_keep_id"])
+            self.assertFalse(data["out_dir_matrix"]["markdown"]["has_userns_keep_id"])
+            self.assertFalse(data["out_dir_matrix"]["links"]["has_userns_keep_id"])
 
     def test_podman_daemon_outage_exit_125_and_error_stderr_quarantines_slot(self) -> None:
         """Adversarial container-termination proof tests:
