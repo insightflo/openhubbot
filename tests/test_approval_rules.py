@@ -104,7 +104,7 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual(self.engine.read[0]["request"]["title"], TITLE)
         # HubBot hears that a rule answered, so it stands for nothing beyond the card.
         turn = _wait_for(lambda: self.engine.turns, description="HubBot's turn")[0]
-        self.assertEqual((turn["approval_decision"]["id"], turn["approval_decision"]["by_rule"]), (card["id"], True))
+        self.assertEqual((turn["approval_decision"]["id"], turn["approval_decision"]["by_rule"]), (card["id"], rule))
         for part in (f"승인 완료 #{card['id']}", "선택: 진행", f"규칙 {rule}번", WORDS):
             self.assertIn(part, turn["text"])
         self.assertIn(f"규칙 {rule}번", self.shown(card["relay_message_id"]))

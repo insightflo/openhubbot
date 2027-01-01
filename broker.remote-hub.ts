@@ -2032,8 +2032,8 @@ interface HubBotApprovalDecision {
   /** What the card said, title first, and every choice it offered. */
   card: string;
   choices: string[];
-  /** A rule of the owner answered, not a press. */
-  by_rule?: boolean;
+  /** The rule of the owner that answered, when it was no press. */
+  by_rule?: number;
 }
 
 /** The HubBot message a person answers: a button press quotes the card it is on. */
@@ -13717,7 +13717,7 @@ function applyHumanApprovalDecision(
           || approval.fields.length > 0,
         card: `${approval.title}\n${approval.summary}`.trim(),
         choices: approval.options,
-        ...(ruleOf(input.bySetting) ? { by_rule: true } : {}),
+        ...(ruleOf(input.bySetting) ? { by_rule: ruleOf(input.bySetting)! } : {}),
       },
     });
     if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {

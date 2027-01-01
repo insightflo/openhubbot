@@ -789,9 +789,9 @@ pub struct ApprovalDecision {
     pub card: String,
     /// Every choice the card offered.
     pub choices: Vec<String>,
-    /// A rule answered in the person's place. It stands for what the card runs,
-    /// not for more work that is always asked about.
-    pub by_rule: bool,
+    /// The rule that answered in the person's place. It stands for what the
+    /// card runs and for nothing else.
+    pub by_rule: Option<i64>,
 }
 
 /// What became of one approved card.
@@ -8871,6 +8871,21 @@ impl HubBotEngine {
         answer
     }
 
+    /// Whether a card that a rule answered may still run. The answer and the act
+    /// are two steps: the person may have switched the rule off, and the task or
+    /// the bot may have changed between them.
+    async fn still_stands(&self, rule: i64, decision: &ApprovalDecision) -> bool {
+        let Ok(context) = self.broker.fetch_context().await else {
+            return false;
+        };
+        let is_on = crate::ask_rules::rules(&context.ask_rules)
+            .iter()
+            .any(|known| known.id == rule && known.tool == crate::ask_rules::APPROVAL_CARDS);
+        let picked = decision.options.first().map_or("", String::as_str);
+        let bound = Cards(&self.pool).bound(decision.id);
+        is_on && decision.options.len() <= 1 && one_plain_act(&bound, picked, &context).is_some()
+    }
+
     /// What a card runs is stored right after the card is made.
     async fn bound_soon(&self, approval_id: i64) -> Vec<PendingBatch> {
         for _ in 0..BOUND_TRIES {
@@ -11074,6 +11089,15 @@ impl HubBotEngine {
         let mut confirmed: Option<ConfirmedCard> = None;
         let mut followed: Option<Followed> = None;
         if let Some(decision) = request.approval_decision.clone() {
+            if let Some(rule) = decision.by_rule
+                && !self.still_stands(rule, &decision).await
+            {
+                Cards(&self.pool).approve(decision.id, &decision.options, false);
+                return Ok(TurnExecutionOutput {
+                    text: RULE_CAME_TO_NOTHING.to_owned(),
+                    ..TurnExecutionOutput::default()
+                });
+            }
             followed = self
                 .run_approved(
                     &decision,
@@ -11083,13 +11107,12 @@ impl HubBotEngine {
                     &trace,
                 )
                 .await?;
-            if decision.by_rule {
+            if decision.by_rule.is_some() {
                 // The rule was accepted for what the card runs. With nobody
                 // there, no turn goes on from it.
                 return Ok(followed.map_or_else(
                     || TurnExecutionOutput {
-                        text: "규칙에 따라 승인했지만 이 카드에 묶인 일이 없어 아무것도 하지 않았습니다."
-                            .to_owned(),
+                        text: RULE_CAME_TO_NOTHING.to_owned(),
                         ..TurnExecutionOutput::default()
                     },
                     |(output, ..)| output,
@@ -12319,10 +12342,9 @@ impl HubBotEngine {
                     said: person_said(request),
                     answered: request.answered_text.as_deref(),
                     // Work bound to the card has run by itself already.
-                    decided: request
-                        .approval_decision
-                        .as_ref()
-                        .filter(|decision| request.carried_on.is_none() && !decision.by_rule),
+                    decided: request.approval_decision.as_ref().filter(|decision| {
+                        request.carried_on.is_none() && decision.by_rule.is_none()
+                    }),
                     job_id: None,
                     reporter: None,
                 };
@@ -13769,7 +13791,7 @@ impl HubBotEngine {
         let Some(first) = batches.first().cloned() else {
             return Ok(None);
         };
-        if decision.by_rule {
+        if decision.by_rule.is_some() {
             for batch in &batches {
                 Cards(&self.pool).finish(&batch.id, pending_cards::BY_RULE);
             }
@@ -14319,6 +14341,7 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
     lines.join("\n")
 }
 
+const RULE_CAME_TO_NOTHING: &str = "규칙에 따라 승인했지만, 그 사이 규칙이나 대상이 바뀌어 카드의 일은 실행하지 않았습니다. 필요하면 말씀해 주세요.";
 /// How long to wait for what a new card runs.
 const BOUND_TRIES: usize = 20;
 #[cfg(not(test))]
@@ -14425,7 +14448,7 @@ fn a_person_is_here(request: &HubBotTurnRequest, peers: &[PeerInfo]) -> bool {
         || request
             .approval_decision
             .as_ref()
-            .is_some_and(|decision| !decision.by_rule)
+            .is_some_and(|decision| decision.by_rule.is_none())
         || request.message_id.is_some_and(|id| id > 0))
         && (request.sender_id == "dashboard"
             || resolve_peer(&request.sender_id, peers)
