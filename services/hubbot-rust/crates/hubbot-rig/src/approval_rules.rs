@@ -98,8 +98,11 @@ const LESS_ASKING: [&str; 12] = [
     "without approval",
     "without confirm",
 ];
+/// A request that does more than this is no single matter.
+const MAX_ACTS: usize = 3;
 /// Many things at one press: a rule was accepted for one at a time.
-const MANY: [&str; 10] = [
+const MANY: [&str; 11] = [
+    "들을",
     "모두",
     "모든",
     "전부",
@@ -421,6 +424,9 @@ fn read(answer: &str, request: &Value, rules: &[Value]) -> Result<(i64, String),
         return Err("what would happen");
     }
     let is_told = |act: &Value| act.as_str().is_some_and(|act| !act.trim().is_empty());
+    if reading.acts.len() > MAX_ACTS {
+        return Err("many acts");
+    }
     if reading.acts.is_empty() || !reading.acts.iter().all(is_told) || !reading.beyond.is_empty() {
         return Err("beyond the rule");
     }
@@ -609,6 +615,7 @@ mod tests {
             GOOD.replace("4일로 옮기기", ""),
             GOOD.replace(r#""beyond": []"#, r#""beyond": ["알림 보내기"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, "[]"),
+            GOOD.replace(r#"["일정 시각 변경"]"#, r#"["가", "나", "다", "라"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, r#"[""]"#),
             GOOD.replace("일정 시각 변경", "일정 8건 시각 변경"),
             GOOD.replace("일정 시각 변경", "일정 시각 변경 후 메일 발송"),
