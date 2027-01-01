@@ -85,6 +85,8 @@ const PERSON_CHECK_HOURS = 24;
 const MAX_FOLLOWED = 3;
 /** Looking into cases stops here, so that the next look and the briefing are not held up. */
 const STUDY_MS = 20 * MINUTE_MS;
+/** How long a reconnection gets before its work is looked at. */
+const CALLED_BACK_HOURS = 2;
 /** When to try again with a case that the daily limit left unread. */
 const OVER_LIMIT_HOURS = 2;
 /** Waking a person is for outages. A decision is asked from this hour on, until that one. */
@@ -233,6 +235,10 @@ type Signal = {
   quiet?: string[];
   /** Due soon while its owner says nothing: waiting for the date is not an answer. */
   pressing?: boolean;
+  /** Nobody is on it: every owner is cut off, gone or silent. */
+  unattended?: boolean;
+  /** The bot to call back first, when every owner is cut off. */
+  gone?: string;
   /** When the next step or the whole is due. */
   dueAt?: string;
   /** Something the code saw that only a closer look can judge. */
@@ -521,6 +527,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const seen: string[] = [];
       let area: OrgArea = "progress";
       let rank = 5;
+      let gone: string | undefined;
       if (task.due_at && task.due_at < now) {
         seen.push(`업무 기한 ${localTime(task.due_at)}이 지남`);
         rank = 1;
@@ -542,6 +549,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       } else if (workers.length && workers.every((bot) => !bot.online) && idleMs > 6 * HOUR_MS) {
         seen.push("맡은 봇이 모두 연결이 끊겨 있음");
         area = "owner";
+        // What was put on hold on purpose waits for its reason, not for its bot.
+        if (!holds.length) gone = workers.find((bot) => !bot.outside && !bot.muted)?.id;
         rank = Math.min(rank, 2);
       }
       const working = workers.some((bot) => bot.online && bot.working);
@@ -601,7 +610,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         });
       }
       if (silent.length || area === "owner") {
-        const first = silent.find((item) => item.bot.id === woken?.bot_id)?.bot ?? silent[0]?.bot ?? workers[0];
+        const first = silent.find((item) => item.bot.id === woken?.bot_id)?.bot ?? workers.find((bot) => bot.id === gone) ?? silent[0]?.bot ?? workers[0];
+        // With several owners cut off, the one that is offered is the one to call.
+        if (gone && first && !first.outside && !first.muted) gone = first.id;
         const slotId = woken?.bot_id === first?.id ? woken?.id : undefined;
         if (first && !first.outside) {
           offers.push({
@@ -626,6 +637,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}${woken ? `|woken ${woken.id}` : ""}`, again: 24, seen,
         offers, why, news: said.at(-1)?.at, trouble: woken !== undefined,
         quiet: silent.map((item) => item.bot.id),
+        unattended: area === "owner" || (silent.length > 0 && silent.length === workers.length),
+        gone,
         // While a reconnection is being watched, somebody is on it.
         pressing: soon && silent.length > 0 && !deps.corrections.history(task.id).some((row) => row.state === "watching"),
         // What ran out today is as pressing as what runs out next.
@@ -1306,7 +1319,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   }
 
   /** The records are right again. Whether they stay right is looked at by code. */
-  function corrected(item: Case, answer: Verdict, nowMs: number): void {
+  function corrected(item: Pick<Case, "signal" | "row">, answer: Pick<Verdict, "stage" | "cause" | "summary" | "doneWhen">, nowMs: number): void {
     const { signal, row } = item;
     const wasProblem = row !== null && (row.state === "problem" || row.state === "person");
     saveCase(signal.key, {
@@ -1316,6 +1329,25 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       // The check of the correction comes first. This is only the net below it.
       next_at: iso(nowMs + 30 * HOUR_MS),
     });
+  }
+
+  /**
+   * Work whose every owner is cut off: that much the code knows for sure, and
+   * calling a bot back harms nothing. So it happens at once, without an LLM call
+   * and outside its limits. If the bot does not come, the case is read.
+   */
+  function calledBack({ signal, row }: { signal: Signal; row: CaseRow | null }, nowMs: number): boolean {
+    if (!signal.gone) return false;
+    const [offer] = deps.corrections.allowed((signal.offers ?? []).filter((one) => one.act === "reconnect" && one.botId === signal.gone), nowMs);
+    const name = deps.peerLabel(signal.gone);
+    if (offer && deps.corrections.run(signal.key, { offer, botId: signal.gone, quote: "", reason: "맡은 봇의 연결이 끊겨 있음", at: iso(nowMs), message: "" }, nowMs)) {
+      corrected({ signal, row }, { stage: "", cause: `${name}의 연결이 끊겨 있음`, summary: `${name}의 연결이 끊겨 다시 연결을 청했습니다.`, doneWhen: "다시 연결되어 답이 옴" }, nowMs);
+      return true;
+    }
+    if (!deps.corrections.reconnecting(signal.gone)) return false;
+    // Called back for other work already. What comes of it holds for this too.
+    saveCase(signal.key, { ...looked({ signal, row }, nowMs), next_at: iso(nowMs + CALLED_BACK_HOURS * HOUR_MS) });
+    return true;
   }
 
   /** Looks whether earlier corrections held, and brings back what did not. No LLM call. */
@@ -1613,7 +1645,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return { id, sent: 0, fixes: 0 };
   }
 
-  const looked = (item: Case, nowMs: number) => ({
+  const looked = (item: Pick<Case, "signal" | "row">, nowMs: number) => ({
     state: "waiting" as CaseState, ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint, looked_at: iso(nowMs),
   });
 
@@ -1655,7 +1687,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     else if (final) await carryOut(fresh, final.answer, look);
     // No conclusion came. The first guess stands, as it did before cases were looked into.
     else if (first) await carryOut(fresh, first, look);
-    else saveCase(key, { ...looked(item, Date.now()), next_at: iso(Date.now() + HOUR_MS) });
+    else saveCase(key, { ...looked(item, Date.now()), next_at: iso(Date.now() + deps.cases!.brokenWaitMs(key, Date.now())) });
   }
 
   /** What a bot is asked was worded after reading many rooms, so it goes through the same judgement as an order. */
@@ -1724,13 +1756,15 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     try {
       const cases = deps.cases;
       const acting = cases?.mode === "act";
-      const mayStudy = (source: CaseSource) => Boolean(cases?.mayRead(source, Date.now())) && Date.now() - startMs < STUDY_MS;
+      const unattended = (item: { signal: Signal }) => item.signal.unattended === true || item.signal.pressing === true;
+      const mayStudy = (source: CaseSource, item?: { signal: Signal }) => Boolean(cases?.mayRead(source, Date.now(), item !== undefined && unattended(item))) && Date.now() - startMs < STUDY_MS;
       // What HubBot took on it follows to the end, also when the code sees nothing wrong any more.
       const wanted = new Map<string, string>(acting && cases
         ? [...cases.openKeys(startMs)].filter(([key]) => getCase(key) !== null).map(([key, note]) => [key, `허브봇이 맡아 보고 있는 일: ${clip(note.summary, 120)}`]) : []);
-      const waiting = due(collect(startMs, wanted), startMs);
-      const followed = acting && mayStudy("follow")
-        ? waiting.filter((item) => wanted.has(item.signal.key) && item.row !== null && item.row.state !== "fine" && item.row.state !== "fixed") : [];
+      const waiting = due(collect(startMs, wanted), startMs).filter((item) => !calledBack(item, startMs));
+      const followed = acting
+        ? waiting.filter((item) => wanted.has(item.signal.key) && item.row !== null && item.row.state !== "fine" && item.row.state !== "fixed" && mayStudy("follow", item))
+          .sort((a, b) => Number(unattended(b)) - Number(unattended(a))) : [];
       const reading = waiting.filter((item) => !followed.includes(item));
       const others: string[] = [];
       let checked = 0;
@@ -1772,7 +1806,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
           const last = close ? justStudied(item.signal, Date.now()) : null;
           // A closer look at the very same records outweighs a new glance at them.
           if (last && last.final_verdict !== "problem") await carryOut(item, { ...verdict, verdict: "waiting", offer: null, hours: SILENT_HOURS }, look);
-          else if (close && mayStudy("review")) await takeOn(item, "review", verdict, look, others, wanted);
+          else if (close && mayStudy("review", item)) await takeOn(item, "review", verdict, look, others, wanted);
           // Above the limit a problem waits to be read. The first guess alone was wrong far more often than right.
           else if (close && verdict.verdict === "problem" && !item.signal.pressing) await carryOut(item, { ...verdict, verdict: "waiting", offer: null, hours: OVER_LIMIT_HOURS }, look);
           else await carryOut(item, verdict, look);
@@ -1785,7 +1819,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         failures = 0;
       } else leftOut.clear();
       for (const item of followed.slice(0, MAX_FOLLOWED)) {
-        if (!mayStudy("follow")) break;
+        if (!mayStudy("follow", item)) break;
         look ??= openLook(startMs, 1, { cases: [] });
         checked += 1;
         await takeOn(build(item), "follow", null, look, others, wanted);
