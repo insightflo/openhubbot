@@ -30,7 +30,7 @@
  * `pkg/net/policy.blood`, and `pkg/netio/conn.blood`:
  *   - `extract_text`  -> `markdown <url> --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>] --json`
  *   - `extract_links` -> `links <url> --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>] --json`
- *   - `screenshot`    -> `screenshot <url> -o <out.png> --format png --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>]`
+ *   - `screenshot`    -> `screenshot <url> -o <out.json> --format png --block-private-networks --allow-origin <origin> --timeout <ms> [--proxy <url>] --json`
  *
  *   Both `--block-private-networks` AND `--allow-origin <origin>` are ALWAYS
  *   enabled (`--block-private-networks` is NEVER removed). In `v0.1.14`
@@ -70,7 +70,8 @@ export type WorkerEngineDriver =
   | "synthetic-test-only";
 
 export const DEFAULT_ENGINE_DRIVER: WorkerEngineDriver = "podman-blood-browser-v0.1.14";
-export const MAX_SCREENSHOT_BYTES = 512 * 1024; // 512 KiB strict cap
+export const MAX_SCREENSHOT_BYTES = 512 * 1024; // 512 KiB strict cap on decoded PNG bytes
+export const MAX_SCREENSHOT_JSON_BYTES = 2 * 1024 * 1024; // 2 MiB strict cap on /out/screenshot.json envelope
 export const MAX_EXTRACTED_LINKS = 100;
 export const MAX_LINK_TEXT_CHARS = 200;
 export const PNG_MAGIC_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -120,7 +121,7 @@ const DEFAULT_MAX_LIFETIME_MS = 25_000;
 const DEFAULT_CANCEL_GRACE_MS = 2_000;
 const MAX_HISTORY_ENTRIES = 256;
 const HISTORY_TTL_MS = 5 * 60_000;
-const CONTAINER_SCREENSHOT_PATH = "/out/screenshot.png";
+const CONTAINER_SCREENSHOT_PATH = "/out/screenshot.json";
 
 export interface SupervisorAuditEvent {
   ts: string;
@@ -188,6 +189,7 @@ export type ParsedBloodBrowserOutput =
       ok: false;
       status: number;
       error: string;
+      upstream_status?: number;
       message?: string;
     };
 
@@ -439,9 +441,11 @@ export function buildMinimalPodmanClientEnv(
  *       `allow_file = false` per `pkg/app/cli.blood:249-251`)
  *     * `--timeout <ms>` (timeout in ms, `1..=3600000`)
  *     * `--proxy <url>` (HTTP(S)/SOCKS5 proxy URL when configured)
- *     * `--json` (for `markdown` & `links` stdout envelope; NEVER with `screenshot -o`
- *       because `emit()` writes JSON into `-o` when `--json` is enabled!)
- *     * `-o <path>` + `--format png` (for `screenshot` raw PNG file output)
+ *     * `--json` (ALWAYS passed on ALL 3 modes — `markdown`, `links`, and
+ *       `screenshot -o /out/screenshot.json --format png --json` — so every
+ *       mode emits an explicit HTTP `status` field for strict 2xx enforcement!)
+ *     * `-o <path>` + `--format png` + `--json` (for `screenshot` JSON envelope
+ *       containing `{ url, status, title, content_type, width, height, base64 }`)
  *   - Verified env:
  *     * `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1` (checked in `maybe_offer_update`)
  *     * `HTTP_PROXY` / `HTTPS_PROXY`, `NO_PROXY=""`, `TZ=UTC`, `LANG=C.UTF-8`
@@ -523,120 +527,52 @@ export function buildBloodBrowserV0114Command(
         "--format",
         "png",
         ...commonFlags,
+        "--json",
       ],
       env,
       screenshotOutputPath: outPath,
-      usesJsonEnvelope: false,
+      usesJsonEnvelope: true,
     };
   }
 
   throw new Error(`Unsupported mode for blood-browser v0.1.14: ${String(req.mode)}`);
 }
 
-const WEB_EGRESS_PROXY_MARKER = "openhubbot-web-egress-proxy";
-
-const KNOWN_EGRESS_PROXY_DENIAL_CODES = new Set([
-  "port_not_allowed",
-  "origin_not_allowed",
-  "private_address_blocked",
-  "dns_failed",
-  "dns_resolution_failed",
-  "host_denied",
-  "redirect_blocked",
-  "method_not_allowed",
-  "scheme_not_allowed",
-  "invalid_url",
-]);
-
-function mapEgressProxyDenialCode(rawCode: string): { status: number; error: string } {
-  const code = rawCode.trim().toLowerCase();
-  if (code === "response_too_large" || code === "request_too_large") {
-    return { status: 413, error: "response_too_large" };
-  }
-  if (code === "upstream_timeout") {
-    return { status: 504, error: "worker_timeout" };
-  }
-  if (
-    code === "private_address_blocked" ||
-    code === "port_not_allowed" ||
-    code === "origin_not_allowed" ||
-    code === "host_denied" ||
-    code === "redirect_blocked" ||
-    code === "dns_failed" ||
-    code === "dns_resolution_failed" ||
-    code === "method_not_allowed" ||
-    code === "scheme_not_allowed" ||
-    code === "invalid_url"
-  ) {
-    return { status: 422, error: "private_address_blocked" };
-  }
-  return { status: 422, error: "private_address_blocked" };
-}
-
-function tryParseJsonBody(rawText: string): Record<string, unknown> | null {
-  let candidate = rawText.trim();
-  if (!candidate) return null;
-  if (candidate.startsWith("```")) {
-    const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(candidate);
-    if (fenced) {
-      candidate = fenced[1].trim();
-    }
-  }
-  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return null;
-  try {
-    const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    /* Not JSON. */
-  }
-  return null;
-}
-
 /**
- * Detect when `blood-browser` exited `0` with a JSON envelope whose upstream
- * response was actually a `403` (or error) denial emitted by
- * `web_egress_proxy.ts` (for example after an upstream HTTP 302 redirect to
- * loopback/IMDS or a disallowed port/origin). Fails closed so the supervisor
- * NEVER returns HTTP `200 ok: true` with a proxy denial JSON as page content,
- * while leaving arbitrary upstream website 403 HTML/JSON pages untouched.
+ * Strict HTTP status enforcement for ALL `blood-browser v0.1.14` `--json`
+ * envelopes (`markdown`, `links`, and `screenshot`):
+ *   - `status` MUST be an integer in `200..=299`.
+ *   - `status === 403` ALWAYS fails closed with HTTP `422` (`private_address_blocked`)
+ *     — NEVER inspects response body text to allow/unblock a `403`, preventing
+ *     any body-string spoofing or bypass!
+ *   - Any other non-2xx (`status < 200 || status >= 300`) or missing/non-integer
+ *     `status` ALWAYS fails closed with HTTP `502` (`upstream_http_error`).
  */
-function detectWebEgressProxyDenial(
-  httpStatus: unknown,
-  content: unknown,
-  opts?: { contentType?: unknown; emptyLinksWithoutTitle?: boolean },
-): { status: number; error: string } | null {
-  const statusNum = typeof httpStatus === "number" ? httpStatus : Number(httpStatus);
-  if (!Number.isFinite(statusNum) || statusNum < 400) {
-    return null;
+function enforceBloodBrowserHttpStatus(
+  rawStatus: unknown,
+):
+  | { ok: true; status: number }
+  | { ok: false; status: number; error: string; upstream_status?: number } {
+  if (typeof rawStatus !== "number" || !Number.isInteger(rawStatus)) {
+    return { ok: false, status: 502, error: "upstream_http_error" };
   }
-
-  if (typeof content === "string") {
-    const bodyObj = tryParseJsonBody(content);
-    if (bodyObj && bodyObj.ok === false && typeof bodyObj.error === "string") {
-      const code = bodyObj.error.trim().toLowerCase();
-      if (bodyObj.proxy === WEB_EGRESS_PROXY_MARKER) {
-        return mapEgressProxyDenialCode(code);
-      }
-      if (statusNum === 403 && KNOWN_EGRESS_PROXY_DENIAL_CODES.has(code)) {
-        return mapEgressProxyDenialCode(code);
-      }
-    }
+  if (rawStatus === 403) {
+    return {
+      ok: false,
+      status: 422,
+      error: "private_address_blocked",
+      upstream_status: 403,
+    };
   }
-
-  // `blood-browser links --json` strips non-HTML JSON bodies (`data: []`, no `content` field);
-  // fail closed if the proxy returned a 403 `application/json` response with empty title/links.
-  if (
-    statusNum === 403 &&
-    opts?.emptyLinksWithoutTitle &&
-    typeof opts.contentType === "string" &&
-    opts.contentType.toLowerCase().split(";")[0].trim() === "application/json"
-  ) {
-    return { status: 422, error: "private_address_blocked" };
+  if (rawStatus < 200 || rawStatus >= 300) {
+    return {
+      ok: false,
+      status: 502,
+      error: "upstream_http_error",
+      upstream_status: rawStatus,
+    };
   }
-
-  return null;
+  return { ok: true, status: rawStatus };
 }
 
 function mapBloodBrowserFailCode(
@@ -731,27 +667,28 @@ function boundExtractedLinks(
   return { links: out, truncated };
 }
 
-function readVerifiedPngScreenshotFile(
-  screenshotPath: string,
-): { ok: true; base64: string; byteLength: number } | { ok: false; status: number; error: string } {
-  if (!screenshotPath || !screenshotPath.trim()) {
+function readRegularFileBoundedNoFollow(
+  filePath: string,
+  maxBytes: number,
+): { ok: true; data: Buffer } | { ok: false; status: number; error: string } {
+  if (!filePath || !filePath.trim()) {
     return { ok: false, status: 502, error: "worker_unavailable" };
   }
 
   // 1. lstat check FIRST: reject symlinks and non-regular files (FIFO/socket/dir/device)!
   let lstatInfo: fs.Stats;
   try {
-    lstatInfo = fs.lstatSync(screenshotPath);
+    lstatInfo = fs.lstatSync(filePath);
   } catch {
     return { ok: false, status: 502, error: "worker_unavailable" };
   }
   if (lstatInfo.isSymbolicLink() || !lstatInfo.isFile()) {
     return { ok: false, status: 502, error: "worker_unavailable" };
   }
-  if (lstatInfo.size > MAX_SCREENSHOT_BYTES) {
+  if (lstatInfo.size > maxBytes) {
     return { ok: false, status: 413, error: "response_too_large" };
   }
-  if (lstatInfo.size < PNG_MAGIC_BYTES.length) {
+  if (lstatInfo.size < 2) {
     return { ok: false, status: 502, error: "worker_unavailable" };
   }
 
@@ -760,7 +697,7 @@ function readVerifiedPngScreenshotFile(
     fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
   let fd: number;
   try {
-    fd = fs.openSync(screenshotPath, openFlags);
+    fd = fs.openSync(filePath, openFlags);
   } catch {
     return { ok: false, status: 502, error: "worker_unavailable" };
   }
@@ -770,15 +707,15 @@ function readVerifiedPngScreenshotFile(
     if (!fstatInfo.isFile()) {
       return { ok: false, status: 502, error: "worker_unavailable" };
     }
-    if (fstatInfo.size > MAX_SCREENSHOT_BYTES) {
+    if (fstatInfo.size > maxBytes) {
       return { ok: false, status: 413, error: "response_too_large" };
     }
-    if (fstatInfo.size < PNG_MAGIC_BYTES.length) {
+    if (fstatInfo.size < 2) {
       return { ok: false, status: 502, error: "worker_unavailable" };
     }
 
-    // Read up to MAX_SCREENSHOT_BYTES + 1 bytes to guard against concurrent growth.
-    const maxRead = MAX_SCREENSHOT_BYTES + 1;
+    // Read up to maxBytes + 1 bytes to guard against concurrent growth.
+    const maxRead = maxBytes + 1;
     const chunks: Buffer[] = [];
     let total = 0;
     const scratch = Buffer.allocUnsafe(Math.min(65_536, maxRead));
@@ -786,19 +723,12 @@ function readVerifiedPngScreenshotFile(
       const n = fs.readSync(fd, scratch, 0, Math.min(scratch.length, maxRead - total), null);
       if (n <= 0) break;
       total += n;
-      if (total > MAX_SCREENSHOT_BYTES) {
+      if (total > maxBytes) {
         return { ok: false, status: 413, error: "response_too_large" };
       }
       chunks.push(Buffer.from(scratch.subarray(0, n)));
     }
-    const buf = Buffer.concat(chunks, total);
-    if (buf.length < PNG_MAGIC_BYTES.length) {
-      return { ok: false, status: 502, error: "worker_unavailable" };
-    }
-    if (!buf.subarray(0, PNG_MAGIC_BYTES.length).equals(PNG_MAGIC_BYTES)) {
-      return { ok: false, status: 502, error: "worker_unavailable" };
-    }
-    return { ok: true, base64: buf.toString("base64"), byteLength: buf.length };
+    return { ok: true, data: Buffer.concat(chunks, total) };
   } catch {
     return { ok: false, status: 502, error: "worker_unavailable" };
   } finally {
@@ -811,18 +741,110 @@ function readVerifiedPngScreenshotFile(
 }
 
 /**
- * Parse exact `blood-browser v0.1.14` output for `extract_text` (`markdown`),
- * `extract_links` (`links`), and `screenshot` (`screenshot -o <file>`).
+ * Parse and verify `blood-browser v0.1.14` `screenshot -o /out/screenshot.json
+ * --format png --json` output envelope (`{ url, status, title, content_type,
+ * width, height, base64, notes, request_id }`).
  *
- * Handles:
+ * Enforces strict HTTP `status` (`200..=299`) BEFORE trusting any PNG bytes:
+ *   - `status === 403` -> `422 private_address_blocked` (zero PNG returned)
+ *   - non-2xx / missing `status` -> `502 upstream_http_error` (zero PNG returned)
+ *   - `content_type` MUST be `image/png`
+ *   - `base64` decodes to valid PNG magic (`\x89PNG\r\n\x1a\n`) within `<= 512 KiB`
+ */
+function readVerifiedScreenshotJsonEnvelope(
+  screenshotJsonPath: string,
+  fallbackUrl: string,
+): ParsedBloodBrowserOutput {
+  const fileRes = readRegularFileBoundedNoFollow(screenshotJsonPath, MAX_SCREENSHOT_JSON_BYTES);
+  if (!fileRes.ok) {
+    return { ok: false, status: fileRes.status, error: fileRes.error };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fileRes.data.toString("utf-8"));
+  } catch {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+  const obj = parsed as Record<string, unknown>;
+
+  if (obj.error && typeof obj.error === "object") {
+    const errObj = obj.error as Record<string, unknown>;
+    const code = typeof errObj.code === "string" ? errObj.code : "";
+    const mapped = mapBloodBrowserFailCode(code);
+    return { ok: false, status: mapped.status, error: mapped.error };
+  }
+
+  const statusCheck = enforceBloodBrowserHttpStatus(obj.status);
+  if (!statusCheck.ok) {
+    return {
+      ok: false,
+      status: statusCheck.status,
+      error: statusCheck.error,
+      ...(typeof statusCheck.upstream_status === "number"
+        ? { upstream_status: statusCheck.upstream_status }
+        : {}),
+    };
+  }
+
+  const contentType =
+    typeof obj.content_type === "string"
+      ? obj.content_type.toLowerCase().split(";")[0].trim()
+      : "";
+  if (contentType !== "image/png") {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  if (typeof obj.base64 !== "string") {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+  const compactB64 = obj.base64.replace(/\s+/g, "");
+  if (
+    !compactB64 ||
+    compactB64.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(compactB64)
+  ) {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  const pngBuf = Buffer.from(compactB64, "base64");
+  if (pngBuf.length > MAX_SCREENSHOT_BYTES) {
+    return { ok: false, status: 413, error: "response_too_large" };
+  }
+  if (
+    pngBuf.length < PNG_MAGIC_BYTES.length ||
+    !pngBuf.subarray(0, PNG_MAGIC_BYTES.length).equals(PNG_MAGIC_BYTES)
+  ) {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  return {
+    ok: true,
+    final_url: validateFinalUrlFromEngine(obj.url, fallbackUrl),
+    title: typeof obj.title === "string" ? obj.title : "",
+    screenshot_base64: pngBuf.toString("base64"),
+    byte_length: pngBuf.length,
+  };
+}
+
+/**
+ * Parse exact `blood-browser v0.1.14` `--json` output envelopes for
+ * `extract_text` (`markdown --json`), `extract_links` (`links --json`), and
+ * `screenshot` (`screenshot -o /out/screenshot.json --format png --json`).
+ *
+ * Enforces strict HTTP `status` (`200..=299`) across ALL 3 modes BEFORE
+ * trusting any body/links/PNG (ZERO body-string unblock bypass):
  *   - `v0.1.14` `--json` error envelope `{"error":{"code":"...","message":"..."}}`
- *   - `extract_text`: `v0.1.14` `--json` envelope (`{ url, status, title, content_type, content }`)
- *     OR raw `markdown` UTF-8 stdout, bounded to `maxChars`
- *   - `extract_links`: `v0.1.14` `--json` envelope (`{ url, status, title, data: Link[] }`)
- *     OR raw `links` JSON array (`[{ url, text, rel, internal }]`), mapped into
- *     bounded `{ href, text }[]` filtered strictly to `http:` / `https:` only
- *   - `screenshot`: validates `screenshotPath` via `lstat` (non-symlink regular
- *     file) + `O_NOFOLLOW`, PNG magic bytes, and `<= 512 KiB` cap before base64
+ *   - `status === 403` -> HTTP `422` (`private_address_blocked`, `upstream_status: 403`)
+ *   - any other non-2xx or missing `status` -> HTTP `502` (`upstream_http_error`)
+ *   - `extract_text`: `{ url, status, title, content_type, content }` bounded to `maxChars`
+ *   - `extract_links`: `{ url, status, title, data: Link[] }` bounded `{ href, text }[]` (`http:`/`https:` only)
+ *   - `screenshot`: validates `/out/screenshot.json` via `lstat` (non-symlink regular
+ *     file) + `O_NOFOLLOW`, strict `status` (`200..=299`), `content_type: "image/png"`,
+ *     PNG magic bytes, and `<= 512 KiB` decoded PNG cap
  */
 export function parseBloodBrowserV0114Output(
   mode: SupervisorObserveMode,
@@ -850,64 +872,11 @@ export function parseBloodBrowserV0114Output(
   }
 
   if (mode === "screenshot") {
-    const png = readVerifiedPngScreenshotFile(screenshotPath ?? "");
-    if (!png.ok) {
-      return { ok: false, status: png.status, error: png.error };
-    }
-    return {
-      ok: true,
-      final_url: validateFinalUrlFromEngine(undefined, fallbackUrl),
-      title: "",
-      screenshot_base64: png.base64,
-      byte_length: png.byteLength,
-    };
+    return readVerifiedScreenshotJsonEnvelope(screenshotPath ?? "", fallbackUrl);
   }
 
   if (mode === "extract_text") {
-    // Prefer exact v0.1.14 `--json` envelope if present (`{ url, status, title, content_type, content }`).
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        if (
-          parsed &&
-          typeof parsed === "object" &&
-          !Array.isArray(parsed) &&
-          typeof parsed.content === "string" &&
-          typeof parsed.content_type === "string"
-        ) {
-          const proxyDenial = detectWebEgressProxyDenial(parsed.status, parsed.content, {
-            contentType: parsed.content_type,
-          });
-          if (proxyDenial) {
-            return { ok: false, status: proxyDenial.status, error: proxyDenial.error };
-          }
-          const fullText = parsed.content;
-          const truncated = fullText.length > safeMaxChars;
-          return {
-            ok: true,
-            final_url: validateFinalUrlFromEngine(parsed.url, fallbackUrl),
-            title: typeof parsed.title === "string" ? parsed.title : "",
-            text: truncated ? fullText.slice(0, safeMaxChars) : fullText,
-            truncated,
-          };
-        }
-      } catch {
-        /* Treat as raw Markdown stdout below. */
-      }
-    }
-    const rawMarkdown = String(stdout ?? "");
-    const truncated = rawMarkdown.length > safeMaxChars;
-    return {
-      ok: true,
-      final_url: validateFinalUrlFromEngine(undefined, fallbackUrl),
-      title: "",
-      text: truncated ? rawMarkdown.slice(0, safeMaxChars) : rawMarkdown,
-      truncated,
-    };
-  }
-
-  if (mode === "extract_links") {
-    if (!trimmed) {
+    if (!trimmed.startsWith("{")) {
       return { ok: false, status: 502, error: "worker_unavailable" };
     }
     let parsed: unknown;
@@ -916,43 +885,71 @@ export function parseBloodBrowserV0114Output(
     } catch {
       return { ok: false, status: 502, error: "worker_unavailable" };
     }
-
-    // Case 1: raw `blood-browser links <url>` output -> JSON array of `extract.Link`.
-    if (Array.isArray(parsed)) {
-      const bounded = boundExtractedLinks(parsed, safeMaxChars);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    const envObj = parsed as Record<string, unknown>;
+    const statusCheck = enforceBloodBrowserHttpStatus(envObj.status);
+    if (!statusCheck.ok) {
       return {
-        ok: true,
-        final_url: validateFinalUrlFromEngine(undefined, fallbackUrl),
-        title: "",
-        links: bounded.links,
-        truncated: bounded.truncated,
+        ok: false,
+        status: statusCheck.status,
+        error: statusCheck.error,
+        ...(typeof statusCheck.upstream_status === "number"
+          ? { upstream_status: statusCheck.upstream_status }
+          : {}),
       };
     }
-
-    // Case 2: `blood-browser links <url> --json` envelope -> `{ url, status, title, data: Link[] }`.
-    if (parsed && typeof parsed === "object") {
-      const envObj = parsed as Record<string, unknown>;
-      if (Array.isArray(envObj.data)) {
-        const titleStr = typeof envObj.title === "string" ? envObj.title : "";
-        const proxyDenial = detectWebEgressProxyDenial(envObj.status, envObj.content, {
-          contentType: envObj.content_type,
-          emptyLinksWithoutTitle: envObj.data.length === 0 && titleStr.trim() === "",
-        });
-        if (proxyDenial) {
-          return { ok: false, status: proxyDenial.status, error: proxyDenial.error };
-        }
-        const bounded = boundExtractedLinks(envObj.data, safeMaxChars);
-        return {
-          ok: true,
-          final_url: validateFinalUrlFromEngine(envObj.url, fallbackUrl),
-          title: titleStr,
-          links: bounded.links,
-          truncated: bounded.truncated,
-        };
-      }
+    if (typeof envObj.content !== "string") {
+      return { ok: false, status: 502, error: "worker_unavailable" };
     }
+    const fullText = envObj.content;
+    const truncated = fullText.length > safeMaxChars;
+    return {
+      ok: true,
+      final_url: validateFinalUrlFromEngine(envObj.url, fallbackUrl),
+      title: typeof envObj.title === "string" ? envObj.title : "",
+      text: truncated ? fullText.slice(0, safeMaxChars) : fullText,
+      truncated,
+    };
+  }
 
-    return { ok: false, status: 502, error: "worker_unavailable" };
+  if (mode === "extract_links") {
+    if (!trimmed.startsWith("{")) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    const envObj = parsed as Record<string, unknown>;
+    const statusCheck = enforceBloodBrowserHttpStatus(envObj.status);
+    if (!statusCheck.ok) {
+      return {
+        ok: false,
+        status: statusCheck.status,
+        error: statusCheck.error,
+        ...(typeof statusCheck.upstream_status === "number"
+          ? { upstream_status: statusCheck.upstream_status }
+          : {}),
+      };
+    }
+    if (!Array.isArray(envObj.data)) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    const bounded = boundExtractedLinks(envObj.data, safeMaxChars);
+    return {
+      ok: true,
+      final_url: validateFinalUrlFromEngine(envObj.url, fallbackUrl),
+      title: typeof envObj.title === "string" ? envObj.title : "",
+      links: bounded.links,
+      truncated: bounded.truncated,
+    };
   }
 
   return { ok: false, status: 400, error: "mode_not_allowed" };
@@ -2446,7 +2443,7 @@ export async function createWorkerSupervisorServer(
     fs.mkdirSync(metaDir, { recursive: true, mode: 0o700 });
     const cidFilePath = path.join(metaDir, "container.cid");
 
-    const hostScreenshotPath = path.join(outDir, "screenshot.png");
+    const hostScreenshotPath = path.join(outDir, "screenshot.json");
     const isPodmanMode = engineDriver === "podman-blood-browser-v0.1.14" && Boolean(podmanRunner);
     const containerName = isPodmanMode ? makeSafePerJobContainerName(params.jobId) : undefined;
 
@@ -2918,11 +2915,16 @@ export async function createWorkerSupervisorServer(
         if (!parsedBlood || !parsedBlood.ok) {
           const errStatus = parsedBlood && !parsedBlood.ok ? parsedBlood.status : 502;
           const errCode = parsedBlood && !parsedBlood.ok ? parsedBlood.error : "worker_unavailable";
+          const upstreamStatus =
+            parsedBlood && !parsedBlood.ok && typeof parsedBlood.upstream_status === "number"
+              ? parsedBlood.upstream_status
+              : undefined;
           const outcome: ObserveHttpOutcome = {
             status: errStatus,
             body: {
               ok: false,
               error: errCode,
+              ...(upstreamStatus !== undefined ? { upstream_status: upstreamStatus } : {}),
               job_id: params.jobId,
               job_session_id: params.jobSessionId,
             },
@@ -2935,7 +2937,12 @@ export async function createWorkerSupervisorServer(
             recordedAtMs: Date.now(),
           });
           emitAudit({
-            event: errStatus === 422 ? "observe_egress_denied" : "observe_malformed_output",
+            event:
+              errStatus === 422
+                ? "observe_egress_denied"
+                : errCode === "upstream_http_error"
+                  ? "observe_upstream_http_error"
+                  : "observe_malformed_output",
             job_id: params.jobId,
             job_session_id: params.jobSessionId,
             owner_actor_id: params.ownerActorId,

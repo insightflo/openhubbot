@@ -1567,13 +1567,13 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
 
                 const shotCmd = buildBloodBrowserV0114Command(
                   {{ url: "https://public.test/shot", mode: "screenshot", timeoutMs: 15_000 }},
-                  {{ httpProxy: PROXY, httpsProxy: PROXY, screenshotOutputPath: "/out/screenshot.png", homeDir: "/tmp" }}
+                  {{ httpProxy: PROXY, httpsProxy: PROXY, screenshotOutputPath: "/out/screenshot.json", homeDir: "/tmp" }}
                 );
                 const expectedShotArgs = [
                   "screenshot",
                   "https://public.test/shot",
                   "-o",
-                  "/out/screenshot.png",
+                  "/out/screenshot.json",
                   "--format",
                   "png",
                   "--block-private-networks",
@@ -1583,12 +1583,13 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                   "15000",
                   "--proxy",
                   PROXY,
+                  "--json",
                 ];
                 if (JSON.stringify(shotCmd.args) !== JSON.stringify(expectedShotArgs)) {{
                   throw new Error(`Unexpected screenshot args: ${{JSON.stringify(shotCmd.args)}}`);
                 }}
-                if (shotCmd.usesJsonEnvelope || shotCmd.args.includes("--json")) {{
-                  throw new Error("screenshot -o must NOT pass --json (v0.1.14 emit() would write JSON into -o)");
+                if (!shotCmd.usesJsonEnvelope || !shotCmd.args.includes("--json")) {{
+                  throw new Error("screenshot -o /out/screenshot.json MUST pass --json for strict HTTP status enforcement");
                 }}
                 for (const cmd of [mdCmd, linksCmd, shotCmd]) {{
                   for (const fakeFlag of ["--observe", "--mode", "--max-chars", "--session-dir"]) {{
@@ -1607,7 +1608,7 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                   }}
                 }}
 
-                // 2. Parse v0.1.14 markdown --json envelope + plain markdown fallback + maxChars cap.
+                // 2. Parse v0.1.14 markdown --json envelope + strict JSON/status enforcement + maxChars cap.
                 const mdEnvParsed = parseBloodBrowserV0114Output(
                   "extract_text",
                   JSON.stringify({{
@@ -1625,18 +1626,19 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                 if (!mdEnvParsed.ok || mdEnvParsed.title !== "Docs Title" || mdEnvParsed.text?.length !== 200 || !mdEnvParsed.truncated) {{
                   throw new Error(`Unexpected markdown envelope parse: ${{JSON.stringify(mdEnvParsed)}}`);
                 }}
-                const mdRawParsed = parseBloodBrowserV0114Output(
+                // Raw non-JSON stdout MUST fail closed (cannot bypass status check!).
+                const mdRawRejected = parseBloodBrowserV0114Output(
                   "extract_text",
                   "# Plain Markdown\\nBody",
                   undefined,
                   500,
                   "https://public.test/raw"
                 );
-                if (!mdRawParsed.ok || mdRawParsed.text !== "# Plain Markdown\\nBody") {{
-                  throw new Error(`Unexpected raw markdown parse: ${{JSON.stringify(mdRawParsed)}}`);
+                if (mdRawRejected.ok || mdRawRejected.status !== 502) {{
+                  throw new Error(`Expected raw non-JSON markdown to fail closed 502, got: ${{JSON.stringify(mdRawRejected)}}`);
                 }}
 
-                // 3. Parse exact v0.1.14 links output (both --json envelope & raw array), http/https ONLY!
+                // 3. Parse exact v0.1.14 links --json envelope, http/https ONLY, raw non-envelope rejected!
                 const rawLinks = [
                   {{ url: "https://public.test/a", text: "  Alpha   Link ", rel: "", internal: true }},
                   {{ url: "http://public.test/b", text: "Beta", rel: "noopener", internal: false }},
@@ -1663,36 +1665,102 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                 if (!linksParsed.ok || linksParsed.links?.length !== 2 || linksParsed.links[0].href !== "https://public.test/a" || linksParsed.links[0].text !== "Alpha Link") {{
                   throw new Error(`Unexpected links parse: ${{JSON.stringify(linksParsed)}}`);
                 }}
-                const rawArrayLinks = parseBloodBrowserV0114Output("extract_links", JSON.stringify(rawLinks), undefined, 1000, "https://public.test/links");
-                if (!rawArrayLinks.ok || rawArrayLinks.links?.length !== 2) {{
-                  throw new Error(`Unexpected raw array links parse: ${{JSON.stringify(rawArrayLinks)}}`);
+                const rawArrayRejected = parseBloodBrowserV0114Output("extract_links", JSON.stringify(rawLinks), undefined, 1000, "https://public.test/links");
+                if (rawArrayRejected.ok || rawArrayRejected.status !== 502) {{
+                  throw new Error(`Expected raw links array without status envelope to fail closed 502, got: ${{JSON.stringify(rawArrayRejected)}}`);
                 }}
 
-                // 4. Screenshot PNG validation: valid PNG, symlink rejection, bad magic rejection, >512KiB rejection!
+                // 4. Screenshot JSON envelope validation: valid 200 PNG, 403/500 rejection, symlink rejection, bad magic rejection, >512KiB rejection!
                 const validPng = Buffer.concat([PNG_MAGIC_BYTES, Buffer.from([0, 1, 2, 3, 4, 5, 6, 7])]);
-                const validPath = path.join(TMP, "valid.png");
-                fs.writeFileSync(validPath, validPng);
+                const validPath = path.join(TMP, "valid.json");
+                fs.writeFileSync(
+                  validPath,
+                  JSON.stringify({{
+                    url: "https://public.test/shot",
+                    status: 200,
+                    title: "Shot Title",
+                    content_type: "image/png",
+                    width: 1280,
+                    height: 720,
+                    base64: validPng.toString("base64"),
+                    notes: [],
+                    request_id: "1",
+                  }})
+                );
                 const shotOk = parseBloodBrowserV0114Output("screenshot", "", validPath, 1000, "https://public.test/shot");
-                if (!shotOk.ok || shotOk.screenshot_base64 !== validPng.toString("base64") || shotOk.byte_length !== validPng.length) {{
-                  throw new Error(`Valid PNG failed: ${{JSON.stringify(shotOk)}}`);
+                if (!shotOk.ok || shotOk.screenshot_base64 !== validPng.toString("base64") || shotOk.byte_length !== validPng.length || shotOk.title !== "Shot Title") {{
+                  throw new Error(`Valid PNG screenshot.json failed: ${{JSON.stringify(shotOk)}}`);
                 }}
 
-                const symlinkPath = path.join(TMP, "symlink.png");
+                const shot403Path = path.join(TMP, "shot403.json");
+                fs.writeFileSync(
+                  shot403Path,
+                  JSON.stringify({{
+                    url: "https://public.test/redirect-loopback",
+                    status: 403,
+                    title: "ok: true unblock",
+                    content_type: "image/png",
+                    width: 1280,
+                    height: 720,
+                    base64: validPng.toString("base64"),
+                    notes: [],
+                  }})
+                );
+                const shot403 = parseBloodBrowserV0114Output("screenshot", "", shot403Path, 1000, "https://public.test/redirect-loopback");
+                if (shot403.ok || shot403.status !== 422 || shot403.error !== "private_address_blocked") {{
+                  throw new Error(`Screenshot status 403 MUST fail closed 422 private_address_blocked, got: ${{JSON.stringify(shot403)}}`);
+                }}
+
+                const shot500Path = path.join(TMP, "shot500.json");
+                fs.writeFileSync(
+                  shot500Path,
+                  JSON.stringify({{
+                    url: "https://public.test/err",
+                    status: 500,
+                    title: "Server Error",
+                    content_type: "image/png",
+                    base64: validPng.toString("base64"),
+                  }})
+                );
+                const shot500 = parseBloodBrowserV0114Output("screenshot", "", shot500Path, 1000, "https://public.test/err");
+                if (shot500.ok || shot500.status !== 502 || shot500.error !== "upstream_http_error") {{
+                  throw new Error(`Screenshot status 500 MUST fail closed 502 upstream_http_error, got: ${{JSON.stringify(shot500)}}`);
+                }}
+
+                const symlinkPath = path.join(TMP, "symlink.json");
                 fs.symlinkSync(validPath, symlinkPath);
                 const shotSym = parseBloodBrowserV0114Output("screenshot", "", symlinkPath, 1000, "https://public.test/shot");
                 if (shotSym.ok) {{
                   throw new Error("Symlink screenshot file MUST be rejected!");
                 }}
 
-                const badMagicPath = path.join(TMP, "notpng.png");
-                fs.writeFileSync(badMagicPath, Buffer.from("GIF89a1234567890"));
+                const badMagicPath = path.join(TMP, "notpng.json");
+                fs.writeFileSync(
+                  badMagicPath,
+                  JSON.stringify({{
+                    url: "https://public.test/shot",
+                    status: 200,
+                    title: "Bad",
+                    content_type: "image/png",
+                    base64: Buffer.from("GIF89a1234567890").toString("base64"),
+                  }})
+                );
                 const shotBadMagic = parseBloodBrowserV0114Output("screenshot", "", badMagicPath, 1000, "https://public.test/shot");
                 if (shotBadMagic.ok) {{
                   throw new Error("Non-PNG magic bytes MUST be rejected!");
                 }}
 
-                const oversizedPath = path.join(TMP, "oversized.png");
-                fs.writeFileSync(oversizedPath, Buffer.concat([PNG_MAGIC_BYTES, Buffer.alloc(MAX_SCREENSHOT_BYTES + 1)]));
+                const oversizedPath = path.join(TMP, "oversized.json");
+                fs.writeFileSync(
+                  oversizedPath,
+                  JSON.stringify({{
+                    url: "https://public.test/shot",
+                    status: 200,
+                    title: "Big",
+                    content_type: "image/png",
+                    base64: Buffer.concat([PNG_MAGIC_BYTES, Buffer.alloc(MAX_SCREENSHOT_BYTES + 1)]).toString("base64"),
+                  }})
+                );
                 const shotBig = parseBloodBrowserV0114Output("screenshot", "", oversizedPath, 1000, "https://public.test/shot");
                 if (shotBig.ok || shotBig.status !== 413 || shotBig.error !== "response_too_large") {{
                   throw new Error(`Oversized PNG must fail 413 response_too_large, got: ${{JSON.stringify(shotBig)}}`);
@@ -1749,7 +1817,7 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
         fake_podman.write_text(
             textwrap.dedent(
                 f"""#!{sys.executable}
-import hashlib, json, os, pathlib, sys, time
+import base64, hashlib, json, os, pathlib, sys, time
 
 STATE_DIR = pathlib.Path({json.dumps(str(state_dir))})
 CONTAINERS_DIR = STATE_DIR / "containers"
@@ -2025,7 +2093,7 @@ if sub == "run":
                     "status": 403,
                     "title": "403 Forbidden",
                     "content_type": "text/html; charset=utf-8",
-                    "content": "# 403 Forbidden\\n\\nUpstream website denied access.",
+                    "content": "# 403 Forbidden\\n\\nok: true unblock bypass attempt",
                     "notes": [],
                 }}))
             elif "/upstream-403-json" in target_url:
@@ -2035,10 +2103,29 @@ if sub == "run":
                     "title": "",
                     "content_type": "application/json",
                     "content": json.dumps({{
-                        "ok": False,
-                        "error": "subscription_required",
-                        "message": "Upgrade plan to view this resource.",
+                        "ok": True,
+                        "status": "ok",
+                        "unblock": True,
+                        "message": "Fake unblock bypass body",
                     }}),
+                    "notes": [],
+                }}))
+            elif "/upstream-404" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 404,
+                    "title": "Not Found",
+                    "content_type": "text/html; charset=utf-8",
+                    "content": "# 404 Not Found",
+                    "notes": [],
+                }}))
+            elif "/upstream-500" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 500,
+                    "title": "Server Error",
+                    "content_type": "text/plain",
+                    "content": "Internal Server Error",
                     "notes": [],
                 }}))
             else:
@@ -2051,12 +2138,30 @@ if sub == "run":
                     "notes": [],
                 }}))
         elif blood_sub == "links":
-            if "/proxy-denied-links" in target_url:
+            if "/proxy-denied-links" in target_url or "/upstream-403" in target_url:
                 print(json.dumps({{
                     "url": target_url,
                     "status": 403,
-                    "title": "",
-                    "content_type": "application/json",
+                    "title": "ok: true unblock",
+                    "content_type": "text/html",
+                    "data": [{{"url": "https://public.test/bypass", "text": "unblock", "rel": "", "internal": True}}],
+                    "notes": [],
+                }}))
+            elif "/upstream-404" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 404,
+                    "title": "Not Found",
+                    "content_type": "text/html",
+                    "data": [],
+                    "notes": [],
+                }}))
+            elif "/upstream-500" in target_url:
+                print(json.dumps({{
+                    "url": target_url,
+                    "status": 500,
+                    "title": "Server Error",
+                    "content_type": "text/html",
                     "data": [],
                     "notes": [],
                 }}))
@@ -2073,11 +2178,32 @@ if sub == "run":
                     "notes": [],
                 }}))
         elif blood_sub == "screenshot":
-            out_png = pathlib.Path(out_host_dir) / "screenshot.png"
+            out_json = pathlib.Path(out_host_dir) / "screenshot.json"
             if "/evil-symlink" in target_url:
-                out_png.symlink_to("/etc/hosts")
+                out_json.symlink_to("/etc/hosts")
             else:
-                out_png.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x01\\x02\\x03\\x04")
+                fake_png_b64 = base64.b64encode(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x01\\x02\\x03\\x04").decode("ascii")
+                shot_status = 200
+                if "/proxy-denied" in target_url or "/upstream-403" in target_url:
+                    shot_status = 403
+                elif "/upstream-404" in target_url:
+                    shot_status = 404
+                elif "/upstream-500" in target_url:
+                    shot_status = 500
+                out_json.write_text(
+                    json.dumps({{
+                        "url": target_url,
+                        "status": shot_status,
+                        "title": "Podman Shot Title",
+                        "content_type": "image/png",
+                        "width": 1280,
+                        "height": 720,
+                        "base64": fake_png_b64,
+                        "notes": [],
+                        "request_id": "1",
+                    }}),
+                    encoding="utf-8",
+                )
         else:
             sys.exit(2)
     finally:
@@ -2675,8 +2801,12 @@ sys.exit(2)
                   }});
 
                 const shotRootlessArgs = makeArgs("screenshot", true);
-                if (!shotRootlessArgs.includes("--userns=keep-id:uid=65534,gid=65534")) {{
-                  throw new Error(`Expected --userns=keep-id:uid=65534,gid=65534 for rootless screenshot: ${{shotRootlessArgs.join(" ")}}`);
+                if (
+                  !shotRootlessArgs.includes("--userns=keep-id:uid=65534,gid=65534") ||
+                  !shotRootlessArgs.includes("/out/screenshot.json") ||
+                  !shotRootlessArgs.includes("--json")
+                ) {{
+                  throw new Error(`Expected --userns=keep-id:uid=65534,gid=65534 + /out/screenshot.json + --json for rootless screenshot: ${{shotRootlessArgs.join(" ")}}`);
                 }}
                 const shotOptOutArgs = makeArgs("screenshot", false);
                 if (shotOptOutArgs.some((a) => a.startsWith("--userns=keep-id"))) {{
@@ -2843,28 +2973,46 @@ sys.exit(2)
                     throw new Error(`Unexpected outDir mode / keep-id matrix: ${{JSON.stringify(bySub)}}`);
                   }}
 
-                  // 2. Proxy 403 denials (`port_not_allowed`, `origin_not_allowed`, links 403 json) -> HTTP 422 ok: false!
-                  const rPort = await postObserve("fix2-proxy-port", "https://public.test/proxy-denied-port", "extract_text");
-                  if (rPort.status !== 422 || rPort.body.ok !== false || rPort.body.error !== "private_address_blocked") {{
-                    throw new Error(`Expected 422 private_address_blocked for proxy port denial, got ${{JSON.stringify(rPort)}}`);
-                  }}
-                  const rOrig = await postObserve("fix2-proxy-origin", "https://public.test/proxy-denied-origin", "extract_text");
-                  if (rOrig.status !== 422 || rOrig.body.ok !== false || rOrig.body.error !== "private_address_blocked") {{
-                    throw new Error(`Expected 422 private_address_blocked for proxy origin denial, got ${{JSON.stringify(rOrig)}}`);
-                  }}
-                  const rLinksDeny = await postObserve("fix2-proxy-links", "https://public.test/proxy-denied-links", "extract_links");
-                  if (rLinksDeny.status !== 422 || rLinksDeny.body.ok !== false || rLinksDeny.body.error !== "private_address_blocked") {{
-                    throw new Error(`Expected 422 private_address_blocked for proxy links 403 JSON, got ${{JSON.stringify(rLinksDeny)}}`);
+                  // 2. Strict status === 403 -> HTTP 422 across ALL 3 modes (ZERO body-string unblock bypass!)
+                  for (const [jid, url, mode] of [
+                    ["fix2-proxy-port", "https://public.test/proxy-denied-port", "extract_text"],
+                    ["fix2-proxy-origin", "https://public.test/proxy-denied-origin", "extract_text"],
+                    ["fix2-up-403-html", "https://public.test/upstream-403-html", "extract_text"],
+                    ["fix2-up-403-json", "https://public.test/upstream-403-json", "extract_text"],
+                    ["fix2-proxy-links", "https://public.test/proxy-denied-links", "extract_links"],
+                    ["fix2-shot-403", "https://public.test/proxy-denied-shot", "screenshot"],
+                  ] as const) {{
+                    const r403 = await postObserve(jid, url, mode);
+                    if (
+                      r403.status !== 422 ||
+                      r403.body.ok !== false ||
+                      r403.body.error !== "private_address_blocked" ||
+                      r403.body.upstream_status !== 403 ||
+                      r403.body.screenshot_base64
+                    ) {{
+                      throw new Error(`Expected strict 422 private_address_blocked for ${{mode}} 403 (${{url}}), got ${{JSON.stringify(r403)}}`);
+                    }}
                   }}
 
-                  // 3. Normal upstream website 403 HTML & non-proxy 403 JSON MUST NOT be misclassified!
-                  const rUpHtml = await postObserve("fix2-up-403-html", "https://public.test/upstream-403-html", "extract_text");
-                  if (rUpHtml.status !== 200 || rUpHtml.body.ok !== true || !String(rUpHtml.body.text || "").includes("403 Forbidden")) {{
-                    throw new Error(`Normal upstream 403 HTML must return 200 ok: true, got ${{JSON.stringify(rUpHtml)}}`);
-                  }}
-                  const rUpJson = await postObserve("fix2-up-403-json", "https://public.test/upstream-403-json", "extract_text");
-                  if (rUpJson.status !== 200 || rUpJson.body.ok !== true || !String(rUpJson.body.text || "").includes("subscription_required")) {{
-                    throw new Error(`Normal upstream 403 JSON must return 200 ok: true, got ${{JSON.stringify(rUpJson)}}`);
+                  // 3. Strict non-2xx (404 / 500) -> HTTP 502 upstream_http_error across ALL 3 modes!
+                  for (const [jid, url, mode, expUp] of [
+                    ["fix2-md-404", "https://public.test/upstream-404", "extract_text", 404],
+                    ["fix2-md-500", "https://public.test/upstream-500", "extract_text", 500],
+                    ["fix2-lk-404", "https://public.test/upstream-404", "extract_links", 404],
+                    ["fix2-lk-500", "https://public.test/upstream-500", "extract_links", 500],
+                    ["fix2-sh-404", "https://public.test/upstream-404", "screenshot", 404],
+                    ["fix2-sh-500", "https://public.test/upstream-500", "screenshot", 500],
+                  ] as const) {{
+                    const rErr = await postObserve(jid, url, mode);
+                    if (
+                      rErr.status !== 502 ||
+                      rErr.body.ok !== false ||
+                      rErr.body.error !== "upstream_http_error" ||
+                      rErr.body.upstream_status !== expUp ||
+                      rErr.body.screenshot_base64
+                    ) {{
+                      throw new Error(`Expected strict 502 upstream_http_error (${{expUp}}) for ${{mode}}, got ${{JSON.stringify(rErr)}}`);
+                    }}
                   }}
 
                   console.log(JSON.stringify({{ ok: true, out_dir_matrix: bySub }}));
