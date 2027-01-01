@@ -771,18 +771,25 @@ void main() {
         return cp.painter! as SlimeAvatarPainter;
       }
 
-      SlimeAvatarPainter previewPainter() =>
-          painterIn(find.byKey(const ValueKey('bot-avatar-live-preview')));
+      // Hermes is a v2 character -> live preview renders v2-full portrait.
+      final previewFinder = find.byKey(const ValueKey('bot-avatar-live-preview'));
+      expect(
+        find.descendant(of: previewFinder, matching: find.byType(BotAvatarV2CharacterFrame)),
+        findsOneWidget,
+      );
+      final previewImg = tester.widget<Image>(
+        find.descendant(of: previewFinder, matching: find.byType(Image)).first,
+      );
+      expect(
+        (previewImg.image as AssetImage).assetName,
+        'assets/bot-avatars/v2-full/hermes.png',
+      );
 
-      expect(previewPainter().character, 'hermes');
-      expect(previewPainter().shape, 'hex');
-      expect(previewPainter().palette.id, 'ocean');
-
-      // Every character tile reflects the selected draft shape + draft color immediately.
-      final openbotTile = find.byKey(const ValueKey('bot-avatar-char-openbot'));
-      await tester.ensureVisible(openbotTile);
-      final tilePainter = painterIn(openbotTile);
-      expect(tilePainter.character, 'openbot');
+      // Slime character tiles reflect the selected draft shape + draft color immediately.
+      final codexTile = find.byKey(const ValueKey('bot-avatar-char-codex'));
+      await tester.ensureVisible(codexTile);
+      final tilePainter = painterIn(codexTile);
+      expect(tilePainter.character, 'codex');
       expect(tilePainter.shape, 'hex');
       expect(tilePainter.palette.id, 'ocean');
 
@@ -807,15 +814,15 @@ void main() {
 
       await tester.tap(busyChip);
       await tester.pumpAndSettle();
-      expect(previewPainter().slimeState, BotSlimeState.busy);
+      expect(tester.widget<BotAvatarWidget>(previewFinder).slimeState, BotSlimeState.busy);
 
       await tester.tap(sleepChip);
       await tester.pumpAndSettle();
-      expect(previewPainter().slimeState, BotSlimeState.offline);
+      expect(tester.widget<BotAvatarWidget>(previewFinder).slimeState, BotSlimeState.offline);
 
       await tester.tap(onlineChip);
       await tester.pumpAndSettle();
-      expect(previewPainter().slimeState, BotSlimeState.online);
+      expect(tester.widget<BotAvatarWidget>(previewFinder).slimeState, BotSlimeState.online);
 
       // Save
       final saveBtn = find.byKey(const ValueKey('bot-avatar-save-btn'));
@@ -941,7 +948,7 @@ void main() {
                   for (final shapeSpec in kBotAvatarShapes)
                     BotAvatarWidget(
                       key: ValueKey('slime-shape-${shapeSpec.id}'),
-                      characterOverride: 'openbot',
+                      characterOverride: 'codex',
                       shapeOverride: shapeSpec.id,
                       colorOverride: 'coral',
                       size: 48,
@@ -958,7 +965,7 @@ void main() {
                     ),
                   const BotAvatarWidget(
                     key: ValueKey('slime-offline-explicit'),
-                    characterOverride: 'grokbot',
+                    characterOverride: 'radar',
                     shapeOverride: 'squircle',
                     colorOverride: 'slate',
                     slimeState: BotSlimeState.offline,
@@ -968,7 +975,7 @@ void main() {
                     key: ValueKey('slime-offline-peer'),
                     peer: PeerInfo(
                       id: 'sleepy-bot',
-                      alias: 'Muse',
+                      alias: 'Codex',
                       status: 'offline',
                     ),
                     size: 48,
@@ -984,7 +991,7 @@ void main() {
       for (final shapeSpec in kBotAvatarShapes) {
         final key = ValueKey('slime-shape-${shapeSpec.id}');
         final p = painterInside(key);
-        expect(p.character, 'openbot');
+        expect(p.character, 'codex');
         expect(p.shape, shapeSpec.id);
         expect(p.palette.id, 'coral');
         expect(tester.getSize(find.byKey(key)), const Size(48, 48));
@@ -992,13 +999,21 @@ void main() {
 
       for (var i = 0; i < kBotAvatarCharacters.length; i++) {
         final charId = kBotAvatarCharacters[i].id;
-        final p = painterInside(ValueKey('slime-grid-$charId'));
-        expect(p.character, charId);
-        expect(p.shape, kBotAvatarShapes[i % kBotAvatarShapes.length].id);
-        expect(p.palette.id, kBotAvatarColors[i % kBotAvatarColors.length].id);
-        expect(p.slimeState, BotSlimeState.online);
-        // Default TestWidgetsFlutterBinding skips unbounded ticker for pumpAndSettle safety.
-        expect(p.isAnimating, isFalse);
+        final key = ValueKey('slime-grid-$charId');
+        if (isBotAvatarV2Character(charId)) {
+          expect(
+            find.descendant(of: find.byKey(key), matching: find.byType(BotAvatarV2CharacterFrame)),
+            findsOneWidget,
+          );
+        } else {
+          final p = painterInside(key);
+          expect(p.character, charId);
+          expect(p.shape, kBotAvatarShapes[i % kBotAvatarShapes.length].id);
+          expect(p.palette.id, kBotAvatarColors[i % kBotAvatarColors.length].id);
+          expect(p.slimeState, BotSlimeState.online);
+          // Default TestWidgetsFlutterBinding skips unbounded ticker for pumpAndSettle safety.
+          expect(p.isAnimating, isFalse);
+        }
       }
 
       final offlineExplicit = painterInside(
@@ -1022,7 +1037,7 @@ void main() {
                 children: [
                   BotAvatarWidget(
                     key: ValueKey('slime-live-online'),
-                    characterOverride: 'openbot',
+                    characterOverride: 'codex',
                     colorOverride: 'indigo',
                     slimeState: BotSlimeState.online,
                     forceAnimateInTest: true,
@@ -1067,7 +1082,7 @@ void main() {
               body: Center(
                 child: BotAvatarWidget(
                   key: ValueKey('slime-reduced-motion'),
-                  characterOverride: 'openbot',
+                  characterOverride: 'codex',
                   colorOverride: 'mint',
                   slimeState: BotSlimeState.busy,
                   forceAnimateInTest: true,

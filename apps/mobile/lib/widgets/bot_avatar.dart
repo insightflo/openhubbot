@@ -6,56 +6,9 @@ import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
+import 'bot_avatar_character_assets.dart';
 
-/// Live behavioral animation & eye expression state for a slime avatar.
-enum BotSlimeState { online, busy, offline }
-
-/// Resolves the live [BotSlimeState] from peer [status], optional [activity],
-/// and explicit [isBusy] flag (`'offline'` -> `offline`, `'busy'` or `isBusy`
-/// -> `busy`, else `online`).
-BotSlimeState resolveBotSlimeState({
-  String? status,
-  bool isBusy = false,
-  String? activity,
-}) {
-  final cleanStatus = (status ?? '').trim().toLowerCase();
-  if (cleanStatus == 'offline') return BotSlimeState.offline;
-  final cleanActivity = (activity ?? '').trim().toLowerCase();
-  if (isBusy ||
-      cleanStatus == 'busy' ||
-      cleanActivity == 'busy' ||
-      cleanActivity == 'working') {
-    return BotSlimeState.busy;
-  }
-  return BotSlimeState.online;
-}
-
-/// True when a bot's raw [activity]/[status] pair represents live engagement
-/// (`busy`, `working`, `thinking`, `listening`, or `speaking`) that warrants a
-/// continuous slime ticker. Idle and offline bots never drive tickers, so
-/// static list and timeline message rows stay battery-neutral.
-bool isBotActivelyEngaged({String? activity, String? status}) {
-  final cleanStatus = (status ?? '').trim().toLowerCase();
-  if (cleanStatus == 'offline') return false;
-  if (cleanStatus == 'busy') return true;
-  return switch ((activity ?? '').trim().toLowerCase()) {
-    'busy' || 'working' || 'thinking' || 'listening' || 'speaking' => true,
-    _ => false,
-  };
-}
-
-String? hubbotCharacterOverride(String? avatarId) {
-  final clean = (avatarId ?? '').trim();
-  if (clean.isEmpty) return null;
-  final lower = clean.toLowerCase();
-  if (lower == 'hubbot' || lower == 'spark') return null;
-  return clean;
-}
-
-String? hubbotColorOverride(String? avatarColor) {
-  final clean = (avatarColor ?? '').trim();
-  return clean.isEmpty ? null : clean;
-}
+export 'bot_avatar_character_assets.dart';
 
 /// Canonical minimalist charcoal eye expression styles for the 14 slimes.
 enum SlimeEyeStyle {
@@ -1453,10 +1406,7 @@ class SlimeAvatarPainter extends CustomPainter {
     ..quadraticBezierTo(65.5, 42, 73, 53);
 }
 
-/// Renders a bot peer's frameless floating 3D vector slime
-/// (`SlimeAvatarPainter`) whose body outline morphs directly by `avatar.shape`
-/// (`circle`, `squircle`, `hex`, `badge`), with GPU-smooth state-aware
-/// breathing, blinking, busy bounce, and offline sleepy eyes.
+/// Renders a bot avatar (HubBot Concept A, v2 3D clay character, or vector slime).
 class BotAvatarWidget extends StatefulWidget {
   const BotAvatarWidget({
     super.key,
@@ -1470,16 +1420,15 @@ class BotAvatarWidget extends StatefulWidget {
     this.slimeState,
     this.animate = true,
     this.forceAnimateInTest = false,
+    this.preferFullCharacter = false,
+    this.hideRoleBadge = false,
+    this.forceSlime = false,
     this.fallbackMonogram,
     this.semanticLabel,
     this.onTap,
   });
 
   final PeerInfo? peer;
-
-  /// Logical peer id for identity-only lookups (e.g. `'hubbot'`) when no full
-  /// [PeerInfo] exists — HubBot is virtual and lives on the controller, not
-  /// in the peer list.
   final String? peerId;
   final String? characterOverride;
   final String? shapeOverride;
@@ -1489,6 +1438,9 @@ class BotAvatarWidget extends StatefulWidget {
   final BotSlimeState? slimeState;
   final bool animate;
   final bool forceAnimateInTest;
+  final bool preferFullCharacter;
+  final bool hideRoleBadge;
+  final bool forceSlime;
   final String? fallbackMonogram;
   final String? semanticLabel;
   final VoidCallback? onTap;
@@ -1528,22 +1480,29 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     return BotSlimeState.online;
   }
 
-  /// Path of the bundled Concept A HubBot character avatar PNG.
   static const String kHubBotConceptAAsset =
       'assets/images/hubbot_avatar_a.png';
 
-  /// True when this widget renders HubBot and no explicit non-hubbot
-  /// character override was requested, in which case the Concept A character
-  /// PNG is preferred over the vector slime.
   bool get _prefersHubBotConceptAImage {
     final cleanPeerId =
         (widget.peerId ?? widget.peer?.id ?? '').trim().toLowerCase();
     final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
     final isHubBot = cleanPeerId == 'hubbot' || rawChar == 'hubbot';
-    final hasExplicitOtherCharacter =
-        rawChar.isNotEmpty && rawChar != 'hubbot';
-    return isHubBot && !hasExplicitOtherCharacter;
+    return isHubBot && !(rawChar.isNotEmpty && rawChar != 'hubbot');
   }
+
+  bool get _isHubBotExplicitNonHubOverride {
+    final cleanPeerId =
+        (widget.peerId ?? widget.peer?.id ?? '').trim().toLowerCase();
+    final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
+    return cleanPeerId == 'hubbot' && rawChar.isNotEmpty && rawChar != 'hubbot';
+  }
+
+  bool _usesV2CharacterAsset(String character) =>
+      !widget.forceSlime &&
+      !_prefersHubBotConceptAImage &&
+      !_isHubBotExplicitNonHubOverride &&
+      isBotAvatarV2Character(character);
 
   String _resolvedCharacter() {
     final resolved = widget.peer != null
@@ -1604,12 +1563,8 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
   }
 
   bool _shouldRunContinuousTicker() {
-    if (!widget.animate) return false;
-    if (_disableAnimations) return false;
-    // Battery gate: idle and offline bots never run a continuous ticker;
-    // only actively engaged bots (busy/working/thinking/listening/speaking)
-    // animate. `forceAnimateInTest` only bypasses the test-binding guard
-    // below, never this gate.
+    if (!widget.animate || _disableAnimations) return false;
+    if (_usesV2CharacterAsset(_resolvedCharacter())) return false;
     if (!_botIsActivelyEngaged) return false;
     if (_lifecycleBlocksTicker(WidgetsBinding.instance.lifecycleState)) {
       return false;
@@ -1745,6 +1700,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     final shouldAnimate = _shouldRunContinuousTicker();
     final phaseOffset = _phaseOffsetFor(character);
 
+    final usesV2 = _usesV2CharacterAsset(character);
     Widget visual = _prefersHubBotConceptAImage
         ? SizedBox(
             width: widget.size,
@@ -1766,6 +1722,23 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
               ),
             ),
           )
+        : usesV2
+        ? BotAvatarV2CharacterFrame(
+            character: character,
+            size: widget.size,
+            peer: widget.peer,
+            isOffline: effectiveOffline,
+            preferFullCharacter: widget.preferFullCharacter,
+            hideRoleBadge: widget.hideRoleBadge,
+            fallbackBuilder: () => _buildVectorSlimeVisual(
+              character: character,
+              shape: shape,
+              palette: palette,
+              slimeState: slimeState,
+              shouldAnimate: shouldAnimate,
+              phaseOffset: phaseOffset,
+            ),
+          )
         : _buildVectorSlimeVisual(
             character: character,
             shape: shape,
@@ -1775,7 +1748,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
             phaseOffset: phaseOffset,
           );
 
-    if (effectiveOffline) {
+    if (effectiveOffline && !usesV2) {
       visual = Opacity(opacity: widget.isOffline ? 0.76 : 0.84, child: visual);
     }
 
@@ -2023,6 +1996,22 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                         colorOverride: effectiveColor,
                         slimeState: _previewState,
                         size: 76,
+                        preferFullCharacter: true,
+                        onTap: () => showBotAvatarFullPreviewDialog(
+                          context,
+                          title: widget.peer.label,
+                          subtitle: summaryText,
+                          avatar: BotAvatarWidget(
+                            peer: widget.peer,
+                            characterOverride: preview.character,
+                            shapeOverride: effectiveShape,
+                            colorOverride: effectiveColor,
+                            slimeState: _previewState,
+                            size: 160,
+                            preferFullCharacter: true,
+                            hideRoleBadge: true,
+                          ),
+                        ),
                         semanticLabel: s.t(
                           '선택된 아바타 미리보기: $summaryText',
                           'Selected avatar preview: $summaryText',
@@ -2251,6 +2240,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                                               colorOverride: effectiveColor,
                                               slimeState: _previewState,
                                               size: 38,
+                                              hideRoleBadge: true,
                                             ),
                                             Positioned(
                                               right: -3,
@@ -2286,6 +2276,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                                           colorOverride: effectiveColor,
                                           slimeState: _previewState,
                                           size: 38,
+                                          hideRoleBadge: true,
                                         ),
                                       const SizedBox(height: 4),
                                       Text(
@@ -2559,6 +2550,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                     slimeState: BotSlimeState.online,
                     size: 22,
                     animate: false,
+                    forceSlime: true,
                   ),
                   const SizedBox(width: 6),
                   Text(

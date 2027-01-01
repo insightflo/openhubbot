@@ -1730,6 +1730,13 @@
    wrap.append(createHubBotConceptAImg(resolved, slimeState, seed));
    return wrap;
   }
+  if (!(opts && opts.forceSlime) && typeof isBotAvatarV2Character === 'function' && isBotAvatarV2Character(resolved.character) && typeof createBotAvatarV2Node === 'function') {
+   const useFull = typeof botAvatarV2UsesFullVariant === 'function' ? botAvatarV2UsesFullVariant(sz, opts) : (sz === 'xl');
+   wrap.classList.add('bot-av--v2', useFull ? 'bot-av--v2-full' : 'bot-av--v2-face');
+   wrap.dataset.botAvatarV2 = useFull ? 'full' : 'face';
+   wrap.append(createBotAvatarV2Node(peer, resolved, sz, slimeState, seed, opts));
+   return wrap;
+  }
   const inner = el('span', 'bot-av-inner');
   const slimeSvg = createBotSlimeSvg(resolved, { state: slimeState, seed });
   inner.append(slimeSvg);
@@ -1790,7 +1797,7 @@
   const previewSlot = $('botAvPreviewSlot');
   if (previewSlot) {
    previewSlot.replaceChildren();
-   const bigAv = createBotAvatarEl(draftPeer, 'xl', { resolved, state: botAvPreviewState, pop: Boolean(triggerPop) });
+   const bigAv = createBotAvatarEl(draftPeer, 'xl', { resolved, state: botAvPreviewState, pop: Boolean(triggerPop), full: true });
    if (bigAv) {
     bigAv.id = 'botAvatarPreview';
     previewSlot.append(bigAv);
@@ -1841,6 +1848,8 @@
      imageUrl: '/assets/bot-avatars/' + resolved.autoCharacter + '.png',
     }),
     state: botAvPreviewState,
+    full: true,
+    hideRoleBadge: true,
    });
    if (autoAv) autoTile.append(autoAv);
    autoTile.append(el('span', 'bot-av-char-name', t('✨ 자동', '✨ Auto')));
@@ -1859,7 +1868,17 @@
     tile.setAttribute('aria-label', t(ch.nameKo + ' 캐릭터 선택', 'Select ' + ch.nameEn + ' character'));
     const slimeWrap = el('span', 'bot-av-char-slime');
     slimeWrap.setAttribute('aria-hidden', 'true');
-    slimeWrap.append(createBotSlimeSvg({ character: ch.id, shape: activeShape, color: activeColor }, { state: botAvPreviewState, seed: 'picker:' + ch.id }));
+    if (typeof isBotAvatarV2Character === 'function' && isBotAvatarV2Character(ch.id)) {
+     const v2TileAv = createBotAvatarEl(peer, 'lg', {
+      resolved: Object.assign({}, resolved, { character: ch.id, shape: activeShape, color: activeColor }),
+      state: botAvPreviewState,
+      full: true,
+      hideRoleBadge: true,
+     });
+     if (v2TileAv) slimeWrap.append(v2TileAv);
+    } else {
+     slimeWrap.append(createBotSlimeSvg({ character: ch.id, shape: activeShape, color: activeColor }, { state: botAvPreviewState, seed: 'picker:' + ch.id }));
+    }
     tile.append(slimeWrap, el('span', 'bot-av-char-name', t(ch.nameKo, ch.nameEn)));
     tile.addEventListener('click', () => {
      botAvDraft.character = ch.id;

@@ -1889,6 +1889,8 @@ function inferDefaultBotAvatar(peer) {
  const sc = p.service_config && typeof p.service_config === 'object' ? p.service_config : null;
  const primaryHay = [
   p.alias,
+  p.display_name,
+  p.agent_name,
   p.role,
   sc && sc.provider,
   p.agent_id,
@@ -1902,13 +1904,13 @@ function inferDefaultBotAvatar(peer) {
   { re: /\bops\b|시스|\bshield\b/, character: 'shield', color: 'slate' },
   { re: /\bbui\b|부이/, character: 'bui', color: 'amber' },
   { re: /\bpickle\b|피클/, character: 'pickle', color: 'mint' },
+  { re: /\bhermes\b|헤르메스/, character: 'hermes', color: 'ocean' },
+  { re: /\bnous\b|누스/, character: 'nous', color: 'amber' },
   { re: /\bmuse\b|뮤즈/, character: 'muse', color: 'mint' },
   { re: /\bgrok\b|grokbot|그록/, character: 'grokbot', color: 'indigo' },
   { re: /\bclaude\b|클로드/, character: 'claude', color: 'amber' },
   { re: /\bcodex\b|코덱스/, character: 'codex', color: 'emerald' },
   { re: /\bherdr\b|리드/, character: 'herdr', color: 'ocean' },
-  { re: /\bhermes\b|헤르메스/, character: 'hermes', color: 'ocean' },
-  { re: /\bnous\b|누스/, character: 'nous', color: 'amber' },
   { re: /\bopenbot\b|openclaw|오픈봇/, character: 'openbot', color: 'coral' },
  ];
  for (const r of rules) {

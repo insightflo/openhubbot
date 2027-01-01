@@ -20248,6 +20248,15 @@ const BOT_AVATAR_CHARACTERS = new Set<string>([
   "hermes",
   "nous",
 ]);
+const BOT_AVATAR_V2_CHARACTERS = new Set<string>([
+  "herdr",
+  "grokbot",
+  "hermes",
+  "muse",
+  "claude",
+  "openbot",
+  "pickle",
+]);
 const BOT_AVATAR_SHAPES = new Set<string>(["circle", "squircle", "hex", "badge"]);
 const BOT_AVATAR_COLORS = new Set<string>([
   "coral",
@@ -30256,11 +30265,20 @@ async function route(req: Request, url: URL): Promise<Response> {
       }
       if (path.startsWith("/assets/bot-avatars/")) {
         const filename = path.slice("/assets/bot-avatars/".length);
-        const match = /^([a-z0-9_-]+)\.png$/.exec(filename);
-        if (!match || !BOT_AVATAR_CHARACTERS.has(match[1])) {
+        let relSegments: string[] | null = null;
+        const rootMatch = /^([a-z0-9_-]+)\.png$/.exec(filename);
+        const v2Match = /^(v2|v2-full)\/([a-z0-9_-]+)\.png$/.exec(filename);
+        if (rootMatch && BOT_AVATAR_CHARACTERS.has(rootMatch[1])) {
+          relSegments = [`${rootMatch[1]}.png`];
+        } else if (v2Match && BOT_AVATAR_V2_CHARACTERS.has(v2Match[2])) {
+          relSegments = [v2Match[1], `${v2Match[2]}.png`];
+        } else if (filename === "full/hubbot-v2.png") {
+          relSegments = ["full", "hubbot-v2.png"];
+        }
+        if (!relSegments) {
           return finish(new Response(null, { status: 404 }));
         }
-        const avatarFile = Bun.file(join(import.meta.dir, "assets", "bot-avatars", `${match[1]}.png`));
+        const avatarFile = Bun.file(join(import.meta.dir, "assets", "bot-avatars", ...relSegments));
         if (!(await avatarFile.exists())) {
           return finish(new Response(null, { status: 404 }));
         }
