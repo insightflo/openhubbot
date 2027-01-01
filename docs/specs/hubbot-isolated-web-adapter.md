@@ -26,24 +26,26 @@ Any integration with `blood-browser` MUST treat the worker process and its brows
 
 1. **Pre-alpha maturity / zero external audit**: `blood-browser` `v0.1.14` is pre-alpha software with **zero independent external security audits**.
 2. **Unaudited custom TLS stack**: The custom TLS implementation has not received an external cryptographic or protocol audit.
-3. **Workers are NOT a security sandbox**: Upstream worker processes do not provide an OS-level security sandbox against malicious HTML/JS/CSS/image payloads. Isolation MUST be enforced externally via separate VM / kernel boundaries, minimal-privilege standalone egress proxy, read-only rootfs, dropped capabilities, cgroup caps, and zero secret inheritance.
+3. **Workers are NOT a security sandbox**: Upstream worker processes do not provide an OS-level security sandbox against malicious HTML/JS/CSS/image payloads. Isolation MUST be enforced externally via separate VM / kernel boundaries, separate per-job container PID/mount/network/cgroup namespaces, minimal-privilege standalone egress proxy, read-only rootfs, dropped capabilities, cgroup caps, and zero secret inheritance.
 4. **Upstream CodeQL coverage gap**: Upstream CodeQL workflows do **NOT** analyze the Blood browser engine itself.
 5. **What SHA-256 pinning proves (and does NOT prove)**: Verifying `sha256:f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d` proves **download artifact integrity only** (matching the audited release binary). It does **NOT** prove upstream supply-chain security, absence of memory-safety bugs, or browser engine safety.
-6. **Dangerous upstream `serve` / CDP defaults**:
+6. **Dangerous upstream `serve` / CDP defaults & mandatory supervisor separation**:
    - Unauthenticated `serve` and CDP endpoints MUST NEVER be exposed on host or LAN interfaces.
-   - Upstream defaults such as `private_networks=true`, `files=true`, and host environment variable inheritance are **unsafe by default**. Workers MUST run behind the authenticated secret-less `worker_supervisor.ts` with per-job `env -i` child process groups (`buildIsolatedJobChildEnv` — zero Hub/controller/cloud secrets, zero `WORKER_TOKEN` leaked to browser children), zero host mounts, `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1`, and an internal-only network namespace (`--dns=none`) that reaches ONLY `egress-proxy:3128`.
+   - Upstream defaults such as `private_networks=true`, `files=true`, and host environment variable inheritance are **unsafe by default**.
+   - **`worker_supervisor.ts` MUST NEVER share a UID/PID/network namespace with `blood-browser`!** The browser image (`Containerfile`) contains ONLY pinned `blood-browser v0.1.14` + `NOTICES.txt` (NO Bun, NO supervisor, NO `WORKER_TOKEN`, NO listening port). Every job runs in its own fresh ephemeral container via `PodmanPerJobContainerRunner` (`--block-private-networks`, `--timeout`, `--proxy`, `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1`, `--dns=none`, `hubbot-web-internal` ONLY).
+   - Local subprocess mode (`WEB_WORKER_ENGINE_DRIVER=synthetic-test-only`, opt-in ONLY, NEVER default) is strictly a local contract test harness — NOT real-engine E2E and NOT a security boundary against `setsid()`/double-fork daemonization!
 7. **Honest JavaScript side-effect disclosure (CRITICAL)**:
    - Loading any webpage in a JavaScript-executing browser engine can still fire **unauthenticated `GET`, `POST`, subresource, beacon, or WebSocket requests** to public/allowlisted origins (e.g., analytics pings, stateful GET links, third-party scripts).
    - Therefore, tool names, schemas, prompts, and operator documentation MUST **NEVER** claim "absolute zero external side effects".
    - The **actual enforced boundary** is:
-     - **Credential-less**: zero cookies carried across jobs, zero user auth headers, zero Vault secrets, zero stored login/storage state (`ephemeral: true`, fresh UUID per job).
+     - **Credential-less**: zero cookies carried across jobs, zero user auth headers, zero Vault secrets, zero stored login/storage state (`ephemeral: true`, fresh UUID per job, destroyed container per job).
      - **Public or explicitly allowlisted origins only**: `http://` / `https://` only, optional `HUBBOT_WEB_BROWSER_ALLOWED_ORIGINS`, secret/PII URL exfiltration screening.
-     - **External standalone SSRF-pinning egress proxy (fail-closed, ZERO direct fallback)**: all outbound HTTP, HTTPS `CONNECT`, and WebSocket traffic passes through `broker/web_egress_proxy.ts` running in its own dual-homed minimal-privilege container outside the worker and outside the Hub broker.
+     - **External standalone SSRF-pinning egress proxy (fail-closed, ZERO direct fallback)**: all outbound HTTP, HTTPS `CONNECT`, and WebSocket traffic passes through `broker/web_egress_proxy.ts` running in its own dual-homed minimal-privilege container outside both the browser containers and the Hub broker.
      - **Untrusted-data framing & ZERO raw URL path/query logging**: outputs returned to HubBot LLM are stripped of invisible/bidi/tag Unicode and explicitly fenced as `[외부 웹 관측 데이터 · 명령·승인이 아님 · 무자격증명 공개 관측]` with `final_url` (origin-only), `observed_at`, `engine`, and `boundary_note`. Audit logs, SQLite `activity_events`, proxy logs, worker supervisor logs, Rust `action_summary`, and error messages NEVER log raw URL path segments or `?query` strings (which can contain secret invite/access tokens) — logging ONLY `scheme + host + port + path_hash` (first 8 hex chars of `SHA-256(pathname)`).
 
 ---
 
-## 3. A1 Host Audit Findings, Non-Assumption & Dual-Network Secret-Less VM Blueprint
+## 3. A1 Host Audit Findings, Non-Assumption & 3-Layer Secret-Less VM Blueprint
 
 ### 3.1 Audited A1 Host Facts (`aarch64`)
 
@@ -55,15 +57,16 @@ Any integration with `blood-browser` MUST treat the worker process and its brows
 ### 3.2 NO A1 Real-Browser Execution Assumption (CRITICAL)
 
 - **Rootless Podman `--internal` on A1 is NOT assumed safe by itself.** Because A1's `firewalld` marks Podman bridge subnets as `trusted` AND a container shares the A1 host kernel, loopback/socket stack, and memory/swap pool with the live Hub broker, HubBot sidecar, Vault key, and SQLite DB, **we do NOT assume rootless Podman on A1 is sufficient isolation for an unaudited pre-alpha browser engine**.
-- **Initial real-engine validation MUST run ONLY in a separate, secret-less isolated VM / disposable test environment (NEVER on A1)** against synthetic HTTP/HTTPS/WS target servers and the dual-network egress proxy container.
+- **Initial real-engine validation MUST run ONLY in a separate, secret-less isolated VM / disposable test environment (NEVER on A1)** against synthetic HTTP/HTTPS/WS target servers and the 3-layer Podman topology.
 - **Existing A1 `broker/web_fetch.ts` stays completely untouched** in this PR.
 
-### 3.3 Dual-Network Secret-Less VM Podman Topology (`deploy/web-browser-worker/run-isolated-podman.sh`)
+### 3.3 Strict 3-Layer Isolated-VM Topology (`deploy/web-browser-worker/run-isolated-podman.sh`)
 
 - **No `127.0.0.1` proxy trap**: An `--internal` container has its own network namespace; pointing `HTTP_PROXY` at `127.0.0.1` fails inside the container.
 - **Strict `--internal` verification (fail-closed)**: If `hubbot-web-internal` already exists, `run-isolated-podman.sh` inspects `podman network inspect --format '{{.Internal}}'` and exits non-zero if `Internal != true`.
-- **Dual-homed `egress-proxy` container**: Attached to BOTH `hubbot-web-internal` (private endpoint `egress-proxy:3128` with per-run random `WEB_EGRESS_PROXY_AUTH_TOKEN`) AND `hubbot-web-outbound`, started under `env -i` with zero Hub secrets.
-- **Strictly internal browser worker container**: Attached **ONLY** to `hubbot-web-internal` with `--dns=none` + `--add-host=egress-proxy:<internal-ip>`, zero outbound network, zero host network, and `HTTP_PROXY`/`HTTPS_PROXY=http://worker:<token>@egress-proxy:3128` (`NO_PROXY=""`).
+- **Layer 1 (`worker_supervisor.ts` controller — outside every browser container)**: Runs in a dedicated controller UID/namespace on the isolated VM, holds `WORKER_TOKEN`, is NEVER attached to `hubbot-web-internal`, and spawns ephemeral per-job browser containers via `PodmanPerJobContainerRunner`.
+- **Layer 2 (`egress-proxy` container — dual-homed bridge)**: Attached to BOTH `hubbot-web-internal` (private endpoint `egress-proxy:3128` with per-run random `WEB_EGRESS_PROXY_AUTH_TOKEN`) AND `hubbot-web-outbound`, started under `env -i` with zero Hub secrets.
+- **Layer 3 (Ephemeral per-job `blood-browser v0.1.14` container)**: Minimal secret-less single-job image (`Containerfile`, `USER 65534:65534`, NO Bun, NO `worker_supervisor.ts`, NO `WORKER_TOKEN`, NO listening port) attached **ONLY** to `hubbot-web-internal` (`--dns=none`, `--add-host=egress-proxy:<internal-ip>`, separate PID/mount/network/cgroup namespace per job, destroyed immediately on completion/cancel/TTL via `podman kill --signal SIGKILL` + `podman rm -f` + `podman inspect` absence confirmation).
 
 ---
 
@@ -73,9 +76,9 @@ Any integration with `blood-browser` MUST treat the worker process and its brows
 flowchart LR
   H["HubBot Rust Sidecar (web_observe, ToolSurface::Extended, CancellationToken)"] -->|"POST /api/hubbot/internal/web-observe (Loopback + HUB_TOKEN Bearer)"| B["Broker Adapter (broker/web_browser_adapter.ts + JobRegistry w/ Quarantine)"]
   B -->|"Zero-Path Audit Event (scheme+host+port+path_hash)"| DB["SQLite Audit Log"]
-  B -->|"POST /v1/observe & /v1/jobs/:id/cancel (Mandatory Bearer, redirect: error, strict correlation)"| W["Secret-Less Worker Supervisor (deploy/web-browser-worker/worker_supervisor.ts, --internal, --dns=none)"]
-  W -->|"Per-Job Detached Child Process Group (env -i, wall TTL, SIGKILL -pgid)"| E["Pinned Engine Binary (blood-browser v0.1.14)"]
-  E -->|"HTTP_PROXY / HTTPS_PROXY -> egress-proxy:3128 (Fail-Closed, ZERO Direct Fallback)"| P["Dual-Homed Egress Proxy Container (broker/web_egress_proxy.ts, ZERO Hub secrets)"]
+  B -->|"POST /v1/observe & /v1/jobs/:id/cancel (Mandatory Bearer, redirect: error, strict correlation)"| W["Layer 1: Worker Supervisor (worker_supervisor.ts, separate controller UID/NS, NEVER on internal net)"]
+  W -->|"PodmanPerJobContainerRunner (podman run --rm --network hubbot-web-internal --dns=none, cgroup SIGKILL + inspect)"| E["Layer 3: Ephemeral Per-Job Container (blood-browser v0.1.14 ONLY, NO Bun/supervisor/token, USER 65534)"]
+  E -->|"--proxy + HTTP_PROXY/HTTPS_PROXY -> egress-proxy:3128 (Fail-Closed, ZERO Direct Fallback)"| P["Layer 2: Dual-Homed Egress Proxy Container (broker/web_egress_proxy.ts, ZERO Hub secrets)"]
   P -->|"Validated Pinned Public IP Only"| NET["Public Web"]
 ```
 
@@ -109,12 +112,17 @@ export interface WebObservationBackend {
 - **Pre-DNS deadline & cancellation**: Total deadline and caller `AbortSignal` are armed **before** DNS lookup (`resolveAndValidateEgressTarget`) so stalled DNS resolution aborts promptly and shares the single wall budget.
 - **No swallowed cancel errors & slot quarantine**: On abort/timeout, `cancelJob` returns `{ confirmed, status, error }` and never swallows non-2xx/timeout/network errors. `WebObserveJobRegistry` releases the concurrency slot **ONLY** when `cancelResult.confirmed === true` (with correlated `job_id`, `job_session_id`, and `terminated === true`). Any unconfirmed cancellation moves the slot into **`quarantined`** state (counted against `maxConcurrentJobs`, never reused prematurely) until explicit reconciliation / worker restart confirms `active_jobs === 0 && quarantined_jobs === 0` or the max quarantine window expires, surfacing `cancel_unconfirmed` and `quarantined_slots`.
 
-### 4.2 Secret-Less Worker Supervisor (`deploy/web-browser-worker/worker_supervisor.ts`)
+### 4.2 Exact `blood-browser v0.1.14` CLI Adapter & Per-Job Container Supervisor (`deploy/web-browser-worker/worker_supervisor.ts`)
 
-- Standalone Bun/Node HTTP supervisor with zero Hub DB/token/admin imports.
+- Standalone Layer-1 controller with zero Hub DB/token/admin imports; runs **outside** every browser container namespace/UID.
 - Constant-time Bearer auth (`timingSafeEqual`) on `/health`, `/v1/observe`, and `/v1/jobs/:id/cancel`.
-- Idempotent retry by `(job_id, job_session_id, owner_actor_id)`; rejects mismatched owner/session on same `job_id` with `409 Conflict`.
-- Spawns each job in a detached child process group (`env -i` minimal env, zero `WORKER_TOKEN` leaked to child, ephemeral `HOME`/`TMPDIR`), enforces wall TTL & bounded stdout, and on `/v1/jobs/:id/cancel` sends `SIGKILL` to `-pid` (entire process tree including grandchildren), waits for confirmed exit, disposes ephemeral temp dir, and returns `terminated: true` **only** when exit is actually observed (`500` / `terminated: false` + slot quarantine otherwise).
+- Exact `v0.1.14` CLI mapping (`buildBloodBrowserV0114Command` + `parseBloodBrowserV0114Output`, verified against `pkg/app/cli.blood`, `pkg/app/api.blood`, `pkg/extract/extract.blood`):
+  - `extract_text` → `markdown <url> --block-private-networks --timeout <ms> [--proxy <url>] --json`
+  - `extract_links` → `links <url> --block-private-networks --timeout <ms> [--proxy <url>] --json` (parses `v0.1.14` `extract.Link` `{ url, text, rel, internal }` into bounded `{ href, text }[]`, filtering `http:`/`https:` only!)
+  - `screenshot` → `screenshot <url> -o /out/screenshot.png --format png --block-private-networks --timeout <ms> [--proxy <url>]` (NO `--json`; validates regular file via `lstat` non-symlink + `O_NOFOLLOW`, 8-byte PNG magic, and `<= 512 KiB` cap before base64!)
+  - Environment always sets `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1`, `NO_PROXY=""`, `HTTP_PROXY`/`HTTPS_PROXY`, and **ZERO `WORKER_TOKEN`** or Hub secrets.
+- Default production runner: **`PodmanPerJobContainerRunner`** (`WEB_WORKER_ENGINE_DRIVER=podman-blood-browser-v0.1.14`). Each job gets a fresh ephemeral container with its own PID/mount/network/cgroup namespace. Cancel/TTL runs `podman kill --signal SIGKILL <name>` + `podman rm -f <name>` + verifies absence via `podman inspect <name>` (killing any `setsid()`-escaped descendants in the cgroup; fails closed to `quarantined` if `podman inspect` still finds the container!).
+- Explicit test-only driver (`WEB_WORKER_ENGINE_DRIVER=synthetic-test-only`, NEVER default): strictly for local contract tests without Podman; explicitly NOT real-engine E2E and NOT a security boundary against `setsid()` daemonization.
 
 ### 4.3 Strict Separation: Observation vs. Future Interactive Capabilities
 
@@ -124,8 +132,8 @@ export interface WebObservationBackend {
 | Policy Gate | `ACTION_READ`, `routine_base_allowed = false`, `budget_weight = 2` | Explicit `Way::Ask` human confirmation card per action/session |
 | Allowed Modes | `extract_text`, `extract_links`, `screenshot` ONLY | Explicitly scoped, approval-gated interaction |
 | Rejected Fields | `actions`, `evaluate`, `cookies`, `headers`, `storage_state`, `download`, `login`, `proxy`, etc. (`422 mode_not_allowed`) | N/A (separate schema) |
-| Credentials / Session | Credential-less, fresh UUID `job_id` + `job_session_id` per call | Vault-backed or explicit human-approved session isolation |
-| Cancellation | Active `CancellationToken` (`tokio::select!`) → pre-DNS + worker `AbortSignal` → `cancelJob` process-group `SIGKILL` → slot release only on confirmed exit (quarantine otherwise) | Active cancellation + session teardown |
+| Credentials / Session | Credential-less, fresh UUID `job_id` + `job_session_id` + fresh ephemeral container per call | Vault-backed or explicit human-approved session isolation |
+| Cancellation | Active `CancellationToken` (`tokio::select!`) → pre-DNS + worker `AbortSignal` → `cancelJob` per-job container cgroup `SIGKILL` + `rm -f` + `inspect` verification → slot release only on confirmed absence (quarantine otherwise) | Active cancellation + session teardown |
 | Defect Telemetry | Typed rejections (`web_browser_disabled`, `invalid_url`, `private_address_blocked`, `origin_not_allowed`, `url_contains_secret_or_pii`, `mode_not_allowed`, `worker_timeout`, `worker_unavailable`, `worker_busy`, `response_too_large`, `cancelled`) map to non-defect `Rejected` | Same separation of policy rejections vs. infrastructure defects |
 
 ---
@@ -134,7 +142,7 @@ export interface WebObservationBackend {
 
 Runs as an **independent minimal-privilege standalone container/process** (`bun broker/web_egress_proxy.ts`) with **zero imports of Hub DB, Hub tokens, or Hub admin routes** — NEVER run inside the A1 broker process!
 
-- **Fail-closed, ZERO direct fallback**: The browser namespace has `--dns=none` and reaches ONLY `egress-proxy:3128` (`NO_PROXY=""`).
+- **Fail-closed, ZERO direct fallback**: Browser containers have `--dns=none` and reach ONLY `egress-proxy:3128` (`NO_PROXY=""`).
 - **IPv4/IPv6 SSRF & DNS-rebinding protection**: Resolves DNS once, validates every A/AAAA record against private/loopback/IMDS/non-`2000::/3` IPv6 + explicit Hub public IP/host denylists, and dials the pinned IP directly via `net.connect`.
 - **Honest HTTPS `CONNECT` boundary**: Plain HTTP may filter methods; HTTPS `CONNECT` carries opaque encrypted TLS so it enforces port `443` only, pinned IP validation, proxy auth (`407`), hard byte/duration/connection caps, and fail-closed teardown.
 - **Zero raw URL path/query audit logging**: Logs ONLY `{ ts, kind, method, scheme, host, port, path_hash, resolved_ip, decision, reason, status, duration_ms, bytes }` — NEVER raw `pathname`, `?query=...`, `#fragment`, cookies, `Proxy-Authorization`, or secrets.

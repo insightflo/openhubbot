@@ -1,4 +1,4 @@
-# Isolated Rootless Podman Worker Blueprint (LAB / VERIFICATION ONLY)
+# Minimal Secret-Less Single-Job Browser Image (ISOLATED VM LAB ONLY)
 # NOT APPROVED FOR A1 PRODUCTION DEPLOYMENT BEFORE INDEPENDENT SECURITY GATE.
 #
 # Audited upstream engine artifact:
@@ -8,15 +8,17 @@
 #   file:    blood-browser-linux-arm64.gz (13,749,960 bytes)
 #   sha256:  f3b0df5dc4b78b1e15170cfdef8dfdad90ca0632b6ed51c59e82dc6a634d992d
 #
-# Security notes:
-#   - NO curl | sh, NO :latest, NO npx.
-#   - SHA-256 verification proves artifact integrity ONLY, not engine safety.
-#   - Runs the secret-less `worker_supervisor.ts` HTTP supervisor (`/health`,
-#     `/v1/observe`, `/v1/jobs/:id/cancel`) as unprivileged nobody (65534:65534)
-#     on a read-only rootfs with zero Hub secrets and `--internal` network only.
+# Strict Layer-3 Per-Job Container Boundary:
+#   - NO Bun runtime, NO worker_supervisor.ts, NO WORKER_TOKEN, NO listening port!
+#   - Contains ONLY the SHA-256 verified pinned v0.1.14 `blood-browser` binary
+#     and required third-party `NOTICES.txt`.
+#   - Spawned fresh per job by Layer-1 `PodmanPerJobContainerRunner` (outside this
+#     container's PID/mount/network/cgroup namespace) on `--network hubbot-web-internal`
+#     with `--dns=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+#     `--user 65534:65534`, `--memory=768m`, `--pids-limit=128`, and a private
+#     ephemeral `/out` mount for screenshot output.
+#   - SHA-256 verification proves download artifact integrity ONLY, not engine safety.
 #   - Does NOT auto-start unauthenticated upstream `serve` or CDP.
-
-FROM --platform=linux/arm64 docker.io/oven/bun:1.3.10-slim AS bun-runtime
 
 FROM --platform=linux/arm64 docker.io/library/debian:bookworm-slim
 
@@ -30,7 +32,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates curl gzip; \
     rm -rf /var/lib/apt/lists/*; \
-    mkdir -p /opt/blood-browser /opt/openhubbot /usr/share/doc/blood-browser; \
+    mkdir -p /opt/blood-browser /usr/share/doc/blood-browser; \
     curl -fsSL --proto '=https' --tlsv1.2 -o "/tmp/${BLOOD_BROWSER_ARTIFACT}" "${BLOOD_BROWSER_URL}"; \
     actual_bytes="$(wc -c < "/tmp/${BLOOD_BROWSER_ARTIFACT}" | tr -d ' ')"; \
     test "${actual_bytes}" = "${BLOOD_BROWSER_BYTES}"; \
@@ -41,17 +43,13 @@ RUN set -eux; \
     apt-get purge -y --auto-remove curl; \
     rm -rf /tmp/* /var/tmp/*
 
-COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 COPY NOTICES.txt /usr/share/doc/blood-browser/NOTICES.txt
-COPY worker_supervisor.ts /opt/openhubbot/worker_supervisor.ts
-RUN chmod 0444 /opt/openhubbot/worker_supervisor.ts /usr/share/doc/blood-browser/NOTICES.txt \
-    && chmod 0555 /usr/local/bin/bun
+RUN chmod 0444 /usr/share/doc/blood-browser/NOTICES.txt
 
 ENV BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1 \
-    WORKER_ENGINE_BIN=/opt/blood-browser/blood-browser \
-    WORKER_ENGINE_NAME=blood-browser-v0.1.14 \
-    WORKER_HOST=0.0.0.0 \
-    WORKER_PORT=18090 \
+    NO_PROXY="" \
+    LANG=C.UTF-8 \
+    TZ=UTC \
     HOME=/tmp \
     TMPDIR=/tmp \
     XDG_CACHE_HOME=/tmp/cache \
@@ -61,6 +59,5 @@ ENV BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1 \
 USER 65534:65534
 WORKDIR /tmp
 
-# Starts the authenticated, secret-less worker supervisor (refuses to start
-# if WORKER_TOKEN is unset; spawns isolated per-job child process groups).
-ENTRYPOINT ["/usr/local/bin/bun", "run", "/opt/openhubbot/worker_supervisor.ts"]
+# Single-job CLI entrypoint only (arguments passed per job by PodmanPerJobContainerRunner).
+ENTRYPOINT ["/opt/blood-browser/blood-browser"]

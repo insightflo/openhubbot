@@ -91,12 +91,13 @@ use crate::tools::{
     ToolSpec, action_live_preflight_error, action_live_preflight_pinning_alias,
     action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
     classify_peer_info, denial_message, evaluate_action, execute_broker_action_with_jobs,
-    execute_broker_action_with_jobs_cancellable, execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
-    hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, report_answer, resolve_internal_agent_peer, resolve_peer,
-    resolve_peer_id, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
-    routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
+    execute_broker_action_with_jobs_cancellable, execute_confirmed_broker_action,
+    format_iso_in_user_tz, hubbot_chat_tool_definitions, hubbot_tool_definitions,
+    is_broker_error_result, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
+    report_answer, resolve_internal_agent_peer, resolve_peer, resolve_peer_id,
+    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
+    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
+    tool_spec, unknown_peer_target,
 };
 use crate::verified_deploy::{self, VerifiedDeployResponse};
 use crate::working_notes::{self, is_working_notes};

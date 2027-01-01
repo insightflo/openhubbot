@@ -734,11 +734,13 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                 }});
 
                 const proxyEnvUrl = `http://worker:${{PROXY_TOKEN}}@127.0.0.1:${{proxy.port}}`;
-                // 3. REAL worker_supervisor.ts wired to our synthetic engine script.
+                // 3. REAL worker_supervisor.ts wired to our opt-in synthetic-test-only harness
+                //    (NEVER the default driver; default is PodmanPerJobContainerRunner).
                 const supervisor = await createWorkerSupervisorServer({{
                   listenHost: "127.0.0.1",
                   listenPort: 0,
                   workerToken: WORKER_TOKEN,
+                  engineDriver: "synthetic-test-only",
                   engineBin: process.execPath,
                   engineArgs: ["run", {json.dumps(str(engine_script))}, "--"],
                   httpProxy: proxyEnvUrl,
@@ -771,9 +773,16 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
                 }}
 
                 try {{
-                  // A. /health requires Bearer auth and reports slot counters.
+                  // A. /health requires Bearer auth and reports slot counters + explicit driver.
                   const unauthHealth = await fetch(`${{supervisor.url}}/health`);
                   if (unauthHealth.status !== 401) throw new Error(`Expected 401 on unauth /health, got ${{unauthHealth.status}}`);
+                  const rawHealthRes = await fetch(`${{supervisor.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }});
+                  const rawHealth = await rawHealthRes.json();
+                  if (rawHealth.driver !== "synthetic-test-only" || rawHealth.synthetic_test_only !== true || rawHealth.per_job_container_isolation !== false) {{
+                    throw new Error(`Expected explicit synthetic-test-only telemetry in /health: ${{JSON.stringify(rawHealth)}}`);
+                  }}
                   const health = await backend.checkHealth();
                   if (!health || !health.ok || health.activeJobs !== 0 || health.quarantinedJobs !== 0 || health.maxConcurrentJobs !== 2) {{
                     throw new Error(`Unexpected /health: ${{JSON.stringify(health)}}`);
@@ -1377,14 +1386,29 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
         self.assertEqual(data["redirect_hits"], 0)
 
     def test_podman_topology_script_dry_run_and_non_internal_network_fail_closed(self) -> None:
-        """Verify P1 #2 Podman script (`run-isolated-podman.sh`):
-        - Refuses without `HUBBOT_WEB_WORKER_ISOLATED_VM_LAB_ONLY=1`,
+        """Verify 3-layer Podman topology (`Containerfile` + `run-isolated-podman.sh`):
+        - `Containerfile` is a minimal secret-less single-job image (NO Bun,
+          NO `worker_supervisor.ts`, NO `WORKER_TOKEN`, NO listening port,
+          `USER 65534:65534`, `ENTRYPOINT ["/opt/blood-browser/blood-browser"]`).
+        - `run-isolated-podman.sh` refuses without `HUBBOT_WEB_WORKER_ISOLATED_VM_LAB_ONLY=1`,
         - Fails closed (exit non-zero) if existing `hubbot-web-internal` has `Internal=false`,
-        - `--dry-run` with `Internal=true` emits dual-network topology:
-          * egress-proxy attached to BOTH internal + outbound networks under `env -i`,
-          * browser worker attached ONLY to internal network with `--dns=none`,
-          * ZERO `127.0.0.1` in browser container proxy env!
+        - `--dry-run` with `Internal=true` emits strict 3-layer topology:
+          * Layer 2 `egress-proxy` attached to BOTH internal + outbound networks under `env -i`,
+          * Layer 1 `worker_supervisor.ts` started OUTSIDE every browser container with
+            `WEB_WORKER_ENGINE_DRIVER=podman-blood-browser-v0.1.14`, pinned image,
+            internal network, `egress-proxy` IP, and ZERO `127.0.0.1` proxy URL!
         """
+        containerfile_path = REPO_ROOT / "deploy/web-browser-worker/Containerfile"
+        containerfile_text = containerfile_path.read_text(encoding="utf-8")
+        self.assertIn('ENTRYPOINT ["/opt/blood-browser/blood-browser"]', containerfile_text)
+        self.assertIn("USER 65534:65534", containerfile_text)
+        self.assertIn("NOTICES.txt", containerfile_text)
+        self.assertNotIn("oven/bun", containerfile_text)
+        self.assertNotIn("/usr/local/bin/bun", containerfile_text)
+        self.assertNotIn("COPY worker_supervisor.ts", containerfile_text)
+        self.assertNotIn("WORKER_PORT=", containerfile_text)
+        self.assertNotIn("EXPOSE ", containerfile_text)
+
         script_path = REPO_ROOT / "deploy/web-browser-worker/run-isolated-podman.sh"
         self.assertTrue(script_path.exists())
 
@@ -1443,7 +1467,7 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
             self.assertNotEqual(non_internal.returncode, 0)
             self.assertIn("Internal='false'", non_internal.stderr)
 
-            # 3. Valid internal network (`Internal=true`) `--dry-run` topology assertions!
+            # 3. Valid internal network (`Internal=true`) `--dry-run` 3-layer topology assertions!
             dry = subprocess.run(
                 ["bash", str(script_path), "--dry-run"],
                 env={
@@ -1458,24 +1482,748 @@ class StandaloneEgressProxyAndAdapterTests(unittest.TestCase):
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
             out = dry.stdout
-            # Egress proxy attached to both internal + outbound networks under env -i.
+            # Layer 2: egress-proxy attached to both internal + outbound networks under env -i.
             self.assertIn("network connect hubbot-web-outbound egress-proxy", out)
             self.assertIn("hubbot-web-internal:alias=egress-proxy", out)
-            # Extract browser worker command line.
-            worker_lines = [line for line in out.splitlines() if "--name hubbot-web-worker-lab" in line]
-            self.assertEqual(len(worker_lines), 1, out)
-            worker_cmd = worker_lines[0]
-            self.assertIn("--network hubbot-web-internal:alias=web-worker", worker_cmd)
-            self.assertIn("--dns=none", worker_cmd)
-            self.assertIn("--add-host=egress-proxy:", worker_cmd)
-            self.assertIn("--read-only", worker_cmd)
-            self.assertIn("--cap-drop=ALL", worker_cmd)
-            self.assertIn("--security-opt=no-new-privileges", worker_cmd)
-            self.assertIn("--user 65534:65534", worker_cmd)
-            self.assertIn("HTTP_PROXY=http://worker:", worker_cmd)
-            self.assertIn("@egress-proxy:3128", worker_cmd)
-            self.assertNotIn("127.0.0.1", worker_cmd)
-            self.assertNotIn("hubbot-web-outbound", worker_cmd)
+            # Layer 1: supervisor runs OUTSIDE browser containers and configures PodmanPerJobContainerRunner!
+            sup_lines = [line for line in out.splitlines() if "worker_supervisor.ts" in line]
+            self.assertEqual(len(sup_lines), 1, out)
+            sup_cmd = sup_lines[0]
+            self.assertIn("WEB_WORKER_ENGINE_DRIVER=podman-blood-browser-v0.1.14", sup_cmd)
+            self.assertIn("HUBBOT_WEB_BROWSER_IMAGE=localhost/openhubbot-web-browser:v0.1.14", sup_cmd)
+            self.assertIn("HUBBOT_WEB_WORKER_INTERNAL_NET=hubbot-web-internal", sup_cmd)
+            self.assertIn("HUBBOT_WEB_EGRESS_PROXY_IP=10.89.0.2", sup_cmd)
+            self.assertIn("HTTP_PROXY=http://worker:", sup_cmd)
+            self.assertIn("@egress-proxy:3128", sup_cmd)
+            self.assertNotIn("HTTP_PROXY=http://127.0.0.1", sup_cmd)
+            self.assertNotIn("HTTPS_PROXY=http://127.0.0.1", sup_cmd)
+            # Supervisor must NOT be launched via `podman run` inside the browser container!
+            self.assertNotIn("podman run", sup_cmd)
+
+    def test_blood_browser_v0114_cli_adapter_and_output_parser_contracts(self) -> None:
+        """Verify exact `blood-browser v0.1.14` (`f0302b6f...`) CLI argv mapping,
+        minimal isolated env, stdout/links/PNG output parsing, symlink rejection,
+        oversized screenshot rejection, and fail-closed default driver enforcement."""
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-v0114-cli-") as tmpdir:
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{
+                  MAX_SCREENSHOT_BYTES,
+                  PNG_MAGIC_BYTES,
+                  buildBloodBrowserV0114Command,
+                  createWorkerSupervisorServer,
+                  parseBloodBrowserV0114Output,
+                }} from {supervisor_mod};
+
+                const TMP = {json.dumps(tmpdir)};
+                const PROXY = "http://worker:tok123@egress-proxy:3128";
+                process.env.WORKER_TOKEN = "DO_NOT_LEAK_WORKER_TOKEN";
+                process.env.CLAUDE_PEERS_HUB_TOKEN = "DO_NOT_LEAK_HUB_TOKEN";
+
+                // 1. Exact v0.1.14 argv arrays + env for all 3 modes (ZERO fake --observe flags!).
+                const mdCmd = buildBloodBrowserV0114Command(
+                  {{ url: "https://public.test/docs", mode: "extract_text", timeoutMs: 12_000, maxChars: 1200 }},
+                  {{ httpProxy: PROXY, httpsProxy: PROXY, homeDir: "/tmp" }}
+                );
+                const expectedMdArgs = [
+                  "markdown",
+                  "https://public.test/docs",
+                  "--block-private-networks",
+                  "--timeout",
+                  "12000",
+                  "--proxy",
+                  PROXY,
+                  "--json",
+                ];
+                if (JSON.stringify(mdCmd.args) !== JSON.stringify(expectedMdArgs)) {{
+                  throw new Error(`Unexpected markdown args: ${{JSON.stringify(mdCmd.args)}}`);
+                }}
+
+                const linksCmd = buildBloodBrowserV0114Command(
+                  {{ url: "https://public.test/links", mode: "extract_links", timeoutMs: 9_000 }},
+                  {{ httpProxy: PROXY, httpsProxy: PROXY, homeDir: "/tmp" }}
+                );
+                const expectedLinksArgs = [
+                  "links",
+                  "https://public.test/links",
+                  "--block-private-networks",
+                  "--timeout",
+                  "9000",
+                  "--proxy",
+                  PROXY,
+                  "--json",
+                ];
+                if (JSON.stringify(linksCmd.args) !== JSON.stringify(expectedLinksArgs)) {{
+                  throw new Error(`Unexpected links args: ${{JSON.stringify(linksCmd.args)}}`);
+                }}
+
+                const shotCmd = buildBloodBrowserV0114Command(
+                  {{ url: "https://public.test/shot", mode: "screenshot", timeoutMs: 15_000 }},
+                  {{ httpProxy: PROXY, httpsProxy: PROXY, screenshotOutputPath: "/out/screenshot.png", homeDir: "/tmp" }}
+                );
+                const expectedShotArgs = [
+                  "screenshot",
+                  "https://public.test/shot",
+                  "-o",
+                  "/out/screenshot.png",
+                  "--format",
+                  "png",
+                  "--block-private-networks",
+                  "--timeout",
+                  "15000",
+                  "--proxy",
+                  PROXY,
+                ];
+                if (JSON.stringify(shotCmd.args) !== JSON.stringify(expectedShotArgs)) {{
+                  throw new Error(`Unexpected screenshot args: ${{JSON.stringify(shotCmd.args)}}`);
+                }}
+                if (shotCmd.usesJsonEnvelope || shotCmd.args.includes("--json")) {{
+                  throw new Error("screenshot -o must NOT pass --json (v0.1.14 emit() would write JSON into -o)");
+                }}
+                for (const cmd of [mdCmd, linksCmd, shotCmd]) {{
+                  for (const fakeFlag of ["--observe", "--mode", "--max-chars", "--session-dir"]) {{
+                    if (cmd.args.includes(fakeFlag)) {{
+                      throw new Error(`Fake legacy flag ${{fakeFlag}} leaked into v0.1.14 argv!`);
+                    }}
+                  }}
+                  if (cmd.env.BLOOD_BROWSER_NO_UPDATE_NOTIFIER !== "1") {{
+                    throw new Error("Missing BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1");
+                  }}
+                  if (cmd.env.HTTP_PROXY !== PROXY || cmd.env.HTTPS_PROXY !== PROXY || cmd.env.NO_PROXY !== "") {{
+                    throw new Error(`Unexpected proxy env: ${{JSON.stringify(cmd.env)}}`);
+                  }}
+                  if (cmd.env.WORKER_TOKEN || cmd.env.CLAUDE_PEERS_HUB_TOKEN) {{
+                    throw new Error(`Secret leaked into child env: ${{JSON.stringify(cmd.env)}}`);
+                  }}
+                }}
+
+                // 2. Parse v0.1.14 markdown --json envelope + plain markdown fallback + maxChars cap.
+                const mdEnvParsed = parseBloodBrowserV0114Output(
+                  "extract_text",
+                  JSON.stringify({{
+                    url: "https://public.test/docs",
+                    status: 200,
+                    title: "Docs Title",
+                    content_type: "text/markdown; charset=utf-8",
+                    content: "# Hello\\n" + "A".repeat(400),
+                    notes: [],
+                  }}),
+                  undefined,
+                  200,
+                  "https://public.test/fallback"
+                );
+                if (!mdEnvParsed.ok || mdEnvParsed.title !== "Docs Title" || mdEnvParsed.text?.length !== 200 || !mdEnvParsed.truncated) {{
+                  throw new Error(`Unexpected markdown envelope parse: ${{JSON.stringify(mdEnvParsed)}}`);
+                }}
+                const mdRawParsed = parseBloodBrowserV0114Output(
+                  "extract_text",
+                  "# Plain Markdown\\nBody",
+                  undefined,
+                  500,
+                  "https://public.test/raw"
+                );
+                if (!mdRawParsed.ok || mdRawParsed.text !== "# Plain Markdown\\nBody") {{
+                  throw new Error(`Unexpected raw markdown parse: ${{JSON.stringify(mdRawParsed)}}`);
+                }}
+
+                // 3. Parse exact v0.1.14 links output (both --json envelope & raw array), http/https ONLY!
+                const rawLinks = [
+                  {{ url: "https://public.test/a", text: "  Alpha   Link ", rel: "", internal: true }},
+                  {{ url: "http://public.test/b", text: "Beta", rel: "noopener", internal: false }},
+                  {{ url: "javascript:alert(1)", text: "XSS", rel: "", internal: false }},
+                  {{ url: "file:///etc/passwd", text: "LocalFile", rel: "", internal: false }},
+                  {{ url: "data:text/html,hi", text: "DataURI", rel: "", internal: false }},
+                  {{ url: "https://user:pass@public.test/cred", text: "Creds", rel: "", internal: false }},
+                  {{ url: "mailto:admin@public.test", text: "Mail", rel: "", internal: false }},
+                ];
+                const linksParsed = parseBloodBrowserV0114Output(
+                  "extract_links",
+                  JSON.stringify({{
+                    url: "https://public.test/links",
+                    status: 200,
+                    title: "Links Page",
+                    content_type: "application/json",
+                    data: rawLinks,
+                    notes: [],
+                  }}),
+                  undefined,
+                  1000,
+                  "https://public.test/links"
+                );
+                if (!linksParsed.ok || linksParsed.links?.length !== 2 || linksParsed.links[0].href !== "https://public.test/a" || linksParsed.links[0].text !== "Alpha Link") {{
+                  throw new Error(`Unexpected links parse: ${{JSON.stringify(linksParsed)}}`);
+                }}
+                const rawArrayLinks = parseBloodBrowserV0114Output("extract_links", JSON.stringify(rawLinks), undefined, 1000, "https://public.test/links");
+                if (!rawArrayLinks.ok || rawArrayLinks.links?.length !== 2) {{
+                  throw new Error(`Unexpected raw array links parse: ${{JSON.stringify(rawArrayLinks)}}`);
+                }}
+
+                // 4. Screenshot PNG validation: valid PNG, symlink rejection, bad magic rejection, >512KiB rejection!
+                const validPng = Buffer.concat([PNG_MAGIC_BYTES, Buffer.from([0, 1, 2, 3, 4, 5, 6, 7])]);
+                const validPath = path.join(TMP, "valid.png");
+                fs.writeFileSync(validPath, validPng);
+                const shotOk = parseBloodBrowserV0114Output("screenshot", "", validPath, 1000, "https://public.test/shot");
+                if (!shotOk.ok || shotOk.screenshot_base64 !== validPng.toString("base64") || shotOk.byte_length !== validPng.length) {{
+                  throw new Error(`Valid PNG failed: ${{JSON.stringify(shotOk)}}`);
+                }}
+
+                const symlinkPath = path.join(TMP, "symlink.png");
+                fs.symlinkSync(validPath, symlinkPath);
+                const shotSym = parseBloodBrowserV0114Output("screenshot", "", symlinkPath, 1000, "https://public.test/shot");
+                if (shotSym.ok) {{
+                  throw new Error("Symlink screenshot file MUST be rejected!");
+                }}
+
+                const badMagicPath = path.join(TMP, "notpng.png");
+                fs.writeFileSync(badMagicPath, Buffer.from("GIF89a1234567890"));
+                const shotBadMagic = parseBloodBrowserV0114Output("screenshot", "", badMagicPath, 1000, "https://public.test/shot");
+                if (shotBadMagic.ok) {{
+                  throw new Error("Non-PNG magic bytes MUST be rejected!");
+                }}
+
+                const oversizedPath = path.join(TMP, "oversized.png");
+                fs.writeFileSync(oversizedPath, Buffer.concat([PNG_MAGIC_BYTES, Buffer.alloc(MAX_SCREENSHOT_BYTES + 1)]));
+                const shotBig = parseBloodBrowserV0114Output("screenshot", "", oversizedPath, 1000, "https://public.test/shot");
+                if (shotBig.ok || shotBig.status !== 413 || shotBig.error !== "response_too_large") {{
+                  throw new Error(`Oversized PNG must fail 413 response_too_large, got: ${{JSON.stringify(shotBig)}}`);
+                }}
+
+                // 5. v0.1.14 JSON error envelope mapping.
+                for (const [bloodCode, expStatus, expErr] of [
+                  ["blocked", 422, "private_address_blocked"],
+                  ["timeout", 504, "worker_timeout"],
+                  ["too_large", 413, "response_too_large"],
+                  ["bad_url", 400, "invalid_url"],
+                ] as const) {{
+                  const parsedErr = parseBloodBrowserV0114Output(
+                    "extract_text",
+                    JSON.stringify({{ error: {{ code: bloodCode, message: "upstream err" }}, request_id: "1" }}),
+                    undefined,
+                    1000
+                  );
+                  if (parsedErr.ok || parsedErr.status !== expStatus || parsedErr.error !== expErr) {{
+                    throw new Error(`Error mapping mismatch for ${{bloodCode}}: ${{JSON.stringify(parsedErr)}}`);
+                  }}
+                }}
+
+                // 6. Default supervisor driver MUST be PodmanPerJobContainerRunner (fails closed without egressProxyIp, NEVER defaults to synthetic!).
+                let defaultFailedClosed = false;
+                try {{
+                  await createWorkerSupervisorServer({{ workerToken: "tok-default-check" }});
+                }} catch (e: any) {{
+                  defaultFailedClosed = String(e?.message || "").includes("PodmanPerJobContainerRunner");
+                }}
+                if (!defaultFailedClosed) {{
+                  throw new Error("Supervisor default driver MUST be PodmanPerJobContainerRunner and fail closed without Podman config!");
+                }}
+
+                console.log(JSON.stringify({{ ok: true, links_kept: linksParsed.links.length }}));
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["links_kept"], 2)
+
+    def test_podman_per_job_container_runner_isolation_cancel_and_quarantine(self) -> None:
+        """Verify Layer-1 `PodmanPerJobContainerRunner` via a fake `podman` shim:
+        - Passes EVERY isolation flag (`--rm`, `--name`, `--network`, `--dns=none`,
+          `--add-host=egress-proxy:...`, `--read-only`, `--cap-drop=ALL`,
+          `--security-opt=no-new-privileges`, `--user 65534:65534`,
+          `--memory=768m`, `--memory-swap=768m`, `--pids-limit=128`, `--cpus=1`,
+          `--tmpfs /tmp:...`, `-v <uniquePerJobOutDir>:/out:rw,Z`, ZERO `WORKER_TOKEN`),
+        - Runs exact `v0.1.14` `markdown`, `links`, and `screenshot` modes end-to-end,
+        - Rejects symlink created by hostile container at `/out/screenshot.png`,
+        - Kills & removes container via `podman kill --signal SIGKILL` + `podman rm -f` +
+          confirms absence via `podman inspect` on cancel,
+        - Fails closed (`500` + `quarantined`) if `podman inspect` reports container STILL alive!
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        adapter_mod = json.dumps(str(REPO_ROOT / "broker/web_browser_adapter.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-podman-runner-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+
+            fake_podman = Path(tmpdir) / "fake-podman"
+            fake_podman.write_text(
+                textwrap.dedent(
+                    f"""#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+
+STATE_DIR = pathlib.Path({json.dumps(str(state_dir))})
+args = sys.argv[1:]
+sub = args[0] if args else ""
+
+# Log every podman invocation and environment presence of forbidden secrets!
+with (STATE_DIR / "invocations.jsonl").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "sub": sub,
+        "args": args,
+        "has_worker_token": bool(os.environ.get("WORKER_TOKEN")),
+        "has_hub_token": bool(os.environ.get("CLAUDE_PEERS_HUB_TOKEN")),
+    }}) + "\\n")
+
+def alive_file(name: str) -> pathlib.Path:
+    return STATE_DIR / f"alive_{{name}}"
+
+def sticky_file(name: str) -> pathlib.Path:
+    return STATE_DIR / f"sticky_{{name}}"
+
+if sub == "kill":
+    name = args[-1]
+    if not sticky_file(name).exists():
+        alive_file(name).unlink(missing_ok=True)
+    sys.exit(0)
+
+if sub == "rm":
+    name = args[-1]
+    if not sticky_file(name).exists():
+        alive_file(name).unlink(missing_ok=True)
+    sys.exit(0)
+
+if sub == "inspect":
+    name = args[-1]
+    if alive_file(name).exists() or sticky_file(name).exists():
+        print("true")
+        sys.exit(0)
+    sys.exit(1)
+
+if sub == "run":
+    name = ""
+    out_host_dir = ""
+    for i, a in enumerate(args):
+        if a == "--name" and i + 1 < len(args):
+            name = args[i + 1]
+        elif a == "-v" and i + 1 < len(args) and ":/out:" in args[i + 1]:
+            out_host_dir = args[i + 1].split(":/out:", 1)[0]
+    # Find pinned image and trailing v0.1.14 command args.
+    img_idx = args.index("localhost/openhubbot-web-browser:v0.1.14")
+    blood_args = args[img_idx + 1:]
+    blood_sub = blood_args[0]
+    target_url = blood_args[1]
+
+    if "/hang-clean" in target_url:
+        alive_file(name).write_text("running", encoding="utf-8")
+        for _ in range(200):
+            if not alive_file(name).exists():
+                sys.exit(137)
+            time.sleep(0.05)
+        sys.exit(0)
+
+    if "/hang-sticky" in target_url:
+        # Simulate unkillable container where `podman inspect` stays alive!
+        alive_file(name).write_text("running", encoding="utf-8")
+        sticky_file(name).write_text("sticky", encoding="utf-8")
+        time.sleep(30)
+        sys.exit(0)
+
+    if blood_sub == "markdown":
+        print(json.dumps({{
+            "url": target_url,
+            "status": 200,
+            "title": "Podman MD Title",
+            "content_type": "text/markdown; charset=utf-8",
+            "content": "# Isolated Container Markdown OK",
+            "notes": [],
+        }}))
+        sys.exit(0)
+
+    if blood_sub == "links":
+        print(json.dumps({{
+            "url": target_url,
+            "status": 200,
+            "title": "Podman Links Title",
+            "content_type": "application/json",
+            "data": [
+                {{"url": "https://public.test/one", "text": "One", "rel": "", "internal": True}},
+                {{"url": "javascript:void(0)", "text": "Bad", "rel": "", "internal": False}},
+            ],
+            "notes": [],
+        }}))
+        sys.exit(0)
+
+    if blood_sub == "screenshot":
+        out_png = pathlib.Path(out_host_dir) / "screenshot.png"
+        if "/evil-symlink" in target_url:
+            out_png.symlink_to("/etc/hosts")
+        else:
+            out_png.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x01\\x02\\x03\\x04")
+        sys.exit(0)
+
+sys.exit(2)
+"""
+                ),
+                encoding="utf-8",
+            )
+            fake_podman.chmod(fake_podman.stat().st_mode | stat.S_IXUSR)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{
+                  BloodBrowserWorkerBackend,
+                  WebObserveError,
+                  WebObserveJobRegistry,
+                  observeWebPage,
+                }} from {adapter_mod};
+                import {{ createWorkerSupervisorServer }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const FAKE_PODMAN = {json.dumps(str(fake_podman))};
+                const WORKER_TOKEN = "PODMAN_RUNNER_SUPER_SECRET_TOKEN";
+                const PROXY_URL = "http://worker:proxy-tok-999@egress-proxy:3128";
+
+                process.env.WORKER_TOKEN = WORKER_TOKEN;
+                process.env.CLAUDE_PEERS_HUB_TOKEN = "HUB_SECRET_MUST_NOT_LEAK";
+
+                const supervisor = await createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  // Default driver = podman-blood-browser-v0.1.14 (PodmanPerJobContainerRunner)!
+                  podman: {{
+                    podmanBin: FAKE_PODMAN,
+                    pinnedBrowserImage: "localhost/openhubbot-web-browser:v0.1.14",
+                    internalNetwork: "hubbot-web-internal",
+                    egressProxyIp: "10.89.0.2",
+                    httpProxy: PROXY_URL,
+                    httpsProxy: PROXY_URL,
+                  }},
+                  maxConcurrentJobs: 2,
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 450,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                const registry = new WebObserveJobRegistry(2, 60_000);
+                const backend = new BloodBrowserWorkerBackend(supervisor.url, WORKER_TOKEN, {{ cancelTimeoutMs: 2_000 }});
+                const deps = {{
+                  backend,
+                  jobRegistry: registry,
+                  ownerActorId: "hubbot",
+                  lookupFn: async () => [{{ address: "93.184.216.34", family: 4 as const }}],
+                  getRuntimeSecrets: () => ["HUB_SECRET_MUST_NOT_LEAK"],
+                  redactFn: (s: string) => s,
+                }};
+
+                try {{
+                  // 0. /health reports podman-blood-browser-v0.1.14 & per_job_container_isolation: true!
+                  const hRes = await fetch(`${{supervisor.url}}/health`, {{
+                    headers: {{ Authorization: `Bearer ${{WORKER_TOKEN}}` }},
+                  }});
+                  const h = await hRes.json();
+                  if (h.driver !== "podman-blood-browser-v0.1.14" || h.per_job_container_isolation !== true || h.synthetic_test_only !== false) {{
+                    throw new Error(`Unexpected podman /health: ${{JSON.stringify(h)}}`);
+                  }}
+
+                  // 1. All 3 modes through PodmanPerJobContainerRunner!
+                  const md = await observeWebPage({{ url: "https://public.test/md", mode: "extract_text" }}, deps);
+                  if (!md.ok || !md.content.includes("Isolated Container Markdown OK")) {{
+                    throw new Error(`Podman extract_text failed: ${{JSON.stringify(md)}}`);
+                  }}
+                  const lk = await observeWebPage({{ url: "https://public.test/lk", mode: "extract_links" }}, deps);
+                  if (!lk.ok || lk.links?.length !== 1 || lk.links[0].href !== "https://public.test/one") {{
+                    throw new Error(`Podman extract_links failed: ${{JSON.stringify(lk)}}`);
+                  }}
+                  const sh = await observeWebPage({{ url: "https://public.test/sh", mode: "screenshot" }}, deps);
+                  if (!sh.ok || !sh.screenshot_base64) {{
+                    throw new Error(`Podman screenshot failed: ${{JSON.stringify(sh)}}`);
+                  }}
+
+                  // 2. Hostile container placing a symlink at /out/screenshot.png is REJECTED!
+                  let symErr = "";
+                  try {{
+                    await observeWebPage({{ url: "https://public.test/evil-symlink", mode: "screenshot" }}, deps);
+                  }} catch (e: any) {{
+                    symErr = e?.code || "";
+                  }}
+                  if (symErr !== "worker_unavailable") {{
+                    throw new Error(`Expected worker_unavailable on hostile symlink screenshot, got ${{symErr}}`);
+                  }}
+
+                  // 3. Clean cancel calls podman kill --signal SIGKILL + podman rm -f + podman inspect (absent -> terminated: true)!
+                  const acClean = new AbortController();
+                  const pClean = observeWebPage({{ url: "https://public.test/hang-clean", timeout_ms: 8_000 }}, deps, acClean.signal);
+                  await new Promise((r) => setTimeout(r, 150));
+                  acClean.abort();
+                  let cleanErr: WebObserveError | null = null;
+                  try {{
+                    await pClean;
+                  }} catch (e) {{
+                    cleanErr = e as WebObserveError;
+                  }}
+                  if (!cleanErr || cleanErr.code !== "cancelled" || cleanErr.cancelUnconfirmed) {{
+                    throw new Error(`Expected confirmed podman cancel, got: ${{JSON.stringify(cleanErr)}}`);
+                  }}
+                  if (supervisor.quarantinedCount() !== 0 || registry.quarantinedCount() !== 0) {{
+                    throw new Error("Expected zero quarantine after confirmed podman cancel");
+                  }}
+
+                  // 4. Sticky container (`podman inspect` still reports alive) -> FAIL-CLOSED quarantine!
+                  const acSticky = new AbortController();
+                  const pSticky = observeWebPage({{ url: "https://public.test/hang-sticky", timeout_ms: 8_000 }}, deps, acSticky.signal);
+                  await new Promise((r) => setTimeout(r, 150));
+                  acSticky.abort();
+                  let stickyErr: WebObserveError | null = null;
+                  try {{
+                    await pSticky;
+                  }} catch (e) {{
+                    stickyErr = e as WebObserveError;
+                  }}
+                  if (!stickyErr || stickyErr.code !== "cancelled" || !stickyErr.cancelUnconfirmed || stickyErr.quarantinedSlots !== 1) {{
+                    throw new Error(`Expected fail-closed quarantine when podman inspect stays alive, got: ${{JSON.stringify(stickyErr)}}`);
+                  }}
+                  if (supervisor.quarantinedCount() !== 1 || registry.quarantinedCount() !== 1) {{
+                    throw new Error(`Expected quarantined=1 on both supervisor & adapter, got sup=${{supervisor.quarantinedCount()}} reg=${{registry.quarantinedCount()}}`);
+                  }}
+
+                  // 5. Inspect EVERY recorded podman invocation for isolation flags & zero WORKER_TOKEN!
+                  const invLines = fs.readFileSync(path.join(STATE_DIR, "invocations.jsonl"), "utf-8").trim().split("\\n");
+                  const invs = invLines.map((l) => JSON.parse(l));
+                  const runInvs = invs.filter((x) => x.sub === "run");
+                  if (runInvs.length < 6) throw new Error(`Expected >= 6 podman run calls, got ${{runInvs.length}}`);
+                  const seenNames = new Set<string>();
+                  const seenOutDirs = new Set<string>();
+                  for (const inv of runInvs) {{
+                    if (inv.has_worker_token || inv.has_hub_token) {{
+                      throw new Error(`Secret leaked into podman client env: ${{JSON.stringify(inv)}}`);
+                    }}
+                    const joined = inv.args.join(" ");
+                    if (joined.includes(WORKER_TOKEN) || joined.includes("HUB_SECRET_MUST_NOT_LEAK")) {{
+                      throw new Error(`Secret leaked into podman run args: ${{joined}}`);
+                    }}
+                    for (const mustHave of [
+                      "--rm",
+                      "--network hubbot-web-internal",
+                      "--dns=none",
+                      "--add-host=egress-proxy:10.89.0.2",
+                      "--read-only",
+                      "--cap-drop=ALL",
+                      "--security-opt=no-new-privileges",
+                      "--user 65534:65534",
+                      "--memory=768m",
+                      "--memory-swap=768m",
+                      "--pids-limit=128",
+                      "--cpus=1",
+                      "--tmpfs /tmp:rw,noexec,nosuid,size=64m",
+                      "BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1",
+                      "--block-private-networks",
+                    ]) {{
+                      if (!joined.includes(mustHave)) {{
+                        throw new Error(`Missing required isolation flag '${{mustHave}}' in: ${{joined}}`);
+                      }}
+                    }}
+                    const nameIdx = inv.args.indexOf("--name");
+                    const cname = inv.args[nameIdx + 1];
+                    if (!cname.startsWith("hubbot-web-job-") || seenNames.has(cname)) {{
+                      throw new Error(`Expected unique per-job container name, got ${{cname}}`);
+                    }}
+                    seenNames.add(cname);
+                    const vIdx = inv.args.indexOf("-v");
+                    const mountSpec = inv.args[vIdx + 1];
+                    if (!mountSpec.endsWith(":/out:rw,Z") || seenOutDirs.has(mountSpec)) {{
+                      throw new Error(`Expected unique per-job /out mount, got ${{mountSpec}}`);
+                    }}
+                    seenOutDirs.add(mountSpec);
+                  }}
+
+                  const sawKillSigkill = invs.some((x) => x.sub === "kill" && x.args.includes("--signal") && x.args.includes("SIGKILL"));
+                  const sawRmForce = invs.some((x) => x.sub === "rm" && x.args.includes("-f"));
+                  const sawInspect = invs.some((x) => x.sub === "inspect");
+                  if (!sawKillSigkill || !sawRmForce || !sawInspect) {{
+                    throw new Error(`Missing podman teardown sequence: kill=${{sawKillSigkill}} rm=${{sawRmForce}} inspect=${{sawInspect}}`);
+                  }}
+
+                  console.log(JSON.stringify({{ ok: true, podman_runs: runInvs.length, total_podman_calls: invs.length }}));
+                }} finally {{
+                  // Clear sticky markers before closing supervisor so teardown completes cleanly.
+                  for (const f of fs.readdirSync(STATE_DIR)) {{
+                    if (f.startsWith("sticky_") || f.startsWith("alive_")) {{
+                      fs.rmSync(path.join(STATE_DIR, f), {{ force: true }});
+                    }}
+                  }}
+                  await supervisor.close().catch(() => {{}});
+                }}
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+            self.assertGreaterEqual(data["podman_runs"], 6)
+
+    def test_adversarial_setsid_escape_prevents_false_clean_teardown_in_subprocess_mode(self) -> None:
+        """Adversarial `setsid()` escape test in `synthetic-test-only` subprocess mode:
+        Proves that when a malicious child spawns a descendant calling `os.setsid()`
+        to escape `-pgid` (leaving a live escaped process holding stdio open),
+        neither the supervisor nor the adapter falsely claims clean teardown —
+        instead the supervisor returns `500` (`terminated: false`, `state: "quarantined"`)
+        and the adapter quarantines the slot (`cancelUnconfirmed: true`, `quarantinedSlots: 1`).
+        Documents why `PodmanPerJobContainerRunner` per-job cgroup termination is
+        mandatory in isolated-VM deployment and `synthetic-test-only` is NOT a security boundary.
+        """
+        supervisor_mod = json.dumps(str(REPO_ROOT / "deploy/web-browser-worker/worker_supervisor.ts"))
+        adapter_mod = json.dumps(str(REPO_ROOT / "broker/web_browser_adapter.ts"))
+        with tempfile.TemporaryDirectory(prefix="hubbot-setsid-escape-") as tmpdir:
+            state_dir = Path(tmpdir) / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            session_root = Path(tmpdir) / "sessions"
+            session_root.mkdir(parents=True, exist_ok=True)
+
+            # Malicious child spawns an escaped `os.setsid()` process in a NEW session/PGID
+            # while keeping stdout/stderr inherited (cannot be killed by `kill(-childPid, SIGKILL)`!).
+            evil_child = Path(tmpdir) / "evil_setsid_child.py"
+            evil_child.write_text(
+                textwrap.dedent(
+                    f"""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+
+STATE_DIR = pathlib.Path({json.dumps(str(state_dir))})
+req = json.loads(sys.stdin.read() or "{{}}")
+job_id = str(req.get("job_id") or "job")
+
+# Spawn a descendant in a brand-new session (`start_new_session=True` calls `os.setsid()`),
+# escaping the parent's process group while keeping stdout/stderr pipes open!
+escaped = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout,
+    stderr=sys.stderr,
+    start_new_session=True,
+)
+(STATE_DIR / f"{{job_id}}.escaped.json").write_text(
+    json.dumps({{
+        "child_pid": os.getpid(),
+        "child_pgid": os.getpgrp(),
+        "escaped_pid": escaped.pid,
+        "escaped_pgid": os.getpgid(escaped.pid),
+    }}),
+    encoding="utf-8",
+)
+time.sleep(60)
+"""
+                ),
+                encoding="utf-8",
+            )
+            evil_child.chmod(evil_child.stat().st_mode | stat.S_IXUSR)
+
+            script = textwrap.dedent(
+                f"""
+                import fs from "node:fs";
+                import path from "node:path";
+                import {{
+                  BloodBrowserWorkerBackend,
+                  WebObserveError,
+                  WebObserveJobRegistry,
+                  observeWebPage,
+                }} from {adapter_mod};
+                import {{ createWorkerSupervisorServer }} from {supervisor_mod};
+
+                const STATE_DIR = {json.dumps(str(state_dir))};
+                const SESSION_ROOT = {json.dumps(str(session_root))};
+                const EVIL_CHILD = {json.dumps(str(evil_child))};
+                const WORKER_TOKEN = "setsid-test-token";
+
+                const supervisor = await createWorkerSupervisorServer({{
+                  listenHost: "127.0.0.1",
+                  listenPort: 0,
+                  workerToken: WORKER_TOKEN,
+                  engineDriver: "synthetic-test-only",
+                  engineBin: EVIL_CHILD,
+                  maxConcurrentJobs: 1,
+                  maxLifetimeMs: 10_000,
+                  cancelGraceMs: 350,
+                  sessionRootDir: SESSION_ROOT,
+                }});
+
+                const registry = new WebObserveJobRegistry(1, 60_000);
+                const backend = new BloodBrowserWorkerBackend(supervisor.url, WORKER_TOKEN, {{ cancelTimeoutMs: 2_000 }});
+                const deps = {{
+                  backend,
+                  jobRegistry: registry,
+                  ownerActorId: "hubbot",
+                  lookupFn: async () => [{{ address: "93.184.216.34", family: 4 as const }}],
+                  getRuntimeSecrets: () => [],
+                  redactFn: (s: string) => s,
+                }};
+
+                function isPidAlive(pid: number): boolean {{
+                  try {{
+                    process.kill(pid, 0);
+                    return true;
+                  }} catch {{
+                    return false;
+                  }}
+                }}
+
+                let escapedPid = 0;
+                try {{
+                  const ac = new AbortController();
+                  const p = observeWebPage({{ url: "https://public.test/evil-setsid", timeout_ms: 8_000 }}, deps, ac.signal);
+
+                  let info: {{ child_pid: number; child_pgid: number; escaped_pid: number; escaped_pgid: number }} | null = null;
+                  for (let i = 0; i < 60; i += 1) {{
+                    const files = fs.readdirSync(STATE_DIR).filter((f) => f.endsWith(".escaped.json"));
+                    if (files.length > 0) {{
+                      info = JSON.parse(fs.readFileSync(path.join(STATE_DIR, files[0]), "utf-8"));
+                      break;
+                    }}
+                    await new Promise((r) => setTimeout(r, 50));
+                  }}
+                  if (!info || !info.escaped_pid || info.escaped_pgid === info.child_pgid) {{
+                    throw new Error(`Expected escaped setsid descendant in a distinct PGID, got: ${{JSON.stringify(info)}}`);
+                  }}
+                  escapedPid = info.escaped_pid;
+
+                  // Abort -> triggers cancel -> supervisor SIGKILLs -childPgid,
+                  // escaped setsid() process SURVIVES -> supervisor MUST NOT falsely claim terminated: true!
+                  ac.abort();
+                  let err: WebObserveError | null = null;
+                  try {{
+                    await p;
+                  }} catch (e) {{
+                    err = e as WebObserveError;
+                  }}
+                  if (!err || err.code !== "cancelled" || !err.cancelUnconfirmed || err.quarantinedSlots !== 1) {{
+                    throw new Error(`Supervisor/adapter MUST quarantine on setsid escape, got: ${{JSON.stringify(err)}}`);
+                  }}
+                  if (!isPidAlive(escapedPid)) {{
+                    throw new Error("Expected setsid-escaped descendant to survive -pgid SIGKILL (proving subprocess mode is NOT a cgroup boundary)");
+                  }}
+                  if (supervisor.quarantinedCount() !== 1 || registry.quarantinedCount() !== 1) {{
+                    throw new Error(`Expected quarantined=1 on both supervisor & adapter, got sup=${{supervisor.quarantinedCount()}} reg=${{registry.quarantinedCount()}}`);
+                  }}
+
+                  // Cleanly kill the escaped test process so no orphan remains after the test.
+                  try {{
+                    process.kill(escapedPid, "SIGKILL");
+                  }} catch {{}}
+                  escapedPid = 0;
+
+                  console.log(JSON.stringify({{
+                    ok: true,
+                    child_pgid: info.child_pgid,
+                    escaped_pgid: info.escaped_pgid,
+                    quarantined_slots: err.quarantinedSlots,
+                  }}));
+                }} finally {{
+                  if (escapedPid > 0) {{
+                    try {{
+                      process.kill(escapedPid, "SIGKILL");
+                    }} catch {{}}
+                  }}
+                  await supervisor.close().catch(() => {{}});
+                }}
+                """
+            )
+            data = _run_bun_script(script)
+            self.assertTrue(data["ok"])
+            self.assertNotEqual(data["child_pgid"], data["escaped_pgid"])
+            self.assertEqual(data["quarantined_slots"], 1)
 
 
 class BrokerWebObserveDefaultDisabledTests(HubBotOpsTestCase):

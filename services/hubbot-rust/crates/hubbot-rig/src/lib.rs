@@ -100,8 +100,8 @@ pub use tools::{
     action_preview_lines, action_summary, action_targets_unknown_peer, approval_preflight_error,
     classify_target_peer, coalesce_actions, denial_message, evaluate_action, execute_broker_action,
     execute_broker_action_with_jobs, execute_broker_action_with_jobs_cancellable,
-    hubbot_tool_definitions, is_broker_error_result,
-    parse_peer_infos, parse_tool_call, resolve_peer, unknown_peer_target,
+    hubbot_tool_definitions, is_broker_error_result, parse_peer_infos, parse_tool_call,
+    resolve_peer, unknown_peer_target,
 };
 pub use verified_deploy::VerifiedDeployResponse;
 

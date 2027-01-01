@@ -3208,12 +3208,10 @@ fn parse_web_observe(args: &Value, name: &str) -> Result<HubBotAction, String> {
         Some(_) => {
             let value = opt_i64(args, "timeout_ms")
                 .ok_or_else(|| format!("{name}: `timeout_ms` must be an integer"))?;
-            Some(
-                value.clamp(
-                    WEB_OBSERVE_MIN_TIMEOUT_MS as i64,
-                    WEB_OBSERVE_MAX_TIMEOUT_MS as i64,
-                ) as u64,
-            )
+            Some(value.clamp(
+                WEB_OBSERVE_MIN_TIMEOUT_MS as i64,
+                WEB_OBSERVE_MAX_TIMEOUT_MS as i64,
+            ) as u64)
         }
     };
     Ok(HubBotAction::WebObserve {

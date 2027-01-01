@@ -1,30 +1,41 @@
 /**
- * Secret-less Isolated Web Browser Worker Supervisor.
+ * Isolated Web Browser Worker Supervisor (Layer 1 Controller).
  *
  * ZERO imports of Hub DB, Hub tokens, or Hub admin routes.
- * Designed to run inside an unprivileged `--internal` container (`USER 65534:65534`)
- * with outbound access ONLY through the standalone `web_egress_proxy.ts` over
- * `HTTP_PROXY` / `HTTPS_PROXY` (`NO_PROXY=""`).
  *
- * Implements the strict narrow worker HTTP contract:
- *   - `GET /health`               (constant-time Bearer auth; reports job counts)
- *   - `POST /v1/observe`          (constant-time Bearer auth; idempotent by
- *                                  `(job_id, job_session_id, owner_actor_id)`;
- *                                  409 on mismatched owner/session; isolated
- *                                  `env -i` child process group with hard wall
- *                                  TTL and bounded stdout)
- *   - `POST /v1/jobs/:id/cancel`  (constant-time Bearer auth + owner/session
- *                                  correlation; SIGKILLs entire child process
- *                                  group and returns `terminated: true` ONLY
- *                                  after child exit is actually observed, or
- *                                  500 `terminated: false` + slot quarantine)
+ * 3-Layer Secret-Less Isolated-VM Topology:
+ *   - Layer 1 (THIS process): Runs in a dedicated controller namespace/UID on
+ *     the isolated VM OUTSIDE every browser container! Holds `WORKER_TOKEN` and
+ *     spawns ephemeral per-job browser containers via `PodmanPerJobContainerRunner`.
+ *     NEVER reachable from `hubbot-web-internal`!
+ *   - Layer 2 (`egress-proxy` container): Dual-homed bridge between
+ *     `hubbot-web-internal` (`egress-proxy:3128`) and `hubbot-web-outbound`
+ *     (`env -i`, zero Hub secrets).
+ *   - Layer 3 (Ephemeral per-job `blood-browser v0.1.14` container): Minimal
+ *     secret-less single-job image (`USER 65534:65534`, NO Bun, NO supervisor,
+ *     NO `WORKER_TOKEN`, NO listening port) attached ONLY to `hubbot-web-internal`
+ *     with `--dns=none`, separate PID/mount/network/cgroup namespace per job,
+ *     and killed via `podman kill --signal SIGKILL` + `podman rm -f` + verified
+ *     absence via `podman inspect` (killing the entire per-job cgroup including
+ *     any `setsid()`-escaped descendants!).
+ *
+ * Exact `blood-browser v0.1.14` (`f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa`)
+ * CLI mapping verified against upstream `pkg/app/cli.blood`, `pkg/app/api.blood`,
+ * `pkg/app/job.blood`, `pkg/app/render.blood`, and `pkg/extract/extract.blood`:
+ *   - `extract_text`  -> `markdown <url> --block-private-networks --timeout <ms> [--proxy <url>] --json`
+ *   - `extract_links` -> `links <url> --block-private-networks --timeout <ms> [--proxy <url>] --json`
+ *   - `screenshot`    -> `screenshot <url> -o <out.png> --format png --block-private-networks --timeout <ms> [--proxy <url>]`
+ *
+ * Synthetic test driver (`WEB_WORKER_ENGINE_DRIVER=synthetic-test-only`) is
+ * STRICTLY opt-in for local contract tests without a Podman daemon — NEVER the
+ * default, NOT real-engine E2E, and NOT a container/cgroup security boundary!
  *
  * Zero raw URL path logging: logs ONLY `scheme + host + port + path_hash`
  * (first 8 hex chars of SHA-256(pathname)) — NEVER raw pathname or `?query`.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -37,6 +48,17 @@ export const SUPERVISOR_ALLOWED_MODES = [
 ] as const;
 
 export type SupervisorObserveMode = (typeof SUPERVISOR_ALLOWED_MODES)[number];
+
+export type WorkerEngineDriver =
+  | "podman-blood-browser-v0.1.14"
+  | "blood-browser-v0.1.14"
+  | "synthetic-test-only";
+
+export const DEFAULT_ENGINE_DRIVER: WorkerEngineDriver = "podman-blood-browser-v0.1.14";
+export const MAX_SCREENSHOT_BYTES = 512 * 1024; // 512 KiB strict cap
+export const MAX_EXTRACTED_LINKS = 100;
+export const MAX_LINK_TEXT_CHARS = 200;
+export const PNG_MAGIC_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const ALLOWED_OBSERVE_KEYS = new Set([
   "job_id",
@@ -57,18 +79,24 @@ const ALLOWED_CANCEL_KEYS = new Set([
 ]);
 
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_CONTAINER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/;
+const SAFE_NET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$/;
+const SAFE_IP_RE = /^[0-9A-Fa-f:.]{3,64}$/;
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
-const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB
+const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB stdout cap
 const DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
 const DEFAULT_MAX_CONCURRENT_JOBS = 2;
 const DEFAULT_MAX_LIFETIME_MS = 25_000;
 const DEFAULT_CANCEL_GRACE_MS = 2_000;
 const MAX_HISTORY_ENTRIES = 256;
 const HISTORY_TTL_MS = 5 * 60_000;
+const CONTAINER_SCREENSHOT_PATH = "/out/screenshot.png";
 
 export interface SupervisorAuditEvent {
   ts: string;
   event: string;
+  driver?: WorkerEngineDriver;
+  synthetic_test_only?: boolean;
   job_id?: string;
   job_session_id?: string;
   owner_actor_id?: string;
@@ -85,11 +113,88 @@ export interface SupervisorAuditEvent {
   quarantined_jobs?: number;
 }
 
+export interface BloodBrowserV0114CommandRequest {
+  url: string;
+  mode: SupervisorObserveMode;
+  timeoutMs: number;
+  maxChars?: number;
+}
+
+export interface BloodBrowserV0114CommandOptions {
+  screenshotOutputPath?: string;
+  httpProxy?: string;
+  httpsProxy?: string;
+  /** Optional explicit proxy URL override for `--proxy`; defaults to `httpsProxy || httpProxy`. */
+  proxyUrl?: string;
+  homeDir?: string;
+  childPathEnv?: string;
+}
+
+export interface BloodBrowserV0114CommandSpec {
+  subcommand: "markdown" | "links" | "screenshot";
+  args: string[];
+  env: Record<string, string>;
+  screenshotOutputPath?: string;
+  usesJsonEnvelope: boolean;
+}
+
+export interface ParsedBloodBrowserLink {
+  href: string;
+  text: string;
+}
+
+export type ParsedBloodBrowserOutput =
+  | {
+      ok: true;
+      final_url: string;
+      title: string;
+      text?: string;
+      links?: ParsedBloodBrowserLink[];
+      screenshot_base64?: string;
+      byte_length?: number;
+      truncated?: boolean;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      message?: string;
+    };
+
+export interface PodmanPerJobRunConfig {
+  podmanBin?: string;
+  pinnedBrowserImage: string;
+  internalNetwork: string;
+  egressProxyIp: string;
+  httpProxy?: string;
+  httpsProxy?: string;
+  memoryLimit?: string;
+  pidsLimit?: number;
+  cpus?: string;
+  tmpfsSpec?: string;
+  containerUser?: string;
+}
+
 export interface WorkerSupervisorOptions {
   listenHost?: string;
   listenPort?: number;
   workerToken: string;
+  /**
+   * Execution driver:
+   * - `"podman-blood-browser-v0.1.14"` (DEFAULT): per-job ephemeral rootless
+   *   Podman container running pinned `blood-browser v0.1.14` in its own
+   *   PID/mount/net/cgroup namespace.
+   * - `"blood-browser-v0.1.14"`: direct CLI adapter subprocess (contract tests
+   *   only; NOT a container/cgroup security boundary).
+   * - `"synthetic-test-only"`: explicit opt-in synthetic harness for local
+   *   contract tests without Podman (NEVER the default; NOT real-engine E2E!).
+   */
+  engineDriver?: WorkerEngineDriver;
+  /** Required for `podman-blood-browser-v0.1.14` driver (default). */
+  podman?: Partial<PodmanPerJobRunConfig>;
+  /** Binary path for `blood-browser-v0.1.14` or `synthetic-test-only` drivers. */
   engineBin?: string;
+  /** Prefix args (e.g. `["run", "synthetic.ts", "--"]`) for `synthetic-test-only` or local shim. */
   engineArgs?: string[];
   engineName?: string;
   httpProxy?: string;
@@ -108,6 +213,7 @@ export interface WorkerSupervisorHandle {
   host: string;
   port: number;
   url: string;
+  driver: WorkerEngineDriver;
   activeCount: () => number;
   quarantinedCount: () => number;
   close: () => Promise<void>;
@@ -118,21 +224,29 @@ interface ObserveHttpOutcome {
   body: Record<string, unknown>;
 }
 
-interface ActiveJobEntry {
+interface ValidatedObserveRequest {
+  jobId: string;
+  jobSessionId: string;
+  ownerActorId: string;
+  url: string;
+  mode: SupervisorObserveMode;
+  maxChars: number;
+  timeoutMs: number;
+}
+
+interface RunningJobHandle {
   jobId: string;
   jobSessionId: string;
   ownerActorId: string;
   mode: SupervisorObserveMode;
   startedAtMs: number;
   sessionDir: string;
-  child: ChildProcess;
+  containerName?: string;
   pid: number;
-  exitObserved: boolean;
-  exitPromise: Promise<void>;
+  isExitObserved: () => boolean;
   resultPromise: Promise<ObserveHttpOutcome>;
-  cancelRequested: boolean;
-  timedOut: boolean;
   killTrigger: (reason: "cancel" | "timeout" | "oversized" | "shutdown") => Promise<boolean>;
+  verifyTerminated: () => Promise<boolean>;
 }
 
 interface QuarantinedJobEntry {
@@ -140,9 +254,10 @@ interface QuarantinedJobEntry {
   jobSessionId: string;
   ownerActorId: string;
   pid: number;
+  containerName?: string;
   sessionDir: string;
   quarantinedAtMs: number;
-  exitObserved: () => boolean;
+  verifyTerminated: () => Promise<boolean>;
 }
 
 interface CompletedJobRecord {
@@ -216,6 +331,699 @@ export function buildIsolatedJobChildEnv(params: {
   return env;
 }
 
+/**
+ * Build the minimal controller env used ONLY to invoke the local `podman` CLI.
+ * Strips `WORKER_TOKEN` and all Hub secrets while retaining rootless Podman
+ * socket/runtime vars (`PATH`, `HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+ * `CONTAINER_HOST`).
+ */
+export function buildMinimalPodmanClientEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: sourceEnv.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: sourceEnv.HOME || os.homedir() || "/tmp",
+    LANG: "C.UTF-8",
+    TZ: "UTC",
+  };
+  for (const key of [
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CONTAINER_HOST",
+    "CONTAINERS_CONF",
+    "CONTAINERS_STORAGE_CONF",
+  ]) {
+    const val = sourceEnv[key];
+    if (typeof val === "string" && val.length > 0) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
+/**
+ * Build the exact verified `blood-browser v0.1.14` CLI command & environment.
+ *
+ * Verified against upstream `context-dot-dev/blood-browser` tag `v0.1.14`
+ * (`f0302b6f00984a7d9acc06bffe0abf56ca9d5ffa`), `pkg/app/cli.blood`,
+ * `pkg/app/api.blood`, `pkg/app/job.blood`, `pkg/app/render.blood`, and
+ * `pkg/app/update_notice.blood`:
+ *   - Subcommands (`what_of`): `markdown`, `links`, `screenshot`
+ *   - Verified flags (`page_spec_with_intro`):
+ *     * `--block-private-networks` (sets `allow_private = false`, `allow_file = false`)
+ *     * `--timeout <ms>` (timeout in ms, `1..=3600000`)
+ *     * `--proxy <url>` (HTTP(S)/SOCKS5 proxy URL when configured)
+ *     * `--json` (for `markdown` & `links` stdout envelope; NEVER with `screenshot -o`
+ *       because `emit()` writes JSON into `-o` when `--json` is enabled!)
+ *     * `-o <path>` + `--format png` (for `screenshot` raw PNG file output)
+ *   - Verified env:
+ *     * `BLOOD_BROWSER_NO_UPDATE_NOTIFIER=1` (checked in `maybe_offer_update`)
+ *     * `HTTP_PROXY` / `HTTPS_PROXY`, `NO_PROXY=""`, `TZ=UTC`, `LANG=C.UTF-8`
+ *     * ZERO `WORKER_TOKEN` or Hub secrets
+ */
+export function buildBloodBrowserV0114Command(
+  req: BloodBrowserV0114CommandRequest,
+  opts: BloodBrowserV0114CommandOptions = {},
+): BloodBrowserV0114CommandSpec {
+  const rawUrl = String(req.url ?? "").trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid URL for blood-browser v0.1.14 command");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("blood-browser v0.1.14 adapter allows http/https URLs only");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("blood-browser v0.1.14 adapter disallows embedded URL credentials");
+  }
+  const normalizedUrl = parsed.toString();
+  if (normalizedUrl.startsWith("-") || /[\r\n\0]/.test(normalizedUrl)) {
+    throw new Error("Unsafe URL for blood-browser v0.1.14 CLI");
+  }
+
+  const timeoutMs = Math.max(1_000, Math.min(60_000, Math.floor(Number(req.timeoutMs) || 15_000)));
+  const httpProxy = (opts.httpProxy ?? "").trim() || undefined;
+  const httpsProxy = (opts.httpsProxy ?? "").trim() || undefined;
+  const proxyUrl = (opts.proxyUrl ?? httpsProxy ?? httpProxy ?? "").trim() || undefined;
+
+  const commonFlags: string[] = [
+    "--block-private-networks",
+    "--timeout",
+    String(timeoutMs),
+  ];
+  if (proxyUrl) {
+    commonFlags.push("--proxy", proxyUrl);
+  }
+
+  const env = buildIsolatedJobChildEnv({
+    sessionDir: opts.homeDir || "/tmp",
+    httpProxy: httpProxy ?? proxyUrl,
+    httpsProxy: httpsProxy ?? proxyUrl,
+    childPathEnv: opts.childPathEnv,
+  });
+
+  if (req.mode === "extract_text") {
+    return {
+      subcommand: "markdown",
+      args: ["markdown", normalizedUrl, ...commonFlags, "--json"],
+      env,
+      usesJsonEnvelope: true,
+    };
+  }
+  if (req.mode === "extract_links") {
+    return {
+      subcommand: "links",
+      args: ["links", normalizedUrl, ...commonFlags, "--json"],
+      env,
+      usesJsonEnvelope: true,
+    };
+  }
+  if (req.mode === "screenshot") {
+    const outPath = (opts.screenshotOutputPath ?? CONTAINER_SCREENSHOT_PATH).trim();
+    if (!outPath || outPath === "-" || outPath.startsWith("-") || /[\r\n\0]/.test(outPath)) {
+      throw new Error("screenshot mode requires a safe non-stdout output file path");
+    }
+    return {
+      subcommand: "screenshot",
+      args: [
+        "screenshot",
+        normalizedUrl,
+        "-o",
+        outPath,
+        "--format",
+        "png",
+        ...commonFlags,
+      ],
+      env,
+      screenshotOutputPath: outPath,
+      usesJsonEnvelope: false,
+    };
+  }
+
+  throw new Error(`Unsupported mode for blood-browser v0.1.14: ${String(req.mode)}`);
+}
+
+function mapBloodBrowserFailCode(
+  code: string,
+  exitCode?: number | null,
+): { status: number; error: string } {
+  const normalized = code.trim().toLowerCase();
+  if (normalized === "blocked") {
+    return { status: 422, error: "private_address_blocked" };
+  }
+  if (normalized === "timeout" || exitCode === 5) {
+    return { status: 504, error: "worker_timeout" };
+  }
+  if (normalized === "too_large") {
+    return { status: 413, error: "response_too_large" };
+  }
+  if (normalized === "bad_url") {
+    return { status: 400, error: "invalid_url" };
+  }
+  if (normalized === "bad_request" || exitCode === 2) {
+    return { status: 400, error: "invalid_request" };
+  }
+  return { status: 503, error: "worker_unavailable" };
+}
+
+function extractStderrBloodFailCode(stderrText: string): string {
+  // Upstream `cli.blood` emits: `blood-browser: page 1: <fail_code>: <message>`
+  const match = /blood-browser:\s*page\s+\d+:\s*([a-z_]+)\s*:/i.exec(stderrText);
+  return match ? match[1].toLowerCase() : "";
+}
+
+function validateFinalUrlFromEngine(raw: unknown, fallbackUrl: string): string {
+  if (typeof raw !== "string" || !raw.trim()) return fallbackUrl;
+  try {
+    const parsed = new URL(raw.trim());
+    if (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username &&
+      !parsed.password
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    /* Fall through to fallbackUrl. */
+  }
+  return fallbackUrl;
+}
+
+function normalizeHttpHttpsLinkHref(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.toString();
+}
+
+function boundExtractedLinks(
+  rawEntries: unknown[],
+  maxChars: number,
+): { links: ParsedBloodBrowserLink[]; truncated: boolean } {
+  const out: ParsedBloodBrowserLink[] = [];
+  const seen = new Set<string>();
+  const charBudget = Math.max(200, Math.min(3800, Math.floor(maxChars || 2400)));
+  let usedChars = 0;
+  let truncated = false;
+
+  for (const item of rawEntries) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    // Exact v0.1.14 `extract.Link` uses `url`; also accept `href` if normalized upstream.
+    const href = normalizeHttpHttpsLinkHref(rec.url ?? rec.href);
+    if (!href) continue;
+    if (seen.has(href)) continue;
+    const rawText = typeof rec.text === "string" ? rec.text.replace(/\s+/g, " ").trim() : "";
+    const text = rawText.slice(0, MAX_LINK_TEXT_CHARS);
+    const entryCost = href.length + text.length + 12;
+    if (out.length >= MAX_EXTRACTED_LINKS || (out.length > 0 && usedChars + entryCost > charBudget)) {
+      truncated = true;
+      break;
+    }
+    seen.add(href);
+    out.push({ href, text });
+    usedChars += entryCost;
+  }
+  return { links: out, truncated };
+}
+
+function readVerifiedPngScreenshotFile(
+  screenshotPath: string,
+): { ok: true; base64: string; byteLength: number } | { ok: false; status: number; error: string } {
+  if (!screenshotPath || !screenshotPath.trim()) {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  // 1. lstat check FIRST: reject symlinks and non-regular files (FIFO/socket/dir/device)!
+  let lstatInfo: fs.Stats;
+  try {
+    lstatInfo = fs.lstatSync(screenshotPath);
+  } catch {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+  if (lstatInfo.isSymbolicLink() || !lstatInfo.isFile()) {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+  if (lstatInfo.size > MAX_SCREENSHOT_BYTES) {
+    return { ok: false, status: 413, error: "response_too_large" };
+  }
+  if (lstatInfo.size < PNG_MAGIC_BYTES.length) {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  // 2. Open with O_NOFOLLOW (when available) to prevent TOCTOU symlink swap!
+  const openFlags =
+    fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(screenshotPath, openFlags);
+  } catch {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  try {
+    const fstatInfo = fs.fstatSync(fd);
+    if (!fstatInfo.isFile()) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    if (fstatInfo.size > MAX_SCREENSHOT_BYTES) {
+      return { ok: false, status: 413, error: "response_too_large" };
+    }
+    if (fstatInfo.size < PNG_MAGIC_BYTES.length) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+
+    // Read up to MAX_SCREENSHOT_BYTES + 1 bytes to guard against concurrent growth.
+    const maxRead = MAX_SCREENSHOT_BYTES + 1;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.allocUnsafe(Math.min(65_536, maxRead));
+    while (true) {
+      const n = fs.readSync(fd, scratch, 0, Math.min(scratch.length, maxRead - total), null);
+      if (n <= 0) break;
+      total += n;
+      if (total > MAX_SCREENSHOT_BYTES) {
+        return { ok: false, status: 413, error: "response_too_large" };
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    const buf = Buffer.concat(chunks, total);
+    if (buf.length < PNG_MAGIC_BYTES.length) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    if (!buf.subarray(0, PNG_MAGIC_BYTES.length).equals(PNG_MAGIC_BYTES)) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    return { ok: true, base64: buf.toString("base64"), byteLength: buf.length };
+  } catch {
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* Best effort close. */
+    }
+  }
+}
+
+/**
+ * Parse exact `blood-browser v0.1.14` output for `extract_text` (`markdown`),
+ * `extract_links` (`links`), and `screenshot` (`screenshot -o <file>`).
+ *
+ * Handles:
+ *   - `v0.1.14` `--json` error envelope `{"error":{"code":"...","message":"..."}}`
+ *   - `extract_text`: `v0.1.14` `--json` envelope (`{ url, status, title, content_type, content }`)
+ *     OR raw `markdown` UTF-8 stdout, bounded to `maxChars`
+ *   - `extract_links`: `v0.1.14` `--json` envelope (`{ url, status, title, data: Link[] }`)
+ *     OR raw `links` JSON array (`[{ url, text, rel, internal }]`), mapped into
+ *     bounded `{ href, text }[]` filtered strictly to `http:` / `https:` only
+ *   - `screenshot`: validates `screenshotPath` via `lstat` (non-symlink regular
+ *     file) + `O_NOFOLLOW`, PNG magic bytes, and `<= 512 KiB` cap before base64
+ */
+export function parseBloodBrowserV0114Output(
+  mode: SupervisorObserveMode,
+  stdout: string,
+  screenshotPath: string | undefined,
+  maxChars: number,
+  fallbackUrl = "",
+): ParsedBloodBrowserOutput {
+  const safeMaxChars = Math.max(200, Math.min(3800, Math.floor(Number(maxChars) || 2400)));
+  const trimmed = String(stdout ?? "").trim();
+
+  // Check if stdout is a v0.1.14 JSON error envelope first.
+  if (trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (obj && typeof obj === "object" && !Array.isArray(obj) && obj.error && typeof obj.error === "object") {
+        const errObj = obj.error as Record<string, unknown>;
+        const code = typeof errObj.code === "string" ? errObj.code : "";
+        const mapped = mapBloodBrowserFailCode(code);
+        return { ok: false, status: mapped.status, error: mapped.error };
+      }
+    } catch {
+      /* Not JSON; handled below per mode. */
+    }
+  }
+
+  if (mode === "screenshot") {
+    const png = readVerifiedPngScreenshotFile(screenshotPath ?? "");
+    if (!png.ok) {
+      return { ok: false, status: png.status, error: png.error };
+    }
+    return {
+      ok: true,
+      final_url: validateFinalUrlFromEngine(undefined, fallbackUrl),
+      title: "",
+      screenshot_base64: png.base64,
+      byte_length: png.byteLength,
+    };
+  }
+
+  if (mode === "extract_text") {
+    // Prefer exact v0.1.14 `--json` envelope if present (`{ url, status, title, content_type, content }`).
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          typeof parsed.content === "string" &&
+          typeof parsed.content_type === "string"
+        ) {
+          const fullText = parsed.content;
+          const truncated = fullText.length > safeMaxChars;
+          return {
+            ok: true,
+            final_url: validateFinalUrlFromEngine(parsed.url, fallbackUrl),
+            title: typeof parsed.title === "string" ? parsed.title : "",
+            text: truncated ? fullText.slice(0, safeMaxChars) : fullText,
+            truncated,
+          };
+        }
+      } catch {
+        /* Treat as raw Markdown stdout below. */
+      }
+    }
+    const rawMarkdown = String(stdout ?? "");
+    const truncated = rawMarkdown.length > safeMaxChars;
+    return {
+      ok: true,
+      final_url: validateFinalUrlFromEngine(undefined, fallbackUrl),
+      title: "",
+      text: truncated ? rawMarkdown.slice(0, safeMaxChars) : rawMarkdown,
+      truncated,
+    };
+  }
+
+  if (mode === "extract_links") {
+    if (!trimmed) {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, status: 502, error: "worker_unavailable" };
+    }
+
+    // Case 1: raw `blood-browser links <url>` output -> JSON array of `extract.Link`.
+    if (Array.isArray(parsed)) {
+      const bounded = boundExtractedLinks(parsed, safeMaxChars);
+      return {
+        ok: true,
+        final_url: validateFinalUrlFromEngine(undefined, fallbackUrl),
+        title: "",
+        links: bounded.links,
+        truncated: bounded.truncated,
+      };
+    }
+
+    // Case 2: `blood-browser links <url> --json` envelope -> `{ url, title, data: Link[] }`.
+    if (parsed && typeof parsed === "object") {
+      const envObj = parsed as Record<string, unknown>;
+      if (Array.isArray(envObj.data)) {
+        const bounded = boundExtractedLinks(envObj.data, safeMaxChars);
+        return {
+          ok: true,
+          final_url: validateFinalUrlFromEngine(envObj.url, fallbackUrl),
+          title: typeof envObj.title === "string" ? envObj.title : "",
+          links: bounded.links,
+          truncated: bounded.truncated,
+        };
+      }
+    }
+
+    return { ok: false, status: 502, error: "worker_unavailable" };
+  }
+
+  return { ok: false, status: 400, error: "mode_not_allowed" };
+}
+
+/**
+ * Derive a deterministic, safe Podman container name for a single ephemeral job.
+ */
+export function makeSafePerJobContainerName(jobId: string, nonce?: string): string {
+  const safeId = jobId
+    .replace(/[^A-Za-z0-9_.-]/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 64) || "job";
+  const suffix = (nonce ?? randomBytes(4).toString("hex"))
+    .replace(/[^A-Za-z0-9]/g, "")
+    .slice(0, 12);
+  const name = `hubbot-web-job-${safeId}${suffix ? `-${suffix}` : ""}`.slice(0, 120);
+  if (!SAFE_CONTAINER_NAME_RE.test(name)) {
+    throw new Error("Invalid per-job container name");
+  }
+  return name;
+}
+
+/**
+ * Build the exact `podman run` argv for Layer-3 per-job ephemeral browser execution.
+ *
+ * Security invariants enforced on EVERY job container:
+ *   - `--rm` + unique `--name hubbot-web-job-<safeJobId>-<nonce>`
+ *   - `--network <internalNetwork>` ONLY (zero outbound net, zero host net, zero supervisor access!)
+ *   - `--dns=none` + `--add-host=egress-proxy:<egressProxyIp>`
+ *   - `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`
+ *   - `--user 65534:65534`
+ *   - `--memory=768m`, `--memory-swap=768m`, `--pids-limit=128`, `--cpus=1`
+ *   - `--tmpfs /tmp:rw,noexec,nosuid,size=64m`
+ *   - `-v <hostOutDir>:/out:rw,Z` (private ephemeral per-job output dir ONLY)
+ *   - ZERO `WORKER_TOKEN`, ZERO Hub secrets in container args or `--env`
+ *   - Pinned browser image ONLY (`:latest` rejected fail-closed)
+ *   - Exact `blood-browser v0.1.14` CLI args appended after the image
+ */
+export function buildPodmanPerJobRunArgs(params: {
+  containerName: string;
+  config: PodmanPerJobRunConfig;
+  hostOutDir: string;
+  bloodCmd: BloodBrowserV0114CommandSpec;
+}): string[] {
+  const { containerName, config, hostOutDir, bloodCmd } = params;
+  if (!SAFE_CONTAINER_NAME_RE.test(containerName)) {
+    throw new Error("Unsafe Podman container name");
+  }
+  const internalNetwork = String(config.internalNetwork ?? "").trim();
+  if (!SAFE_NET_NAME_RE.test(internalNetwork)) {
+    throw new Error("PodmanPerJobContainerRunner requires a valid internalNetwork");
+  }
+  const egressProxyIp = String(config.egressProxyIp ?? "").trim();
+  if (!SAFE_IP_RE.test(egressProxyIp)) {
+    throw new Error("PodmanPerJobContainerRunner requires a valid egressProxyIp");
+  }
+  const pinnedImage = String(config.pinnedBrowserImage ?? "").trim();
+  if (!pinnedImage || pinnedImage.endsWith(":latest") || /\s/.test(pinnedImage)) {
+    throw new Error("PodmanPerJobContainerRunner requires a pinned browser image (no :latest)");
+  }
+  if (!hostOutDir || /[:,\r\n\0]/.test(hostOutDir)) {
+    throw new Error("Unsafe per-job output directory path for Podman bind mount");
+  }
+
+  const memoryLimit = (config.memoryLimit ?? "768m").trim() || "768m";
+  const pidsLimit = Math.max(16, Math.min(512, Math.floor(config.pidsLimit ?? 128)));
+  const cpus = (config.cpus ?? "1").trim() || "1";
+  const tmpfsSpec = (config.tmpfsSpec ?? "/tmp:rw,noexec,nosuid,size=64m").trim();
+  const containerUser = (config.containerUser ?? "65534:65534").trim() || "65534:65534";
+
+  const args: string[] = [
+    "run",
+    "--rm",
+    "--name",
+    containerName,
+    "--network",
+    internalNetwork,
+    "--dns=none",
+    `--add-host=egress-proxy:${egressProxyIp}`,
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--user",
+    containerUser,
+    `--memory=${memoryLimit}`,
+    `--memory-swap=${memoryLimit}`,
+    `--pids-limit=${pidsLimit}`,
+    `--cpus=${cpus}`,
+    "--tmpfs",
+    tmpfsSpec,
+    "-v",
+    `${hostOutDir}:/out:rw,Z`,
+  ];
+
+  // Pass ONLY explicit minimal env vars — NEVER WORKER_TOKEN or parent env!
+  const allowedContainerEnvKeys = [
+    "BLOOD_BROWSER_NO_UPDATE_NOTIFIER",
+    "LANG",
+    "TZ",
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "NO_PROXY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+  ];
+  for (const key of allowedContainerEnvKeys) {
+    if (Object.prototype.hasOwnProperty.call(bloodCmd.env, key)) {
+      args.push("--env", `${key}=${bloodCmd.env[key]}`);
+    }
+  }
+
+  args.push(pinnedImage, ...bloodCmd.args);
+  return args;
+}
+
+async function runPodmanControlCommand(
+  podmanBin: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const proc = spawn(podmanBin, args, {
+      env: buildMinimalPodmanClientEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let done = false;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      if (done) return;
+      timedOut = true;
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        /* Best effort. */
+      }
+    }, Math.max(100, timeoutMs));
+
+    proc.stdout?.on("data", (d: Buffer | string) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d);
+      if (outBytes + b.length <= 16_384) {
+        outBytes += b.length;
+        outChunks.push(b);
+      }
+    });
+    proc.stderr?.on("data", (d: Buffer | string) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d);
+      if (errBytes + b.length <= 16_384) {
+        errBytes += b.length;
+        errChunks.push(b);
+      }
+    });
+
+    const finish = (code: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({
+        code,
+        stdout: Buffer.concat(outChunks).toString("utf-8"),
+        stderr: Buffer.concat(errChunks).toString("utf-8"),
+        timedOut,
+      });
+    };
+    proc.once("error", () => finish(127));
+    proc.once("close", (code) => finish(code));
+  });
+}
+
+/**
+ * Layer-1 Controller Runner that launches each observation job inside a
+ * fresh ephemeral Layer-3 rootless Podman container (separate PID, mount,
+ * network, and cgroup namespace per job).
+ *
+ * On cancel/timeout/oversized/shutdown, executes:
+ *   1. `podman kill --signal SIGKILL <containerName>` (kills ENTIRE per-job cgroup,
+ *      including any `setsid()`-escaped descendants!)
+ *   2. `podman rm -f <containerName>`
+ *   3. `podman inspect <containerName>` verification — returns `true` ONLY when
+ *      `podman inspect` exits non-zero (confirmed container absence!). Otherwise
+ *      returns `false` so the supervisor quarantines the slot fail-closed.
+ */
+export class PodmanPerJobContainerRunner {
+  readonly podmanBin: string;
+  readonly config: PodmanPerJobRunConfig;
+
+  constructor(config: PodmanPerJobRunConfig) {
+    this.podmanBin = (config.podmanBin ?? process.env.PODMAN_BIN ?? "podman").trim() || "podman";
+    this.config = { ...config, podmanBin: this.podmanBin };
+    // Fail-closed config validation up front.
+    buildPodmanPerJobRunArgs({
+      containerName: "hubbot-web-job-preflight",
+      config: this.config,
+      hostOutDir: "/tmp/preflight-out",
+      bloodCmd: buildBloodBrowserV0114Command(
+        { url: "https://example.com", mode: "extract_text", timeoutMs: 5000 },
+        { httpProxy: this.config.httpProxy, httpsProxy: this.config.httpsProxy, homeDir: "/tmp" },
+      ),
+    });
+  }
+
+  async killAndVerifyContainerAbsent(
+    containerName: string,
+    graceMs: number,
+  ): Promise<boolean> {
+    const deadline = Date.now() + Math.max(150, graceMs);
+    const stepTimeout = Math.max(150, Math.min(1_000, Math.floor(graceMs / 2)));
+
+    // 1. Kill entire per-job cgroup via SIGKILL.
+    await runPodmanControlCommand(
+      this.podmanBin,
+      ["kill", "--signal", "SIGKILL", containerName],
+      stepTimeout,
+    );
+    // 2. Force-remove container metadata & storage.
+    await runPodmanControlCommand(
+      this.podmanBin,
+      ["rm", "-f", containerName],
+      stepTimeout,
+    );
+
+    // 3. Verify container absence via `podman inspect` (fail-closed: must exit non-zero!).
+    while (true) {
+      const remaining = Math.max(100, deadline - Date.now());
+      const inspect = await runPodmanControlCommand(
+        this.podmanBin,
+        ["inspect", "--format", "{{.State.Running}}", containerName],
+        Math.min(500, remaining),
+      );
+      if (!inspect.timedOut && inspect.code !== 0) {
+        return true;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      // Retry SIGKILL + rm -f if container was still present.
+      await runPodmanControlCommand(
+        this.podmanBin,
+        ["kill", "--signal", "SIGKILL", containerName],
+        Math.min(300, Math.max(100, deadline - Date.now())),
+      );
+      await runPodmanControlCommand(
+        this.podmanBin,
+        ["rm", "-f", containerName],
+        Math.min(300, Math.max(100, deadline - Date.now())),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+}
+
 async function readJsonBodyBounded(
   req: http.IncomingMessage,
   maxBytes: number,
@@ -273,7 +1081,18 @@ function isProcessGroupAlive(pid: number): boolean {
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ESRCH") return false;
-    // EPERM or other unexpected error: treat conservatively as alive.
+    return true;
+  }
+}
+
+function isSinglePidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ESRCH") return false;
     return true;
   }
 }
@@ -285,6 +1104,11 @@ function killProcessGroupSigkill(child: ChildProcess, pid: number): void {
     } catch {
       /* Process group may already have exited; still try direct kill below. */
     }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* Direct child may already have exited. */
+    }
   }
   try {
     child.kill("SIGKILL");
@@ -293,28 +1117,44 @@ function killProcessGroupSigkill(child: ChildProcess, pid: number): void {
   }
 }
 
-async function waitForProcessGroupExit(
-  exitPromise: Promise<void>,
+/**
+ * Wait for BOTH full stdio `close` (catches `setsid()`-escaped descendants that
+ * still hold inherited pipe FDs open!) AND zero remaining processes in `-pid`
+ * and `pid`.
+ *
+ * SECURITY NOTE: Even stdio-close observation is NOT a complete OS security
+ * boundary against a hostile child that calls `setsid()` and closes all FDs
+ * (daemonization). That is why `PodmanPerJobContainerRunner` (separate PID
+ * namespace + cgroup v2 termination + `podman inspect` verification) is
+ * MANDATORY for real isolated-VM execution, and `synthetic-test-only`
+ * subprocess mode is strictly a local contract harness!
+ */
+async function waitForSubprocessFullClose(
+  closePromise: Promise<void>,
   pid: number,
   graceMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + Math.max(50, graceMs);
-  const exited = await Promise.race<boolean>([
-    exitPromise.then(() => true),
+  const closed = await Promise.race<boolean>([
+    closePromise.then(() => true),
     new Promise<boolean>((resolve) => setTimeout(() => resolve(false), Math.max(50, graceMs))),
   ]);
-  if (!exited) return false;
-  // Also ensure no detached grandchild remains alive in the killed process group.
+  if (!closed) return false;
   while (Date.now() < deadline) {
-    if (!isProcessGroupAlive(pid)) return true;
+    if (!isProcessGroupAlive(pid) && !isSinglePidAlive(pid)) return true;
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
       /* Best effort. */
     }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* Best effort. */
+    }
     await new Promise((r) => setTimeout(r, 25));
   }
-  return !isProcessGroupAlive(pid);
+  return !isProcessGroupAlive(pid) && !isSinglePidAlive(pid);
 }
 
 function disposeSessionDir(sessionDir: string): void {
@@ -328,15 +1168,7 @@ function disposeSessionDir(sessionDir: string): void {
 function validateObserveRequest(
   body: Record<string, unknown>,
   maxLifetimeMs: number,
-): {
-  jobId: string;
-  jobSessionId: string;
-  ownerActorId: string;
-  url: string;
-  mode: SupervisorObserveMode;
-  maxChars: number;
-  timeoutMs: number;
-} {
+): ValidatedObserveRequest {
   for (const key of Object.keys(body)) {
     if (!ALLOWED_OBSERVE_KEYS.has(key)) {
       throw { status: 400, code: "invalid_request", message: `Unsupported field: ${key}` };
@@ -385,12 +1217,27 @@ function validateObserveRequest(
   }
 
   const rawMaxChars = body.max_chars === undefined ? 2400 : body.max_chars;
-  if (typeof rawMaxChars !== "number" || !Number.isInteger(rawMaxChars) || rawMaxChars < 200 || rawMaxChars > 3800) {
-    throw { status: 400, code: "invalid_request", message: "max_chars must be an integer in 200..3800" };
+  if (
+    typeof rawMaxChars !== "number" ||
+    !Number.isInteger(rawMaxChars) ||
+    rawMaxChars < 200 ||
+    rawMaxChars > 3800
+  ) {
+    throw {
+      status: 400,
+      code: "invalid_request",
+      message: "max_chars must be an integer in 200..3800",
+    };
   }
 
-  const rawTimeoutMs = body.timeout_ms === undefined ? Math.min(15_000, maxLifetimeMs) : body.timeout_ms;
-  if (typeof rawTimeoutMs !== "number" || !Number.isInteger(rawTimeoutMs) || rawTimeoutMs < 1_000 || rawTimeoutMs > 60_000) {
+  const rawTimeoutMs =
+    body.timeout_ms === undefined ? Math.min(15_000, maxLifetimeMs) : body.timeout_ms;
+  if (
+    typeof rawTimeoutMs !== "number" ||
+    !Number.isInteger(rawTimeoutMs) ||
+    rawTimeoutMs < 1_000 ||
+    rawTimeoutMs > 60_000
+  ) {
     throw {
       status: 400,
       code: "invalid_request",
@@ -410,35 +1257,44 @@ function validateObserveRequest(
   };
 }
 
-function validateFinalUrlFromEngine(raw: unknown, fallbackUrl: string): string {
-  if (typeof raw !== "string" || !raw.trim()) return fallbackUrl;
-  try {
-    const parsed = new URL(raw.trim());
-    if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.username && !parsed.password) {
-      return parsed.toString();
-    }
-  } catch {
-    /* Fall through to fallbackUrl. */
+function resolveEngineDriver(raw?: string): WorkerEngineDriver {
+  const normalized = String(raw ?? "").trim();
+  if (!normalized || normalized === "podman-blood-browser-v0.1.14") {
+    return "podman-blood-browser-v0.1.14";
   }
-  return fallbackUrl;
+  if (normalized === "blood-browser-v0.1.14") {
+    return "blood-browser-v0.1.14";
+  }
+  if (normalized === "synthetic-test-only") {
+    return "synthetic-test-only";
+  }
+  throw new Error(
+    `Unsupported WEB_WORKER_ENGINE_DRIVER '${normalized}' (allowed: podman-blood-browser-v0.1.14, blood-browser-v0.1.14, synthetic-test-only)`,
+  );
 }
 
 /**
- * Create and start the secret-less isolated web browser worker supervisor.
+ * Create and start the isolated web browser worker supervisor (Layer 1 controller).
  */
 export async function createWorkerSupervisorServer(
   opts: WorkerSupervisorOptions,
 ): Promise<WorkerSupervisorHandle> {
   const workerToken = String(opts.workerToken ?? "").trim();
   if (!workerToken) {
-    throw new Error("WORKER_TOKEN is required (fail-closed: refusing to start unauthenticated worker supervisor)");
+    throw new Error(
+      "WORKER_TOKEN is required (fail-closed: refusing to start unauthenticated worker supervisor)",
+    );
   }
 
+  const engineDriver = resolveEngineDriver(opts.engineDriver);
+  const isSyntheticTestOnly = engineDriver === "synthetic-test-only";
   const listenHost = (opts.listenHost ?? "127.0.0.1").trim();
   const listenPort = opts.listenPort ?? 0;
   const engineBin = (opts.engineBin ?? "/opt/blood-browser/blood-browser").trim();
   const engineArgs = Array.isArray(opts.engineArgs) ? [...opts.engineArgs] : [];
-  const engineName = (opts.engineName ?? "blood-browser-v0.1.14").trim() || "blood-browser-v0.1.14";
+  const engineName =
+    (opts.engineName ?? (isSyntheticTestOnly ? "synthetic-test-only" : "blood-browser-v0.1.14")).trim() ||
+    "blood-browser-v0.1.14";
   const httpProxy = (opts.httpProxy ?? "").trim() || undefined;
   const httpsProxy = (opts.httpsProxy ?? "").trim() || undefined;
   const maxConcurrentJobs = Math.max(1, Math.floor(opts.maxConcurrentJobs ?? DEFAULT_MAX_CONCURRENT_JOBS));
@@ -448,14 +1304,48 @@ export async function createWorkerSupervisorServer(
   const sessionRootDir = opts.sessionRootDir ? path.resolve(opts.sessionRootDir) : os.tmpdir();
   const childPathEnv = opts.childPathEnv;
 
-  const activeJobs = new Map<string, ActiveJobEntry>();
+  let podmanRunner: PodmanPerJobContainerRunner | null = null;
+  if (engineDriver === "podman-blood-browser-v0.1.14") {
+    const podmanCfg: PodmanPerJobRunConfig = {
+      podmanBin: opts.podman?.podmanBin ?? process.env.PODMAN_BIN ?? "podman",
+      pinnedBrowserImage:
+        opts.podman?.pinnedBrowserImage ??
+        process.env.HUBBOT_WEB_BROWSER_IMAGE ??
+        "localhost/openhubbot-web-browser:v0.1.14",
+      internalNetwork:
+        opts.podman?.internalNetwork ??
+        process.env.HUBBOT_WEB_WORKER_INTERNAL_NET ??
+        "hubbot-web-internal",
+      egressProxyIp:
+        opts.podman?.egressProxyIp ??
+        process.env.HUBBOT_WEB_EGRESS_PROXY_IP ??
+        "",
+      httpProxy: opts.podman?.httpProxy ?? httpProxy,
+      httpsProxy: opts.podman?.httpsProxy ?? httpsProxy,
+      memoryLimit: opts.podman?.memoryLimit ?? "768m",
+      pidsLimit: opts.podman?.pidsLimit ?? 128,
+      cpus: opts.podman?.cpus ?? "1",
+      tmpfsSpec: opts.podman?.tmpfsSpec ?? "/tmp:rw,noexec,nosuid,size=64m",
+      containerUser: opts.podman?.containerUser ?? "65534:65534",
+    };
+    podmanRunner = new PodmanPerJobContainerRunner(podmanCfg);
+  }
+
+  const activeJobs = new Map<string, RunningJobHandle>();
   const quarantinedJobs = new Map<string, QuarantinedJobEntry>();
   const history = new Map<string, CompletedJobRecord>();
 
-  const emitAudit = (ev: Omit<SupervisorAuditEvent, "ts" | "active_jobs" | "quarantined_jobs">) => {
+  const emitAudit = (
+    ev: Omit<
+      SupervisorAuditEvent,
+      "ts" | "driver" | "synthetic_test_only" | "active_jobs" | "quarantined_jobs"
+    >,
+  ) => {
     try {
       opts.onAudit?.({
         ts: new Date().toISOString(),
+        driver: engineDriver,
+        synthetic_test_only: isSyntheticTestOnly,
         ...ev,
         active_jobs: activeJobs.size,
         quarantined_jobs: quarantinedJobs.size,
@@ -484,105 +1374,225 @@ export async function createWorkerSupervisorServer(
     history.set(rec.jobId, rec);
   };
 
-  function spawnJob(params: {
-    jobId: string;
-    jobSessionId: string;
-    ownerActorId: string;
-    url: string;
-    mode: SupervisorObserveMode;
-    maxChars: number;
-    timeoutMs: number;
-  }): ActiveJobEntry {
+  function buildSuccessResponseBody(
+    params: ValidatedObserveRequest,
+    parsed: {
+      final_url: string;
+      title: string;
+      text?: string;
+      links?: ParsedBloodBrowserLink[];
+      screenshot_base64?: string;
+      observed_at?: string;
+      engine?: string;
+    },
+  ): Record<string, unknown> {
+    const observedAt =
+      typeof parsed.observed_at === "string" && Number.isFinite(Date.parse(parsed.observed_at))
+        ? new Date(Date.parse(parsed.observed_at)).toISOString()
+        : new Date().toISOString();
+    const engine =
+      typeof parsed.engine === "string" && parsed.engine.trim()
+        ? parsed.engine.trim().slice(0, 64)
+        : engineName;
+    const responseBody: Record<string, unknown> = {
+      ok: true,
+      job_id: params.jobId,
+      job_session_id: params.jobSessionId,
+      status: "ok",
+      final_url: validateFinalUrlFromEngine(parsed.final_url, params.url),
+      observed_at: observedAt,
+      engine,
+      title: typeof parsed.title === "string" ? parsed.title : "",
+    };
+    if (params.mode === "extract_text") {
+      responseBody.text = typeof parsed.text === "string" ? parsed.text : "";
+    } else if (params.mode === "extract_links") {
+      responseBody.links = Array.isArray(parsed.links) ? parsed.links : [];
+    } else if (params.mode === "screenshot") {
+      responseBody.screenshot_base64 =
+        typeof parsed.screenshot_base64 === "string" ? parsed.screenshot_base64 : "";
+    }
+    return responseBody;
+  }
+
+  function spawnJob(params: ValidatedObserveRequest): RunningJobHandle {
     const startedAtMs = Date.now();
     const urlLog = summarizeUrlForSupervisorLog(params.url);
     fs.mkdirSync(sessionRootDir, { recursive: true, mode: 0o700 });
     const sessionDir = fs.mkdtempSync(path.join(sessionRootDir, "hubbot-job-"));
     fs.chmodSync(sessionDir, 0o700);
-    for (const sub of ["cache", "config", "data"]) {
-      fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
-    }
+    const outDir = path.join(sessionDir, "out");
+    fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
 
-    const childEnv = buildIsolatedJobChildEnv({
-      sessionDir,
-      httpProxy,
-      httpsProxy,
-      childPathEnv,
-    });
+    const hostScreenshotPath = path.join(outDir, "screenshot.png");
 
-    const cliArgs = [
-      ...engineArgs,
-      "--observe",
-      "--url",
-      params.url,
-      "--mode",
-      params.mode,
-      "--max-chars",
-      String(params.maxChars),
-      "--timeout-ms",
-      String(params.timeoutMs),
-      "--session-dir",
-      sessionDir,
-    ];
+    let child: ChildProcess;
+    let containerName: string | undefined;
 
-    const child = spawn(engineBin, cliArgs, {
-      env: childEnv,
-      cwd: sessionDir,
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const pid = child.pid ?? 0;
-
-    let exitObserved = false;
-    let resolveExit!: () => void;
-    const exitPromise = new Promise<void>((resolve) => {
-      resolveExit = resolve;
-    });
-    const markExited = () => {
-      if (!exitObserved) {
-        exitObserved = true;
-        resolveExit();
-      }
-    };
-    child.once("exit", markExited);
-    child.once("close", markExited);
-    child.once("error", markExited);
-
-    // Feed strict JSON job descriptor over stdin for wrapper/synthetic engines.
-    try {
-      child.stdin?.end(
-        JSON.stringify({
-          job_id: params.jobId,
-          job_session_id: params.jobSessionId,
-          owner_actor_id: params.ownerActorId,
+    if (engineDriver === "podman-blood-browser-v0.1.14" && podmanRunner) {
+      containerName = makeSafePerJobContainerName(params.jobId);
+      const bloodCmd = buildBloodBrowserV0114Command(
+        {
           url: params.url,
           mode: params.mode,
-          max_chars: params.maxChars,
-          timeout_ms: params.timeoutMs,
-          session_dir: sessionDir,
-        }),
+          timeoutMs: params.timeoutMs,
+          maxChars: params.maxChars,
+        },
+        {
+          screenshotOutputPath: CONTAINER_SCREENSHOT_PATH,
+          httpProxy: podmanRunner.config.httpProxy,
+          httpsProxy: podmanRunner.config.httpsProxy,
+          homeDir: "/tmp",
+        },
       );
-    } catch {
-      /* Child may ignore stdin. */
+      const podmanArgs = buildPodmanPerJobRunArgs({
+        containerName,
+        config: podmanRunner.config,
+        hostOutDir: outDir,
+        bloodCmd,
+      });
+      child = spawn(podmanRunner.podmanBin, podmanArgs, {
+        env: buildMinimalPodmanClientEnv(),
+        cwd: sessionDir,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } else if (engineDriver === "blood-browser-v0.1.14") {
+      for (const sub of ["cache", "config", "data"]) {
+        fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
+      }
+      const bloodCmd = buildBloodBrowserV0114Command(
+        {
+          url: params.url,
+          mode: params.mode,
+          timeoutMs: params.timeoutMs,
+          maxChars: params.maxChars,
+        },
+        {
+          screenshotOutputPath: hostScreenshotPath,
+          httpProxy,
+          httpsProxy,
+          homeDir: sessionDir,
+          childPathEnv,
+        },
+      );
+      child = spawn(engineBin, [...engineArgs, ...bloodCmd.args], {
+        env: bloodCmd.env,
+        cwd: sessionDir,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } else {
+      // Explicit opt-in `synthetic-test-only` harness (NEVER default!).
+      for (const sub of ["cache", "config", "data"]) {
+        fs.mkdirSync(path.join(sessionDir, sub), { recursive: true, mode: 0o700 });
+      }
+      const childEnv = buildIsolatedJobChildEnv({
+        sessionDir,
+        httpProxy,
+        httpsProxy,
+        childPathEnv,
+      });
+      child = spawn(engineBin, [...engineArgs], {
+        env: childEnv,
+        cwd: sessionDir,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      try {
+        child.stdin?.end(
+          JSON.stringify({
+            job_id: params.jobId,
+            job_session_id: params.jobSessionId,
+            owner_actor_id: params.ownerActorId,
+            url: params.url,
+            mode: params.mode,
+            max_chars: params.maxChars,
+            timeout_ms: params.timeoutMs,
+            session_dir: sessionDir,
+            out_dir: outDir,
+            screenshot_path: hostScreenshotPath,
+          }),
+        );
+      } catch {
+        /* Synthetic harness may ignore stdin. */
+      }
     }
+
+    const pid = child.pid ?? 0;
+
+    // Track `close` (all stdio FDs closed!) rather than merely `exit` so a
+    // `setsid()`-escaped descendant holding stdio open prevents false clean teardown.
+    let closeObserved = false;
+    let resolveClose!: () => void;
+    const closePromise = new Promise<void>((resolve) => {
+      resolveClose = resolve;
+    });
+    const markClosed = () => {
+      if (!closeObserved) {
+        closeObserved = true;
+        resolveClose();
+      }
+    };
+    child.once("close", markClosed);
+    child.once("error", markClosed);
 
     let oversized = false;
     let timedOut = false;
     let cancelRequested = false;
     let settled = false;
     let killPromise: Promise<boolean> | null = null;
+    let teardownConfirmed = false;
 
     const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
 
-    const killTrigger = (reason: "cancel" | "timeout" | "oversized" | "shutdown"): Promise<boolean> => {
+    const verifyTerminated = async (): Promise<boolean> => {
+      if (podmanRunner && containerName) {
+        const containerGone = await podmanRunner.killAndVerifyContainerAbsent(
+          containerName,
+          cancelGraceMs,
+        );
+        killProcessGroupSigkill(child, pid);
+        const clientClosed = await waitForSubprocessFullClose(
+          closePromise,
+          pid,
+          Math.min(cancelGraceMs, 500),
+        );
+        return containerGone && clientClosed;
+      }
+      killProcessGroupSigkill(child, pid);
+      return closeObserved && !isProcessGroupAlive(pid) && !isSinglePidAlive(pid);
+    };
+
+    const killTrigger = (
+      reason: "cancel" | "timeout" | "oversized" | "shutdown",
+    ): Promise<boolean> => {
       if (reason === "cancel") cancelRequested = true;
       if (reason === "timeout") timedOut = true;
       if (reason === "oversized") oversized = true;
       if (!killPromise) {
         killPromise = (async () => {
-          killProcessGroupSigkill(child, pid);
-          const confirmed = await waitForProcessGroupExit(exitPromise, pid, cancelGraceMs);
+          let confirmed = false;
+          if (podmanRunner && containerName) {
+            const containerGone = await podmanRunner.killAndVerifyContainerAbsent(
+              containerName,
+              cancelGraceMs,
+            );
+            killProcessGroupSigkill(child, pid);
+            const clientClosed = await waitForSubprocessFullClose(
+              closePromise,
+              pid,
+              Math.min(cancelGraceMs, 600),
+            );
+            confirmed = containerGone && clientClosed;
+          } else {
+            killProcessGroupSigkill(child, pid);
+            confirmed = await waitForSubprocessFullClose(closePromise, pid, cancelGraceMs);
+          }
+          teardownConfirmed = confirmed;
           if (confirmed) {
             disposeSessionDir(sessionDir);
           }
@@ -592,8 +1602,66 @@ export async function createWorkerSupervisorServer(
       return killPromise;
     };
 
+    let resolveOutcome!: (outcome: ObserveHttpOutcome) => void;
+    const resultPromise = new Promise<ObserveHttpOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
+
+    const finalizeUnconfirmedQuarantine = (
+      eventName: string,
+      status: number,
+      errCode: string,
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(ttlTimer);
+      activeJobs.delete(params.jobId);
+      quarantinedJobs.set(params.jobId, {
+        jobId: params.jobId,
+        jobSessionId: params.jobSessionId,
+        ownerActorId: params.ownerActorId,
+        pid,
+        containerName,
+        sessionDir,
+        quarantinedAtMs: Date.now(),
+        verifyTerminated,
+      });
+      emitAudit({
+        event: eventName,
+        job_id: params.jobId,
+        job_session_id: params.jobSessionId,
+        owner_actor_id: params.ownerActorId,
+        ...urlLog,
+        mode: params.mode,
+        status,
+        ok: false,
+        error: errCode,
+        duration_ms: Date.now() - startedAtMs,
+      });
+      resolveOutcome({
+        status,
+        body: {
+          ok: false,
+          error: errCode,
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          terminated: false,
+          state: "quarantined",
+        },
+      });
+    };
+
     const ttlTimer = setTimeout(() => {
-      void killTrigger("timeout");
+      void (async () => {
+        const confirmed = await killTrigger("timeout");
+        if (!confirmed) {
+          finalizeUnconfirmedQuarantine(
+            "observe_timeout_unconfirmed_quarantined",
+            504,
+            "termination_unconfirmed",
+          );
+        }
+      })();
     }, params.timeoutMs);
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -602,7 +1670,16 @@ export async function createWorkerSupervisorServer(
       stdoutBytes += buf.length;
       if (stdoutBytes > maxOutputBytes) {
         oversized = true;
-        void killTrigger("oversized");
+        void (async () => {
+          const confirmed = await killTrigger("oversized");
+          if (!confirmed) {
+            finalizeUnconfirmedQuarantine(
+              "observe_oversized_unconfirmed_quarantined",
+              413,
+              "termination_unconfirmed",
+            );
+          }
+        })();
         return;
       }
       stdoutChunks.push(buf);
@@ -610,75 +1687,65 @@ export async function createWorkerSupervisorServer(
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      stderrBytes += buf.length;
-      if (stderrBytes > DEFAULT_MAX_STDERR_BYTES) {
-        // Ignore excess stderr bytes without buffering unbounded data.
-        return;
+      if (stderrBytes + buf.length <= DEFAULT_MAX_STDERR_BYTES) {
+        stderrBytes += buf.length;
+        stderrChunks.push(buf);
       }
     });
 
-    const resultPromise = new Promise<ObserveHttpOutcome>((resolve) => {
-      let exitCode: number | null = null;
-      let spawnError: Error | null = null;
+    let exitCode: number | null = null;
+    let spawnError: Error | null = null;
 
-      child.once("error", (err) => {
-        spawnError = err;
-      });
-      child.once("exit", (code) => {
-        exitCode = code;
-      });
-      child.once("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(ttlTimer);
-        if (exitCode === null) exitCode = code;
+    child.once("error", (err) => {
+      spawnError = err;
+    });
+    child.once("exit", (code) => {
+      exitCode = code;
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(ttlTimer);
+      if (exitCode === null) exitCode = code;
 
-        // Reap any lingering process-group children (best effort).
-        if (pid > 0) {
-          try {
-            process.kill(-pid, "SIGKILL");
-          } catch {
-            /* Already gone. */
-          }
+      const rawStdout = Buffer.concat(stdoutChunks).toString("utf-8");
+      const rawStderr = Buffer.concat(stderrChunks).toString("utf-8");
+      const durationMs = Date.now() - startedAtMs;
+
+      // Read screenshot file BEFORE disposing sessionDir!
+      const parsedBlood =
+        !isSyntheticTestOnly && !cancelRequested && !timedOut && !oversized && !spawnError && exitCode === 0
+          ? parseBloodBrowserV0114Output(
+              params.mode,
+              rawStdout,
+              hostScreenshotPath,
+              params.maxChars,
+              params.url,
+            )
+          : null;
+
+      // Reap any lingering process-group children (best effort).
+      if (pid > 0) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          /* Already gone. */
         }
-        disposeSessionDir(sessionDir);
-        activeJobs.delete(params.jobId);
+      }
+      disposeSessionDir(sessionDir);
+      activeJobs.delete(params.jobId);
 
-        const durationMs = Date.now() - startedAtMs;
-
-        if (cancelRequested) {
-          const outcome: ObserveHttpOutcome = {
-            status: 499,
-            body: { ok: false, error: "cancelled", job_id: params.jobId, job_session_id: params.jobSessionId },
-          };
-          recordHistory({
-            jobId: params.jobId,
-            jobSessionId: params.jobSessionId,
-            ownerActorId: params.ownerActorId,
-            state: "terminated",
-            recordedAtMs: Date.now(),
-          });
-          emitAudit({
-            event: "observe_cancelled",
-            job_id: params.jobId,
-            job_session_id: params.jobSessionId,
-            owner_actor_id: params.ownerActorId,
-            ...urlLog,
-            mode: params.mode,
-            status: 499,
+      if (cancelRequested) {
+        const outcome: ObserveHttpOutcome = {
+          status: 499,
+          body: {
             ok: false,
             error: "cancelled",
-            duration_ms: durationMs,
-          });
-          resolve(outcome);
-          return;
-        }
-
-        if (timedOut) {
-          const outcome: ObserveHttpOutcome = {
-            status: 504,
-            body: { ok: false, error: "worker_timeout", job_id: params.jobId, job_session_id: params.jobSessionId },
-          };
+            job_id: params.jobId,
+            job_session_id: params.jobSessionId,
+          },
+        };
+        if (teardownConfirmed || !quarantinedJobs.has(params.jobId)) {
           recordHistory({
             jobId: params.jobId,
             jobSessionId: params.jobSessionId,
@@ -686,90 +1753,156 @@ export async function createWorkerSupervisorServer(
             state: "terminated",
             recordedAtMs: Date.now(),
           });
-          emitAudit({
-            event: "observe_timeout",
-            job_id: params.jobId,
-            job_session_id: params.jobSessionId,
-            owner_actor_id: params.ownerActorId,
-            ...urlLog,
-            mode: params.mode,
-            status: 504,
+        }
+        emitAudit({
+          event: "observe_cancelled",
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          owner_actor_id: params.ownerActorId,
+          ...urlLog,
+          mode: params.mode,
+          status: 499,
+          ok: false,
+          error: "cancelled",
+          duration_ms: durationMs,
+        });
+        resolveOutcome(outcome);
+        return;
+      }
+
+      if (timedOut) {
+        const outcome: ObserveHttpOutcome = {
+          status: 504,
+          body: {
             ok: false,
             error: "worker_timeout",
-            duration_ms: durationMs,
-          });
-          resolve(outcome);
-          return;
-        }
-
-        if (oversized) {
-          const outcome: ObserveHttpOutcome = {
-            status: 413,
-            body: { ok: false, error: "response_too_large", job_id: params.jobId, job_session_id: params.jobSessionId },
-          };
-          recordHistory({
-            jobId: params.jobId,
-            jobSessionId: params.jobSessionId,
-            ownerActorId: params.ownerActorId,
-            state: "failed",
-            recordedAtMs: Date.now(),
-          });
-          emitAudit({
-            event: "observe_oversized",
             job_id: params.jobId,
             job_session_id: params.jobSessionId,
-            owner_actor_id: params.ownerActorId,
-            ...urlLog,
-            mode: params.mode,
-            status: 413,
+          },
+        };
+        recordHistory({
+          jobId: params.jobId,
+          jobSessionId: params.jobSessionId,
+          ownerActorId: params.ownerActorId,
+          state: "terminated",
+          recordedAtMs: Date.now(),
+        });
+        emitAudit({
+          event: "observe_timeout",
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          owner_actor_id: params.ownerActorId,
+          ...urlLog,
+          mode: params.mode,
+          status: 504,
+          ok: false,
+          error: "worker_timeout",
+          duration_ms: durationMs,
+        });
+        resolveOutcome(outcome);
+        return;
+      }
+
+      if (oversized) {
+        const outcome: ObserveHttpOutcome = {
+          status: 413,
+          body: {
             ok: false,
             error: "response_too_large",
-            duration_ms: durationMs,
-          });
-          resolve(outcome);
-          return;
-        }
-
-        if (spawnError || exitCode !== 0) {
-          const outcome: ObserveHttpOutcome = {
-            status: 503,
-            body: { ok: false, error: "worker_unavailable", job_id: params.jobId, job_session_id: params.jobSessionId },
-          };
-          recordHistory({
-            jobId: params.jobId,
-            jobSessionId: params.jobSessionId,
-            ownerActorId: params.ownerActorId,
-            state: "failed",
-            recordedAtMs: Date.now(),
-          });
-          emitAudit({
-            event: "observe_engine_error",
             job_id: params.jobId,
             job_session_id: params.jobSessionId,
-            owner_actor_id: params.ownerActorId,
-            ...urlLog,
-            mode: params.mode,
-            status: 503,
-            ok: false,
-            error: "worker_unavailable",
-            duration_ms: durationMs,
-          });
-          resolve(outcome);
-          return;
-        }
+          },
+        };
+        recordHistory({
+          jobId: params.jobId,
+          jobSessionId: params.jobSessionId,
+          ownerActorId: params.ownerActorId,
+          state: "failed",
+          recordedAtMs: Date.now(),
+        });
+        emitAudit({
+          event: "observe_oversized",
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          owner_actor_id: params.ownerActorId,
+          ...urlLog,
+          mode: params.mode,
+          status: 413,
+          ok: false,
+          error: "response_too_large",
+          duration_ms: durationMs,
+        });
+        resolveOutcome(outcome);
+        return;
+      }
 
-        const rawStdout = Buffer.concat(stdoutChunks).toString("utf-8").trim();
-        let parsed: Record<string, unknown>;
-        try {
-          const candidate = JSON.parse(rawStdout);
-          if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-            throw new Error("not object");
+      if (spawnError || exitCode !== 0) {
+        let errStatus = 503;
+        let errCode = "worker_unavailable";
+        if (!isSyntheticTestOnly && !spawnError) {
+          // Check structured JSON error envelope or stderr fail code from v0.1.14.
+          const errParsed = parseBloodBrowserV0114Output(
+            params.mode,
+            rawStdout,
+            undefined,
+            params.maxChars,
+            params.url,
+          );
+          if (!errParsed.ok && errParsed.error !== "worker_unavailable") {
+            errStatus = errParsed.status;
+            errCode = errParsed.error;
+          } else {
+            const stderrFail = extractStderrBloodFailCode(rawStderr);
+            const mapped = mapBloodBrowserFailCode(stderrFail, exitCode);
+            errStatus = mapped.status;
+            errCode = mapped.error;
           }
-          parsed = candidate as Record<string, unknown>;
-        } catch {
+        }
+        const outcome: ObserveHttpOutcome = {
+          status: errStatus,
+          body: {
+            ok: false,
+            error: errCode,
+            job_id: params.jobId,
+            job_session_id: params.jobSessionId,
+          },
+        };
+        recordHistory({
+          jobId: params.jobId,
+          jobSessionId: params.jobSessionId,
+          ownerActorId: params.ownerActorId,
+          state: "failed",
+          recordedAtMs: Date.now(),
+        });
+        emitAudit({
+          event: "observe_engine_error",
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          owner_actor_id: params.ownerActorId,
+          ...urlLog,
+          mode: params.mode,
+          status: errStatus,
+          ok: false,
+          error: errCode,
+          duration_ms: durationMs,
+        });
+        resolveOutcome(outcome);
+        return;
+      }
+
+      // Production / real v0.1.14 CLI output path.
+      if (!isSyntheticTestOnly) {
+        if (!parsedBlood || !parsedBlood.ok) {
+          const errStatus = parsedBlood && !parsedBlood.ok ? parsedBlood.status : 502;
+          const errCode = parsedBlood && !parsedBlood.ok ? parsedBlood.error : "worker_unavailable";
           const outcome: ObserveHttpOutcome = {
-            status: 502,
-            body: { ok: false, error: "worker_unavailable", job_id: params.jobId, job_session_id: params.jobSessionId },
+            status: errStatus,
+            body: {
+              ok: false,
+              error: errCode,
+              job_id: params.jobId,
+              job_session_id: params.jobSessionId,
+            },
           };
           recordHistory({
             jobId: params.jobId,
@@ -785,89 +1918,15 @@ export async function createWorkerSupervisorServer(
             owner_actor_id: params.ownerActorId,
             ...urlLog,
             mode: params.mode,
-            status: 502,
-            ok: false,
-            error: "worker_unavailable",
-            duration_ms: durationMs,
-          });
-          resolve(outcome);
-          return;
-        }
-
-        if (parsed.ok === false) {
-          const errCode = typeof parsed.error === "string" && parsed.error.trim()
-            ? parsed.error.trim()
-            : "worker_unavailable";
-          const errStatus =
-            errCode === "private_address_blocked" || errCode === "origin_not_allowed"
-              ? 422
-              : errCode === "response_too_large"
-                ? 413
-                : errCode === "worker_timeout"
-                  ? 504
-                  : 503;
-          const outcome: ObserveHttpOutcome = {
-            status: errStatus,
-            body: { ok: false, error: errCode, job_id: params.jobId, job_session_id: params.jobSessionId },
-          };
-          recordHistory({
-            jobId: params.jobId,
-            jobSessionId: params.jobSessionId,
-            ownerActorId: params.ownerActorId,
-            state: "failed",
-            recordedAtMs: Date.now(),
-          });
-          emitAudit({
-            event: "observe_engine_rejected",
-            job_id: params.jobId,
-            job_session_id: params.jobSessionId,
-            owner_actor_id: params.ownerActorId,
-            ...urlLog,
-            mode: params.mode,
             status: errStatus,
             ok: false,
             error: errCode,
             duration_ms: durationMs,
           });
-          resolve(outcome);
+          resolveOutcome(outcome);
           return;
         }
-
-        const finalUrl = validateFinalUrlFromEngine(parsed.final_url, params.url);
-        const observedAt =
-          typeof parsed.observed_at === "string" && Number.isFinite(Date.parse(parsed.observed_at))
-            ? new Date(Date.parse(parsed.observed_at)).toISOString()
-            : new Date().toISOString();
-        const title = typeof parsed.title === "string" ? parsed.title : "";
-        const engine =
-          typeof parsed.engine === "string" && parsed.engine.trim()
-            ? parsed.engine.trim().slice(0, 64)
-            : engineName;
-
-        const responseBody: Record<string, unknown> = {
-          ok: true,
-          job_id: params.jobId,
-          job_session_id: params.jobSessionId,
-          status: "ok",
-          final_url: finalUrl,
-          observed_at: observedAt,
-          engine,
-          title,
-        };
-        if (params.mode === "extract_text") {
-          responseBody.text =
-            typeof parsed.text === "string"
-              ? parsed.text
-              : typeof parsed.content === "string"
-                ? parsed.content
-                : "";
-        } else if (params.mode === "extract_links") {
-          responseBody.links = Array.isArray(parsed.links) ? parsed.links : [];
-        } else if (params.mode === "screenshot") {
-          responseBody.screenshot_base64 =
-            typeof parsed.screenshot_base64 === "string" ? parsed.screenshot_base64 : "";
-        }
-
+        const responseBody = buildSuccessResponseBody(params, parsedBlood);
         const outcome: ObserveHttpOutcome = { status: 200, body: responseBody };
         recordHistory({
           jobId: params.jobId,
@@ -888,40 +1947,150 @@ export async function createWorkerSupervisorServer(
           ok: true,
           duration_ms: durationMs,
         });
-        resolve(outcome);
+        resolveOutcome(outcome);
+        return;
+      }
+
+      // Explicit opt-in `synthetic-test-only` JSON output path.
+      let parsed: Record<string, unknown>;
+      try {
+        const candidate = JSON.parse(rawStdout.trim());
+        if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+          throw new Error("not object");
+        }
+        parsed = candidate as Record<string, unknown>;
+      } catch {
+        const outcome: ObserveHttpOutcome = {
+          status: 502,
+          body: {
+            ok: false,
+            error: "worker_unavailable",
+            job_id: params.jobId,
+            job_session_id: params.jobSessionId,
+          },
+        };
+        recordHistory({
+          jobId: params.jobId,
+          jobSessionId: params.jobSessionId,
+          ownerActorId: params.ownerActorId,
+          state: "failed",
+          recordedAtMs: Date.now(),
+        });
+        emitAudit({
+          event: "observe_malformed_output",
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          owner_actor_id: params.ownerActorId,
+          ...urlLog,
+          mode: params.mode,
+          status: 502,
+          ok: false,
+          error: "worker_unavailable",
+          duration_ms: durationMs,
+        });
+        resolveOutcome(outcome);
+        return;
+      }
+
+      if (parsed.ok === false) {
+        const errCode =
+          typeof parsed.error === "string" && parsed.error.trim()
+            ? parsed.error.trim()
+            : "worker_unavailable";
+        const errStatus =
+          errCode === "private_address_blocked" || errCode === "origin_not_allowed"
+            ? 422
+            : errCode === "response_too_large"
+              ? 413
+              : errCode === "worker_timeout"
+                ? 504
+                : 503;
+        const outcome: ObserveHttpOutcome = {
+          status: errStatus,
+          body: {
+            ok: false,
+            error: errCode,
+            job_id: params.jobId,
+            job_session_id: params.jobSessionId,
+          },
+        };
+        recordHistory({
+          jobId: params.jobId,
+          jobSessionId: params.jobSessionId,
+          ownerActorId: params.ownerActorId,
+          state: "failed",
+          recordedAtMs: Date.now(),
+        });
+        emitAudit({
+          event: "observe_engine_rejected",
+          job_id: params.jobId,
+          job_session_id: params.jobSessionId,
+          owner_actor_id: params.ownerActorId,
+          ...urlLog,
+          mode: params.mode,
+          status: errStatus,
+          ok: false,
+          error: errCode,
+          duration_ms: durationMs,
+        });
+        resolveOutcome(outcome);
+        return;
+      }
+
+      const responseBody = buildSuccessResponseBody(params, {
+        final_url: validateFinalUrlFromEngine(parsed.final_url, params.url),
+        title: typeof parsed.title === "string" ? parsed.title : "",
+        text:
+          typeof parsed.text === "string"
+            ? parsed.text
+            : typeof parsed.content === "string"
+              ? parsed.content
+              : "",
+        links: Array.isArray(parsed.links)
+          ? boundExtractedLinks(parsed.links, params.maxChars).links
+          : [],
+        screenshot_base64:
+          typeof parsed.screenshot_base64 === "string" ? parsed.screenshot_base64 : "",
+        observed_at: typeof parsed.observed_at === "string" ? parsed.observed_at : undefined,
+        engine: typeof parsed.engine === "string" ? parsed.engine : undefined,
       });
+
+      const outcome: ObserveHttpOutcome = { status: 200, body: responseBody };
+      recordHistory({
+        jobId: params.jobId,
+        jobSessionId: params.jobSessionId,
+        ownerActorId: params.ownerActorId,
+        state: "ok",
+        outcome,
+        recordedAtMs: Date.now(),
+      });
+      emitAudit({
+        event: "observe_ok",
+        job_id: params.jobId,
+        job_session_id: params.jobSessionId,
+        owner_actor_id: params.ownerActorId,
+        ...urlLog,
+        mode: params.mode,
+        status: 200,
+        ok: true,
+        duration_ms: durationMs,
+      });
+      resolveOutcome(outcome);
     });
 
-    const entry: ActiveJobEntry = {
+    const entry: RunningJobHandle = {
       jobId: params.jobId,
       jobSessionId: params.jobSessionId,
       ownerActorId: params.ownerActorId,
       mode: params.mode,
       startedAtMs,
       sessionDir,
-      child,
+      containerName,
       pid,
-      get exitObserved() {
-        return exitObserved;
-      },
-      set exitObserved(_v: boolean) {
-        /* Read-only facade backed by exitObserved closure flag. */
-      },
-      exitPromise,
+      isExitObserved: () => closeObserved,
       resultPromise,
-      get cancelRequested() {
-        return cancelRequested;
-      },
-      set cancelRequested(v: boolean) {
-        cancelRequested = v;
-      },
-      get timedOut() {
-        return timedOut;
-      },
-      set timedOut(v: boolean) {
-        timedOut = v;
-      },
       killTrigger,
+      verifyTerminated,
     };
 
     activeJobs.set(params.jobId, entry);
@@ -943,6 +2112,9 @@ export async function createWorkerSupervisorServer(
         ok: true,
         status: "ok",
         engine: engineName,
+        driver: engineDriver,
+        per_job_container_isolation: engineDriver === "podman-blood-browser-v0.1.14",
+        synthetic_test_only: isSyntheticTestOnly,
         active_jobs: activeJobs.size,
         quarantined_jobs: quarantinedJobs.size,
         max_concurrent_jobs: maxConcurrentJobs,
@@ -965,7 +2137,7 @@ export async function createWorkerSupervisorServer(
         return;
       }
 
-      let validated: ReturnType<typeof validateObserveRequest>;
+      let validated: ValidatedObserveRequest;
       try {
         validated = validateObserveRequest(body, maxLifetimeMs);
       } catch (err: unknown) {
@@ -1113,7 +2285,7 @@ export async function createWorkerSupervisorServer(
           return;
         }
         const confirmed = await active.killTrigger("cancel");
-        if (confirmed && active.exitObserved) {
+        if (confirmed && active.isExitObserved()) {
           activeJobs.delete(pathJobId);
           quarantinedJobs.delete(pathJobId);
           disposeSessionDir(active.sessionDir);
@@ -1142,16 +2314,18 @@ export async function createWorkerSupervisorServer(
           return;
         }
 
-        // Termination NOT confirmed: quarantine slot and return 500 terminated: false!
+        // Termination NOT confirmed (e.g., `podman inspect` still alive or
+        // `setsid()`-escaped descendant holding pipe FDs open): quarantine slot!
         activeJobs.delete(pathJobId);
         quarantinedJobs.set(pathJobId, {
           jobId: pathJobId,
           jobSessionId,
           ownerActorId,
           pid: active.pid,
+          containerName: active.containerName,
           sessionDir: active.sessionDir,
           quarantinedAtMs: Date.now(),
-          exitObserved: () => active.exitObserved,
+          verifyTerminated: active.verifyTerminated,
         });
         emitAudit({
           event: "cancel_unconfirmed_quarantined",
@@ -1184,14 +2358,8 @@ export async function createWorkerSupervisorServer(
           });
           return;
         }
-        if (quarantined.pid > 0) {
-          try {
-            process.kill(-quarantined.pid, "SIGKILL");
-          } catch {
-            /* Already gone. */
-          }
-        }
-        if (quarantined.exitObserved() && !isProcessGroupAlive(quarantined.pid)) {
+        const nowConfirmed = await quarantined.verifyTerminated();
+        if (nowConfirmed) {
           quarantinedJobs.delete(pathJobId);
           disposeSessionDir(quarantined.sessionDir);
           recordHistory({
@@ -1274,25 +2442,22 @@ export async function createWorkerSupervisorServer(
     host: boundHost,
     port: boundPort,
     url: `http://${formattedHost}:${boundPort}`,
+    driver: engineDriver,
     activeCount: () => activeJobs.size,
     quarantinedCount: () => quarantinedJobs.size,
     close: async () => {
       const kills = Array.from(activeJobs.values()).map((entry) => entry.killTrigger("shutdown"));
       await Promise.allSettled(kills);
       for (const q of quarantinedJobs.values()) {
-        if (q.pid > 0) {
-          try {
-            process.kill(-q.pid, "SIGKILL");
-          } catch {
-            /* Best effort. */
-          }
-        }
+        await q.verifyTerminated().catch(() => false);
         disposeSessionDir(q.sessionDir);
       }
       quarantinedJobs.clear();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
-        if (typeof (server as { closeAllConnections?: () => void }).closeAllConnections === "function") {
+        if (
+          typeof (server as { closeAllConnections?: () => void }).closeAllConnections === "function"
+        ) {
           (server as { closeAllConnections: () => void }).closeAllConnections();
         }
       });
@@ -1319,6 +2484,7 @@ if (import.meta.main) {
   }
   const listenHost = (process.env.WORKER_HOST ?? "127.0.0.1").trim();
   const listenPort = parseIntEnv(process.env.WORKER_PORT, 18090);
+  const engineDriver = resolveEngineDriver(process.env.WEB_WORKER_ENGINE_DRIVER);
   const engineArgs = (process.env.WORKER_ENGINE_ARGS ?? "")
     .split(" ")
     .map((s) => s.trim())
@@ -1328,9 +2494,23 @@ if (import.meta.main) {
     listenHost,
     listenPort,
     workerToken,
+    engineDriver,
+    podman: {
+      podmanBin: (process.env.PODMAN_BIN ?? "podman").trim(),
+      pinnedBrowserImage: (
+        process.env.HUBBOT_WEB_BROWSER_IMAGE ?? "localhost/openhubbot-web-browser:v0.1.14"
+      ).trim(),
+      internalNetwork: (
+        process.env.HUBBOT_WEB_WORKER_INTERNAL_NET ?? "hubbot-web-internal"
+      ).trim(),
+      egressProxyIp: (process.env.HUBBOT_WEB_EGRESS_PROXY_IP ?? "").trim(),
+    },
     engineBin: (process.env.WORKER_ENGINE_BIN ?? "/opt/blood-browser/blood-browser").trim(),
     engineArgs,
-    engineName: (process.env.WORKER_ENGINE_NAME ?? "blood-browser-v0.1.14").trim(),
+    engineName: (
+      process.env.WORKER_ENGINE_NAME ??
+      (engineDriver === "synthetic-test-only" ? "synthetic-test-only" : "blood-browser-v0.1.14")
+    ).trim(),
     httpProxy: (process.env.HTTP_PROXY ?? "").trim() || undefined,
     httpsProxy: (process.env.HTTPS_PROXY ?? "").trim() || undefined,
     maxConcurrentJobs: parseIntEnv(
@@ -1349,6 +2529,7 @@ if (import.meta.main) {
       JSON.stringify({
         component: "web_browser_worker_supervisor",
         event: "listening",
+        driver: handle.driver,
         url: handle.url,
       }),
     );

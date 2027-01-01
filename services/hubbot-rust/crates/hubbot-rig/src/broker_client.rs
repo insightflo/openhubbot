@@ -1464,15 +1464,13 @@ impl BrokerClient {
                         })?,
                 }
             }
-            None => send_fut
-                .await
-                .map_err(|error| {
-                    BrokerError::Transport(sanitize_web_observe_message(
-                        &error.to_string(),
-                        url,
-                        &self.redactor,
-                    ))
-                })?,
+            None => send_fut.await.map_err(|error| {
+                BrokerError::Transport(sanitize_web_observe_message(
+                    &error.to_string(),
+                    url,
+                    &self.redactor,
+                ))
+            })?,
         };
 
         let status = response.status().as_u16();
@@ -1496,16 +1494,13 @@ impl BrokerClient {
                         })?,
                 }
             }
-            None => response
-                .bytes()
-                .await
-                .map_err(|error| {
-                    BrokerError::Transport(sanitize_web_observe_message(
-                        &error.to_string(),
-                        url,
-                        &self.redactor,
-                    ))
-                })?,
+            None => response.bytes().await.map_err(|error| {
+                BrokerError::Transport(sanitize_web_observe_message(
+                    &error.to_string(),
+                    url,
+                    &self.redactor,
+                ))
+            })?,
         };
 
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();

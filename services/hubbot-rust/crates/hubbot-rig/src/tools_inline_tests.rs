@@ -8876,9 +8876,7 @@ fn web_observe_parse_rejects_mutating_and_credentialed_fields() {
         )
         .is_err()
     );
-    assert!(
-        parse_tool_call("web_observe", &json!({"url": "file:///etc/passwd"})).is_err()
-    );
+    assert!(parse_tool_call("web_observe", &json!({"url": "file:///etc/passwd"})).is_err());
     let ok = parse_tool_call(
         "web_observe",
         &json!({
