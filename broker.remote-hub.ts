@@ -7760,6 +7760,15 @@ if (!hasColumn("messages", "trace_json")) {
 if (!hasColumn("messages", "delivery_state")) {
   db.run("ALTER TABLE messages ADD COLUMN delivery_state TEXT DEFAULT ''");
 }
+// Rollback-compatibility fence table (PR #527): records message IDs and their exact
+// original `delivery_state` when an operator runs `scripts/outbox_rollback_preflight.py seal`
+// before an emergency downgrade to a pre-#527 broker, enabling lossless `unseal` on return.
+db.run(`CREATE TABLE IF NOT EXISTS outbox_rollback_fence (
+  message_id INTEGER PRIMARY KEY,
+  original_delivery_state TEXT NOT NULL,
+  sealed_at TEXT NOT NULL,
+  reason TEXT NOT NULL
+)`);
 const unansweredIdxRow = db.query(
   "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_unanswered'",
 ).get() as { sql: string | null } | null;
@@ -30529,6 +30538,13 @@ async function route(req: Request, url: URL): Promise<Response> {
           cleanStalePeersIfDue();
           return Response.json(
             messageQueues.getBotDelivery(url.searchParams),
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        }
+        case "/api/queues/rollback-readiness": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.getOutboxRollbackReadiness(),
             { headers: { "Cache-Control": "no-store" } },
           );
         }

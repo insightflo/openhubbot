@@ -34,7 +34,9 @@ Covers:
 11. Terminal cancel (`delivered=0, delivery_state='dismissed'`) vs real ACK (`delivered=1`)
     across `/poll-messages`, MCP `check_inbox`/`ack_inbox`, re-registered peers,
     `delivery_rate`, executive overview stats, and unanswered tracking.
-12. Web dashboard orphan dismiss + quarantine restore/dismiss UI contract & UI Gate hygiene.
+12. Rollback-compatibility preflight (`GET /api/queues/rollback-readiness` & `scripts/outbox_rollback_preflight.py`
+    `check`/`seal`/`unseal`) and `outbox_rollback_fence` roundtrip with post-seal inserts.
+13. Web dashboard orphan dismiss + quarantine restore/dismiss UI contract & UI Gate hygiene.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1215,10 +1218,11 @@ class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestC
                 h2.close()
 
     def test_untrusted_heartbeat_prefix_and_client_trace_never_auto_quarantined(self) -> None:
-        """Natural-language prefixes like `[heartbeat] urgent production alert` and client-supplied
-        trace JSON flags (`ephemeral`, `kind`, `ephemeral_notice`, `silent_routine_verified`)
-        MUST NEVER be auto-quarantined even under TTL=24h + MAX=1. ONLY explicit server-marked
-        machine ephemeral rows qualify."""
+        """Natural-language prefixes like `[heartbeat] urgent production alert`, client-supplied
+        trace JSON flags, AND legacy pre-#527 rows with `delivery_state=''` + any `trace_json`
+        (even `{"ephemeral_notice": true, "silent_routine_verified": true}`) MUST NEVER be
+        auto-quarantined under TTL=24h + MAX=1. ONLY the server-only `delivery_state='ephemeral_pending'`
+        column marker qualifies."""
         h = OutboxBrokerHarness(extra_env={
             "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
             "PEERS_BOT_OUTBOX_MAX_PER_BOT": "1",
@@ -1295,9 +1299,8 @@ class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestC
                 conn.execute("UPDATE messages SET sent_at = ? WHERE id IN (?, ?)", (ts_48h_ago, heartbeat_nl_id, spoofed_http_id))
 
                 cur = conn.cursor()
-                # 3) Even a raw DB row carrying untrusted trace flags (`ephemeral`/`kind`/`non_critical`)
-                #    WITHOUT `delivery_state='ephemeral_pending'` or server-stamped `ephemeral_notice`
-                #    MUST stay protected!
+                # 3) Raw DB row carrying untrusted trace flags (`ephemeral`/`kind`/`non_critical`)
+                #    with `delivery_state=''` MUST stay protected!
                 cur.execute(
                     """INSERT INTO messages
                        (from_id, to_id, text, sent_at, delivered, delivery_state, room_id, trace_json)
@@ -1313,16 +1316,9 @@ class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestC
                 )
                 raw_untrusted_trace_id = int(cur.lastrowid)
 
-                # 4) Explicit server-marked machine ephemeral row (delivery_state='ephemeral_pending')
-                cur.execute(
-                    """INSERT INTO messages
-                       (from_id, to_id, text, sent_at, delivered, delivery_state, room_id)
-                       VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)""",
-                    (sender_id, target_id, "server machine keepalive #1", ts_48h_ago, f"direct:{target_id}"),
-                )
-                server_col_ephemeral_id = int(cur.lastrowid)
-
-                # 5) Explicit server-stamped trusted producer trace flag (`ephemeral_notice: true`)
+                # 4) Legacy pre-#527 row with `delivery_state=''` AND `trace_json` carrying BOTH
+                #    `ephemeral_notice: true` and `silent_routine_verified: true` MUST NEVER be
+                #    auto-quarantined — `delivery_state='ephemeral_pending'` is the SOLE trust criterion!
                 cur.execute(
                     """INSERT INTO messages
                        (from_id, to_id, text, sent_at, delivered, delivery_state, room_id, trace_json)
@@ -1330,28 +1326,37 @@ class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestC
                     (
                         sender_id,
                         target_id,
-                        "server machine keepalive #2",
+                        "legacy pre-527 row with trace_json flags only",
                         ts_48h_ago,
                         f"direct:{target_id}",
-                        json.dumps({"ephemeral_notice": True}),
+                        json.dumps({"ephemeral_notice": True, "silent_routine_verified": True}),
                     ),
                 )
-                server_trace_ephemeral_id = int(cur.lastrowid)
+                legacy_trace_only_id = int(cur.lastrowid)
+
+                # 5) Explicit server-only column marker (`delivery_state='ephemeral_pending'`) -> SOLE valid candidate
+                cur.execute(
+                    """INSERT INTO messages
+                       (from_id, to_id, text, sent_at, delivered, delivery_state, room_id)
+                       VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)""",
+                    (sender_id, target_id, "server machine keepalive #1", ts_48h_ago, f"direct:{target_id}"),
+                )
+                server_col_ephemeral_id = int(cur.lastrowid)
                 conn.commit()
 
             # Reconnect poll under TTL=24h + MAX=1:
-            # ONLY the 2 explicit server-marked machine ephemeral rows may be quarantined!
-            # ALL 3 untrusted messages (including `[heartbeat] urgent production alert`) MUST be delivered!
+            # ONLY the single `delivery_state='ephemeral_pending'` row may be quarantined!
+            # ALL 4 other rows (including legacy `delivery_state=''` + `trace_json` flags) MUST be delivered!
             st, poll = h.req("POST", "/poll-messages", {"id": target_id, "mark_delivered": True})
             self.assertEqual(st, 200, poll)
             self.assertEqual(
                 poll.get("outbox_sweep"),
-                {"quarantined_expired_count": 2, "quarantined_overflow_count": 0},
+                {"quarantined_expired_count": 1, "quarantined_overflow_count": 0},
             )
             delivered_ids = [int(m["id"]) for m in poll["messages"]]
             self.assertEqual(
                 delivered_ids,
-                sorted([heartbeat_nl_id, spoofed_http_id, raw_untrusted_trace_id]),
+                sorted([heartbeat_nl_id, spoofed_http_id, raw_untrusted_trace_id, legacy_trace_only_id]),
             )
 
             with h.sql_conn() as conn:
@@ -1361,7 +1366,7 @@ class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestC
                         "SELECT id FROM messages WHERE delivery_state = 'quarantined_expired' ORDER BY id ASC",
                     ).fetchall()
                 ]
-                self.assertEqual(q_ids, sorted([server_col_ephemeral_id, server_trace_ephemeral_id]))
+                self.assertEqual(q_ids, [server_col_ephemeral_id])
         finally:
             h.close()
 
@@ -1575,6 +1580,269 @@ class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestC
             self.assertAlmostEqual(last24["delivery_rate_pct"], 33.3, places=1)
         finally:
             h.close()
+
+
+class OutboxRollbackCompatibilityTests(unittest.TestCase):
+    def _run_preflight(self, db_path: Path, *args: str) -> tuple[int, dict[str, object]]:
+        script = REPO_ROOT / "scripts" / "outbox_rollback_preflight.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--db", str(db_path), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        raw_out = (proc.stdout or "").strip()
+        self.assertTrue(raw_out, f"empty stdout from preflight (rc={proc.returncode}, stderr={proc.stderr!r})")
+        return proc.returncode, json.loads(raw_out)
+
+    def test_rollback_preflight_seal_legacy_query_post_seal_insert_and_unseal_roundtrip(self) -> None:
+        """Full emergency-rollback compatibility cycle:
+        1) Dismiss orphan + quarantine expired & overflow ephemeral messages on #527 broker
+           -> GET /api/queues/rollback-readiness and `preflight check` report
+              `legacy_rollback_safe == False` with exact per-state counts.
+        2) Stop broker & run `preflight seal` -> simulated pre-#527 legacy broker query
+           (`SELECT id FROM messages WHERE delivered = 0`) returns 0 dismissed/quarantined
+           rows while keeping active pending messages intact, and `check` exits 0.
+        3) Insert post-seal messages (simulating activity during rollback), then run
+           `preflight unseal` + restart #527 broker -> exact original `delivered = 0` +
+           `delivery_state` (`dismissed` / `quarantined_*`) restored intact AND post-seal
+           messages preserved untouched!"""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rollback_compat.db"
+            env = {
+                "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
+                "PEERS_BOT_OUTBOX_MAX_PER_BOT": "1",
+            }
+            h1 = OutboxBrokerHarness(db_path=db_path, extra_env=env)
+            h1.start()
+            try:
+                human_id = h1.create_human("CEO")
+                sender = h1.register_peer("RollbackSenderBot", issue_peer_token=True)
+                sender_id = sender["id"]
+                sender_token = sender["peer_token"]
+                target_id = h1.register_peer("RollbackTargetBot")["id"]
+                now = datetime.now(timezone.utc)
+                ts_old = _iso(now - timedelta(hours=36))
+                ts_fresh = _iso(now - timedelta(minutes=10))
+
+                # Auth guards on GET /api/queues/rollback-readiness
+                st, _ = h1.req("GET", "/api/queues/rollback-readiness", token=None)
+                self.assertEqual(st, 401)
+                st, _ = h1.req("GET", "/api/queues/rollback-readiness", token=sender_token)
+                self.assertEqual(st, 403)
+
+                # Initially clean DB is legacy_rollback_safe == True
+                st, init_rb = h1.req("GET", "/api/queues/rollback-readiness")
+                self.assertEqual(st, 200, init_rb)
+                self.assertTrue(init_rb["legacy_rollback_safe"])
+                self.assertEqual(init_rb["unsealed_non_active_count"], 0)
+                self.assertEqual(init_rb["sealed_count"], 0)
+                self.assertEqual(init_rb["recommended_path"], "forward_fix_or_delivery_state_compat_broker")
+
+                with h1.sql_conn() as conn:
+                    conn.execute("PRAGMA foreign_keys = OFF")
+                    conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_id,))
+                    cur = conn.cursor()
+                    # 1) Active pending CEO directive (MUST stay delivered=0 across seal/rollback/unseal)
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                        (human_id, target_id, "active CEO directive before rollback", ts_fresh, f"direct:{target_id}"),
+                    )
+                    active_ceo_id = int(cur.lastrowid)
+
+                    # 2) Expired server-marked ephemeral notice -> will become quarantined_expired
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_id, target_id, "expired ephemeral notice for rollback test", ts_old, f"direct:{target_id}"),
+                    )
+                    expired_id = int(cur.lastrowid)
+
+                    # 3) Fresh server-marked ephemeral notice (with MAX=1 + active_ceo_id -> will become quarantined_overflow)
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_id, target_id, "overflow ephemeral notice for rollback test", ts_fresh, f"direct:{target_id}"),
+                    )
+                    overflow_id = int(cur.lastrowid)
+
+                    # 4) Legacy orphan -> will be dismissed via API
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                        (human_id, "deleted-ghost-peer-rb", "orphan to dismiss before rollback", ts_fresh, "direct:deleted-ghost-peer-rb"),
+                    )
+                    orphan_id = int(cur.lastrowid)
+                    conn.commit()
+
+                # Trigger sweep via peek poll (expired_id -> quarantined_expired, overflow_id -> quarantined_overflow)
+                st, peek = h1.req("POST", "/poll-messages", {"id": target_id, "mark_delivered": False})
+                self.assertEqual(st, 200, peek)
+                self.assertEqual(
+                    peek.get("outbox_sweep"),
+                    {"quarantined_expired_count": 1, "quarantined_overflow_count": 1},
+                )
+                self.assertEqual([int(m["id"]) for m in peek["messages"]], [active_ceo_id])
+
+                # Dismiss orphan -> delivered=0, delivery_state='dismissed'
+                st, dis = h1.req("POST", "/api/queues/orphans/dismiss", {"confirm": True, "ids": [orphan_id]})
+                self.assertEqual(st, 200, dis)
+                self.assertEqual(dis["dismissed"], 1)
+
+                # GET /api/queues/rollback-readiness MUST report legacy_rollback_safe == False with exact counts!
+                st, rb = h1.req("GET", "/api/queues/rollback-readiness")
+                self.assertEqual(st, 200, rb)
+                self.assertFalse(rb["legacy_rollback_safe"])
+                self.assertEqual(rb["unsealed_non_active_count"], 3)
+                self.assertEqual(
+                    rb["by_state"],
+                    {"dismissed": 1, "quarantined_expired": 1, "quarantined_overflow": 1},
+                )
+                self.assertEqual(rb["sealed_count"], 0)
+                self.assertEqual(rb["recommended_path"], "forward_fix_or_delivery_state_compat_broker")
+            finally:
+                h1.stop()
+
+            # Read-only CLI `check` MUST exit 2 with exact counts!
+            rc, chk_before = self._run_preflight(db_path, "check")
+            self.assertEqual(rc, 2, chk_before)
+            self.assertFalse(chk_before["legacy_rollback_safe"])
+            self.assertEqual(chk_before["unsealed_non_active_count"], 3)
+            self.assertEqual(
+                chk_before["by_state"],
+                {"dismissed": 1, "quarantined_expired": 1, "quarantined_overflow": 1},
+            )
+
+            # Run `seal` atomically
+            rc, seal_res = self._run_preflight(db_path, "seal", "--reason", "emergency_downgrade_test")
+            self.assertEqual(rc, 0, seal_res)
+            self.assertTrue(seal_res["legacy_rollback_safe"])
+            self.assertEqual(seal_res["sealed_now"], 3)
+            self.assertEqual(seal_res["sealed_count"], 3)
+            self.assertEqual(seal_res["unsealed_non_active_count"], 0)
+            self.assertEqual(
+                seal_res["sealed_ids"],
+                sorted([expired_id, overflow_id, orphan_id]),
+            )
+
+            # Repeat `seal` -> strictly idempotent (0 newly sealed, 3 total sealed)
+            rc, seal_again = self._run_preflight(db_path, "seal")
+            self.assertEqual(rc, 0, seal_again)
+            self.assertEqual(seal_again["sealed_now"], 0)
+            self.assertEqual(seal_again["sealed_count"], 3)
+
+            # CLI `check` now exits 0 (legacy_rollback_safe == True)
+            rc, chk_sealed = self._run_preflight(db_path, "check")
+            self.assertEqual(rc, 0, chk_sealed)
+            self.assertTrue(chk_sealed["legacy_rollback_safe"])
+            self.assertEqual(chk_sealed["unsealed_non_active_count"], 0)
+            self.assertEqual(chk_sealed["sealed_count"], 3)
+
+            # Simulated pre-#527 legacy broker query (`SELECT id FROM messages WHERE delivered = 0`)
+            # MUST return 0 dismissed/quarantined rows while keeping active pending message intact!
+            with sqlite3.connect(db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                legacy_undelivered_ids = [
+                    int(r["id"])
+                    for r in conn.execute("SELECT id FROM messages WHERE delivered = 0 ORDER BY id ASC").fetchall()
+                ]
+                self.assertEqual(legacy_undelivered_ids, [active_ceo_id])
+                self.assertNotIn(orphan_id, legacy_undelivered_ids)
+                self.assertNotIn(expired_id, legacy_undelivered_ids)
+                self.assertNotIn(overflow_id, legacy_undelivered_ids)
+
+                # Verify fence table recorded exact original_delivery_state for all 3 fenced rows
+                fence_map = {
+                    int(r["message_id"]): str(r["original_delivery_state"])
+                    for r in conn.execute("SELECT message_id, original_delivery_state FROM outbox_rollback_fence").fetchall()
+                }
+                self.assertEqual(
+                    fence_map,
+                    {
+                        orphan_id: "dismissed",
+                        expired_id: "quarantined_expired",
+                        overflow_id: "quarantined_overflow",
+                    },
+                )
+
+                # Simulate post-seal activity on legacy broker: insert BOTH an undelivered message
+                # AND a delivered message (legacy broker does not set delivery_state).
+                cur = conn.cursor()
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (human_id, target_id, "post-seal pending message during rollback", _iso(datetime.now(timezone.utc)), f"direct:{target_id}"),
+                )
+                post_seal_pending_id = int(cur.lastrowid)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 1, ?)",
+                    (human_id, target_id, "post-seal delivered message during rollback", _iso(datetime.now(timezone.utc)), f"direct:{target_id}"),
+                )
+                post_seal_delivered_id = int(cur.lastrowid)
+                conn.commit()
+
+            # Return to #527+: run `unseal` atomically
+            rc, unseal_res = self._run_preflight(db_path, "unseal")
+            self.assertEqual(rc, 0, unseal_res)
+            self.assertEqual(unseal_res["unsealed_now"], 3)
+            self.assertEqual(unseal_res["remaining_sealed_count"], 0)
+            self.assertEqual(unseal_res["unsealed_non_active_count"], 3)
+            self.assertEqual(
+                unseal_res["unsealed_now_by_state"],
+                {"dismissed": 1, "quarantined_expired": 1, "quarantined_overflow": 1},
+            )
+
+            # Repeat `unseal` -> strictly idempotent
+            rc, unseal_again = self._run_preflight(db_path, "unseal")
+            self.assertEqual(rc, 0, unseal_again)
+            self.assertEqual(unseal_again["unsealed_now"], 0)
+            self.assertEqual(unseal_again["remaining_sealed_count"], 0)
+
+            # Restart #527 broker on the unsealed DB and verify EVERYTHING!
+            h2 = OutboxBrokerHarness(db_path=db_path, extra_env=env)
+            h2.start()
+            try:
+                with h2.sql_conn() as conn:
+                    rows = {
+                        int(r["id"]): (int(r["delivered"]), r["delivery_state"])
+                        for r in conn.execute("SELECT id, delivered, delivery_state FROM messages").fetchall()
+                    }
+                # Exact original non-active rows restored with delivered=0 + original delivery_state
+                self.assertEqual(rows[orphan_id], (0, "dismissed"))
+                self.assertEqual(rows[expired_id], (0, "quarantined_expired"))
+                self.assertEqual(rows[overflow_id], (0, "quarantined_overflow"))
+                # Pre-seal active message and post-seal new messages preserved untouched!
+                self.assertEqual(rows[active_ceo_id], (0, ""))
+                self.assertEqual(rows[post_seal_pending_id], (0, ""))
+                self.assertEqual(rows[post_seal_delivered_id], (1, ""))
+
+                # #527 broker readiness endpoint reflects exact restored state
+                st, rb2 = h2.req("GET", "/api/queues/rollback-readiness")
+                self.assertEqual(st, 200, rb2)
+                self.assertFalse(rb2["legacy_rollback_safe"])
+                self.assertEqual(rb2["unsealed_non_active_count"], 3)
+                self.assertEqual(rb2["sealed_count"], 0)
+                self.assertEqual(
+                    rb2["by_state"],
+                    {"dismissed": 1, "quarantined_expired": 1, "quarantined_overflow": 1},
+                )
+
+                # #527 bot poll delivers ONLY active_ceo_id + post_seal_pending_id (NEVER dismissed/quarantined!)
+                st, poll2 = h2.req("POST", "/poll-messages", {"id": target_id, "mark_delivered": True})
+                self.assertEqual(st, 200, poll2)
+                self.assertEqual(
+                    [int(m["id"]) for m in poll2["messages"]],
+                    sorted([active_ceo_id, post_seal_pending_id]),
+                )
+
+                # #527 bot-delivery queue shows 0 orphans and exact 2 quarantined items intact
+                st, q2 = h2.req("GET", "/api/queues/bot-delivery")
+                self.assertEqual(st, 200, q2)
+                self.assertEqual(q2["orphan_total"], 0)
+                self.assertEqual(q2["quarantined_total"], 2)
+                self.assertEqual(
+                    sorted(int(it["message_id"]) for it in q2["quarantined"]),
+                    sorted([expired_id, overflow_id]),
+                )
+            finally:
+                h2.close()
 
 
 class QueueDashboardUiContractTests(unittest.TestCase):

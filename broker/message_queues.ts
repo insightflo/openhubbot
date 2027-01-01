@@ -125,8 +125,24 @@ export interface OutboxQuarantineCandidateRow {
   room_id: string | null;
   reply_to_id?: number | null;
   from_kind?: string | null;
-  trace_json?: string | null;
   delivery_state?: string | null;
+}
+
+export interface OutboxRollbackStateBreakdown {
+  dismissed: number;
+  quarantined_expired: number;
+  quarantined_overflow: number;
+}
+
+export interface OutboxRollbackReadiness {
+  ok: true;
+  legacy_rollback_safe: boolean;
+  unsealed_non_active_count: number;
+  by_state: OutboxRollbackStateBreakdown;
+  sealed_count: number;
+  sealed_by_state: OutboxRollbackStateBreakdown;
+  recommended_path: string;
+  recommended_action: string;
 }
 
 export const SERVER_EPHEMERAL_DELIVERY_STATE = "ephemeral_pending";
@@ -214,29 +230,31 @@ export interface OutboxSweepResult {
 /**
  * Strict fail-closed allowlist predicate for automatic bot outbox quarantine.
  *
- * NEVER auto-quarantines:
+ * SOLE trust criterion:
+ *   - Explicit server-only column marker `delivery_state === 'ephemeral_pending'`,
+ *     which did not exist before PR #527 and is writable ONLY by trusted internal
+ *     broker producers inside `insertMessageRow`.
+ *
+ * NEVER consults `trace_json` (so legacy pre-#527 rows carrying any client-supplied
+ * `trace_json` — including `ephemeral_notice` or `silent_routine_verified` — can
+ * NEVER be misclassified) and NEVER auto-quarantines:
  *   - Operator-restored rows (`delivery_state === 'restored_pending'`)
+ *   - Legacy or unmarked rows (`delivery_state === ''` / `NULL`)
  *   - CEO / human-origin or dashboard-origin directives
  *   - Threaded replies (`reply_to_id != null`)
  *   - Task-room directives/updates (`room_id` starting with `task:`)
  *   - Messages carrying approval/decision/action/incident markers or error cues
- *   - Arbitrary natural-language text (including `[heartbeat] ...`, `[ping] ...`,
- *     etc.) or untrusted sender-supplied trace flags (`ephemeral`, `kind`, etc.)
- *
- * ONLY allows auto-quarantine for explicit server/trusted-producer machine-emitted
- * ephemeral rows:
- *   1. Explicit server-set column marker `delivery_state === 'ephemeral_pending'`, OR
- *   2. Server-stamped `trace_json` carrying `ephemeral_notice === true` or
- *      `silent_routine_verified === true` (both strictly stripped from client
- *      inputs by `sanitizeTracePayload` and writable ONLY by internal broker code).
+ *   - Arbitrary natural-language text (including `[heartbeat] ...`, `[ping] ...`, etc.)
  */
 export function isAutoQuarantinableEphemeralMessage(
   row: OutboxQuarantineCandidateRow,
   humanIds: ReadonlySet<string>,
 ): boolean {
+  // SOLE trust criterion: server-only `delivery_state = 'ephemeral_pending'` column.
+  // Fail closed for every other value (including '', NULL, 'restored_pending',
+  // 'dismissed', 'quarantined_*', 'delivered') with ZERO `trace_json` reliance.
   const deliveryState = String(row.delivery_state ?? "").trim();
-  if (deliveryState === RESTORED_PENDING_DELIVERY_STATE) return false;
-  if (INACTIVE_UNDELIVERED_STATES.has(deliveryState)) return false;
+  if (deliveryState !== SERVER_EPHEMERAL_DELIVERY_STATE) return false;
 
   const fromId = String(row.from_id ?? "").trim();
   if (!fromId || humanIds.has(fromId) || fromId.toLowerCase() === "dashboard") return false;
@@ -253,35 +271,7 @@ export function isAutoQuarantinableEphemeralMessage(
   if (ACTION_TEXT_RE.test(text) || TASK_ACTION_TEXT_RE.test(text)) return false;
   if (hasSilentRoutineNegativeCue(text)) return false;
 
-  const storedMeta = parseStoredTraceMeta(row.trace_json);
-  if (storedMeta) {
-    if (
-      storedMeta.ephemeral === false
-      || storedMeta.decision_needed === true
-      || storedMeta.approval_id !== undefined
-      || storedMeta.daily_briefing === true
-      || storedMeta.notify === true
-    ) {
-      return false;
-    }
-    const prio = typeof storedMeta.priority === "string" ? storedMeta.priority.trim().toLowerCase() : "";
-    if (prio === "high" || prio === "critical" || prio === "urgent") return false;
-  }
-
-  // Trusted-producer server-set column marker ONLY.
-  if (deliveryState === SERVER_EPHEMERAL_DELIVERY_STATE) return true;
-
-  // Trusted-producer server-stamped trace flags ONLY (stripped from all client
-  // traces by `sanitizeTracePayload`; never settable by untrusted peers).
-  if (
-    storedMeta
-    && (storedMeta.ephemeral_notice === true || storedMeta.silent_routine_verified === true)
-  ) {
-    return true;
-  }
-
-  // Fail closed: NEVER classify natural-language prefixes or untrusted sender trace flags.
-  return false;
+  return true;
 }
 
 function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
@@ -1971,7 +1961,6 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       "sent_at",
       "from_kind",
       hasReplyToIdColumn ? "reply_to_id" : "NULL AS reply_to_id",
-      hasTraceJsonColumn ? "trace_json" : "NULL AS trace_json",
       hasDeliveryStateColumn ? "delivery_state" : "NULL AS delivery_state",
     ].join(", ");
 
@@ -2141,6 +2130,74 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     };
   }
 
+  function getOutboxRollbackReadiness(): OutboxRollbackReadiness {
+    const byState: OutboxRollbackStateBreakdown = {
+      dismissed: 0,
+      quarantined_expired: 0,
+      quarantined_overflow: 0,
+    };
+    if (hasDeliveryStateColumn) {
+      const rows = db.query(
+        `SELECT delivery_state AS state, COUNT(*) AS n
+         FROM messages
+         WHERE delivered = 0
+           AND COALESCE(delivery_state, '') IN ('dismissed', 'quarantined_expired', 'quarantined_overflow')
+         GROUP BY delivery_state`,
+      ).all() as Array<{ state: string; n: number }>;
+      for (const row of rows) {
+        const count = Number(row.n ?? 0) || 0;
+        if (row.state === "dismissed") byState.dismissed = count;
+        else if (row.state === "quarantined_expired") byState.quarantined_expired = count;
+        else if (row.state === "quarantined_overflow") byState.quarantined_overflow = count;
+      }
+    }
+
+    const sealedByState: OutboxRollbackStateBreakdown = {
+      dismissed: 0,
+      quarantined_expired: 0,
+      quarantined_overflow: 0,
+    };
+    const fenceTableExists = Boolean(
+      db.query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox_rollback_fence'",
+      ).get(),
+    );
+    if (fenceTableExists) {
+      const fenceRows = db.query(
+        `SELECT original_delivery_state AS state, COUNT(*) AS n
+         FROM outbox_rollback_fence
+         GROUP BY original_delivery_state`,
+      ).all() as Array<{ state: string; n: number }>;
+      for (const row of fenceRows) {
+        const count = Number(row.n ?? 0) || 0;
+        if (row.state === "dismissed") sealedByState.dismissed = count;
+        else if (row.state === "quarantined_expired") sealedByState.quarantined_expired = count;
+        else if (row.state === "quarantined_overflow") sealedByState.quarantined_overflow = count;
+      }
+    }
+
+    const unsealedTotal =
+      byState.dismissed + byState.quarantined_expired + byState.quarantined_overflow;
+    const sealedTotal =
+      sealedByState.dismissed + sealedByState.quarantined_expired + sealedByState.quarantined_overflow;
+    const legacyRollbackSafe = unsealedTotal === 0;
+
+    return {
+      ok: true,
+      legacy_rollback_safe: legacyRollbackSafe,
+      unsealed_non_active_count: unsealedTotal,
+      by_state: byState,
+      sealed_count: sealedTotal,
+      sealed_by_state: sealedByState,
+      recommended_path: "forward_fix_or_delivery_state_compat_broker",
+      recommended_action: !legacyRollbackSafe
+        ? "Prefer forward-fix or a compatibility broker honoring delivery_state. If an emergency downgrade to a pre-#527 broker is unavoidable, stop the broker and run `python3 scripts/outbox_rollback_preflight.py --db <db_path> seal` before starting the old broker, then run `unseal` when returning to #527+."
+        : (sealedTotal > 0
+          ? "Database has active rollback fence entries. When returning to #527+, stop the broker and run `python3 scripts/outbox_rollback_preflight.py --db <db_path> unseal` to restore exact dismissed/quarantined states."
+          : "No unsealed dismissed/quarantined rows with delivered=0; prefer forward-fix or a compatibility broker honoring delivery_state."),
+    };
+  }
+
   return {
     getHumanPeers,
     resolveHumanScope,
@@ -2153,5 +2210,6 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     restoreQuarantinedBotMessages,
     dismissQuarantinedBotMessages,
     sweepBotOutbox,
+    getOutboxRollbackReadiness,
   };
 }
