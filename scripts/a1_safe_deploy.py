@@ -50,11 +50,13 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -72,7 +74,10 @@ EXIT_BACKUP_AND_VERIFY = 30
 EXIT_RESTORE_OPEN = 31
 EXIT_APPLY_FILES = 40
 EXIT_RESTART_SERVICE = 50
+EXIT_FENCE_RECOVERY_FAILED = 55
 EXIT_POST_VERIFY = 60
+EXIT_SIGINT = 130
+EXIT_SIGTERM = 143
 
 STAGE_ACQUIRE_LOCK = "acquire_lock"
 STAGE_VALIDATE_MANIFEST = "validate_manifest"
@@ -82,6 +87,7 @@ STAGE_BACKUP_AND_VERIFY = "backup_and_verify"
 STAGE_RESTORE_OPEN = "restore_open"
 STAGE_APPLY_FILES = "apply_files"
 STAGE_RESTART_SERVICE = "restart_service"
+STAGE_FENCE_RECOVERY = "fence_recovery"
 STAGE_POST_VERIFY = "post_verify"
 
 DEFAULT_PROFILE = "a1"
@@ -154,6 +160,19 @@ class DeployStageError(Exception):
         self.exit_code = exit_code
         self.message = message
         self.details = details if details is not None else {}
+
+
+class DeployInterruptedError(BaseException):
+    """Deterministic signal interruption error so try/finally cleanup always executes."""
+
+    def __init__(self, signal_name: str, signum: int, exit_code: int) -> None:
+        super(DeployInterruptedError, self).__init__(
+            "Deployment interrupted by signal " + signal_name + " (" + str(signum) + ")"
+        )
+        self.signal_name = signal_name
+        self.signum = signum
+        self.exit_code = exit_code
+        self.rollback_details: Optional[Dict[str, Any]] = None
 
 
 def _utc_now_iso() -> str:
@@ -1970,6 +1989,13 @@ class _AdmissionFence(object):
         self.fence_service_restarted_by_deploy = False
         self.http_paused_by_deploy = False
         self.http_resumed_by_deploy = False
+        self.fence_stop_error: Optional[str] = None
+        self.fence_recovery_attempted = False
+        self.fence_recovery_ok: Optional[bool] = None
+        self.fence_recovery_error: Optional[str] = None
+        self.fence_service_final_state: Optional[str] = None
+        self.manual_action_required = False
+        self.health_verified_under_fence = False
         self.assertions_passed: List[str] = []
         self.cleanup_actions: List[Dict[str, Any]] = []
 
@@ -1984,6 +2010,75 @@ class _AdmissionFence(object):
                 {"service": service},
             )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+    def _safe_query_service_state(self, service: str) -> Tuple[Optional[int], str, str]:
+        """Best-effort, never-raising systemctl is-active probe for accurate state reporting."""
+        try:
+            proc = _run_systemctl(self.systemctl_bin, ["is-active", service], timeout=15.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, "unknown", str(exc)
+        st = proc.stdout.strip()
+        if not st:
+            st = "unknown"
+        return proc.returncode, st, proc.stderr.strip()
+
+    def _attempt_start_fence_service(self) -> Tuple[bool, Optional[str], str]:
+        """Start fence_service and verify systemctl is-active == 'active'. Never swallows errors."""
+        assert self.fence_service is not None
+        self.fence_recovery_attempted = True
+        start_timeout = float(self.cfg.get("start_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
+        start_ok = False
+        start_err: Optional[str] = None
+        start_rc: Optional[int] = None
+
+        try:
+            proc = _run_systemctl(
+                self.systemctl_bin,
+                ["start", self.fence_service],
+                timeout=start_timeout,
+            )
+            start_rc = proc.returncode
+            if proc.returncode == 0:
+                start_ok = True
+            else:
+                stderr_clean = proc.stderr.strip()
+                start_err = (
+                    "systemctl start failed for fence_service "
+                    + self.fence_service
+                    + " (rc="
+                    + str(proc.returncode)
+                    + ")"
+                )
+                if stderr_clean:
+                    start_err = start_err + ": " + stderr_clean
+        except (OSError, subprocess.SubprocessError) as exc:
+            start_err = "Failed to start fence_service " + self.fence_service + ": " + str(exc)
+
+        rc_act, state_after, err_after = self._safe_query_service_state(self.fence_service)
+        self.fence_service_final_state = state_after
+
+        if start_ok and rc_act == 0 and state_after == "active":
+            self.fence_service_restarted_by_deploy = True
+            self.fence_recovery_ok = True
+            self.fence_recovery_error = None
+            self.manual_action_required = False
+            return True, None, "active"
+
+        if start_err is None:
+            start_err = (
+                "fence_service "
+                + self.fence_service
+                + " is not active after systemctl start (state="
+                + state_after
+                + ")"
+            )
+            if err_after:
+                start_err = start_err + ": " + err_after
+        self.fence_service_restarted_by_deploy = False
+        self.fence_recovery_ok = False
+        self.fence_recovery_error = start_err
+        self.manual_action_required = True
+        return False, start_err, state_after
 
     def _maybe_run_before_fence_acquire_hook(self) -> None:
         if self.fault_hook is not None:
@@ -2013,12 +2108,23 @@ class _AdmissionFence(object):
             assert self.fence_service is not None
             rc_act, act_state, act_err = self._query_service_is_active(self.fence_service)
             if not act_state and rc_act != 0:
+                self.fence_service_final_state = "unknown"
+                self.fence_stop_error = (
+                    "systemctl is-active returned empty state for fence_service " + self.fence_service
+                )
                 raise DeployStageError(
                     STAGE_ADMISSION_FENCE,
                     EXIT_ADMISSION_FENCE,
-                    "systemctl is-active returned empty state for fence_service " + self.fence_service,
-                    {"fence_service": self.fence_service, "returncode": rc_act, "stderr": act_err},
+                    self.fence_stop_error,
+                    {
+                        "fence_service": self.fence_service,
+                        "returncode": rc_act,
+                        "stderr": act_err,
+                        "fence_stop_error": self.fence_stop_error,
+                        "fence_service_final_state": self.fence_service_final_state,
+                    },
                 )
+            self.fence_service_final_state = act_state if act_state else "unknown"
             if rc_act == 0 and act_state == "active":
                 self.fence_service_was_active = True
                 stop_timeout = float(self.cfg.get("stop_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
@@ -2029,41 +2135,100 @@ class _AdmissionFence(object):
                         timeout=stop_timeout,
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
-                    self.fence_service_stopped_by_deploy = True
+                    err_msg = "Failed to stop fence_service " + self.fence_service + ": " + str(exc)
+                    self.fence_stop_error = err_msg
+                    rc_after, state_after, err_after = self._safe_query_service_state(self.fence_service)
+                    self.fence_service_final_state = state_after
+                    # Only attempt recovery in finally if the failed/timed-out stop left the service non-active
+                    if rc_after == 0 and state_after == "active":
+                        self.fence_service_stopped_by_deploy = False
+                    else:
+                        self.fence_service_stopped_by_deploy = True
                     raise DeployStageError(
                         STAGE_ADMISSION_FENCE,
                         EXIT_ADMISSION_FENCE,
-                        "Failed to stop fence_service " + self.fence_service + ": " + str(exc),
-                        {"fence_service": self.fence_service},
+                        err_msg,
+                        {
+                            "fence_service": self.fence_service,
+                            "fence_stop_error": err_msg,
+                            "fence_service_final_state": state_after,
+                            "stderr": err_after,
+                        },
                     )
-                self.fence_service_stopped_by_deploy = True
+
                 if stop_proc.returncode != 0:
-                    raise DeployStageError(
-                        STAGE_ADMISSION_FENCE,
-                        EXIT_ADMISSION_FENCE,
+                    stderr_clean = stop_proc.stderr.strip()
+                    err_msg = (
                         "systemctl stop failed for fence_service "
                         + self.fence_service
                         + " (rc="
                         + str(stop_proc.returncode)
-                        + ")",
-                        {
-                            "fence_service": self.fence_service,
-                            "returncode": stop_proc.returncode,
-                            "stderr": stop_proc.stderr.strip(),
-                        },
+                        + ")"
                     )
-                rc_after, state_after, err_after = self._query_service_is_active(self.fence_service)
-                if rc_after == 0 and state_after == "active":
+                    if stderr_clean:
+                        err_msg = err_msg + ": " + stderr_clean
+                    self.fence_stop_error = err_msg
+                    rc_after, state_after, err_after = self._safe_query_service_state(self.fence_service)
+                    self.fence_service_final_state = state_after
+                    if rc_after == 0 and state_after == "active":
+                        self.fence_service_stopped_by_deploy = False
+                    else:
+                        self.fence_service_stopped_by_deploy = True
                     raise DeployStageError(
                         STAGE_ADMISSION_FENCE,
                         EXIT_ADMISSION_FENCE,
-                        "fence_service " + self.fence_service + " is STILL active after systemctl stop",
+                        err_msg,
+                        {
+                            "fence_service": self.fence_service,
+                            "returncode": stop_proc.returncode,
+                            "stderr": stderr_clean,
+                            "fence_stop_error": err_msg,
+                            "fence_service_final_state": state_after,
+                            "is_active_stderr": err_after,
+                        },
+                    )
+
+                rc_after, state_after, err_after = self._safe_query_service_state(self.fence_service)
+                self.fence_service_final_state = state_after
+                if rc_after == 0 and state_after == "active":
+                    err_msg = "fence_service " + self.fence_service + " is STILL active after systemctl stop"
+                    self.fence_stop_error = err_msg
+                    self.fence_service_stopped_by_deploy = False
+                    raise DeployStageError(
+                        STAGE_ADMISSION_FENCE,
+                        EXIT_ADMISSION_FENCE,
+                        err_msg,
                         {
                             "fence_service": self.fence_service,
                             "state": state_after,
                             "stderr": err_after,
+                            "fence_stop_error": err_msg,
+                            "fence_service_final_state": state_after,
                         },
                     )
+                if state_after != "inactive":
+                    err_msg = (
+                        "fence_service "
+                        + self.fence_service
+                        + " did not reach inactive state after systemctl stop (state="
+                        + state_after
+                        + ")"
+                    )
+                    self.fence_stop_error = err_msg
+                    self.fence_service_stopped_by_deploy = True
+                    raise DeployStageError(
+                        STAGE_ADMISSION_FENCE,
+                        EXIT_ADMISSION_FENCE,
+                        err_msg,
+                        {
+                            "fence_service": self.fence_service,
+                            "state": state_after,
+                            "stderr": err_after,
+                            "fence_stop_error": err_msg,
+                            "fence_service_final_state": state_after,
+                        },
+                    )
+                self.fence_service_stopped_by_deploy = True
         elif self.mode == "http_quiesce":
             pause_url = str(self.cfg["pause_url"])
             http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
@@ -2393,7 +2558,7 @@ class _AdmissionFence(object):
         self.db_lock_released = True
 
     def resume_after_target_restart(self, target_service: str) -> None:
-        """Resume service-side admission strictly after target service restart completes."""
+        """Resume service-side admission strictly after target service restart & post_verify complete."""
         self.release_db_lock()
 
         if self.mode == "quiesce_service":
@@ -2401,113 +2566,81 @@ class _AdmissionFence(object):
             if target_service == self.fence_service:
                 return
             if self.fence_service_stopped_by_deploy and not self.fence_service_restarted_by_deploy:
-                start_timeout = float(self.cfg.get("start_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
-                try:
-                    start_proc = _run_systemctl(
-                        self.systemctl_bin,
-                        ["start", self.fence_service],
-                        timeout=start_timeout,
-                    )
-                except (OSError, subprocess.SubprocessError) as exc:
+                ok, err_msg, final_state = self._attempt_start_fence_service()
+                if not ok:
                     raise DeployStageError(
-                        STAGE_RESTART_SERVICE,
-                        EXIT_RESTART_SERVICE,
-                        "Failed to restart fence_service " + self.fence_service + " after deploy: " + str(exc),
-                        {"fence_service": self.fence_service},
-                    )
-                if start_proc.returncode != 0:
-                    raise DeployStageError(
-                        STAGE_RESTART_SERVICE,
-                        EXIT_RESTART_SERVICE,
-                        "systemctl start failed for fence_service "
-                        + self.fence_service
-                        + " (rc="
-                        + str(start_proc.returncode)
-                        + ")",
+                        STAGE_FENCE_RECOVERY,
+                        EXIT_FENCE_RECOVERY_FAILED,
+                        err_msg or ("Failed to recover fence_service " + self.fence_service),
                         {
                             "fence_service": self.fence_service,
-                            "returncode": start_proc.returncode,
-                            "stderr": start_proc.stderr.strip(),
+                            "fence_recovery_attempted": True,
+                            "fence_recovery_ok": False,
+                            "fence_recovery_error": err_msg,
+                            "fence_service_final_state": final_state,
+                            "target_service_restarted": bool(self.state["restarts_invoked"] > 0),
+                            "manual_action_required": True,
                         },
                     )
-                rc_act, act_state, act_err = self._query_service_is_active(self.fence_service)
-                if rc_act != 0 or act_state != "active":
-                    raise DeployStageError(
-                        STAGE_RESTART_SERVICE,
-                        EXIT_RESTART_SERVICE,
-                        "fence_service " + self.fence_service + " is not active after restart (" + act_state + ")",
-                        {
-                            "fence_service": self.fence_service,
-                            "returncode": rc_act,
-                            "state": act_state,
-                            "stderr": act_err,
-                        },
-                    )
-                self.fence_service_restarted_by_deploy = True
         elif self.mode == "http_quiesce":
             if self.http_paused_by_deploy and not self.http_resumed_by_deploy:
+                self.fence_recovery_attempted = True
                 resume_url = str(self.cfg["resume_url"])
                 http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
-                _http_json_request(
-                    url=resume_url,
-                    method="POST",
-                    timeout=http_timeout,
-                    stage=STAGE_RESTART_SERVICE,
-                    exit_code=EXIT_RESTART_SERVICE,
-                )
+                try:
+                    _http_json_request(
+                        url=resume_url,
+                        method="POST",
+                        timeout=http_timeout,
+                        stage=STAGE_FENCE_RECOVERY,
+                        exit_code=EXIT_FENCE_RECOVERY_FAILED,
+                    )
+                except DeployStageError as exc:
+                    self.fence_recovery_ok = False
+                    self.fence_recovery_error = exc.message
+                    self.manual_action_required = True
+                    exc.details["fence_recovery_attempted"] = True
+                    exc.details["fence_recovery_ok"] = False
+                    exc.details["fence_recovery_error"] = exc.message
+                    exc.details["target_service_restarted"] = bool(self.state["restarts_invoked"] > 0)
+                    exc.details["manual_action_required"] = True
+                    raise
                 self.http_resumed_by_deploy = True
+                self.fence_recovery_ok = True
+                self.fence_recovery_error = None
+                self.manual_action_required = False
 
     def cleanup_in_finally(self) -> None:
         """Always rollback DB fence and restore stopped fence_service / paused HTTP admission."""
         self.release_db_lock()
 
-        if (
-            self.mode == "quiesce_service"
-            and self.fence_service is not None
-            and self.fence_service_stopped_by_deploy
-            and not self.fence_service_restarted_by_deploy
-        ):
-            start_timeout = float(self.cfg.get("start_timeout_seconds", DEFAULT_FENCE_SERVICE_TIMEOUT))
-            try:
-                proc = _run_systemctl(
-                    self.systemctl_bin,
-                    ["start", self.fence_service],
-                    timeout=start_timeout,
-                )
-                if proc.returncode == 0:
-                    self.fence_service_restarted_by_deploy = True
-                    self.cleanup_actions.append(
-                        {
-                            "action": "systemctl_start_fence_service",
-                            "fence_service": self.fence_service,
-                            "ok": True,
-                        }
-                    )
-                else:
-                    self.cleanup_actions.append(
-                        {
-                            "action": "systemctl_start_fence_service",
-                            "fence_service": self.fence_service,
-                            "ok": False,
-                            "returncode": proc.returncode,
-                            "stderr": proc.stderr.strip(),
-                        }
-                    )
-            except (OSError, subprocess.SubprocessError) as exc:
-                self.cleanup_actions.append(
-                    {
-                        "action": "systemctl_start_fence_service",
-                        "fence_service": self.fence_service,
-                        "ok": False,
-                        "error": str(exc),
-                    }
-                )
+        if self.mode == "quiesce_service" and self.fence_service is not None:
+            if (
+                self.fence_service_stopped_by_deploy
+                and not self.fence_service_restarted_by_deploy
+                and not self.fence_recovery_attempted
+            ):
+                ok, err_msg, final_state = self._attempt_start_fence_service()
+                action_entry: Dict[str, Any] = {
+                    "action": "systemctl_start_fence_service",
+                    "fence_service": self.fence_service,
+                    "ok": ok,
+                    "final_state": final_state,
+                }
+                if err_msg is not None:
+                    action_entry["error"] = err_msg
+                self.cleanup_actions.append(action_entry)
+            elif self.fence_service_final_state is None:
+                _, final_state, _ = self._safe_query_service_state(self.fence_service)
+                self.fence_service_final_state = final_state
 
         if (
             self.mode == "http_quiesce"
             and self.http_paused_by_deploy
             and not self.http_resumed_by_deploy
+            and not self.fence_recovery_attempted
         ):
+            self.fence_recovery_attempted = True
             resume_url = str(self.cfg["resume_url"])
             http_timeout = float(self.cfg.get("http_timeout_seconds", DEFAULT_FENCE_HTTP_TIMEOUT))
             try:
@@ -2515,14 +2648,20 @@ class _AdmissionFence(object):
                     url=resume_url,
                     method="POST",
                     timeout=http_timeout,
-                    stage=STAGE_ADMISSION_FENCE,
-                    exit_code=EXIT_ADMISSION_FENCE,
+                    stage=STAGE_FENCE_RECOVERY,
+                    exit_code=EXIT_FENCE_RECOVERY_FAILED,
                 )
                 self.http_resumed_by_deploy = True
+                self.fence_recovery_ok = True
+                self.fence_recovery_error = None
+                self.manual_action_required = False
                 self.cleanup_actions.append(
                     {"action": "http_resume", "resume_url": resume_url, "ok": True}
                 )
             except DeployStageError as exc:
+                self.fence_recovery_ok = False
+                self.fence_recovery_error = exc.message
+                self.manual_action_required = True
                 self.cleanup_actions.append(
                     {
                         "action": "http_resume",
@@ -2547,6 +2686,13 @@ class _AdmissionFence(object):
             "fence_service_restarted_by_deploy": self.fence_service_restarted_by_deploy,
             "http_paused_by_deploy": self.http_paused_by_deploy,
             "http_resumed_by_deploy": self.http_resumed_by_deploy,
+            "fence_stop_error": self.fence_stop_error,
+            "fence_recovery_attempted": self.fence_recovery_attempted,
+            "fence_recovery_ok": self.fence_recovery_ok,
+            "fence_recovery_error": self.fence_recovery_error,
+            "fence_service_final_state": self.fence_service_final_state,
+            "manual_action_required": self.manual_action_required,
+            "health_verified_under_fence": self.health_verified_under_fence,
             "cleanup_actions": list(self.cleanup_actions),
         }
 
@@ -2705,6 +2851,33 @@ def stage_backup_and_verify(
 
     state["backup_dir"] = str(backup_dir.resolve())
 
+    # Optional test hook for deterministic Stage 3 signal/concurrency testing
+    if fault_hook is not None:
+        fault_hook("in_stage3_backup", {"backup_dir": state["backup_dir"]})
+    stage3_env_val = os.environ.get(FAULT_INJECT_ENV, "").strip()
+    if stage3_env_val.startswith("pause_in_stage3_until_signal:"):
+        ready_path_str = stage3_env_val[len("pause_in_stage3_until_signal:"):].strip()
+        if ready_path_str:
+            ready_tmp = ready_path_str + ".tmp." + str(os.getpid())
+            with open(ready_tmp, "w", encoding="utf-8") as rfh:
+                rfh.write(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "stage": STAGE_BACKUP_AND_VERIFY,
+                            "backup_dir": state["backup_dir"],
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+                rfh.flush()
+                os.fsync(rfh.fileno())
+            os.replace(ready_tmp, ready_path_str)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+
     # 1. Backup every SQLite database via online backup API + integrity_check + read-only restore-open
     backed_up_dbs: List[Dict[str, Any]] = []
     for db_spec in plan["databases"]:
@@ -2735,7 +2908,7 @@ def stage_backup_and_verify(
             src_conn = sqlite3.connect(str(src_db_path), timeout=10.0)
             src_conn.execute("PRAGMA query_only = ON")
             dst_conn = sqlite3.connect(str(dst_db_path), timeout=10.0)
-            src_conn.backup(dst_conn)
+            src_conn.backup(dst_conn, pages=64)
             # Convert backup copy to rollback journal mode (DELETE) so ?mode=ro restore-open
             # ALWAYS succeeds even when live source DB is in WAL mode.
             dst_conn.execute("PRAGMA journal_mode=DELETE")
@@ -2903,6 +3076,13 @@ def stage_backup_and_verify(
             "Failed to write or re-read backup-manifest.json: " + str(exc),
             {"backup_manifest_path": str(manifest_final)},
         )
+    except BaseException:
+        if manifest_tmp.exists():
+            try:
+                manifest_tmp.unlink()
+            except OSError:
+                pass
+        raise
 
     if (
         not isinstance(reread_obj, dict)
@@ -2941,6 +3121,29 @@ def _maybe_inject_apply_replace_fault(
         raise OSError("Injected mid-swap os.replace failure at index " + str(idx) + " (" + str(dest_path) + ")")
     if env_val == ("fail_apply_replace_dest:" + dest_path.name):
         raise OSError("Injected mid-swap os.replace failure for " + str(dest_path))
+    if idx == 1 and env_val.startswith("pause_in_stage4_mid_swap_until_signal:"):
+        ready_path_str = env_val[len("pause_in_stage4_mid_swap_until_signal:"):].strip()
+        if ready_path_str:
+            ready_tmp = ready_path_str + ".tmp." + str(os.getpid())
+            with open(ready_tmp, "w", encoding="utf-8") as rfh:
+                rfh.write(
+                    json.dumps(
+                        {
+                            "pid": os.getpid(),
+                            "stage": STAGE_APPLY_FILES,
+                            "before_index": idx,
+                            "dest": str(dest_path),
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+                rfh.flush()
+                os.fsync(rfh.fileno())
+            os.replace(ready_tmp, ready_path_str)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
 
 
 def _rollback_replaced_code_files(
@@ -3214,7 +3417,7 @@ def stage_apply_files(
                     "target_mode": target_mode,
                 }
             )
-    except Exception:
+    except BaseException:
         # Clean up ALL staged temp files before aborting (0 destinations touched)
         for item in staged_items:
             t_path = item.get("tmp_path")
@@ -3229,7 +3432,7 @@ def stage_apply_files(
     if fence is not None:
         try:
             fence.assert_held("before_file_swap")
-        except Exception:
+        except BaseException:
             for item in staged_items:
                 t_path = item.get("tmp_path")
                 if t_path is not None:
@@ -3239,7 +3442,7 @@ def stage_apply_files(
                         pass
             raise
 
-    # Atomic replacement loop; on ANY mid-swap error, immediately roll back ONLY replaced code files
+    # Atomic replacement loop; on ANY mid-swap error or signal, immediately roll back ONLY replaced code files
     replaced_indices: List[int] = []
     applied: List[Dict[str, Any]] = []
     failed_item: Optional[Dict[str, Any]] = None
@@ -3281,6 +3484,30 @@ def stage_apply_files(
                     "pre_deploy_backup_path": snapshots[idx]["backup_path"],
                 }
             )
+    except DeployInterruptedError as sig_exc:
+        # Clean up any un-swapped staged temp files and roll back partially swapped code files ONLY
+        for item in staged_items:
+            t_path = item.get("tmp_path")
+            if t_path is not None:
+                try:
+                    os.unlink(t_path)
+                except OSError:
+                    pass
+        if replaced_indices:
+            rolled_back_files, rollback_errors = _rollback_replaced_code_files(
+                replaced_indices=replaced_indices,
+                snapshots=snapshots,
+                forbidden_db_paths=forbidden_db_paths,
+            )
+            state["files_rolled_back"] = len(rolled_back_files)
+            sig_exc.rollback_details = {
+                "rolled_back_files": rolled_back_files,
+                "rollback_errors": rollback_errors,
+                "rollback_succeeded": len(rollback_errors) == 0,
+                "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
+                "databases_touched": [],
+            }
+        raise
     except OSError as swap_exc:
         # Clean up any un-swapped staged temp files
         for item in staged_items:
@@ -3376,29 +3603,73 @@ def stage_restart_service(
         fence.release_db_lock()
         action = "start" if fence.fence_service_stopped_by_deploy else "restart"
         state["restarts_invoked"] = int(state["restarts_invoked"]) + 1
+        fence.fence_recovery_attempted = True
         try:
             proc = _run_systemctl(systemctl_bin, [action, service], timeout=60.0)
         except (OSError, subprocess.SubprocessError) as exc:
+            _, final_state, _ = fence._safe_query_service_state(service)
+            fence.fence_service_final_state = final_state
+            fence.fence_recovery_ok = False
+            fence.fence_recovery_error = "Failed to invoke systemctl " + action + " for " + service + ": " + str(exc)
+            fence.manual_action_required = True
             raise DeployStageError(
                 STAGE_RESTART_SERVICE,
                 EXIT_RESTART_SERVICE,
-                "Failed to invoke systemctl " + action + " for " + service + ": " + str(exc),
-                {"service": service, "action": action, "systemctl_bin": systemctl_bin},
+                fence.fence_recovery_error,
+                {
+                    "service": service,
+                    "action": action,
+                    "systemctl_bin": systemctl_bin,
+                    "fence_service_final_state": final_state,
+                    "manual_action_required": True,
+                },
             )
         if proc.returncode != 0:
+            _, final_state, _ = fence._safe_query_service_state(service)
+            fence.fence_service_final_state = final_state
+            fence.fence_recovery_ok = False
+            fence.fence_recovery_error = (
+                "systemctl " + action + " failed for " + service + " (rc=" + str(proc.returncode) + ")"
+            )
+            fence.manual_action_required = True
             raise DeployStageError(
                 STAGE_RESTART_SERVICE,
                 EXIT_RESTART_SERVICE,
-                "systemctl " + action + " failed for " + service + " (rc=" + str(proc.returncode) + ")",
+                fence.fence_recovery_error,
                 {
                     "service": service,
                     "action": action,
                     "returncode": proc.returncode,
                     "stdout": proc.stdout.strip(),
                     "stderr": proc.stderr.strip(),
+                    "fence_service_final_state": final_state,
+                    "manual_action_required": True,
                 },
             )
-        fence.fence_service_restarted_by_deploy = True
+        rc_act, final_state, _ = fence._safe_query_service_state(service)
+        fence.fence_service_final_state = final_state
+        if rc_act == 0 and final_state == "active":
+            fence.fence_service_restarted_by_deploy = True
+            fence.fence_recovery_ok = True
+            fence.fence_recovery_error = None
+            fence.manual_action_required = False
+        else:
+            fence.fence_recovery_ok = False
+            fence.fence_recovery_error = (
+                "Service " + service + " is not active after systemctl " + action + " (state=" + final_state + ")"
+            )
+            fence.manual_action_required = True
+            raise DeployStageError(
+                STAGE_RESTART_SERVICE,
+                EXIT_RESTART_SERVICE,
+                fence.fence_recovery_error,
+                {
+                    "service": service,
+                    "action": action,
+                    "fence_service_final_state": final_state,
+                    "manual_action_required": True,
+                },
+            )
         return {
             "service": service,
             "action": action,
@@ -3406,8 +3677,9 @@ def stage_restart_service(
             "same_as_fence_service": True,
         }
 
-    # Target service != fence_service (or http_quiesce): restart target WHILE BEGIN IMMEDIATE is STILL held,
-    # then release BEGIN IMMEDIATE and resume fence_service / HTTP admission!
+    # Target service != fence_service (or http_quiesce): restart target WHILE BEGIN IMMEDIATE is STILL held.
+    # Fence release + fence_service start happen strictly AFTER Stage 6 post_verify (/health 200 OK)
+    # confirms the restarted target service is healthy without deadlocking on hubbot-rust.db!
     state["restarts_invoked"] = int(state["restarts_invoked"]) + 1
     try:
         proc = _run_systemctl(systemctl_bin, ["restart", service], timeout=60.0)
@@ -3431,9 +3703,6 @@ def stage_restart_service(
                 "stderr": proc.stderr.strip(),
             },
         )
-
-    if fence is not None:
-        fence.resume_after_target_restart(target_service=service)
 
     return {
         "service": service,
@@ -3733,6 +4002,30 @@ def run_deploy(
     exit_code_out = EXIT_OK
     report: Dict[str, Any] = {}
 
+    # Deterministic SIGTERM / SIGINT signal handling (main thread only)
+    signal_guard: Dict[str, Any] = {"in_cleanup": False, "signals_received": []}
+    prev_sigterm: Any = None
+    prev_sigint: Any = None
+    signals_installed = False
+
+    def _handle_termination_signal(signum: int, _frame: Any) -> None:
+        sig_name = "SIGTERM" if signum == signal.SIGTERM else ("SIGINT" if signum == signal.SIGINT else str(signum))
+        signal_guard["signals_received"].append(sig_name)
+        if signal_guard["in_cleanup"]:
+            # Never abort active DB-fence rollback, code rollback, or fence_service recovery mid-cleanup
+            return
+        signal_guard["in_cleanup"] = True
+        sig_exit = EXIT_SIGTERM if signum == signal.SIGTERM else (EXIT_SIGINT if signum == signal.SIGINT else (128 + signum))
+        raise DeployInterruptedError(sig_name, signum, sig_exit)
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_termination_signal)
+            prev_sigint = signal.signal(signal.SIGINT, _handle_termination_signal)
+            signals_installed = True
+        except (ValueError, OSError):
+            signals_installed = False
+
     try:
         if not str(backup_root).strip():
             raise DeployStageError(
@@ -3871,7 +4164,7 @@ def run_deploy(
             )
             state["completed_stages"].append(STAGE_RESTART_SERVICE)
 
-            # Stage 6: post_verify
+            # Stage 6: post_verify (runs while BEGIN IMMEDIATE is STILL held when target != fence_service)
             current_stage = STAGE_POST_VERIFY
             current_exit = EXIT_POST_VERIFY
             post_verify_info = stage_post_verify(
@@ -3882,7 +4175,15 @@ def run_deploy(
                 health_retries=health_retries,
                 health_retry_delay=health_retry_delay,
             )
+            if not restart_info.get("same_as_fence_service"):
+                fence.health_verified_under_fence = True
             state["completed_stages"].append(STAGE_POST_VERIFY)
+
+            # Release BEGIN IMMEDIATE and recover fence_service / HTTP quiesce AFTER post_verify
+            if not restart_info.get("same_as_fence_service"):
+                current_stage = STAGE_FENCE_RECOVERY
+                current_exit = EXIT_FENCE_RECOVERY_FAILED
+                fence.resume_after_target_restart(target_service=plan["exec_check"]["service"])
 
             exit_code_out = EXIT_OK
             report = {
@@ -3890,6 +4191,7 @@ def run_deploy(
                 "exit_code": EXIT_OK,
                 "failed_stage": None,
                 "error": None,
+                "interrupted_by_signal": None,
                 "dry_run": False,
                 "profile": plan["profile"],
                 "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
@@ -3906,13 +4208,66 @@ def run_deploy(
                 "post_verify": post_verify_info,
             }
 
+    except DeployInterruptedError as sig_exc:
+        signal_guard["in_cleanup"] = True
+        rollback_details: Optional[Dict[str, Any]] = sig_exc.rollback_details
+        if (
+            rollback_details is None
+            and int(state["restarts_invoked"]) == 0
+            and int(state["files_replaced"]) > 0
+            and int(state["files_rolled_back"]) == 0
+        ):
+            rollback_ctx = state.get("apply_rollback_ctx")
+            if isinstance(rollback_ctx, dict):
+                rolled_back_files, rollback_errors = _rollback_replaced_code_files(
+                    replaced_indices=rollback_ctx["replaced_indices"],
+                    snapshots=rollback_ctx["snapshots"],
+                    forbidden_db_paths=rollback_ctx["forbidden_db_paths"],
+                )
+                state["files_rolled_back"] = len(rolled_back_files)
+                rollback_details = {
+                    "rolled_back_files": rolled_back_files,
+                    "rollback_errors": rollback_errors,
+                    "rollback_succeeded": len(rollback_errors) == 0,
+                    "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
+                    "databases_touched": [],
+                }
+        exit_code_out = sig_exc.exit_code
+        sig_details: Dict[str, Any] = {
+            "signal": sig_exc.signal_name,
+            "signum": sig_exc.signum,
+            "stage": current_stage,
+            "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
+        }
+        if rollback_details is not None:
+            sig_details.update(rollback_details)
+        report = {
+            "ok": False,
+            "exit_code": sig_exc.exit_code,
+            "failed_stage": current_stage,
+            "error": str(sig_exc),
+            "interrupted_by_signal": sig_exc.signal_name,
+            "dry_run": dry_run,
+            "profile": profile,
+            "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
+            "lock_file": state["lock_file"],
+            "files_replaced": state["files_replaced"],
+            "files_rolled_back": state["files_rolled_back"],
+            "restarts_invoked": state["restarts_invoked"],
+            "completed_stages": list(state["completed_stages"]),
+            "backup_dir": state["backup_dir"],
+            "backup_manifest_path": state["backup_manifest_path"],
+            "details": sig_details,
+        }
     except DeployStageError as exc:
+        signal_guard["in_cleanup"] = True
         exit_code_out = exc.exit_code
         report = {
             "ok": False,
             "exit_code": exc.exit_code,
             "failed_stage": exc.stage,
             "error": exc.message,
+            "interrupted_by_signal": None,
             "dry_run": dry_run,
             "profile": profile,
             "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
@@ -3926,12 +4281,14 @@ def run_deploy(
             "details": exc.details,
         }
     except Exception as exc:  # pragma: no cover - defensive fail-closed catchall
+        signal_guard["in_cleanup"] = True
         exit_code_out = current_exit
         report = {
             "ok": False,
             "exit_code": current_exit,
             "failed_stage": current_stage,
             "error": "Unexpected error in " + current_stage + ": " + str(exc),
+            "interrupted_by_signal": None,
             "dry_run": dry_run,
             "profile": profile,
             "db_auto_restore_forbidden": DB_AUTO_RESTORE_FORBIDDEN,
@@ -3945,10 +4302,45 @@ def run_deploy(
             "details": {"exception_type": type(exc).__name__},
         }
     finally:
+        signal_guard["in_cleanup"] = True
+        if "interrupted_by_signal" not in report:
+            report["interrupted_by_signal"] = None
         if fence is not None:
             fence.cleanup_in_finally()
             report["admission_fence"] = fence.summary()
+            report["fence_stop_error"] = fence.fence_stop_error
+            report["fence_recovery_attempted"] = fence.fence_recovery_attempted
+            report["fence_recovery_ok"] = fence.fence_recovery_ok
+            report["fence_recovery_error"] = fence.fence_recovery_error
+            report["fence_service_final_state"] = fence.fence_service_final_state
+            report["target_service_restarted"] = bool(int(state["restarts_invoked"]) > 0)
+            report["manual_action_required"] = bool(fence.manual_action_required)
+            # Fail-closed invariant: NEVER return rc=0 if fence recovery failed
+            if fence.fence_recovery_attempted and fence.fence_recovery_ok is False:
+                report["ok"] = False
+                report["manual_action_required"] = True
+                if exit_code_out == EXIT_OK:
+                    exit_code_out = EXIT_FENCE_RECOVERY_FAILED
+                    report["exit_code"] = EXIT_FENCE_RECOVERY_FAILED
+                    report["failed_stage"] = STAGE_FENCE_RECOVERY
+                    report["error"] = (
+                        fence.fence_recovery_error or "Fence service recovery failed"
+                    )
+        else:
+            report["fence_stop_error"] = None
+            report["fence_recovery_attempted"] = False
+            report["fence_recovery_ok"] = None
+            report["fence_recovery_error"] = None
+            report["fence_service_final_state"] = None
+            report["target_service_restarted"] = bool(int(state["restarts_invoked"]) > 0)
+            report["manual_action_required"] = False
         _release_deploy_lock(lock_fh)
+        if signals_installed:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
+            except (ValueError, OSError):
+                pass
 
     return exit_code_out, report
 

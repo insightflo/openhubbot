@@ -1785,6 +1785,206 @@ class TestA1DeployGuard(unittest.TestCase):
                     self.assertEqual(qsrv.resume_calls, 1)
                     self.assertTrue(report_c["admission_fence"]["http_resumed_by_deploy"])
 
+    def test_32_fence_stop_timeout_still_active_and_degraded_recovery(self) -> None:
+        """Cover fence_service stop edge cases: timeout, rc=0 still-active, and stop failure leaving service down."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: systemctl stop times out while service stays active -> rc=21, 0 mutations, exact state
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                manifest = env.default_manifest()
+                manifest["admission_fence"]["stop_timeout_seconds"] = 0.3
+                env.write_manifest(manifest)
+
+                slow_stop = (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "stop" && "${2:-}" == "' + env.fence_service + '" ]]; then\n'
+                    "  sleep 3\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    'exec "' + str(env.fake_systemctl) + '" "$@"\n'
+                )
+                wrap_ctl = Path(td) / "bin" / "slow_stop_systemctl"
+                wrap_ctl.write_text(slow_stop, encoding="utf-8")
+                os.chmod(str(wrap_ctl), 0o755)
+                env.fake_systemctl = wrap_ctl
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 21)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "admission_fence")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertTrue(bool(report["fence_stop_error"]))
+                self.assertEqual(report["fence_service_final_state"], "active")
+                self.assertFalse(report["fence_recovery_attempted"])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case B: systemctl stop returns 0, but is-active STILL reports active -> rc=21, 0 mutations
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                orig_ctl = Path(td) / "bin" / "orig_systemctl"
+                env.fake_systemctl.rename(orig_ctl)
+                still_active_ctl = (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "stop" && "${2:-}" == "' + env.fence_service + '" ]]; then\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'exec "' + str(orig_ctl) + '" "$@"\n'
+                )
+                env.fake_systemctl.write_text(still_active_ctl, encoding="utf-8")
+                os.chmod(str(env.fake_systemctl), 0o755)
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 21)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "admission_fence")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertIn("STILL active", str(report["fence_stop_error"]))
+                self.assertEqual(report["fence_service_final_state"], "active")
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+            # Case C: systemctl stop fails (rc=1) AND leaves service failed -> cleanup attempts recovery!
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                orig_ctl = Path(td) / "bin" / "orig_systemctl"
+                env.fake_systemctl.rename(orig_ctl)
+                degraded_stop_ctl = (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "stop" && "${2:-}" == "' + env.fence_service + '" ]]; then\n'
+                    '  echo "failed" > "' + str(env.systemd_state_dir / (env.fence_service + ".state")) + '"\n'
+                    '  echo "unit entered failed state" >&2\n'
+                    "  exit 1\n"
+                    "fi\n"
+                    'exec "' + str(orig_ctl) + '" "$@"\n'
+                )
+                env.fake_systemctl.write_text(degraded_stop_ctl, encoding="utf-8")
+                os.chmod(str(env.fake_systemctl), 0o755)
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 21)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "admission_fence")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertTrue(bool(report["fence_stop_error"]))
+                self.assertTrue(report["fence_recovery_attempted"])
+                self.assertTrue(report["fence_recovery_ok"])
+                self.assertEqual(report["fence_service_final_state"], "active")
+                self.assertFalse(report["manual_action_required"])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_33_fence_start_exits_zero_but_is_active_fails_never_returns_zero(self) -> None:
+        """Even if `systemctl start` returns 0, `is-active != active` MUST fail recovery and NEVER exit 0."""
+        with _LocalHealthServer() as health_srv:
+            # Case A: Post-deploy recovery where start returns 0 but service remains failed -> rc=55!
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                orig_ctl = Path(td) / "bin" / "orig_systemctl"
+                env.fake_systemctl.rename(orig_ctl)
+                silent_fail_start = (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "start" && "${2:-}" == "' + env.fence_service + '" ]]; then\n'
+                    '  echo "failed" > "' + str(env.systemd_state_dir / (env.fence_service + ".state")) + '"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'exec "' + str(orig_ctl) + '" "$@"\n'
+                )
+                env.fake_systemctl.write_text(silent_fail_start, encoding="utf-8")
+                os.chmod(str(env.fake_systemctl), 0o755)
+
+                rc, report, _ = env.run_cli()
+                self.assertEqual(rc, 55)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "fence_recovery")
+                self.assertTrue(report["target_service_restarted"])
+                self.assertTrue(report["fence_recovery_attempted"])
+                self.assertFalse(report["fence_recovery_ok"])
+                self.assertTrue(bool(report["fence_recovery_error"]))
+                self.assertEqual(report["fence_service_final_state"], "failed")
+                self.assertTrue(report["manual_action_required"])
+
+            # Case B: Post-abort cleanup where start returns 0 but service stays inactive -> preserves rc=31 + reports failure!
+            with tempfile.TemporaryDirectory() as td:
+                env = _SyntheticA1Env(Path(td), health_url=health_srv.url)
+                orig_ctl = Path(td) / "bin" / "orig_systemctl"
+                env.fake_systemctl.rename(orig_ctl)
+                silent_inactive_start = (
+                    "#!/usr/bin/env bash\n"
+                    'if [[ "${1:-}" == "start" && "${2:-}" == "' + env.fence_service + '" ]]; then\n'
+                    '  echo "inactive" > "' + str(env.systemd_state_dir / (env.fence_service + ".state")) + '"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'exec "' + str(orig_ctl) + '" "$@"\n'
+                )
+                env.fake_systemctl.write_text(silent_inactive_start, encoding="utf-8")
+                os.chmod(str(env.fake_systemctl), 0o755)
+
+                rc, report, _ = env.run_cli(
+                    env_overrides={"A1_DEPLOY_FAULT_INJECT": "corrupt_backup_before_restore_open"}
+                )
+                self.assertEqual(rc, 31)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failed_stage"], "restore_open")
+                self.assertFalse(report["target_service_restarted"])
+                self.assertTrue(report["fence_recovery_attempted"])
+                self.assertFalse(report["fence_recovery_ok"])
+                self.assertEqual(report["fence_service_final_state"], "inactive")
+                self.assertTrue(report["manual_action_required"])
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+
+    def test_34_sigint_mid_deploy_exits_130_with_clean_recovery(self) -> None:
+        """Real SIGINT during Stage 3 exits 130 with structured JSON report, DB lock released, and fence_service recovered."""
+        import signal as _sig
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as td:
+            env = _SyntheticA1Env(Path(td))
+            ready_file = Path(td) / "sigint_ready.json"
+            cmd = [
+                str(WRAPPER_SCRIPT),
+                "--manifest",
+                str(env.manifest_path),
+                "--backup-root",
+                str(env.backup_root),
+                "--systemctl-bin",
+                str(env.fake_systemctl),
+                "--proc-root",
+                str(env.proc_root),
+            ]
+            run_env = os.environ.copy()
+            run_env["A1_DEPLOY_PYTHON"] = sys.executable
+            run_env["A1_DEPLOY_FAULT_INJECT"] = "pause_in_stage3_until_signal:" + str(ready_file)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                env=run_env,
+            )
+            try:
+                deadline = _time.monotonic() + 10.0
+                while _time.monotonic() < deadline and not ready_file.is_file():
+                    _time.sleep(0.05)
+                self.assertTrue(ready_file.is_file())
+                os.kill(proc.pid, _sig.SIGINT)
+                out, _ = proc.communicate(timeout=15)
+                self.assertEqual(proc.returncode, 130)
+                report = json.loads(out)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["interrupted_by_signal"], "SIGINT")
+                self.assertEqual(report["files_replaced"], 0)
+                self.assertEqual(report["restarts_invoked"], 0)
+                self.assertTrue(report["fence_recovery_ok"])
+                self.assertEqual(report["fence_service_final_state"], "active")
+                self.assertTrue(report["admission_fence"]["db_lock_released"])
+                self.assertEqual(env.service_state(env.fence_service), "active")
+                env.assert_zero_mutations(self, allow_readonly_systemctl=True)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()
