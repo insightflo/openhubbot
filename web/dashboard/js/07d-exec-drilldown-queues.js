@@ -24,6 +24,7 @@ var execDrawersState = {
   statusFilter: 'all', botId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, focusOrphans: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   orphanPageLimit: 15, orphanOffset: 0, data: null, items: [], filteredTotal: 0, hasMore: false, loading: false, loadingMore: false,
   orphans: [], orphanTotal: 0, orphanFilteredTotal: 0, orphanHasMore: false, orphanLoadingMore: false,
+  quarantined: [], quarantinedTotal: 0, quarantinedFilteredTotal: 0,
   error: '', status: '', statusTone: '', pendingConfirm: null, busy: false, seq: 0,
  },
 };
@@ -626,6 +627,9 @@ async function loadExecBotDelivery(optsOrAppend) {
    st.orphanTotal = execNum(res && res.orphan_total);
    st.orphanFilteredTotal = execNum(res && res.orphan_filtered_total != null ? res.orphan_filtered_total : st.orphanTotal);
    st.orphanHasMore = Boolean(res && res.orphan_has_more && (st.orphanOffset + st.orphans.length) < st.orphanFilteredTotal);
+   st.quarantined = Array.isArray(res && res.quarantined) ? res.quarantined.slice() : [];
+   st.quarantinedTotal = execNum(res && res.quarantined_total);
+   st.quarantinedFilteredTotal = execNum(res && res.quarantined_filtered_total != null ? res.quarantined_filtered_total : st.quarantinedTotal);
   }
   st.filteredTotal = execNum(res && res.filtered_total != null ? res.filtered_total : st.items.length);
   st.hasMore = Boolean(res && res.has_more && (append ? st.items.length < st.filteredTotal : (st.offset + st.items.length) < st.filteredTotal));
@@ -746,6 +750,68 @@ async function executeExecOrphanDismiss() {
  }
 }
 
+async function executeExecQuarantineRestore() {
+ const st = execDrawersState.bot, cfg = st.pendingConfirm;
+ if (!cfg || cfg.kind !== 'quarantine_restore' || st.busy || typeof api !== 'function') return;
+ st.busy = true; st.error = ''; st.status = '';
+ if (typeof renderExecConfirmModal === 'function') renderExecConfirmModal();
+ renderExecBotDeliveryDrawer();
+ try {
+  const payload = cfg.mode === 'ids' && Array.isArray(cfg.ids)
+   ? { confirm: true, ids: cfg.ids }
+   : { confirm: true };
+  const res = await api('/api/queues/bot-delivery/quarantine/restore', { method: 'POST', body: JSON.stringify(payload) });
+  st.pendingConfirm = null;
+  if (typeof closeExecConfirmModal === 'function') closeExecConfirmModal(false);
+  const restoredCnt = execNum(res && res.restored);
+  st.status = execT(
+   '격리 메시지 복구 완료: ' + restoredCnt + '건이 활성 봇 전달 큐로 복귀했습니다.',
+   'Restored ' + restoredCnt + ' quarantined messages back to active bot delivery queue.',
+  );
+  st.statusTone = '';
+  await loadExecBotDelivery({ offset: 0, orphanOffset: st.orphanOffset });
+  if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4();
+  if (typeof refresh === 'function') void refresh();
+ } catch (err) {
+  st.error = (err && err.message) ? String(err.message) : execT('격리 메시지 복구에 실패했습니다.', 'Failed to restore quarantined messages.');
+  if (typeof renderExecConfirmModal === 'function') renderExecConfirmModal();
+ } finally {
+  st.busy = false;
+  renderExecBotDeliveryDrawer();
+ }
+}
+
+async function executeExecQuarantineDismiss() {
+ const st = execDrawersState.bot, cfg = st.pendingConfirm;
+ if (!cfg || cfg.kind !== 'quarantine_dismiss' || st.busy || typeof api !== 'function') return;
+ st.busy = true; st.error = ''; st.status = '';
+ if (typeof renderExecConfirmModal === 'function') renderExecConfirmModal();
+ renderExecBotDeliveryDrawer();
+ try {
+  const payload = cfg.mode === 'ids' && Array.isArray(cfg.ids)
+   ? { confirm: true, ids: cfg.ids }
+   : { confirm: true };
+  const res = await api('/api/queues/bot-delivery/quarantine/dismiss', { method: 'POST', body: JSON.stringify(payload) });
+  st.pendingConfirm = null;
+  if (typeof closeExecConfirmModal === 'function') closeExecConfirmModal(false);
+  const dismissedCnt = execNum(res && res.dismissed);
+  st.status = execT(
+   '격리 메시지 명시 취소 완료: ' + dismissedCnt + '건 처리됨. 대화 원문은 보존됩니다.',
+   'Dismissed ' + dismissedCnt + ' quarantined messages. Chat history preserved.',
+  );
+  st.statusTone = '';
+  await loadExecBotDelivery({ offset: st.offset, orphanOffset: st.orphanOffset });
+  if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4();
+  if (typeof refresh === 'function') void refresh();
+ } catch (err) {
+  st.error = (err && err.message) ? String(err.message) : execT('격리 메시지 취소에 실패했습니다.', 'Failed to dismiss quarantined messages.');
+  if (typeof renderExecConfirmModal === 'function') renderExecConfirmModal();
+ } finally {
+  st.busy = false;
+  renderExecBotDeliveryDrawer();
+ }
+}
+
 // --- 4. Render & Entry Dispatchers (delegating to Full-Width `#execDetailSpace`) ---
 function renderExecDrilldownDrawer() {
  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
@@ -790,4 +856,6 @@ if (typeof window !== 'undefined') {
  window.execBuildDrilldownTaskParams = execBuildDrilldownTaskParams;
  window.execBuildDrilldownFallbackItems = execBuildDrilldownFallbackItems;
  window.executeExecOrphanDismiss = executeExecOrphanDismiss;
+ window.executeExecQuarantineRestore = executeExecQuarantineRestore;
+ window.executeExecQuarantineDismiss = executeExecQuarantineDismiss;
 }

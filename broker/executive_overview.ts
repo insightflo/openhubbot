@@ -1353,8 +1353,18 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         peerById.set(p.id, { role: p.role, status: p.status });
         if ((p.role ?? "").toLowerCase() === "human") humanPeerIds.add(p.id);
       }
+      const hasDeliveryStateCol = (() => {
+        try {
+          const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+          return cols.some((c) => c.name === "delivery_state");
+        } catch {
+          return false;
+        }
+      })();
       const undelivRows = db.query(
-        "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0",
+        hasDeliveryStateCol
+          ? "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0 AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')"
+          : "SELECT id, to_id, sent_at FROM messages WHERE delivered = 0",
       ).all() as Array<{ id: number; to_id: string; sent_at: string }>;
 
       const initCounts = () =>

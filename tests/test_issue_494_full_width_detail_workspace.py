@@ -134,8 +134,6 @@ class Stage2QueueSearchSortBackendTests(unittest.TestCase):
 class Issue494Stage2FullWidthDetailChromeTests(live.BoardTopicColorLiveChromeTests):
     """Real headless Chrome E2E verification for Full-Width Main-Content Detail Workspace."""
 
-    # Pagination fixture intentionally seeds 55 degraded-bot rows to exercise page 1/2 (1-50 / 51-55) UI pagination.
-    BROKER_EXTRA_ENV = {"PEERS_BOT_OUTBOX_MAX_PER_BOT": "0"}
     test_real_chrome_screenshots_board_list_schedule_and_popover = None  # inherited setup only
 
     def setUp(self) -> None:

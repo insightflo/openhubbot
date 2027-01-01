@@ -814,8 +814,6 @@ class Issue494BackendQueueAndRootCauseTests(unittest.TestCase):
 class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
     """Real Chrome headless E2E tests & visual screenshot capture for Issue #494."""
 
-    # Pagination fixture intentionally seeds 55 degraded-bot rows to exercise page 1/2 (1-50 / 51-55) UI pagination.
-    BROKER_EXTRA_ENV = {"PEERS_BOT_OUTBOX_MAX_PER_BOT": "0"}
     test_real_chrome_screenshots_board_list_schedule_and_popover = None  # inherited setup only
 
     def js(self, expr: str) -> Any:

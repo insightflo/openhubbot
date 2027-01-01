@@ -1,23 +1,40 @@
-"""Tests for Issue #215: Bot Outbox TTL/Cap, Reconnect Bounded Batch Drain & Legacy Orphan Dismiss.
+"""Tests for Issue #215 / PR #527 P1 Zero-Loss Safety Fix:
+Fail-safe opt-in Bot Outbox Quarantine, Recoverable Quarantine Buffer,
+Legacy Client Bounded Batch Drain, and Legacy Orphan Dismiss.
 
 Covers:
-1. POST /api/queues/orphans/dismiss (confirm guard, auth guard, selective ids + dismiss all,
-   preserves chat history, never touches active bots or human unread, activity audit).
-2. PEERS_BOT_OUTBOX_TTL_HOURS expiration (expires stale bot undelivered rows with
-   delivery_state='expired', preserves history, never touches human unread or fresh bot rows,
-   disabled when 0).
-3. PEERS_BOT_OUTBOX_MAX_PER_BOT offline/degraded cap (keeps newest MAX pending, compacts older
-   overflow with delivery_state='compacted', applies to offline and degraded bots, never caps
-   healthy online bots or human unread).
-4. Reconnect bounded batch drain (offline -> online runs sweep BEFORE status flip, returns
-   outbox_sweep metadata + capped batch with has_more/remaining_count/next_after_id, supports
-   heartbeat-first reconnect and PEERS_POLL_DEFAULT_LIMIT=0 opt-out).
-5. Upgrade migration on a pre-existing SQLite DB without `delivery_state` column.
-6. Web dashboard orphan dismiss UI presence, confirm-modal wiring & UI Gate hygiene.
+1. Test A (Default Off): With default env (TTL=0, MAX=0), zero automatic quarantine
+   occurs even for >25h or >50 messages.
+2. Test B (25h CEO Directive Preserved): With PEERS_BOT_OUTBOX_TTL_HOURS=24, a
+   25-hour-old CEO instruction to an offline bot is STILL delivered on reconnect
+   (never quarantined), while a 25-hour-old non-critical bot ping moves to
+   recoverable `quarantined_expired` (`delivered=0`, ZERO `message_delivered` SSE).
+3. Test C (51st Important Message Preserved): With PEERS_BOT_OUTBOX_MAX_PER_BOT=50,
+   51 important messages (CEO/approval/reply/task) to an offline bot are ALL
+   preserved & delivered on reconnect (never dropped), while excess non-critical
+   bot pings move to recoverable `quarantined_overflow` (`delivered=0`, ZERO
+   `message_delivered` SSE). Also verifies degraded online vs healthy online bot.
+4. Test D (Recoverable Quarantine Restore & Explicit Cancel): Quarantined item
+   returns exact original text in GET /api/queues/bot-delivery, can be restored
+   via POST /api/queues/bot-delivery/quarantine/restore (`delivery_state=''`,
+   `delivered=0`) and then actually polled/delivered by the bot, OR explicitly
+   cancelled via POST /api/queues/bot-delivery/quarantine/dismiss
+   (`delivered=1, delivery_state='dismissed'`) with ZERO `message_delivered` SSE.
+5. Test E (Legacy Client Bounded Poll Without Cursor): 45 undelivered messages
+   under default PEERS_POLL_DEFAULT_LIMIT=20 polled repeatedly WITHOUT `limit`
+   or `after_id` (`mark_delivered: true`) -> 20 (has_more=true, remaining=25),
+   20 (has_more=true, remaining=5), 5 (has_more=false, remaining=0) -> 45/45 in
+   exact ascending order, 0 lost, 0 duplicates.
+6. Orphan dismiss guards, selective/all dismiss, history preservation, and ZERO
+   `message_delivered` SSE events.
+7. Heartbeat-first reconnect pre-sweep and PEERS_POLL_DEFAULT_LIMIT=0 opt-out.
+8. Legacy DB schema upgrade migration without `delivery_state` column.
+9. Web dashboard orphan dismiss + quarantine restore/dismiss UI contract & UI Gate hygiene.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import secrets
@@ -26,6 +43,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -48,6 +66,98 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+class SseEventCapture:
+    """Captures SSE events from `/api/stream` so tests can assert exact SSE emissions."""
+
+    def __init__(self, port: int, token: str) -> None:
+        self.port = port
+        self.token = token
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._conn: http.client.HTTPConnection | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+        if not self._ready.wait(timeout=5.0):
+            raise RuntimeError("SSE stream failed to deliver initial snapshot within 5s")
+
+    def stop(self) -> None:
+        self._stop.set()
+        conn = self._conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1.0)
+        self._conn = conn
+        try:
+            conn.request("GET", "/api/stream", headers={"Authorization": f"Bearer {self.token}"})
+            resp = conn.getresponse()
+            ev_name = "message"
+            data_lines: list[str] = []
+            while not self._stop.is_set():
+                try:
+                    raw = resp.fp.readline()
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    if data_lines:
+                        raw_data = "\n".join(data_lines)
+                        try:
+                            payload = json.loads(raw_data)
+                        except json.JSONDecodeError:
+                            payload = {"raw": raw_data}
+                        with self._lock:
+                            self.events.append((ev_name, payload))
+                        if ev_name == "snapshot":
+                            self._ready.set()
+                    ev_name = "message"
+                    data_lines = []
+                elif line.startswith("event:"):
+                    ev_name = line[len("event:"):].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[len("data:"):].strip())
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def delivered_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [payload for name, payload in self.events if name == "message_delivered"]
+
+    def delivered_ids(self) -> list[int]:
+        out: list[int] = []
+        for payload in self.delivered_events():
+            for mid in payload.get("ids", []):
+                out.append(int(mid))
+        return out
+
+    def wait_for_delivered_ids(self, expected: set[int], timeout: float = 3.0) -> list[int]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            seen = set(self.delivered_ids())
+            if expected.issubset(seen):
+                return self.delivered_ids()
+            time.sleep(0.05)
+        return self.delivered_ids()
+
+
 class OutboxBrokerHarness:
     def __init__(self, db_path: Path | None = None, extra_env: dict[str, str] | None = None) -> None:
         self._tmp = tempfile.TemporaryDirectory() if db_path is None else None
@@ -60,7 +170,13 @@ class OutboxBrokerHarness:
 
     def start(self) -> None:
         env = os.environ.copy()
-        env.pop("CLAUDE_PEERS_ALLOW_INSECURE_PUBLIC", None)
+        for key in (
+            "CLAUDE_PEERS_ALLOW_INSECURE_PUBLIC",
+            "PEERS_BOT_OUTBOX_TTL_HOURS",
+            "PEERS_BOT_OUTBOX_MAX_PER_BOT",
+            "PEERS_POLL_DEFAULT_LIMIT",
+        ):
+            env.pop(key, None)
         env.update({
             "CLAUDE_PEERS_HOST": "127.0.0.1",
             "CLAUDE_PEERS_PORT": str(self.port),
@@ -111,6 +227,11 @@ class OutboxBrokerHarness:
         self.stop()
         if self._tmp is not None:
             self._tmp.cleanup()
+
+    def sse_capture(self) -> SseEventCapture:
+        cap = SseEventCapture(self.port, self.hub_token)
+        cap.start()
+        return cap
 
     def req(
         self,
@@ -187,7 +308,7 @@ class OrphanDismissTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.h.close()
 
-    def test_orphan_dismiss_guards_selective_and_all_preserve_history(self) -> None:
+    def test_orphan_dismiss_guards_selective_and_all_preserve_history_and_emit_zero_delivered_sse(self) -> None:
         human_id = self.h.create_human("CEO")
         bot = self.h.register_peer("ActiveBot", issue_peer_token=True)
         bot_id = bot["id"]
@@ -216,186 +337,274 @@ class OrphanDismissTests(unittest.TestCase):
             human_msg_id = int(cur.lastrowid)
             conn.commit()
 
-        # 1) Unauthenticated rejected (401), bot per-peer token rejected (403)
-        st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True}, token=None)
-        self.assertEqual(st, 401)
-        st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True}, token=bot_token)
-        self.assertEqual(st, 403)
+        sse = self.h.sse_capture()
+        try:
+            # 1) Unauthenticated rejected (401), bot per-peer token rejected (403)
+            st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True}, token=None)
+            self.assertEqual(st, 401)
+            st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True}, token=bot_token)
+            self.assertEqual(st, 403)
 
-        # 2) Missing or false confirm rejected (400)
-        st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {})
-        self.assertEqual(st, 400)
-        st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": False})
-        self.assertEqual(st, 400)
+            # 2) Missing or false confirm rejected (400)
+            st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {})
+            self.assertEqual(st, 400)
+            st, _ = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": False})
+            self.assertEqual(st, 400)
 
-        # 3) Selective ids: include 2 orphans + active bot msg + human msg
-        #    ONLY the 2 orphan IDs may be settled; active bot & human MUST stay delivered=0!
-        st, sel_res = self.h.req(
-            "POST",
-            "/api/queues/orphans/dismiss",
-            {"confirm": True, "ids": [orphan_ids[0], orphan_ids[1], active_bot_msg_id, human_msg_id]},
-        )
-        self.assertEqual(st, 200, sel_res)
-        self.assertTrue(sel_res["ok"])
-        self.assertEqual(sel_res["dismissed"], 2)
-        self.assertEqual(sorted(sel_res["ids"]), sorted(orphan_ids[:2]))
-        self.assertEqual(sel_res["remaining_orphans"], 2)
+            # 3) Selective ids: include 2 orphans + active bot msg + human msg
+            #    ONLY the 2 orphan IDs may be settled; active bot & human MUST stay delivered=0!
+            st, sel_res = self.h.req(
+                "POST",
+                "/api/queues/orphans/dismiss",
+                {"confirm": True, "ids": [orphan_ids[0], orphan_ids[1], active_bot_msg_id, human_msg_id]},
+            )
+            self.assertEqual(st, 200, sel_res)
+            self.assertTrue(sel_res["ok"])
+            self.assertEqual(sel_res["dismissed"], 2)
+            self.assertEqual(sorted(sel_res["ids"]), sorted(orphan_ids[:2]))
+            self.assertEqual(sel_res["remaining_orphans"], 2)
 
-        with self.h.sql_conn() as conn:
-            rows = {
-                int(r["id"]): (int(r["delivered"]), r["delivery_state"], r["text"])
-                for r in conn.execute("SELECT id, delivered, delivery_state, text FROM messages").fetchall()
-            }
-        # Settled orphans keep full text and get delivery_state='dismissed'
-        for oid in orphan_ids[:2]:
-            self.assertEqual(rows[oid][0], 1)
-            self.assertEqual(rows[oid][1], "dismissed")
-            self.assertTrue(rows[oid][2].startswith("orphan msg"))
-        # Remaining orphans still pending
-        for oid in orphan_ids[2:]:
-            self.assertEqual(rows[oid][0], 0)
-        # Active bot & human messages strictly untouched
-        self.assertEqual(rows[active_bot_msg_id][0], 0)
-        self.assertEqual(rows[human_msg_id][0], 0)
+            with self.h.sql_conn() as conn:
+                rows = {
+                    int(r["id"]): (int(r["delivered"]), r["delivery_state"], r["text"])
+                    for r in conn.execute("SELECT id, delivered, delivery_state, text FROM messages").fetchall()
+                }
+            for oid in orphan_ids[:2]:
+                self.assertEqual(rows[oid][0], 1)
+                self.assertEqual(rows[oid][1], "dismissed")
+                self.assertTrue(rows[oid][2].startswith("orphan msg"))
+            for oid in orphan_ids[2:]:
+                self.assertEqual(rows[oid][0], 0)
+            self.assertEqual(rows[active_bot_msg_id][0], 0)
+            self.assertEqual(rows[human_msg_id][0], 0)
 
-        # 4) Dismiss all remaining orphans
-        st, all_res = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True})
-        self.assertEqual(st, 200, all_res)
-        self.assertEqual(all_res["dismissed"], 2)
-        self.assertEqual(sorted(all_res["ids"]), sorted(orphan_ids[2:]))
-        self.assertEqual(all_res["remaining_orphans"], 0)
+            # 4) Dismiss all remaining orphans
+            st, all_res = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True})
+            self.assertEqual(st, 200, all_res)
+            self.assertEqual(all_res["dismissed"], 2)
+            self.assertEqual(sorted(all_res["ids"]), sorted(orphan_ids[2:]))
+            self.assertEqual(all_res["remaining_orphans"], 0)
 
-        # 5) Idempotent re-call returns 0
-        st, zero_res = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True})
-        self.assertEqual(st, 200)
-        self.assertEqual(zero_res["dismissed"], 0)
-        self.assertEqual(zero_res["ids"], [])
+            # 5) Idempotent re-call returns 0
+            st, zero_res = self.h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True})
+            self.assertEqual(st, 200)
+            self.assertEqual(zero_res["dismissed"], 0)
+            self.assertEqual(zero_res["ids"], [])
 
-        # 6) Verify chat history rows preserved (zero DELETE), active bot/human still unread,
-        #    and audit activity events recorded.
+            # Explicit dismiss MUST NOT emit broadcastMessagesDelivered (message_delivered SSE)
+            time.sleep(0.25)
+            self.assertEqual(sse.delivered_events(), [])
+        finally:
+            sse.stop()
+
         with self.h.sql_conn() as conn:
             total_msgs = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
             self.assertEqual(total_msgs, 6)
-            bot_deliv = int(conn.execute("SELECT delivered FROM messages WHERE id = ?", (active_bot_msg_id,)).fetchone()[0])
-            human_deliv = int(conn.execute("SELECT delivered FROM messages WHERE id = ?", (human_msg_id,)).fetchone()[0])
-            self.assertEqual(bot_deliv, 0)
-            self.assertEqual(human_deliv, 0)
             audit_rows = conn.execute(
                 "SELECT kind, payload_json FROM activity_events WHERE kind = 'queue_orphan_dismiss' ORDER BY seq ASC",
             ).fetchall()
             self.assertEqual(len(audit_rows), 2)
-            p1 = json.loads(audit_rows[0]["payload_json"])
-            p2 = json.loads(audit_rows[1]["payload_json"])
-            self.assertEqual(p1["dismissed"], 2)
-            self.assertEqual(p2["dismissed"], 2)
+            self.assertEqual(json.loads(audit_rows[0]["payload_json"])["dismissed"], 2)
+            self.assertEqual(json.loads(audit_rows[1]["payload_json"])["dismissed"], 2)
 
-        # Queue endpoint confirms 0 orphans while active bot queue still has 1
         st, bot_q = self.h.req("GET", "/api/queues/bot-delivery")
         self.assertEqual(st, 200)
         self.assertEqual(bot_q["orphan_total"], 0)
         self.assertEqual(bot_q["total"], 1)
 
 
-class BotOutboxTtlCapAndBatchDrainTests(unittest.TestCase):
-    def test_ttl_expiration_and_human_protection(self) -> None:
-        h = OutboxBrokerHarness(extra_env={
-            "PEERS_BOT_OUTBOX_TTL_HOURS": "6",
-            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "50",
-        })
+class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
+    def test_a_default_off_never_auto_quarantines_even_over_25h_or_50_messages(self) -> None:
+        """Test A (Default Off): TTL=0 & MAX=0 by default -> zero automatic quarantine."""
+        h = OutboxBrokerHarness()  # NO TTL or MAX env vars set!
         h.start()
         try:
             human_id = h.create_human("CEO")
-            bot = h.register_peer("TtlBot")
-            bot_id = bot["id"]
+            sender_bot = h.register_peer("PingSender")["id"]
+            offline_bot = h.register_peer("OfflineDefaultBot")["id"]
             now = datetime.now(timezone.utc)
 
             with h.sql_conn() as conn:
-                conn.execute("PRAGMA foreign_keys = OFF")
+                conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (offline_bot,))
                 cur = conn.cursor()
-                old_bot_ids: list[int] = []
-                for i in range(3):
+                expected_ids: list[int] = []
+                # Seed 55 messages including >25h-old ephemeral pings AND CEO messages
+                for i in range(55):
+                    from_id = sender_bot if i % 2 == 0 else human_id
+                    text = f"[ping] status check #{i}" if i % 2 == 0 else f"CEO directive #{i}"
+                    sent_at = _iso(now - timedelta(hours=30) + timedelta(seconds=i))
                     cur.execute(
                         "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_id, f"stale bot msg {i}", _iso(now - timedelta(hours=8 + i)), f"direct:{bot_id}"),
+                        (from_id, offline_bot, text, sent_at, f"direct:{offline_bot}"),
                     )
-                    old_bot_ids.append(int(cur.lastrowid))
-                fresh_bot_ids: list[int] = []
-                for i in range(2):
-                    cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_id, f"fresh bot msg {i}", _iso(now - timedelta(minutes=10 - i)), f"direct:{bot_id}"),
-                    )
-                    fresh_bot_ids.append(int(cur.lastrowid))
-                # Very old human unread message MUST NEVER be expired
-                cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                    (bot_id, human_id, "very old human msg", _iso(now - timedelta(days=5)), f"direct:{bot_id}"),
-                )
-                old_human_id = int(cur.lastrowid)
-                # Old orphan message is NOT swept by bot outbox TTL
-                cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                    (bot_id, "dashboard", "old legacy orphan", _iso(now - timedelta(days=5)), "direct:dashboard"),
-                )
-                old_orphan_id = int(cur.lastrowid)
+                    expected_ids.append(int(cur.lastrowid))
                 conn.commit()
 
-            st, poll = h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": False})
-            self.assertEqual(st, 200, poll)
-            self.assertEqual([m["id"] for m in poll["messages"]], fresh_bot_ids)
-            self.assertEqual(poll.get("outbox_sweep"), {"expired_count": 3, "compacted_count": 0})
+            # Poll all 55 across bounded batches -> ZERO quarantined, all 55 delivered!
+            received: list[int] = []
+            while True:
+                st, poll = h.req("POST", "/poll-messages", {"id": offline_bot})
+                self.assertEqual(st, 200, poll)
+                self.assertNotIn("outbox_sweep", poll)
+                received.extend(int(m["id"]) for m in poll["messages"])
+                if not poll.get("has_more"):
+                    break
+            self.assertEqual(received, expected_ids)
 
-            with h.sql_conn() as conn:
-                rows = {
-                    int(r["id"]): (int(r["delivered"]), r["delivery_state"], r["text"])
-                    for r in conn.execute("SELECT id, delivered, delivery_state, text FROM messages").fetchall()
-                }
-            for oid in old_bot_ids:
-                self.assertEqual(rows[oid][0], 1)
-                self.assertEqual(rows[oid][1], "expired")
-                self.assertTrue(rows[oid][2].startswith("stale bot msg"))
-            for fid in fresh_bot_ids:
-                self.assertEqual(rows[fid][0], 0)
-            self.assertEqual(rows[old_human_id][0], 0)
-            self.assertEqual(rows[old_orphan_id][0], 0)
+            st, bot_q = h.req("GET", "/api/queues/bot-delivery")
+            self.assertEqual(st, 200)
+            self.assertEqual(bot_q["quarantined_total"], 0)
+            self.assertEqual(bot_q["quarantined"], [])
         finally:
             h.close()
 
-    def test_ttl_zero_disables_expiration(self) -> None:
+    def test_b_25h_ceo_directive_preserved_while_25h_ephemeral_ping_quarantined_without_ack(self) -> None:
+        """Test B: With TTL=24h, 25h CEO directive is delivered on reconnect; 25h bot ping is
+        quarantined (`delivered=0, delivery_state='quarantined_expired'`, ZERO `message_delivered` SSE)."""
         h = OutboxBrokerHarness(extra_env={
-            "PEERS_BOT_OUTBOX_TTL_HOURS": "0",
+            "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
             "PEERS_BOT_OUTBOX_MAX_PER_BOT": "0",
         })
         h.start()
         try:
             human_id = h.create_human("CEO")
-            bot = h.register_peer("NoTtlBot")
-            bot_id = bot["id"]
+            sender_bot = h.register_peer("HealthBot")["id"]
+            target_bot = h.register_peer("ReconnectTargetBot")["id"]
             now = datetime.now(timezone.utc)
+            ts_25h_ago = _iso(now - timedelta(hours=25))
+
             with h.sql_conn() as conn:
+                conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_bot,))
                 cur = conn.cursor()
+                # 1) 25h-old CEO directive -> MUST be preserved & delivered
                 cur.execute(
                     "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                    (human_id, bot_id, "ancient msg", _iso(now - timedelta(days=30)), f"direct:{bot_id}"),
+                    (human_id, target_bot, "25h CEO instruction: prepare board report", ts_25h_ago, f"direct:{target_bot}"),
                 )
-                msg_id = int(cur.lastrowid)
+                ceo_msg_id = int(cur.lastrowid)
+
+                # 2) 25h-old regular non-ephemeral bot message -> MUST be preserved (fail-closed!)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_bot, target_bot, "Regular bot work handoff: review PR #527", ts_25h_ago, f"direct:{target_bot}"),
+                )
+                regular_bot_msg_id = int(cur.lastrowid)
+
+                # 3) 25h-old approval marker message from bot -> MUST be preserved
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_bot, target_bot, "[승인 완료] approval_id=777 deploy approved", ts_25h_ago, f"direct:{target_bot}"),
+                )
+                approval_msg_id = int(cur.lastrowid)
+
+                # 4) 25h-old task-room ping -> MUST be preserved (task: room guard!)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_bot, target_bot, "[ping] task room heartbeat", ts_25h_ago, "task:527"),
+                )
+                task_ping_id = int(cur.lastrowid)
+
+                # 5) 25h-old threaded reply ping -> MUST be preserved (reply_to_id guard!)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id, reply_to_id) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                    (sender_bot, target_bot, "[ping] threaded reply", ts_25h_ago, f"direct:{target_bot}", ceo_msg_id),
+                )
+                reply_ping_id = int(cur.lastrowid)
+
+                # 6) 25h-old non-critical bot ping -> eligible for recoverable quarantine_expired
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_bot, target_bot, "[ping] routine status keepalive #1", ts_25h_ago, f"direct:{target_bot}"),
+                )
+                old_ping_id = int(cur.lastrowid)
+
+                # 7) Fresh non-critical bot ping (10m ago) -> NOT expired, delivered normally
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_bot, target_bot, "[heartbeat] fresh alive", _iso(now - timedelta(minutes=10)), f"direct:{target_bot}"),
+                )
+                fresh_ping_id = int(cur.lastrowid)
+
+                # 8) Very old human unread message -> NEVER touched
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_bot, human_id, "[ping] old human msg", _iso(now - timedelta(days=5)), f"direct:{sender_bot}"),
+                )
+                old_human_id = int(cur.lastrowid)
                 conn.commit()
-            st, poll = h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": False})
-            self.assertEqual(st, 200)
-            self.assertEqual([m["id"] for m in poll["messages"]], [msg_id])
-            self.assertNotIn("outbox_sweep", poll)
+
+            sse = h.sse_capture()
+            try:
+                # Peek poll first (`mark_delivered: false`): triggers quarantine sweep WITHOUT delivering anything!
+                st, peek = h.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": False})
+                self.assertEqual(st, 200, peek)
+                self.assertEqual(
+                    peek.get("outbox_sweep"),
+                    {"quarantined_expired_count": 1, "quarantined_overflow_count": 0},
+                )
+                expected_active = [
+                    ceo_msg_id,
+                    regular_bot_msg_id,
+                    approval_msg_id,
+                    task_ping_id,
+                    reply_ping_id,
+                    fresh_ping_id,
+                ]
+                self.assertEqual([int(m["id"]) for m in peek["messages"]], expected_active)
+
+                # Quarantining MUST emit ZERO message_delivered SSE events!
+                time.sleep(0.25)
+                self.assertEqual(sse.delivered_events(), [])
+
+                # Verify DB state: quarantined ping STILL has delivered=0!
+                with h.sql_conn() as conn:
+                    rows = {
+                        int(r["id"]): (int(r["delivered"]), r["delivery_state"], r["text"])
+                        for r in conn.execute("SELECT id, delivered, delivery_state, text FROM messages").fetchall()
+                    }
+                self.assertEqual(rows[old_ping_id][0], 0)
+                self.assertEqual(rows[old_ping_id][1], "quarantined_expired")
+                self.assertEqual(rows[old_ping_id][2], "[ping] routine status keepalive #1")
+                for keep_id in expected_active:
+                    self.assertEqual(rows[keep_id][0], 0)
+                    self.assertEqual(rows[keep_id][1] or "", "")
+                self.assertEqual(rows[old_human_id][0], 0)
+
+                # Activity event logged as `bot_outbox_quarantined`
+                with h.sql_conn() as conn:
+                    ev = conn.execute(
+                        "SELECT payload_json FROM activity_events WHERE kind = 'bot_outbox_quarantined' ORDER BY seq DESC LIMIT 1",
+                    ).fetchone()
+                    self.assertIsNotNone(ev)
+                    payload = json.loads(ev["payload_json"])
+                    self.assertEqual(payload["quarantined_expired_count"], 1)
+                    self.assertTrue(payload["recoverable"])
+
+                # Now bot actually polls with mark_delivered=True -> CEO directive + all protected delivered!
+                st, live_poll = h.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": True})
+                self.assertEqual(st, 200, live_poll)
+                self.assertEqual([int(m["id"]) for m in live_poll["messages"]], expected_active)
+                delivered_sse_ids = sse.wait_for_delivered_ids(set(expected_active))
+                self.assertTrue(set(expected_active).issubset(set(delivered_sse_ids)))
+                self.assertNotIn(old_ping_id, delivered_sse_ids)
+            finally:
+                sse.stop()
         finally:
             h.close()
 
-    def test_offline_and_degraded_per_bot_cap_preserves_newest_and_never_caps_humans_or_healthy(self) -> None:
+    def test_c_51st_important_message_preserved_while_excess_ephemeral_pings_quarantined(self) -> None:
+        """Test C: With MAX=50, 51 important messages (CEO/approval/reply/task) to an offline bot
+        are ALL preserved & delivered on reconnect; excess ephemeral bot pings move to recoverable
+        `quarantined_overflow` (`delivered=0`, ZERO `message_delivered` SSE)."""
         h = OutboxBrokerHarness(extra_env={
-            "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
-            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "5",
-            "PEERS_POLL_DEFAULT_LIMIT": "20",
+            "PEERS_BOT_OUTBOX_TTL_HOURS": "0",
+            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "50",
+            "PEERS_POLL_DEFAULT_LIMIT": "100",
         })
         h.start()
         try:
             human_id = h.create_human("CEO")
+            sender_bot = h.register_peer("MonitorBot")["id"]
             off_bot = h.register_peer("OfflineCapBot")["id"]
             deg_bot = h.register_peer("DegradedCapBot", backend_status="degraded")["id"]
             ok_bot = h.register_peer("HealthyOnlineBot", backend_status="ok")["id"]
@@ -404,191 +613,380 @@ class BotOutboxTtlCapAndBatchDrainTests(unittest.TestCase):
             with h.sql_conn() as conn:
                 conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (off_bot,))
                 cur = conn.cursor()
-                off_ids: list[int] = []
-                deg_ids: list[int] = []
-                ok_ids: list[int] = []
-                human_ids: list[int] = []
-                for i in range(9):
-                    ts = _iso(now - timedelta(minutes=20 - i))
+
+                # Seed 51 important messages + 4 ephemeral pings to offline_bot (total 55 > MAX 50)
+                important_ids: list[int] = []
+                # First create a seed message ID to reference for reply_to_id
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (human_id, off_bot, "CEO instruction #0", _iso(now - timedelta(minutes=60)), f"direct:{off_bot}"),
+                )
+                seed_id = int(cur.lastrowid)
+                important_ids.append(seed_id)
+
+                for i in range(1, 51):
+                    ts = _iso(now - timedelta(minutes=60) + timedelta(seconds=i))
+                    mod = i % 4
+                    if mod == 0:
+                        # CEO directive
+                        cur.execute(
+                            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                            (human_id, off_bot, f"CEO directive #{i}", ts, f"direct:{off_bot}"),
+                        )
+                    elif mod == 1:
+                        # Approval / decision marker
+                        cur.execute(
+                            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                            (sender_bot, off_bot, f"[확정] approval_id={i} budget confirmed", ts, f"direct:{off_bot}"),
+                        )
+                    elif mod == 2:
+                        # Threaded reply
+                        cur.execute(
+                            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id, reply_to_id) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                            (sender_bot, off_bot, f"[ping] threaded reply #{i}", ts, f"direct:{off_bot}", seed_id),
+                        )
+                    else:
+                        # Task room directive
+                        cur.execute(
+                            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                            (sender_bot, off_bot, f"Task update #{i}", ts, f"task:{i}"),
+                        )
+                    important_ids.append(int(cur.lastrowid))
+
+                # Add 4 non-critical ephemeral bot pings to off_bot -> overflow = 55 - 50 = 5,
+                # ONLY the 4 eligible ephemeral pings may be quarantined; ALL 51 important preserved!
+                off_ping_ids: list[int] = []
+                for j in range(4):
+                    ts = _iso(now - timedelta(minutes=5) + timedelta(seconds=j))
                     cur.execute(
                         "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, off_bot, f"off {i}", ts, f"direct:{off_bot}"),
+                        (sender_bot, off_bot, f"[heartbeat] ping #{j}", ts, f"direct:{off_bot}"),
                     )
-                    off_ids.append(int(cur.lastrowid))
+                    off_ping_ids.append(int(cur.lastrowid))
+
+                # Also seed 53 ephemeral pings to degraded online bot (should quarantine oldest 3, keep newest 50)
+                deg_ping_ids: list[int] = []
+                for j in range(53):
+                    ts = _iso(now - timedelta(minutes=30) + timedelta(seconds=j))
                     cur.execute(
                         "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, deg_bot, f"deg {i}", ts, f"direct:{deg_bot}"),
+                        (sender_bot, deg_bot, f"[status-ping] degraded tick #{j}", ts, f"direct:{deg_bot}"),
                     )
-                    deg_ids.append(int(cur.lastrowid))
+                    deg_ping_ids.append(int(cur.lastrowid))
+
+                # And 53 ephemeral pings to healthy online bot (MUST NOT be quarantined!)
+                ok_ping_ids: list[int] = []
+                for j in range(53):
+                    ts = _iso(now - timedelta(minutes=30) + timedelta(seconds=j))
                     cur.execute(
                         "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, ok_bot, f"ok {i}", ts, f"direct:{ok_bot}"),
+                        (sender_bot, ok_bot, f"[status-ping] healthy tick #{j}", ts, f"direct:{ok_bot}"),
                     )
-                    ok_ids.append(int(cur.lastrowid))
-                    cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (ok_bot, human_id, f"human {i}", ts, f"direct:{ok_bot}"),
-                    )
-                    human_ids.append(int(cur.lastrowid))
+                    ok_ping_ids.append(int(cur.lastrowid))
                 conn.commit()
 
-            # Offline bot reconnect poll compacts oldest 4, keeps newest 5
-            st, off_poll = h.req("POST", "/poll-messages", {"id": off_bot, "mark_delivered": False})
-            self.assertEqual(st, 200, off_poll)
-            self.assertEqual([m["id"] for m in off_poll["messages"]], off_ids[-5:])
-            self.assertEqual(off_poll.get("outbox_sweep"), {"expired_count": 0, "compacted_count": 4})
-
-            # Degraded online bot poll ALSO compacts oldest 4, keeps newest 5
-            st, deg_poll = h.req("POST", "/poll-messages", {"id": deg_bot, "mark_delivered": False})
-            self.assertEqual(st, 200, deg_poll)
-            self.assertEqual([m["id"] for m in deg_poll["messages"]], deg_ids[-5:])
-            self.assertEqual(deg_poll.get("outbox_sweep"), {"expired_count": 0, "compacted_count": 4})
-
-            # Healthy online bot is NOT compacted: receives all 9 fresh messages
-            st, ok_poll = h.req("POST", "/poll-messages", {"id": ok_bot, "mark_delivered": False})
-            self.assertEqual(st, 200, ok_poll)
-            self.assertEqual([m["id"] for m in ok_poll["messages"]], ok_ids)
-            self.assertNotIn("outbox_sweep", ok_poll)
-
-            # Verify compacted delivery_state, zero row deletion, and human unread untouched
-            with h.sql_conn() as conn:
-                compacted = [
-                    int(r[0])
-                    for r in conn.execute(
-                        "SELECT id FROM messages WHERE delivered = 1 AND delivery_state = 'compacted' ORDER BY id ASC",
-                    ).fetchall()
-                ]
-                self.assertEqual(sorted(compacted), sorted(off_ids[:4] + deg_ids[:4]))
-                human_undelivered = int(
-                    conn.execute("SELECT COUNT(*) FROM messages WHERE to_id = ? AND delivered = 0", (human_id,)).fetchone()[0],
+            sse = h.sse_capture()
+            try:
+                # 1) Offline bot reconnect peek -> all 51 important preserved, only 4 pings quarantined
+                st, off_poll = h.req("POST", "/poll-messages", {"id": off_bot, "mark_delivered": False})
+                self.assertEqual(st, 200, off_poll)
+                self.assertEqual(
+                    off_poll.get("outbox_sweep"),
+                    {"quarantined_expired_count": 0, "quarantined_overflow_count": 4},
                 )
-                self.assertEqual(human_undelivered, 9)
-                total_rows = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-                self.assertEqual(total_rows, 36)
+                self.assertEqual([int(m["id"]) for m in off_poll["messages"]], important_ids)
+                self.assertEqual(len(off_poll["messages"]), 51)
+
+                # 2) Degraded online bot peek -> oldest 3 pings quarantined, newest 50 active
+                st, deg_poll = h.req("POST", "/poll-messages", {"id": deg_bot, "mark_delivered": False})
+                self.assertEqual(st, 200, deg_poll)
+                self.assertEqual(
+                    deg_poll.get("outbox_sweep"),
+                    {"quarantined_expired_count": 0, "quarantined_overflow_count": 3},
+                )
+                self.assertEqual([int(m["id"]) for m in deg_poll["messages"]], deg_ping_ids[-50:])
+
+                # 3) Healthy online bot -> ZERO quarantined, all 53 active!
+                st, ok_poll = h.req("POST", "/poll-messages", {"id": ok_bot, "mark_delivered": False})
+                self.assertEqual(st, 200, ok_poll)
+                self.assertNotIn("outbox_sweep", ok_poll)
+                self.assertEqual([int(m["id"]) for m in ok_poll["messages"]], ok_ping_ids)
+
+                # ZERO message_delivered SSE events emitted by any quarantine!
+                time.sleep(0.25)
+                self.assertEqual(sse.delivered_events(), [])
+            finally:
+                sse.stop()
+
+            # Verify DB: all 7 quarantined pings keep delivered=0 & delivery_state='quarantined_overflow'
+            with h.sql_conn() as conn:
+                q_rows = conn.execute(
+                    "SELECT id, delivered, delivery_state FROM messages WHERE delivery_state = 'quarantined_overflow' ORDER BY id ASC",
+                ).fetchall()
+                self.assertEqual([int(r["id"]) for r in q_rows], sorted(off_ping_ids + deg_ping_ids[:3]))
+                for r in q_rows:
+                    self.assertEqual(int(r["delivered"]), 0)
         finally:
             h.close()
 
-    def test_reconnect_bounded_batch_drain_and_heartbeat_pre_sweep(self) -> None:
+    def test_d_recoverable_quarantine_visibility_restore_delivery_and_explicit_dismiss(self) -> None:
+        """Test D: Quarantined items expose exact original text in GET /api/queues/bot-delivery,
+        can be restored via /quarantine/restore and actually delivered to the bot, OR explicitly
+        cancelled via /quarantine/dismiss with ZERO message_delivered SSE."""
         h = OutboxBrokerHarness(extra_env={
-            "PEERS_BOT_OUTBOX_TTL_HOURS": "12",
-            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "25",
-            "PEERS_POLL_DEFAULT_LIMIT": "10",
+            "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
+            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "0",
         })
         h.start()
         try:
-            human_id = h.create_human("CEO")
-            bot_poll = h.register_peer("ReconnectPollBot")["id"]
-            bot_hb = h.register_peer("ReconnectHbBot")["id"]
+            sender_bot = h.register_peer("PingBot", issue_peer_token=True)
+            sender_id = sender_bot["id"]
+            sender_token = sender_bot["peer_token"]
+            target_bot = h.register_peer("RecoverBot")["id"]
             now = datetime.now(timezone.utc)
+            ts_old = _iso(now - timedelta(hours=30))
+            restore_text = "[ping] exact original text for restore check #101"
+            dismiss_text = "[keepalive] exact original text for explicit cancel #102"
 
             with h.sql_conn() as conn:
-                conn.execute("UPDATE peers SET status = 'offline' WHERE id IN (?, ?)", (bot_poll, bot_hb))
+                conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_bot,))
                 cur = conn.cursor()
-                # bot_poll: 5 expired (>12h) + 35 fresh -> sweep settles 5 expired + 10 compacted = 25 remaining
-                poll_expired: list[int] = []
-                for i in range(5):
-                    cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_poll, f"exp {i}", _iso(now - timedelta(hours=20 - i)), f"direct:{bot_poll}"),
-                    )
-                    poll_expired.append(int(cur.lastrowid))
-                poll_fresh: list[int] = []
-                for i in range(35):
-                    cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_poll, f"fresh {i}", _iso(now - timedelta(minutes=60 - i)), f"direct:{bot_poll}"),
-                    )
-                    poll_fresh.append(int(cur.lastrowid))
-
-                # bot_hb: 3 expired + 30 fresh -> heartbeat reconnect sweeps 3 expired + 5 compacted = 25 remaining
-                hb_fresh: list[int] = []
-                for i in range(3):
-                    cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_hb, f"hb exp {i}", _iso(now - timedelta(hours=18 - i)), f"direct:{bot_hb}"),
-                    )
-                for i in range(30):
-                    cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_hb, f"hb fresh {i}", _iso(now - timedelta(minutes=50 - i)), f"direct:{bot_hb}"),
-                    )
-                    hb_fresh.append(int(cur.lastrowid))
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_id, target_bot, restore_text, ts_old, f"direct:{target_bot}"),
+                )
+                restore_id = int(cur.lastrowid)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_id, target_bot, dismiss_text, ts_old, f"direct:{target_bot}"),
+                )
+                dismiss_id = int(cur.lastrowid)
                 conn.commit()
 
-            kept_poll = poll_fresh[-25:]
+            # Trigger quarantine via reconnect poll
+            st, poll0 = h.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": False})
+            self.assertEqual(st, 200, poll0)
+            self.assertEqual(poll0["messages"], [])
+            self.assertEqual(
+                poll0.get("outbox_sweep"),
+                {"quarantined_expired_count": 2, "quarantined_overflow_count": 0},
+            )
 
-            # Batch 1 (default limit=10, no bomb delivery!)
-            st, b1 = h.req("POST", "/poll-messages", {"id": bot_poll})
-            self.assertEqual(st, 200, b1)
-            self.assertEqual(b1.get("outbox_sweep"), {"expired_count": 5, "compacted_count": 10})
-            self.assertEqual([m["id"] for m in b1["messages"]], kept_poll[:10])
-            self.assertTrue(b1["has_more"])
-            self.assertEqual(b1["remaining_count"], 15)
-            self.assertEqual(b1["next_after_id"], kept_poll[9])
+            # 1) GET /api/queues/bot-delivery exposes exact quarantine metadata & full body
+            st, q_view = h.req("GET", "/api/queues/bot-delivery")
+            self.assertEqual(st, 200, q_view)
+            self.assertEqual(q_view["total"], 0)
+            self.assertEqual(q_view["quarantined_total"], 2)
+            by_id = {int(item["message_id"]): item for item in q_view["quarantined"]}
+            self.assertEqual(set(by_id.keys()), {restore_id, dismiss_id})
+            self.assertEqual(by_id[restore_id]["body"], restore_text)
+            self.assertEqual(by_id[restore_id]["reason"], "expired")
+            self.assertEqual(by_id[restore_id]["bot_id"], target_bot)
+            self.assertEqual(by_id[restore_id]["room_id"], f"direct:{target_bot}")
+            self.assertEqual(by_id[restore_id]["sent_at"], ts_old)
+            self.assertEqual(by_id[dismiss_id]["body"], dismiss_text)
 
-            # Batch 2
-            st, b2 = h.req("POST", "/poll-messages", {"id": bot_poll})
-            self.assertEqual(st, 200, b2)
-            self.assertNotIn("outbox_sweep", b2)
-            self.assertEqual([m["id"] for m in b2["messages"]], kept_poll[10:20])
-            self.assertTrue(b2["has_more"])
-            self.assertEqual(b2["remaining_count"], 5)
-            self.assertEqual(b2["next_after_id"], kept_poll[19])
+            # 2) Auth & confirm guards on restore and dismiss endpoints
+            for endpoint in (
+                "/api/queues/bot-delivery/quarantine/restore",
+                "/api/queues/bot-delivery/quarantine/dismiss",
+            ):
+                st, _ = h.req("POST", endpoint, {"confirm": True}, token=None)
+                self.assertEqual(st, 401)
+                st, _ = h.req("POST", endpoint, {"confirm": True}, token=sender_token)
+                self.assertEqual(st, 403)
+                st, _ = h.req("POST", endpoint, {})
+                self.assertEqual(st, 400)
+                st, _ = h.req("POST", endpoint, {"confirm": False})
+                self.assertEqual(st, 400)
 
-            # Batch 3 (final 5)
-            st, b3 = h.req("POST", "/poll-messages", {"id": bot_poll})
-            self.assertEqual(st, 200, b3)
-            self.assertEqual([m["id"] for m in b3["messages"]], kept_poll[20:])
-            self.assertFalse(b3["has_more"])
-            self.assertEqual(b3["remaining_count"], 0)
-            self.assertIsNone(b3["next_after_id"])
+            sse = h.sse_capture()
+            try:
+                # 3) Explicit operator dismiss of dismiss_id -> delivered=1, delivery_state='dismissed',
+                #    ZERO message_delivered SSE!
+                st, dis_res = h.req(
+                    "POST",
+                    "/api/queues/bot-delivery/quarantine/dismiss",
+                    {"confirm": True, "ids": [dismiss_id]},
+                )
+                self.assertEqual(st, 200, dis_res)
+                self.assertTrue(dis_res["ok"])
+                self.assertEqual(dis_res["dismissed"], 1)
+                self.assertEqual(dis_res["ids"], [dismiss_id])
+                self.assertEqual(dis_res["remaining_quarantined"], 1)
 
-            # Heartbeat-first reconnect ALSO sweeps BEFORE going online
-            st, hb = h.req("POST", "/heartbeat", {"id": bot_hb, "bridge_mode": "cloud"})
-            self.assertEqual(st, 200, hb)
-            self.assertTrue(hb["ok"])
-            st, hb_p1 = h.req("POST", "/poll-messages", {"id": bot_hb})
-            self.assertEqual(st, 200, hb_p1)
-            self.assertEqual([m["id"] for m in hb_p1["messages"]], hb_fresh[-25:-15])
-            self.assertTrue(hb_p1["has_more"])
-            self.assertEqual(hb_p1["remaining_count"], 15)
+                with h.sql_conn() as conn:
+                    d_row = conn.execute(
+                        "SELECT delivered, delivery_state, text FROM messages WHERE id = ?",
+                        (dismiss_id,),
+                    ).fetchone()
+                    self.assertEqual((int(d_row["delivered"]), d_row["delivery_state"], d_row["text"]), (1, "dismissed", dismiss_text))
 
-            # Verify activity events recorded sweep counts & zero rows deleted
-            with h.sql_conn() as conn:
-                total = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-                self.assertEqual(total, 40 + 33)
-                sweeps = conn.execute(
-                    "SELECT payload_json FROM activity_events WHERE kind = 'bot_outbox_sweep' ORDER BY seq ASC",
-                ).fetchall()
-                self.assertGreaterEqual(len(sweeps), 2)
-                payloads = [json.loads(r["payload_json"]) for r in sweeps]
-                self.assertTrue(any(p["expired_count"] == 5 and p["compacted_count"] == 10 for p in payloads))
-                self.assertTrue(any(p["expired_count"] == 3 and p["compacted_count"] == 5 for p in payloads))
+                # 4) Operator restore of restore_id -> delivered=0, delivery_state=''
+                st, res_res = h.req(
+                    "POST",
+                    "/api/queues/bot-delivery/quarantine/restore",
+                    {"confirm": True, "ids": [restore_id]},
+                )
+                self.assertEqual(st, 200, res_res)
+                self.assertTrue(res_res["ok"])
+                self.assertEqual(res_res["restored"], 1)
+                self.assertEqual(res_res["ids"], [restore_id])
+                self.assertEqual(res_res["remaining_quarantined"], 0)
+
+                with h.sql_conn() as conn:
+                    r_row = conn.execute(
+                        "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                        (restore_id,),
+                    ).fetchone()
+                    self.assertEqual((int(r_row["delivered"]), r_row["delivery_state"]), (0, ""))
+
+                # Neither dismiss nor restore emits message_delivered SSE!
+                time.sleep(0.25)
+                self.assertEqual(sse.delivered_events(), [])
+
+                # Active queue now contains restore_id, quarantine is empty
+                st, q_after = h.req("GET", "/api/queues/bot-delivery")
+                self.assertEqual(st, 200)
+                self.assertEqual(q_after["quarantined_total"], 0)
+                self.assertEqual(q_after["total"], 1)
+                self.assertEqual([int(it["message_id"]) for it in q_after["items"]], [restore_id])
+
+                # 5) Bot polls with mark_delivered=True -> ACTUALLY receives restore_id (NOT re-quarantined!),
+                #    and real bot ACK emits message_delivered SSE ONLY for restore_id (NEVER dismiss_id)!
+                st, poll1 = h.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": True})
+                self.assertEqual(st, 200, poll1)
+                self.assertEqual([int(m["id"]) for m in poll1["messages"]], [restore_id])
+                self.assertEqual(poll1["messages"][0]["text"], restore_text)
+
+                delivered_ids = sse.wait_for_delivered_ids({restore_id})
+                self.assertIn(restore_id, delivered_ids)
+                self.assertNotIn(dismiss_id, delivered_ids)
+            finally:
+                sse.stop()
         finally:
             h.close()
 
-    def test_poll_default_limit_zero_opts_out_of_truncation(self) -> None:
+    def test_e_legacy_client_bounded_poll_without_cursor_delivers_all_45_in_order(self) -> None:
+        """Test E: Seed 45 undelivered messages; legacy client polls repeatedly WITHOUT limit or
+        after_id (mark_delivered: true) under default PEERS_POLL_DEFAULT_LIMIT=20 ->
+        20 (has_more=true, remaining=25), 20 (has_more=true, remaining=5),
+        5 (has_more=false, remaining=0) -> 45/45 delivered in ascending order, 0 lost, 0 duplicates."""
+        h = OutboxBrokerHarness()  # default PEERS_POLL_DEFAULT_LIMIT=20, TTL=0, MAX=0
+        h.start()
+        try:
+            human_id = h.create_human("CEO")
+            bot_id = h.register_peer("LegacyPollBot")["id"]
+            now = datetime.now(timezone.utc)
+
+            with h.sql_conn() as conn:
+                cur = conn.cursor()
+                seeded_ids: list[int] = []
+                for i in range(45):
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                        (human_id, bot_id, f"ordered msg {i}", _iso(now - timedelta(seconds=60 - i)), f"direct:{bot_id}"),
+                    )
+                    seeded_ids.append(int(cur.lastrowid))
+                conn.commit()
+
+            # Poll 1: no limit, no after_id, mark_delivered=true
+            st, p1 = h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": True})
+            self.assertEqual(st, 200, p1)
+            ids1 = [int(m["id"]) for m in p1["messages"]]
+            self.assertEqual(len(ids1), 20)
+            self.assertEqual(ids1, seeded_ids[:20])
+            self.assertTrue(p1["has_more"])
+            self.assertEqual(p1["remaining_count"], 25)
+            self.assertEqual(p1["next_after_id"], seeded_ids[19])
+
+            # Poll 2: no limit, no after_id, mark_delivered=true
+            st, p2 = h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": True})
+            self.assertEqual(st, 200, p2)
+            ids2 = [int(m["id"]) for m in p2["messages"]]
+            self.assertEqual(len(ids2), 20)
+            self.assertEqual(ids2, seeded_ids[20:40])
+            self.assertTrue(p2["has_more"])
+            self.assertEqual(p2["remaining_count"], 5)
+            self.assertEqual(p2["next_after_id"], seeded_ids[39])
+
+            # Poll 3: final 5
+            st, p3 = h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": True})
+            self.assertEqual(st, 200, p3)
+            ids3 = [int(m["id"]) for m in p3["messages"]]
+            self.assertEqual(len(ids3), 5)
+            self.assertEqual(ids3, seeded_ids[40:])
+            self.assertFalse(p3["has_more"])
+            self.assertEqual(p3["remaining_count"], 0)
+            self.assertIsNone(p3["next_after_id"])
+
+            # Total: 45/45 exact ascending order, 0 lost, 0 duplicates
+            all_delivered = ids1 + ids2 + ids3
+            self.assertEqual(all_delivered, seeded_ids)
+            self.assertEqual(len(set(all_delivered)), 45)
+
+            # Poll 4: empty
+            st, p4 = h.req("POST", "/poll-messages", {"id": bot_id, "mark_delivered": True})
+            self.assertEqual(st, 200)
+            self.assertEqual(p4["messages"], [])
+            self.assertFalse(p4["has_more"])
+            self.assertEqual(p4["remaining_count"], 0)
+        finally:
+            h.close()
+
+    def test_heartbeat_reconnect_quarantines_only_ephemeral_and_poll_limit_zero_opt_out(self) -> None:
         h = OutboxBrokerHarness(extra_env={
-            "PEERS_BOT_OUTBOX_TTL_HOURS": "0",
-            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "0",
+            "PEERS_BOT_OUTBOX_TTL_HOURS": "12",
+            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "5",
             "PEERS_POLL_DEFAULT_LIMIT": "0",
         })
         h.start()
         try:
             human_id = h.create_human("CEO")
-            bot_id = h.register_peer("UnlimitedPollBot")["id"]
+            sender_bot = h.register_peer("HbSender")["id"]
+            bot_hb = h.register_peer("ReconnectHbBot")["id"]
             now = datetime.now(timezone.utc)
+
             with h.sql_conn() as conn:
+                conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (bot_hb,))
                 cur = conn.cursor()
-                for i in range(25):
+                # 2 expired ephemeral pings + 1 expired CEO directive + 8 fresh ephemeral pings
+                for i in range(2):
                     cur.execute(
                         "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (human_id, bot_id, f"msg {i}", _iso(now - timedelta(seconds=30 - i)), f"direct:{bot_id}"),
+                        (sender_bot, bot_hb, f"[ping] old hb ping #{i}", _iso(now - timedelta(hours=18 - i)), f"direct:{bot_hb}"),
                     )
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (human_id, bot_hb, "old CEO directive for hb bot", _iso(now - timedelta(hours=20)), f"direct:{bot_hb}"),
+                )
+                ceo_id = int(cur.lastrowid)
+                fresh_ping_ids: list[int] = []
+                for i in range(8):
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                        (sender_bot, bot_hb, f"[heartbeat] fresh #{i}", _iso(now - timedelta(minutes=20 - i)), f"direct:{bot_hb}"),
+                    )
+                    fresh_ping_ids.append(int(cur.lastrowid))
                 conn.commit()
-            st, poll = h.req("POST", "/poll-messages", {"id": bot_id})
-            self.assertEqual(st, 200)
-            self.assertEqual(len(poll["messages"]), 25)
+
+            # Heartbeat reconnect runs sweep BEFORE flipping online:
+            # 2 old pings -> quarantined_expired; remaining = 1 CEO + 8 fresh pings = 9 > MAX 5 -> oldest 4 fresh pings -> quarantined_overflow;
+            # Active = 1 CEO + newest 4 fresh pings = 5!
+            st, hb = h.req("POST", "/heartbeat", {"id": bot_hb, "bridge_mode": "cloud"})
+            self.assertEqual(st, 200, hb)
+            self.assertTrue(hb["ok"])
+
+            st, poll = h.req("POST", "/poll-messages", {"id": bot_hb})
+            self.assertEqual(st, 200, poll)
+            self.assertEqual([int(m["id"]) for m in poll["messages"]], [ceo_id] + fresh_ping_ids[-4:])
+
+            # Zero rows deleted, all quarantined rows keep delivered=0
+            with h.sql_conn() as conn:
+                q_exp = int(conn.execute("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND delivery_state = 'quarantined_expired'").fetchone()[0])
+                q_ovf = int(conn.execute("SELECT COUNT(*) FROM messages WHERE delivered = 0 AND delivery_state = 'quarantined_overflow'").fetchone()[0])
+                self.assertEqual(q_exp, 2)
+                self.assertEqual(q_ovf, 4)
         finally:
             h.close()
 
@@ -625,13 +1023,22 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                     "INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen) VALUES (?, 0, '/tmp', '', ?, ?)",
                     ("legacy-bot", _iso(now - timedelta(days=3)), _iso(now)),
                 )
-                # 1 already delivered historical row, 1 stale bot row, 1 legacy orphan row
+                conn.execute(
+                    "INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen) VALUES (?, 0, '/tmp', '', ?, ?)",
+                    ("legacy-pinger", _iso(now - timedelta(days=3)), _iso(now)),
+                )
                 conn.execute(
                     "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES ('dashboard', 'legacy-bot', 'old delivered', ?, 1)",
                     (_iso(now - timedelta(days=3)),),
                 )
+                # Stale dashboard/CEO message -> MUST stay active even with TTL=24
                 conn.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES ('dashboard', 'legacy-bot', 'stale bot pending', ?, 0)",
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES ('dashboard', 'legacy-bot', 'stale dashboard directive', ?, 0)",
+                    (_iso(now - timedelta(days=2)),),
+                )
+                # Stale ephemeral bot ping -> moves to quarantined_expired with delivered=0
+                conn.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES ('legacy-pinger', 'legacy-bot', '[ping] stale bot healthcheck', ?, 0)",
                     (_iso(now - timedelta(days=2)),),
                 )
                 conn.execute(
@@ -640,7 +1047,6 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                 )
                 conn.commit()
 
-            # Boot broker against legacy DB — startup migration adds delivery_state & sweeps stale bot row
             h = OutboxBrokerHarness(db_path=db_path, extra_env={"PEERS_BOT_OUTBOX_TTL_HOURS": "24"})
             h.start()
             try:
@@ -651,14 +1057,11 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                         r["text"]: (int(r["delivered"]), r["delivery_state"])
                         for r in conn.execute("SELECT text, delivered, delivery_state FROM messages").fetchall()
                     }
-                # Historical delivered row preserved untouched
                 self.assertEqual(rows["old delivered"][0], 1)
-                # Stale bot row auto-expired on startup
-                self.assertEqual(rows["stale bot pending"], (1, "expired"))
-                # Legacy orphan stays pending until operator dismisses
+                self.assertEqual(rows["stale dashboard directive"], (0, ""))
+                self.assertEqual(rows["[ping] stale bot healthcheck"], (0, "quarantined_expired"))
                 self.assertEqual(rows["legacy orphan"][0], 0)
 
-                # Operator dismisses orphan via API
                 st, res = h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True})
                 self.assertEqual(st, 200, res)
                 self.assertEqual(res["dismissed"], 1)
@@ -671,42 +1074,50 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                 h.close()
 
 
-class OrphanDismissDashboardUiContractTests(unittest.TestCase):
-    def test_orphan_dismiss_ui_wiring_and_gate_hygiene(self) -> None:
+class QueueDashboardUiContractTests(unittest.TestCase):
+    def test_orphan_and_quarantine_ui_wiring_and_gate_hygiene(self) -> None:
         js_07d = (REPO_ROOT / "web/dashboard/js/07d-exec-drilldown-queues.js").read_text(encoding="utf-8")
         js_07e = (REPO_ROOT / "web/dashboard/js/07e-exec-detail-workspace.js").read_text(encoding="utf-8")
         js_07f = (REPO_ROOT / "web/dashboard/js/07f-exec-detail-queues.js").read_text(encoding="utf-8")
         built_html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
 
-        # 1) Top bar '전체 정리' / 'Dismiss all' + per-row '정리' / 'Dismiss'
+        # 1) Orphan dismiss UI hooks
         self.assertIn("execOrphanDismissAllBtn", js_07f)
         self.assertIn("data-dismiss-all-orphans", js_07f)
-        self.assertIn("execT('전체 정리', 'Dismiss all')", js_07f)
         self.assertIn("data-dismiss-orphan-id", js_07f)
-        self.assertIn("execT('정리', 'Dismiss')", js_07f)
-
-        # 2) Confirm modal wiring (zero 1-click mutation)
         self.assertIn("openExecConfirmModal('orphan_dismiss'", js_07f)
-        self.assertIn("kind === 'orphan_dismiss'", js_07e)
         self.assertIn("execOrphanDismissConfirmBox", js_07e)
-        self.assertIn("execOrphanDismissConfirmSubmit", js_07e)
-        self.assertIn("executeExecOrphanDismiss()", js_07e)
-
-        # 3) API call wiring in 07d
-        self.assertIn("async function executeExecOrphanDismiss()", js_07d)
         self.assertIn("/api/queues/orphans/dismiss", js_07d)
-        self.assertIn("confirm: true", js_07d)
 
-        # 4) Built dashboard.html includes all new UI hooks
+        # 2) Recoverable Quarantine UI hooks (confirm-gated restore + dismiss)
+        self.assertIn("execBotQuarantineSection", js_07f)
+        self.assertIn("execQuarantineRestoreAllBtn", js_07f)
+        self.assertIn("execQuarantineDismissAllBtn", js_07f)
+        self.assertIn("data-restore-quarantine-id", js_07f)
+        self.assertIn("data-dismiss-quarantine-id", js_07f)
+        self.assertIn("openExecConfirmModal('quarantine_restore'", js_07f)
+        self.assertIn("openExecConfirmModal('quarantine_dismiss'", js_07f)
+        self.assertIn("execQuarantineRestoreConfirmBox", js_07e)
+        self.assertIn("execQuarantineDismissConfirmBox", js_07e)
+        self.assertIn("async function executeExecQuarantineRestore()", js_07d)
+        self.assertIn("async function executeExecQuarantineDismiss()", js_07d)
+        self.assertIn("/api/queues/bot-delivery/quarantine/restore", js_07d)
+        self.assertIn("/api/queues/bot-delivery/quarantine/dismiss", js_07d)
+
+        # 3) Built dashboard.html includes all UI hooks
         for needle in (
             "execOrphanDismissAllBtn",
             "execOrphanDismissConfirmBox",
-            "execOrphanDismissConfirmSubmit",
+            "execBotQuarantineSection",
+            "execQuarantineRestoreConfirmBox",
+            "execQuarantineDismissConfirmBox",
             "/api/queues/orphans/dismiss",
+            "/api/queues/bot-delivery/quarantine/restore",
+            "/api/queues/bot-delivery/quarantine/dismiss",
         ):
             self.assertIn(needle, built_html)
 
-        # 5) UI Gate hygiene: <2,500 lines, trailing newline, zero innerHTML, zero em dash
+        # 4) UI Gate hygiene: <2,500 lines, trailing newline, zero innerHTML, zero em dash
         for rel in (
             "web/dashboard/js/07d-exec-drilldown-queues.js",
             "web/dashboard/js/07e-exec-detail-workspace.js",

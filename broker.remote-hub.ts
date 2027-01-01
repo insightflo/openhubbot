@@ -7735,7 +7735,7 @@ if (!hasColumn("messages", "trace_json")) {
   db.run("ALTER TABLE messages ADD COLUMN trace_json TEXT");
 }
 // Delivery lifecycle state (additive, O(1) metadata-only ALTER without full-table rewrite):
-// '' (default/normal), 'delivered', 'dismissed', 'expired', 'compacted'.
+// '' (default/active), 'delivered', 'dismissed', 'quarantined_expired', 'quarantined_overflow'.
 if (!hasColumn("messages", "delivery_state")) {
   db.run("ALTER TABLE messages ADD COLUMN delivery_state TEXT DEFAULT ''");
 }
@@ -19098,23 +19098,6 @@ function cleanStalePeersIfDue(minIntervalMs = 5_000): void {
   const now = Date.now();
   if (now - lastStaleCleanAt < minIntervalMs) return;
   cleanStalePeers();
-try {
-  messageQueues.sweepBotOutbox(Date.now(), { reason: "startup" });
-} catch {
-  /* Bot outbox startup sweep must never block broker startup. */
-}
-const BOT_OUTBOX_SWEEP_INTERVAL_MS = parseNonNegativeEnvNumber(
-  "PEERS_BOT_OUTBOX_SWEEP_MS",
-  5 * 60_000,
-);
-const botOutboxSweepTimer = BOT_OUTBOX_SWEEP_INTERVAL_MS > 0
-  ? setInterval(() => {
-    try {
-      messageQueues.sweepBotOutbox(Date.now(), { reason: "periodic" });
-    } catch {}
-  }, BOT_OUTBOX_SWEEP_INTERVAL_MS)
-  : null;
-botOutboxSweepTimer?.unref?.();
 }
 
 function restoreRecentCloudPeers() {
@@ -19738,6 +19721,11 @@ const messageRoomMetaCols = `cr.name AS room_name,
 
 const messageRoomMetaJoins = `LEFT JOIN chat_rooms cr ON cr.id = m.room_id AND cr.deleted = 0`;
 
+const ACTIVE_UNDELIVERED_SQL =
+  "delivered = 0 AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')";
+const ACTIVE_UNDELIVERED_M_SQL =
+  "m.delivered = 0 AND COALESCE(m.delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')";
+
 function buildUndeliveredSelectSql(
   targetPlaceholders: string,
   hasAfterId: boolean,
@@ -19764,7 +19752,7 @@ function buildUndeliveredSelectSql(
      LEFT JOIN host_agents rha ON rha.host_id = rp.host_id AND rha.agent_id = rp.agent_id
      ${messageRoomMetaJoins}
      WHERE m.to_id IN (${targetPlaceholders})
-     AND m.delivered = 0${afterClause} ${orderBy}${limitClause}`;
+     AND ${ACTIVE_UNDELIVERED_M_SQL}${afterClause} ${orderBy}${limitClause}`;
 }
 
 function undeliveredTargetIdsForPeer(peer: PeerWithAlias | null, fallbackId: string): string[] {
@@ -19801,7 +19789,7 @@ function countUndeliveredForTargets(ids: string[], afterId?: number): number {
   const hasAfterId = afterId !== undefined;
   const params: Array<string | number> = hasAfterId ? [...ids, afterId!] : [...ids];
   const row = db.query(
-    `SELECT COUNT(*) AS cnt FROM messages WHERE to_id IN (${placeholders}) AND delivered = 0${hasAfterId ? " AND id > ?" : ""}`,
+    `SELECT COUNT(*) AS cnt FROM messages WHERE to_id IN (${placeholders}) AND ${ACTIVE_UNDELIVERED_SQL}${hasAfterId ? " AND id > ?" : ""}`,
   ).get(...params) as { cnt: number } | null;
   return Number(row?.cnt ?? 0);
 }
@@ -19831,7 +19819,7 @@ const selectUndeliveredRows = db.prepare(`
   LEFT JOIN peers rp ON rp.id = r.from_id
   LEFT JOIN host_agents rha ON rha.host_id = rp.host_id AND rha.agent_id = rp.agent_id
   ${messageRoomMetaJoins}
-  WHERE m.to_id = ? AND m.delivered = 0 ORDER BY m.sent_at ASC, m.id ASC
+  WHERE m.to_id = ? AND ${ACTIVE_UNDELIVERED_M_SQL} ORDER BY m.sent_at ASC, m.id ASC
 `);
 
 function selectUndeliveredMessages(peerId: string): MessageWithAttachments[] {
@@ -22047,23 +22035,6 @@ function handleRegister(
   opts?: { boundPeerId?: string | null },
 ): RegisterResponse & { alias: string | null } {
   cleanStalePeers();
-try {
-  messageQueues.sweepBotOutbox(Date.now(), { reason: "startup" });
-} catch {
-  /* Bot outbox startup sweep must never block broker startup. */
-}
-const BOT_OUTBOX_SWEEP_INTERVAL_MS = parseNonNegativeEnvNumber(
-  "PEERS_BOT_OUTBOX_SWEEP_MS",
-  5 * 60_000,
-);
-const botOutboxSweepTimer = BOT_OUTBOX_SWEEP_INTERVAL_MS > 0
-  ? setInterval(() => {
-    try {
-      messageQueues.sweepBotOutbox(Date.now(), { reason: "periodic" });
-    } catch {}
-  }, BOT_OUTBOX_SWEEP_INTERVAL_MS)
-  : null;
-botOutboxSweepTimer?.unref?.();
   const requestedId = typeof (body as unknown as Record<string, unknown>).peer_id === "string"
     ? String((body as unknown as Record<string, unknown>).peer_id).trim().toLowerCase()
     : "";
@@ -22391,23 +22362,6 @@ function handleSetAlias(body: SetAliasRequest): { ok: true; alias: string } {
 
 function handleListPeers(body: ListPeersRequest): PeerWithAlias[] {
   cleanStalePeers();
-try {
-  messageQueues.sweepBotOutbox(Date.now(), { reason: "startup" });
-} catch {
-  /* Bot outbox startup sweep must never block broker startup. */
-}
-const BOT_OUTBOX_SWEEP_INTERVAL_MS = parseNonNegativeEnvNumber(
-  "PEERS_BOT_OUTBOX_SWEEP_MS",
-  5 * 60_000,
-);
-const botOutboxSweepTimer = BOT_OUTBOX_SWEEP_INTERVAL_MS > 0
-  ? setInterval(() => {
-    try {
-      messageQueues.sweepBotOutbox(Date.now(), { reason: "periodic" });
-    } catch {}
-  }, BOT_OUTBOX_SWEEP_INTERVAL_MS)
-  : null;
-botOutboxSweepTimer?.unref?.();
   let peers: PeerWithAlias[];
 
   switch (body.scope) {
@@ -23263,7 +23217,7 @@ function handlePollMessages(body: PollMessagesRequest & {
   has_more?: boolean;
   remaining_count?: number;
   next_after_id?: number | null;
-  outbox_sweep?: { expired_count: number; compacted_count: number };
+  outbox_sweep?: { quarantined_expired_count: number; quarantined_overflow_count: number };
   interrupt_seq?: number;
   interrupt_requested_at?: string | null;
   interrupts?: Record<string, number>;
@@ -23288,15 +23242,22 @@ function handlePollMessages(body: PollMessagesRequest & {
 
   const peer = getPeer(body.id);
   const targetIds = undeliveredTargetIdsForPeer(peer, body.id);
-  // Sweep expired/overflow bot outbox rows BEFORE transitioning offline -> online
-  // so reconnecting bots never receive stale or bomb-delivery backlogs.
+  // Quarantine opt-in non-critical/ephemeral bot outbox rows BEFORE flipping
+  // offline -> online (delivered stays 0; critical messages are never quarantined).
   const outboxSweep = targetIds.length > 0
     ? messageQueues.sweepBotOutbox(Date.now(), {
       targetIds,
       reason: peer && peer.status !== "online" ? "poll_reconnect" : "poll",
       skipBroadcastSnapshot: true,
     })
-    : { expired_count: 0, compacted_count: 0, total_settled: 0, expired_ids: [], compacted_ids: [], affected_bots: [] };
+    : {
+      quarantined_expired_count: 0,
+      quarantined_overflow_count: 0,
+      total_quarantined: 0,
+      quarantined_expired_ids: [],
+      quarantined_overflow_ids: [],
+      affected_bots: [],
+    };
 
   let statusChanged = false;
   if (peer) {
@@ -23337,8 +23298,8 @@ function handlePollMessages(body: PollMessagesRequest & {
         advanceTasksOnMessageDelivered(msg.id);
       }
     }
-    if (messages.length || statusChanged || outboxSweep.total_settled > 0) broadcastSnapshot();
-  } else if (statusChanged || outboxSweep.total_settled > 0) {
+    if (messages.length || statusChanged || outboxSweep.total_quarantined > 0) broadcastSnapshot();
+  } else if (statusChanged || outboxSweep.total_quarantined > 0) {
     broadcastSnapshot();
   }
 
@@ -23346,7 +23307,7 @@ function handlePollMessages(body: PollMessagesRequest & {
     has_more?: boolean;
     remaining_count?: number;
     next_after_id?: number | null;
-    outbox_sweep?: { expired_count: number; compacted_count: number };
+    outbox_sweep?: { quarantined_expired_count: number; quarantined_overflow_count: number };
     interrupt_seq?: number;
     interrupt_requested_at?: string | null;
     interrupts?: Record<string, number>;
@@ -23358,10 +23319,10 @@ function handlePollMessages(body: PollMessagesRequest & {
     out.remaining_count = remainingCount;
     out.next_after_id = hasMore && lastId !== undefined ? lastId : null;
   }
-  if (outboxSweep.expired_count > 0 || outboxSweep.compacted_count > 0) {
+  if (outboxSweep.quarantined_expired_count > 0 || outboxSweep.quarantined_overflow_count > 0) {
     out.outbox_sweep = {
-      expired_count: outboxSweep.expired_count,
-      compacted_count: outboxSweep.compacted_count,
+      quarantined_expired_count: outboxSweep.quarantined_expired_count,
+      quarantined_overflow_count: outboxSweep.quarantined_overflow_count,
     };
   }
   if (peer?.kind === "openbot-host") {
@@ -23779,7 +23740,7 @@ function dashboardPeers() {
     p.voice_id, p.voice_label, p.voice_provider,
     p.host_capabilities_json, p.desired_cli_bots_json,
     p.avatar_character, p.avatar_shape, p.avatar_color,
-    (SELECT COUNT(*) FROM messages m WHERE m.to_id = p.id AND m.delivered = 0)
+    (SELECT COUNT(*) FROM messages m WHERE m.to_id = p.id AND ${ACTIVE_UNDELIVERED_M_SQL})
       AS undelivered_count FROM peers p ORDER BY p.registered_at, p.id`).all() as
         (PeerWithAlias & { undelivered_count: number; agents: HostAgent[]; muted?: number | boolean; notify_muted?: number | boolean; notify_mode?: string | null; display_name?: string; agent_name?: string | null })[];
   const serviceRows = new Map(
@@ -30344,23 +30305,6 @@ async function route(req: Request, url: URL): Promise<Response> {
       switch (path) {
         case "/api/peers":
           cleanStalePeers();
-try {
-  messageQueues.sweepBotOutbox(Date.now(), { reason: "startup" });
-} catch {
-  /* Bot outbox startup sweep must never block broker startup. */
-}
-const BOT_OUTBOX_SWEEP_INTERVAL_MS = parseNonNegativeEnvNumber(
-  "PEERS_BOT_OUTBOX_SWEEP_MS",
-  5 * 60_000,
-);
-const botOutboxSweepTimer = BOT_OUTBOX_SWEEP_INTERVAL_MS > 0
-  ? setInterval(() => {
-    try {
-      messageQueues.sweepBotOutbox(Date.now(), { reason: "periodic" });
-    } catch {}
-  }, BOT_OUTBOX_SWEEP_INTERVAL_MS)
-  : null;
-botOutboxSweepTimer?.unref?.();
           // Additive virtual HubBot peer view: the `peers` array keeps its exact
           // registered-peer contract; hubbot's notify_muted SSOT rides along.
           return jsonResponse(req, { peers: dashboardPeers(), hubbot_peer: hubBotVirtualPeerView() });
@@ -31720,6 +31664,22 @@ botOutboxSweepTimer?.unref?.();
           if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
           return Response.json(
             messageQueues.dismissOrphans(body, {
+              actorId: peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
+        case "/api/queues/bot-delivery/quarantine/restore": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.restoreQuarantinedBotMessages(body, {
+              actorId: peerActorIdFromRequest(req) ?? "dashboard",
+            }),
+          );
+        }
+        case "/api/queues/bot-delivery/quarantine/dismiss": {
+          if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+          return Response.json(
+            messageQueues.dismissQuarantinedBotMessages(body, {
               actorId: peerActorIdFromRequest(req) ?? "dashboard",
             }),
           );
