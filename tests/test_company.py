@@ -248,8 +248,10 @@ class RoundTests(CompanyCase):
         def more(task: int) -> None:
             self.say(self.worker, "hubbot", report, ago(hours=20), f"direct:{self.worker}")
             self.log(task, (self.worker, "reply", report[:179] + "…", 20))
-        bet, asked = self.finished_round("다섯 명의 글이 모두 준비됐습니다", words="시작합니다.", more=more)
+        bet, asked = self.finished_round("다섯 명의 글이 모두 준비됐습니다", words="시작합니다. 키는 sk-proj-Ab12Cd34Ef56Gh78Ij90Kl12Mn34 입니다.", more=more)
         self.assertEqual(bet["outcome"], "answered")
+        self.assertIn("시작합니다. 키는", asked[0])
+        self.assertNotIn("Ab12Cd34Ef56", asked[0])
         self.assertEqual(asked[0].count("안부 글 보고입니다"), 1, "the log's short cut of the same report is left out")
 
     def test_work_that_changed_hands_is_read_with_what_happened_to_it(self) -> None:

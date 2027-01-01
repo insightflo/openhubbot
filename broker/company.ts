@@ -566,7 +566,7 @@ export function createCompanyModule(deps: CompanyDeps) {
 
   const isClosed = (bet: Bet): boolean => ["done", "review"].includes(String(one("SELECT status FROM tasks WHERE id = ?", bet.task_id ?? 0)?.status ?? ""));
   /** The end of a report often holds its result, so a long one keeps both ends. */
-  const bothEnds = (raw: unknown): string => { const line = flat(raw); return line.length <= 1500 ? line : `${line.slice(0, 900)} … ${line.slice(-580)}`; };
+  const bothEnds = (raw: unknown): string => { const line = flat(deps.redact(String(raw ?? ""))); return line.length <= 1500 ? line : `${line.slice(0, 900)} … ${line.slice(-580)}`; };
 
   /**
    * What was written about this work in this round, oldest first. `own`: by a bot
@@ -579,7 +579,7 @@ export function createCompanyModule(deps: CompanyDeps) {
     const log = parse<Row[]>(task.updates_json, []).filter((entry) => entry.at >= since);
     // The hub logs a reply only for a bot that had the task at that time.
     const bots = new Set([bet.bot_id, ...parse<string[]>(task.assignees_json, []), ...log.filter((entry) => entry.kind === "reply").map((entry) => String(entry.by))]);
-    bots.delete(deps.hubBotId);
+    bots.delete(deps.hubBotId); bots.delete("");
     const sent = new Map<number, Row>();
     for (const row of all("SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? AND sent_at >= ? AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 12", `task:${bet.task_id}`, since)) sent.set(row.id, row);
     const lines: Array<{ ref: string; by: string; own: boolean; text: string; at: string }> = [];
