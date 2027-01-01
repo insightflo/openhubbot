@@ -101,19 +101,9 @@ const LESS_ASKING: [&str; 12] = [
 /// A request that does more than this is no single matter.
 const MAX_ACTS: usize = 3;
 /// Many things at one press: a rule was accepted for one at a time.
-const MANY: [&str; 11] = [
-    "들을",
-    "모두",
-    "모든",
-    "전부",
-    "전체",
-    "일괄",
-    "한꺼번에",
-    "여러 ",
-    "수십",
-    "every ",
-    "all ",
-];
+const MANY: [&str; 6] = ["들을", "전부", "일괄", "한꺼번에", "여러 ", "수십"];
+/// The same, but a summary also says "보고와 기록 모두" of one thing.
+const ALL: [&str; 5] = ["모두", "모든", "전체", "every ", "all "];
 const NUMBERS_KO: [&str; 9] = [
     "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉", "열", "스무",
 ];
@@ -211,8 +201,13 @@ fn is_about_many(line: &str) -> bool {
 /// Whether `line` names an act or a decision that is always the person's.
 pub(crate) fn names_the_persons(line: &str) -> bool {
     let line = autonomy::readable_lower(line);
-    autonomy::names_guarded(&line)
-        || is_about_many(&line)
+    names_the_persons_in_passing(&line) || ALL.iter().any(|word| line.contains(word))
+}
+
+/// The same for a sentence that tells more than what would happen.
+fn names_the_persons_in_passing(line: &str) -> bool {
+    autonomy::names_guarded(line)
+        || is_about_many(line)
         || ALSO_THE_PERSONS.iter().any(|word| line.contains(word))
         || LESS_ASKING.iter().any(|words| line.contains(words))
         || line
@@ -237,8 +232,9 @@ pub(crate) fn always_asked(request: &Value) -> bool {
         || goes_round(&whole)
         || LESS_ASKING.iter().any(|words| whole.contains(words))
         || whole.contains(HIDDEN)
-        || autonomy::sentences(&autonomy::readable_lower(&summary))
-            .any(|line| names_the_persons(line) && !NOT_NOW.iter().any(|word| line.contains(word)))
+        || autonomy::sentences(&autonomy::readable_lower(&summary)).any(|line| {
+            names_the_persons_in_passing(line) && !NOT_NOW.iter().any(|word| line.contains(word))
+        })
 }
 
 /// Whether the person simply agreed: no words of their own, no choice that
@@ -541,7 +537,7 @@ mod tests {
             ),
             (
                 "재개 판단 일정 시각 맞추기",
-                "보고와 일정의 시각이 다릅니다. 삭제는 하지 않습니다. 3개월 뒤 일정 2건 가운데 하나입니다.",
+                "보고와 기록 모두 일정의 시각과 다릅니다. 삭제는 하지 않습니다. 3개월 뒤 일정 2건 가운데 하나입니다.",
                 // What is passed over names nothing that would happen.
                 &["4일 00시로 옮기기", "배포 때까지 보류"],
             ),
