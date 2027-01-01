@@ -78,9 +78,65 @@ const Set<String> kBotAvatarV2CharacterIds = <String>{
   'pickle',
 };
 
-/// Only completely uncustomized non-personal service bots auto-default to v2.
-/// Personal personas (`role=pickle` / `bui`) stay on legacy default unless the
-/// user explicitly selects `v2-pickle` in the avatar picker.
+/// Provenance of how a bot avatar character was chosen (1:1 parity with Web).
+enum BotAvatarMatchSource { custom, explicitFamily, hashFallback }
+
+/// Resolved bot avatar tuple (`character`, `shape`, `color`) with provenance
+/// metadata (`isCustom`, `matchedByFamily`, `matchSource`).
+class ResolvedBotAvatar {
+  const ResolvedBotAvatar({
+    required this.character,
+    required this.shape,
+    required this.color,
+    required this.autoCharacter,
+    required this.autoColor,
+    this.isCustom = false,
+    this.matchedByFamily = false,
+    this.matchSource = BotAvatarMatchSource.hashFallback,
+  });
+
+  final String character;
+  final String shape;
+  final String color;
+  final String autoCharacter;
+  final String autoColor;
+  final bool isCustom;
+  final bool matchedByFamily;
+  final BotAvatarMatchSource matchSource;
+
+  String get assetPath => 'assets/bot-avatars/$character.png';
+
+  @override
+  bool operator ==(Object other) =>
+      other is ResolvedBotAvatar &&
+      other.character == character &&
+      other.shape == shape &&
+      other.color == color &&
+      other.autoCharacter == autoCharacter &&
+      other.autoColor == autoColor &&
+      other.isCustom == isCustom &&
+      other.matchedByFamily == matchedByFamily &&
+      other.matchSource == matchSource;
+
+  @override
+  int get hashCode => Object.hash(
+    character,
+    shape,
+    color,
+    autoCharacter,
+    autoColor,
+    isCustom,
+    matchedByFamily,
+    matchSource,
+  );
+
+  @override
+  String toString() => 'ResolvedBotAvatar($character, $shape, $color)';
+}
+
+/// Only completely uncustomized non-personal service bots matched by an actual
+/// recognized service family auto-default to v2. Personal personas stay on
+/// legacy default unless the user explicitly selects `v2-*` in the picker.
 const Set<String> kBotAvatarV2AutoCharacterIds = <String>{
   'herdr',
   'grokbot',
@@ -89,6 +145,32 @@ const Set<String> kBotAvatarV2AutoCharacterIds = <String>{
   'claude',
   'openbot',
 };
+
+/// Personal peer roles guarded from automatic v2 promotion unless explicitly
+/// opted into `v2-*` (case-insensitive, 1:1 parity with Web).
+const Set<String> kBotAvatarV2PersonalRoles = <String>{
+  'pickle',
+  'bui',
+  'personal',
+  'human',
+};
+
+/// Personal peer kinds guarded from automatic v2 promotion unless explicitly
+/// opted into `v2-*` (case-insensitive, 1:1 parity with Web).
+const Set<String> kBotAvatarV2PersonalKinds = <String>{
+  'personal',
+  'human',
+};
+
+/// True when [peer] is a personal/human persona that must never be
+/// auto-promoted to a v2 service character without explicit `v2-*` opt-in.
+bool isPersonalBotAvatarPeer(PeerInfo? peer) {
+  if (peer == null) return false;
+  final role = (peer.role ?? '').trim().toLowerCase();
+  final kind = (peer.kind ?? '').trim().toLowerCase();
+  return kBotAvatarV2PersonalRoles.contains(role) ||
+      kBotAvatarV2PersonalKinds.contains(kind);
+}
 
 /// Metadata for one of the 7 explicit opt-in Bot Avatar v2 characters (`v2-*`).
 class BotAvatarV2OptInSpec {
@@ -223,15 +305,19 @@ class BotAvatarV2RenderPlan {
 ///   clip & subtle `color` tint rim.
 /// - **Rule A**: Any explicit legacy customization (`isCustom` or widget
 ///   override with non-`v2-*` ID) -> legacy Slime!
-/// - **Rule B**: Personal `role=pickle` / `bui` personas -> never auto-switched.
+/// - **Rule B**: Personal peers (`role` in `{pickle, bui, personal, human}` or
+///   `kind` in `{personal, human}`) -> never auto-switched.
 /// - **Rule C**: Completely uncustomized non-personal service bots in
-///   `{herdr, grokbot, hermes, muse, claude, openbot}` -> neutral unified V2Frame.
+///   `{herdr, grokbot, hermes, muse, claude, openbot}` matched by an actual
+///   recognized service family ([matchedByFamily] == true, NEVER hash fallback)
+///   -> neutral unified V2Frame.
 BotAvatarV2RenderPlan? resolveBotAvatarV2RenderPlan({
   required String character,
   required bool isCustom,
   required String shape,
   required String color,
   PeerInfo? peer,
+  bool matchedByFamily = false,
   bool forceSlime = false,
   bool hasWidgetOverride = false,
 }) {
@@ -254,8 +340,9 @@ BotAvatarV2RenderPlan? resolveBotAvatarV2RenderPlan({
 
   if (isCustom || hasWidgetOverride) return null;
 
-  final peerRole = (peer?.role ?? '').trim().toLowerCase();
-  if (peerRole == 'pickle') return null;
+  if (isPersonalBotAvatarPeer(peer)) return null;
+
+  if (!matchedByFamily) return null;
 
   if (!kBotAvatarV2AutoCharacterIds.contains(clean)) return null;
 

@@ -148,6 +148,9 @@ const parityCases = {
   grokAlias: resolveBotAvatar({ id: 'p-6', alias: 'GrokBot' }),
   pickleOptIn: resolveBotAvatar({ id: 'p-7', alias: '피클' }),
   personalCustomKept: resolveBotAvatar({ id: 'maradot', alias: '마닷', avatar_character: 'spark', avatar_color: 'rose' }),
+  neutralHashFallback: resolveBotAvatar({ id: 'neutral-x1', alias: 'Neutral', role: 'peer' }),
+  neutralHashCode: botAvatarHash('neutral-x1'),
+  kindOpenbot: resolveBotAvatar({ id: 'ob-host-99', alias: 'HostNode', kind: 'openbot' }),
 };
 
 const badges = {
@@ -182,6 +185,18 @@ console.log(JSON.stringify({ parityCases, badges, urls }));
         self.assertEqual(pc["pickleOptIn"]["character"], "pickle")
         self.assertEqual(pc["personalCustomKept"]["character"], "spark")
         self.assertTrue(pc["personalCustomKept"]["isCustom"])
+        self.assertEqual(pc["personalCustomKept"]["matchSource"], "custom")
+        self.assertTrue(pc["displayNameMuse"]["matchedByFamily"])
+        self.assertEqual(pc["displayNameMuse"]["matchSource"], "explicit_family")
+        self.assertEqual(pc["kindOpenbot"]["character"], "openbot")
+        self.assertTrue(pc["kindOpenbot"]["matchedByFamily"])
+        self.assertEqual(pc["kindOpenbot"]["matchSource"], "explicit_family")
+        # Concrete Maradot counterexample: FNV-1a('neutral-x1') == 3948611596 -> 'hermes',
+        # MUST record matchedByFamily=False / matchSource='hash_fallback'
+        self.assertEqual(pc["neutralHashCode"], 3948611596)
+        self.assertEqual(pc["neutralHashFallback"]["character"], "hermes")
+        self.assertFalse(pc["neutralHashFallback"]["matchedByFamily"])
+        self.assertEqual(pc["neutralHashFallback"]["matchSource"], "hash_fallback")
 
         self.assertEqual(
             res["badges"],
@@ -287,15 +302,79 @@ const a1PipiCustom = createBotAvatarEl({
   avatar_character: 'pickle', avatar_shape: 'squircle', avatar_color: 'indigo',
 }, 'md');
 
-// P1 Rule B: Unselected personal role=pickle peers MUST NOT auto-switch to v2!
+// P1 Rule B: Unselected personal peers (role in {pickle,bui,personal,human} or kind in {personal,human}) MUST NOT auto-switch to v2!
 const personalMaradot = createBotAvatarEl({
   id: 'bik4i087', alias: '마닷', role: 'pickle', status: 'online',
   avatar_character: '', avatar_shape: '', avatar_color: '',
 }, 'md');
-const personalBui = createBotAvatarEl({
+const personalBuiRolePickle = createBotAvatarEl({
   id: '2wkjwl4q', alias: '부이', role: 'pickle', status: 'online',
   avatar_character: '', avatar_shape: '', avatar_color: '',
 }, 'md');
+const personalBuiRoleBui = createBotAvatarEl({
+  id: '2wkjwl4q', alias: '부이', role: 'bui', status: 'online',
+  avatar_character: '', avatar_shape: '', avatar_color: '',
+}, 'md');
+const personalBuiUpperHermesAlias = createBotAvatarEl({
+  id: 'bui-h1', alias: 'Hermes 부이', role: 'BUI', status: 'online',
+}, 'md');
+const personalKindHermesAlias = createBotAvatarEl({
+  id: 'pers-1', alias: 'Hermes Personal', kind: 'personal', role: 'peer', status: 'online',
+}, 'md');
+const personalRolePersonalClaudeAlias = createBotAvatarEl({
+  id: 'pers-2', alias: 'Claude Personal', role: 'Personal', status: 'online',
+}, 'md');
+const personalKindUpperOptIn = createBotAvatarEl({
+  id: 'pers-3', alias: 'Claude Personal', kind: 'PERSONAL', status: 'online',
+  avatar_character: 'v2-claude', avatar_shape: 'squircle', avatar_color: 'amber',
+}, 'md');
+const personalBuiOptIn = createBotAvatarEl({
+  id: '2wkjwl4q', alias: '부이', role: 'bui', status: 'online',
+  avatar_character: 'v2-pickle', avatar_shape: 'circle', avatar_color: 'mint',
+}, 'md');
+
+// P1 Provenance: Unknown hash-fallback peer whose FNV-1a hashes to 'hermes' MUST stay legacy Slime!
+const neutralHashFallbackPeer = { id: 'neutral-x1', alias: 'Neutral', role: 'peer', status: 'online' };
+const neutralHashFallback = createBotAvatarEl(neutralHashFallbackPeer, 'md');
+const neutralHashFallbackOptIn = createBotAvatarEl(
+  Object.assign({}, neutralHashFallbackPeer, { avatar_character: 'v2-hermes', avatar_shape: 'circle', avatar_color: 'ocean' }),
+  'md'
+);
+
+// Sweep 60 arbitrary unknown peer IDs — NONE may ever auto-promote to v2 via hash fallback!
+const unknownSweepAutoV2 = [];
+for (let i = 0; i < 60; i++) {
+  const up = { id: 'unknown-peer-' + i, alias: 'Peer ' + i, role: 'peer', status: 'online' };
+  const ur = resolveBotAvatar(up);
+  if (resolveBotAvatarV2RenderPlan(up, ur) !== null) unknownSweepAutoV2.push(up.id);
+}
+
+// All 6 recognized service families auto-promote to v2 when uncustomized
+const allSixAutoV2 = {};
+for (const [k, p] of [
+  ['herdr', { id: 'auto-herdr', alias: 'Herdr', role: 'herdr', status: 'online' }],
+  ['grokbot', { id: 'auto-grok', alias: 'GrokBot', role: 'grokbot', status: 'online' }],
+  ['hermes', { id: 'auto-hermes', alias: 'Hermes', role: 'hermes', status: 'online' }],
+  ['muse', { id: 'auto-muse', alias: 'Muse', role: 'muse', status: 'online' }],
+  ['claude', { id: 'auto-claude', alias: 'Claude', role: 'claude', status: 'online' }],
+  ['openbot', { id: 'auto-openbot', alias: 'OpenBot', role: 'openbot', status: 'online' }],
+]) {
+  const r = resolveBotAvatar(p);
+  const plan = resolveBotAvatarV2RenderPlan(p, r);
+  allSixAutoV2[k] = {
+    matchedByFamily: r.matchedByFamily,
+    matchSource: r.matchSource,
+    isV2: Boolean(plan),
+    assetKey: plan ? plan.assetKey : '',
+  };
+}
+
+// Guard check on direct resolveBotAvatarV2RenderPlan calls with human role/kind or missing provenance
+const directGuards = {
+  humanRole: resolveBotAvatarV2RenderPlan({ id: 'h1', role: 'Human' }, { character: 'hermes', isCustom: false, matchedByFamily: true }),
+  humanKind: resolveBotAvatarV2RenderPlan({ id: 'h2', kind: 'HUMAN' }, { character: 'claude', isCustom: false, matchedByFamily: true }),
+  missingProvenance: resolveBotAvatarV2RenderPlan({ id: 'x1', role: 'peer' }, { character: 'hermes', isCustom: false }),
+};
 
 // P1 Rule D: Explicit v2-pickle opt-in renders v2 Dot portrait AND honors explicit shape & color in V2Frame!
 const optInV2PickleHexRose = createBotAvatarEl({
@@ -355,7 +434,18 @@ console.log(JSON.stringify({
   a1OpenbotCustom: summarize(a1OpenbotCustom),
   a1PipiCustom: summarize(a1PipiCustom),
   personalMaradot: summarize(personalMaradot),
-  personalBui: summarize(personalBui),
+  personalBuiRolePickle: summarize(personalBuiRolePickle),
+  personalBuiRoleBui: summarize(personalBuiRoleBui),
+  personalBuiUpperHermesAlias: summarize(personalBuiUpperHermesAlias),
+  personalKindHermesAlias: summarize(personalKindHermesAlias),
+  personalRolePersonalClaudeAlias: summarize(personalRolePersonalClaudeAlias),
+  personalKindUpperOptIn: summarize(personalKindUpperOptIn),
+  personalBuiOptIn: summarize(personalBuiOptIn),
+  neutralHashFallback: summarize(neutralHashFallback),
+  neutralHashFallbackOptIn: summarize(neutralHashFallbackOptIn),
+  unknownSweepAutoV2,
+  allSixAutoV2,
+  directGuards,
   optInV2PickleHexRose: summarize(optInV2PickleHexRose),
   optInV2PickleBadgeIndigo: summarize(optInV2PickleBadgeIndigo),
   payloadV2OptIn,
@@ -396,14 +486,63 @@ console.log(JSON.stringify({
         self.assertEqual(res["a1PipiCustom"]["slimeShape"], "squircle")
         self.assertEqual(res["a1PipiCustom"]["slimeColor"], "indigo")
 
-        # P1 Rule B: Personal unselected role=pickle peers stay legacy Slime
+        # P1 Rule B: Personal unselected peers (role=pickle/bui/personal/human, kind=personal/human) stay legacy Slime
         self.assertTrue(res["personalMaradot"]["hasSvg"])
         self.assertEqual(res["personalMaradot"]["imgSrc"], "")
         self.assertEqual(res["personalMaradot"]["slimeChar"], "pickle")
 
-        self.assertTrue(res["personalBui"]["hasSvg"])
-        self.assertEqual(res["personalBui"]["imgSrc"], "")
-        self.assertEqual(res["personalBui"]["slimeChar"], "bui")
+        self.assertTrue(res["personalBuiRolePickle"]["hasSvg"])
+        self.assertEqual(res["personalBuiRolePickle"]["imgSrc"], "")
+        self.assertEqual(res["personalBuiRolePickle"]["slimeChar"], "bui")
+
+        self.assertTrue(res["personalBuiRoleBui"]["hasSvg"])
+        self.assertEqual(res["personalBuiRoleBui"]["imgSrc"], "")
+        self.assertEqual(res["personalBuiRoleBui"]["slimeChar"], "bui")
+
+        self.assertTrue(res["personalBuiUpperHermesAlias"]["hasSvg"])
+        self.assertEqual(res["personalBuiUpperHermesAlias"]["imgSrc"], "")
+
+        self.assertTrue(res["personalKindHermesAlias"]["hasSvg"])
+        self.assertEqual(res["personalKindHermesAlias"]["imgSrc"], "")
+        self.assertEqual(res["personalKindHermesAlias"]["slimeChar"], "hermes")
+
+        self.assertTrue(res["personalRolePersonalClaudeAlias"]["hasSvg"])
+        self.assertEqual(res["personalRolePersonalClaudeAlias"]["imgSrc"], "")
+        self.assertEqual(res["personalRolePersonalClaudeAlias"]["slimeChar"], "claude")
+
+        # Explicit v2-* opt-in still works on personal peers (role=bui, kind=PERSONAL)
+        self.assertEqual(res["personalKindUpperOptIn"]["imgSrc"], "/assets/bot-avatars/v2/claude.png")
+        self.assertEqual(res["personalKindUpperOptIn"]["v2Styled"], "true")
+        self.assertEqual(res["personalKindUpperOptIn"]["v2Shape"], "squircle")
+        self.assertEqual(res["personalKindUpperOptIn"]["v2Color"], "amber")
+
+        self.assertEqual(res["personalBuiOptIn"]["imgSrc"], "/assets/bot-avatars/v2/pickle.png")
+        self.assertEqual(res["personalBuiOptIn"]["v2Styled"], "true")
+        self.assertEqual(res["personalBuiOptIn"]["v2Shape"], "circle")
+        self.assertEqual(res["personalBuiOptIn"]["v2Color"], "mint")
+
+        # P1 Provenance: neutral-x1 hashes to 'hermes' via FNV-1a, MUST stay legacy Slime (NOT Nous Girl!)
+        self.assertTrue(res["neutralHashFallback"]["hasSvg"])
+        self.assertEqual(res["neutralHashFallback"]["imgSrc"], "")
+        self.assertEqual(res["neutralHashFallback"]["slimeChar"], "hermes")
+        self.assertEqual(res["unknownSweepAutoV2"], [])
+
+        # Explicit v2-* opt-in works even on neutral-x1
+        self.assertEqual(res["neutralHashFallbackOptIn"]["imgSrc"], "/assets/bot-avatars/v2/hermes.png")
+        self.assertEqual(res["neutralHashFallbackOptIn"]["v2Styled"], "true")
+        self.assertEqual(res["neutralHashFallbackOptIn"]["v2Shape"], "circle")
+        self.assertEqual(res["neutralHashFallbackOptIn"]["v2Color"], "ocean")
+
+        # All 6 recognized service families auto-promote to v2
+        for fam in ("herdr", "grokbot", "hermes", "muse", "claude", "openbot"):
+            self.assertTrue(res["allSixAutoV2"][fam]["matchedByFamily"], fam)
+            self.assertEqual(res["allSixAutoV2"][fam]["matchSource"], "explicit_family", fam)
+            self.assertTrue(res["allSixAutoV2"][fam]["isV2"], fam)
+            self.assertEqual(res["allSixAutoV2"][fam]["assetKey"], fam, fam)
+
+        self.assertIsNone(res["directGuards"]["humanRole"])
+        self.assertIsNone(res["directGuards"]["humanKind"])
+        self.assertIsNone(res["directGuards"]["missingProvenance"])
 
         # P1 Rule D: Explicit v2-pickle opt-in renders v2 Dot AND honors explicit shape & color
         self.assertEqual(res["optInV2PickleHexRose"]["imgSrc"], "/assets/bot-avatars/v2/pickle.png")

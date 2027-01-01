@@ -20,6 +20,16 @@ const BOT_AVATAR_V2_AUTO_CHARACTER_IDS = new Set([
  'claude',
  'openbot',
 ]);
+const BOT_AVATAR_V2_PERSONAL_ROLES = new Set([
+ 'pickle',
+ 'bui',
+ 'personal',
+ 'human',
+]);
+const BOT_AVATAR_V2_PERSONAL_KINDS = new Set([
+ 'personal',
+ 'human',
+]);
 const BOT_AVATAR_V2_SIZE_PX = Object.freeze({
  xs: 22,
  sm: 28,
@@ -27,6 +37,13 @@ const BOT_AVATAR_V2_SIZE_PX = Object.freeze({
  lg: 44,
  xl: 76,
 });
+
+function isPersonalBotAvatarPeer(peer) {
+ if (!peer || typeof peer !== 'object') return false;
+ const role = String(peer.role || '').trim().toLowerCase();
+ const kind = String(peer.kind || '').trim().toLowerCase();
+ return BOT_AVATAR_V2_PERSONAL_ROLES.has(role) || BOT_AVATAR_V2_PERSONAL_KINDS.has(kind);
+}
 
 function extractBotAvatarV2OptInKey(charId) {
  const key = String(charId || '').trim().toLowerCase();
@@ -52,9 +69,11 @@ function isBotAvatarV2AutoCharacter(charId) {
 // Single source of truth for deciding whether a peer renders v2 3D clay vs legacy Slime:
 //   Rule D: Explicit 'v2-*' opt-in -> V2Frame honoring user-chosen shape & color tint rim.
 //   Rule A: Any explicit legacy customization (resolved.isCustom && not v2-*) -> legacy Slime!
-//   Rule B: Personal role=pickle / bui personas -> NEVER auto-switched to v2.
+//   Rule B: Personal peers (role in {pickle,bui,personal,human} or kind in {personal,human})
+//           -> NEVER auto-switched to v2.
 //   Rule C: Uncustomized non-personal service bot in {herdr,grokbot,hermes,muse,claude,openbot}
-//           -> neutral unified V2Frame.
+//           matched by an actual recognized service family (matchedByFamily === true,
+//           NEVER hash_fallback) -> neutral unified V2Frame.
 function resolveBotAvatarV2RenderPlan(peer, resolved, opts = {}) {
  if (opts && opts.forceSlime) return null;
  if (!resolved || typeof resolved !== 'object') return null;
@@ -74,8 +93,9 @@ function resolveBotAvatarV2RenderPlan(peer, resolved, opts = {}) {
 
  if (resolved.isCustom) return null;
 
- const peerRole = String((peer && peer.role) || '').trim().toLowerCase();
- if (peerRole === 'pickle') return null;
+ if (isPersonalBotAvatarPeer(peer)) return null;
+
+ if (resolved.matchedByFamily !== true) return null;
 
  if (!BOT_AVATAR_V2_AUTO_CHARACTER_IDS.has(charId)) return null;
 

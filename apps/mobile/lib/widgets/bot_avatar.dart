@@ -464,44 +464,6 @@ BotAvatarColorSpec findBotAvatarColor(String id) {
   return kBotAvatarColors.last;
 }
 
-/// Resolved bot avatar tuple (`character`, `shape`, `color`) with metadata.
-class ResolvedBotAvatar {
-  const ResolvedBotAvatar({
-    required this.character,
-    required this.shape,
-    required this.color,
-    required this.autoCharacter,
-    required this.autoColor,
-    this.isCustom = false,
-  });
-
-  final String character;
-  final String shape;
-  final String color;
-  final String autoCharacter;
-  final String autoColor;
-  final bool isCustom;
-
-  String get assetPath => 'assets/bot-avatars/$character.png';
-
-  @override
-  bool operator ==(Object other) =>
-      other is ResolvedBotAvatar &&
-      other.character == character &&
-      other.shape == shape &&
-      other.color == color &&
-      other.autoCharacter == autoCharacter &&
-      other.autoColor == autoColor &&
-      other.isCustom == isCustom;
-
-  @override
-  int get hashCode =>
-      Object.hash(character, shape, color, autoCharacter, autoColor, isCustom);
-
-  @override
-  String toString() => 'ResolvedBotAvatar($character, $shape, $color)';
-}
-
 class _AutoMatchRule {
   const _AutoMatchRule(this.pattern, this.character, this.color);
 
@@ -536,7 +498,12 @@ int _fnv1aHash(String seed) {
   return h;
 }
 
-({String character, String color}) _inferDefaultBotAvatar(PeerInfo peer) {
+({
+  String character,
+  String color,
+  bool matchedByFamily,
+  BotAvatarMatchSource matchSource,
+}) _inferDefaultBotAvatar(PeerInfo peer) {
   final primaryHay = [
     peer.alias,
     peer.displayName,
@@ -549,7 +516,12 @@ int _fnv1aHash(String seed) {
 
   for (final rule in _autoMatchRules) {
     if (rule.pattern.hasMatch(primaryHay)) {
-      return (character: rule.character, color: rule.color);
+      return (
+        character: rule.character,
+        color: rule.color,
+        matchedByFamily: true,
+        matchSource: BotAvatarMatchSource.explicitFamily,
+      );
     }
   }
 
@@ -558,7 +530,12 @@ int _fnv1aHash(String seed) {
     peer.clientAdapter,
   ].whereType<String>().where((v) => v.trim().isNotEmpty).join(' ').toLowerCase();
   if (kindHay.contains('openbot')) {
-    return (character: 'openbot', color: 'coral');
+    return (
+      character: 'openbot',
+      color: 'coral',
+      matchedByFamily: true,
+      matchSource: BotAvatarMatchSource.explicitFamily,
+    );
   }
 
   final seed = peer.id.trim().isNotEmpty
@@ -570,6 +547,8 @@ int _fnv1aHash(String seed) {
   return (
     character: kBotAvatarCharacters[h % kBotAvatarCharacters.length].id,
     color: kBotAvatarColors[(h >> 4) % kBotAvatarColors.length].id,
+    matchedByFamily: false,
+    matchSource: BotAvatarMatchSource.hashFallback,
   );
 }
 
@@ -586,16 +565,19 @@ ResolvedBotAvatar resolveBotAvatar(PeerInfo peer) {
   final explicitColor = kBotAvatarColorIds.contains(rawColor) ? rawColor : '';
 
   final auto = _inferDefaultBotAvatar(peer);
+  final isCustom =
+      explicitChar.isNotEmpty ||
+      explicitShape.isNotEmpty ||
+      explicitColor.isNotEmpty;
   return ResolvedBotAvatar(
     character: explicitChar.isNotEmpty ? explicitChar : auto.character,
     shape: explicitShape.isNotEmpty ? explicitShape : 'circle',
     color: explicitColor.isNotEmpty ? explicitColor : auto.color,
     autoCharacter: auto.character,
     autoColor: auto.color,
-    isCustom:
-        explicitChar.isNotEmpty ||
-        explicitShape.isNotEmpty ||
-        explicitColor.isNotEmpty,
+    isCustom: isCustom,
+    matchedByFamily: explicitChar.isEmpty && auto.matchedByFamily,
+    matchSource: isCustom ? BotAvatarMatchSource.custom : auto.matchSource,
   );
 }
 
@@ -1543,6 +1525,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
       shape: shape,
       color: colorId,
       peer: widget.peer,
+      matchedByFamily: resolved.matchedByFamily,
       forceSlime: widget.forceSlime,
       hasWidgetOverride: hasWidgetOverride,
     );

@@ -1932,13 +1932,19 @@ function inferDefaultBotAvatar(peer) {
   { re: /\bopenbot\b|openclaw|오픈봇/, character: 'openbot', color: 'coral' },
  ];
  for (const r of rules) {
-  if (r.re.test(primaryHay)) return { character: r.character, color: r.color };
+  if (r.re.test(primaryHay)) {
+   return { character: r.character, color: r.color, matchedByFamily: true, matchSource: 'explicit_family' };
+  }
  }
- if (kindHay.includes('openbot')) return { character: 'openbot', color: 'coral' };
+ if (kindHay.includes('openbot')) {
+  return { character: 'openbot', color: 'coral', matchedByFamily: true, matchSource: 'explicit_family' };
+ }
  const h = botAvatarHash(p.id || p.alias || p.role || 'bot');
  return {
   character: BOT_AVATAR_CHARACTERS[h % BOT_AVATAR_CHARACTERS.length].id,
   color: BOT_AVATAR_COLORS[(h >>> 4) % BOT_AVATAR_COLORS.length].id,
+  matchedByFamily: false,
+  matchSource: 'hash_fallback',
  };
 }
 function resolveBotAvatar(peer) {
@@ -1956,6 +1962,9 @@ function resolveBotAvatar(peer) {
  const character = explicitCharacter || auto.character;
  const shape = explicitShape || 'circle';
  const color = explicitColor || auto.color;
+ const isCustom = Boolean(explicitCharacter || explicitShape || explicitColor);
+ const matchedByFamily = !explicitCharacter && Boolean(auto.matchedByFamily);
+ const matchSource = isCustom ? 'custom' : auto.matchSource;
  const imageUrl = BOT_AVATAR_V2_OPTIN_IDS.has(character)
   ? ('/assets/bot-avatars/v2/' + character.slice(3) + '.png')
   : ('/assets/bot-avatars/' + character + '.png');
@@ -1964,10 +1973,13 @@ function resolveBotAvatar(peer) {
   shape,
   color,
   imageUrl,
-  isCustom: Boolean(explicitCharacter || explicitShape || explicitColor),
+  isCustom,
+  matchedByFamily,
+  matchSource,
   autoCharacter: auto.character,
   autoShape: 'circle',
   autoColor: auto.color,
+  autoMatchedByFamily: Boolean(auto.matchedByFamily),
   explicitCharacter,
   explicitShape,
   explicitColor,

@@ -76,17 +76,51 @@ const PeerInfo _kA1PipiCustom = PeerInfo(
   avatarColor: 'indigo',
 );
 
-// Unselected personal role=pickle peers (Rule B: MUST NOT auto-switch to v2)
+// Unselected personal peers (Rule B: MUST NOT auto-switch to v2)
 const PeerInfo _kPersonalMaradot = PeerInfo(
   id: 'bik4i087',
   alias: '마닷',
   role: 'pickle',
   status: 'online',
 );
-const PeerInfo _kPersonalBui = PeerInfo(
+const PeerInfo _kPersonalBuiRolePickle = PeerInfo(
   id: '2wkjwl4q',
   alias: '부이',
   role: 'pickle',
+  status: 'online',
+);
+const PeerInfo _kPersonalBuiRoleBui = PeerInfo(
+  id: '2wkjwl4q',
+  alias: '부이',
+  role: 'bui',
+  status: 'online',
+);
+const PeerInfo _kPersonalKindHermes = PeerInfo(
+  id: 'pers-1',
+  alias: 'Hermes Personal',
+  kind: 'personal',
+  role: 'peer',
+  status: 'online',
+);
+const PeerInfo _kPersonalRolePersonalClaude = PeerInfo(
+  id: 'pers-2',
+  alias: 'Claude Personal',
+  role: 'Personal',
+  status: 'online',
+);
+const PeerInfo _kPersonalBuiHermesAlias = PeerInfo(
+  id: 'bui-h1',
+  alias: 'Hermes 부이',
+  role: 'BUI',
+  status: 'online',
+);
+
+// Concrete FNV-1a hash-fallback counterexample: hashes to 'hermes' (3948611596 % 14 == 6)
+// MUST stay on neutral legacy Slime and NEVER auto-promote to Nous Girl v2!
+const PeerInfo _kNeutralHashFallback = PeerInfo(
+  id: 'neutral-x1',
+  alias: 'Neutral',
+  role: 'peer',
   status: 'online',
 );
 
@@ -373,20 +407,22 @@ Widget _buildComparisonBoard(Brightness brightness) {
           ],
         ),
         const SizedBox(height: 12),
-        // Rule A + B + D verification row: 3 A1 custom fixtures + 2 personal role=pickle + 4 v2-pickle opt-in shapes
+        // Rule A + B + Provenance + D verification row:
+        // 3 A1 custom fixtures + 마닷 (role=pickle) + 부이 (role=bui) + neutral-x1 (hash fallback) + 4 v2-pickle opt-in shapes
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             SizedBox(
               width: 96,
-              child: Text('A1 Custom &\nOpt-in v2-*', style: TextStyle(fontSize: 10.5, color: muted)),
+              child: Text('A1 / Guard /\nHash / v2-*', style: TextStyle(fontSize: 10.5, color: muted)),
             ),
             for (final (label, peer) in const <(String, PeerInfo)>[
               ('Hermes-A1\nhex/rose', _kA1HermesCustom),
               ('OpenBot-시스\ncircle/indigo', _kA1OpenBotCustom),
               ('PiPi\nsquircle/indigo', _kA1PipiCustom),
               ('마닷 (auto)\nrole=pickle', _kPersonalMaradot),
-              ('부이 (auto)\nrole=pickle', _kPersonalBui),
+              ('부이 (auto)\nrole=bui', _kPersonalBuiRoleBui),
+              ('neutral-x1\nhash fallback', _kNeutralHashFallback),
             ]) ...[
               Column(
                 children: [
@@ -395,7 +431,7 @@ Widget _buildComparisonBoard(Brightness brightness) {
                   Text(label, textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, color: muted)),
                 ],
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
             ],
             for (final (sh, col) in const [
               ('circle', 'mint'),
@@ -416,7 +452,7 @@ Widget _buildComparisonBoard(Brightness brightness) {
                   Text('v2-pickle\n$sh/$col', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, color: muted)),
                 ],
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 10),
             ],
           ],
         ),
@@ -569,15 +605,39 @@ void main() {
       }
     });
 
-    testWidgets('Rule B: unselected personal role=pickle peers (마닷, 부이) stay legacy default Slime', (tester) async {
+    testWidgets('Rule B: unselected personal peers (role=pickle/bui/personal/human, kind=personal/human) stay legacy default Slime unless explicitly opted into v2-*', (tester) async {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildDarkTheme(),
-          home: const Scaffold(
+          home: Scaffold(
             body: Column(
               children: [
-                BotAvatarWidget(key: ValueKey('p-maradot'), peer: _kPersonalMaradot, size: 44, animate: false),
-                BotAvatarWidget(key: ValueKey('p-bui'), peer: _kPersonalBui, size: 44, animate: false),
+                const BotAvatarWidget(key: ValueKey('p-maradot'), peer: _kPersonalMaradot, size: 44, animate: false),
+                const BotAvatarWidget(key: ValueKey('p-bui-pickle'), peer: _kPersonalBuiRolePickle, size: 44, animate: false),
+                const BotAvatarWidget(key: ValueKey('p-bui-role'), peer: _kPersonalBuiRoleBui, size: 44, animate: false),
+                const BotAvatarWidget(key: ValueKey('p-bui-hermes'), peer: _kPersonalBuiHermesAlias, size: 44, animate: false),
+                const BotAvatarWidget(key: ValueKey('p-kind-personal'), peer: _kPersonalKindHermes, size: 44, animate: false),
+                const BotAvatarWidget(key: ValueKey('p-role-personal'), peer: _kPersonalRolePersonalClaude, size: 44, animate: false),
+                BotAvatarWidget(
+                  key: const ValueKey('p-bui-optin'),
+                  peer: _kPersonalBuiRoleBui.copyWith(
+                    avatarCharacter: 'v2-pickle',
+                    avatarShape: 'circle',
+                    avatarColor: 'mint',
+                  ),
+                  size: 44,
+                  animate: false,
+                ),
+                BotAvatarWidget(
+                  key: const ValueKey('p-kind-optin'),
+                  peer: _kPersonalKindHermes.copyWith(
+                    avatarCharacter: 'v2-hermes',
+                    avatarShape: 'squircle',
+                    avatarColor: 'ocean',
+                  ),
+                  size: 44,
+                  animate: false,
+                ),
               ],
             ),
           ),
@@ -587,7 +647,11 @@ void main() {
 
       for (final (keyName, expChar) in const [
         ('p-maradot', 'pickle'),
-        ('p-bui', 'bui'),
+        ('p-bui-pickle', 'bui'),
+        ('p-bui-role', 'bui'),
+        ('p-bui-hermes', 'bui'),
+        ('p-kind-personal', 'hermes'),
+        ('p-role-personal', 'claude'),
       ]) {
         final scope = find.byKey(ValueKey(keyName));
         expect(
@@ -599,6 +663,153 @@ void main() {
         expect(painter, isNotNull);
         expect(painter!.character, expChar);
       }
+
+      // Guard helper also blocks human role/kind (case-insensitive)
+      expect(
+        resolveBotAvatarV2RenderPlan(
+          character: 'hermes',
+          isCustom: false,
+          matchedByFamily: true,
+          shape: 'circle',
+          color: 'ocean',
+          peer: const PeerInfo(id: 'h1', alias: 'Hermes', role: 'Human', status: 'online'),
+        ),
+        isNull,
+      );
+      expect(
+        resolveBotAvatarV2RenderPlan(
+          character: 'claude',
+          isCustom: false,
+          matchedByFamily: true,
+          shape: 'circle',
+          color: 'amber',
+          peer: const PeerInfo(id: 'h2', alias: 'Claude', kind: 'HUMAN', status: 'online'),
+        ),
+        isNull,
+      );
+
+      // Explicit v2-* opt-in works on personal peers (role=bui & kind=personal)
+      for (final (keyName, expAsset, expShape, expColor) in const [
+        ('p-bui-optin', 'pickle', 'circle', 'mint'),
+        ('p-kind-optin', 'hermes', 'squircle', 'ocean'),
+      ]) {
+        final scope = find.byKey(ValueKey(keyName));
+        final frame = tester.widget<BotAvatarV2CharacterFrame>(
+          find.descendant(of: scope, matching: find.byType(BotAvatarV2CharacterFrame)),
+        );
+        expect(frame.character, expAsset);
+        expect(frame.applyShapeAndColor, isTrue);
+        expect(frame.shape, expShape);
+        expect(frame.colorId, expColor);
+      }
+    });
+
+    testWidgets('Provenance: unknown hash-fallback peer neutral-x1 (hashes to hermes) stays neutral legacy Slime and NEVER auto-promotes to Nous Girl v2', (tester) async {
+      final resolvedNeutral = resolveBotAvatar(_kNeutralHashFallback);
+      expect(resolvedNeutral.character, 'hermes');
+      expect(resolvedNeutral.isCustom, isFalse);
+      expect(resolvedNeutral.matchedByFamily, isFalse);
+      expect(resolvedNeutral.matchSource, BotAvatarMatchSource.hashFallback);
+      expect(
+        resolveBotAvatarV2RenderPlan(
+          character: resolvedNeutral.character,
+          isCustom: resolvedNeutral.isCustom,
+          matchedByFamily: resolvedNeutral.matchedByFamily,
+          shape: resolvedNeutral.shape,
+          color: resolvedNeutral.color,
+          peer: _kNeutralHashFallback,
+        ),
+        isNull,
+      );
+
+      // Sweep 60 arbitrary unknown peers: none may ever auto-promote to v2
+      for (var i = 0; i < 60; i++) {
+        final peer = PeerInfo(id: 'unknown-peer-$i', alias: 'Peer $i', role: 'peer', status: 'online');
+        final r = resolveBotAvatar(peer);
+        expect(r.matchedByFamily, isFalse);
+        expect(r.matchSource, BotAvatarMatchSource.hashFallback);
+        expect(
+          resolveBotAvatarV2RenderPlan(
+            character: r.character,
+            isCustom: r.isCustom,
+            matchedByFamily: r.matchedByFamily,
+            shape: r.shape,
+            color: r.color,
+            peer: peer,
+          ),
+          isNull,
+          reason: 'unknown-peer-$i must never auto-promote to v2 via hash fallback',
+        );
+      }
+
+      // All 6 recognized service families have matchedByFamily=true and auto-promote to v2
+      for (final fam in _kAutoV2ServiceBots) {
+        final peer = _autoServicePeer(fam);
+        final r = resolveBotAvatar(peer);
+        expect(r.matchedByFamily, isTrue, reason: fam);
+        expect(r.matchSource, BotAvatarMatchSource.explicitFamily, reason: fam);
+        final plan = resolveBotAvatarV2RenderPlan(
+          character: r.character,
+          isCustom: r.isCustom,
+          matchedByFamily: r.matchedByFamily,
+          shape: r.shape,
+          color: r.color,
+          peer: peer,
+        );
+        expect(plan, isNotNull, reason: fam);
+        expect(plan!.assetKey, fam);
+        expect(plan.isOptIn, isFalse);
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: Scaffold(
+            body: Column(
+              children: [
+                const BotAvatarWidget(
+                  key: ValueKey('neutral-x1-auto'),
+                  peer: _kNeutralHashFallback,
+                  size: 44,
+                  animate: false,
+                ),
+                BotAvatarWidget(
+                  key: const ValueKey('neutral-x1-optin'),
+                  peer: _kNeutralHashFallback.copyWith(
+                    avatarCharacter: 'v2-hermes',
+                    avatarShape: 'circle',
+                    avatarColor: 'ocean',
+                  ),
+                  size: 44,
+                  animate: false,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final autoScope = find.byKey(const ValueKey('neutral-x1-auto'));
+      expect(
+        find.descendant(of: autoScope, matching: find.byType(BotAvatarV2CharacterFrame)),
+        findsNothing,
+        reason: 'neutral-x1 MUST stay legacy Slime, NOT Nous Girl v2',
+      );
+      expect(_firstImageIn(tester, autoScope), isNull);
+      final painter = _firstSlimePainterIn(tester, autoScope);
+      expect(painter, isNotNull);
+      expect(painter!.character, 'hermes');
+
+      // Explicit v2-* opt-in still renders styled V2Frame even on neutral-x1
+      final optInScope = find.byKey(const ValueKey('neutral-x1-optin'));
+      final optInFrame = tester.widget<BotAvatarV2CharacterFrame>(
+        find.descendant(of: optInScope, matching: find.byType(BotAvatarV2CharacterFrame)),
+      );
+      expect(optInFrame.character, 'hermes');
+      expect(optInFrame.applyShapeAndColor, isTrue);
+      expect(optInFrame.shape, 'circle');
+      expect(optInFrame.colorId, 'ocean');
     });
 
     testWidgets('Rule D: explicit v2-pickle opt-in renders v2 Dot AND honors explicit shape & color in V2Frame', (tester) async {
