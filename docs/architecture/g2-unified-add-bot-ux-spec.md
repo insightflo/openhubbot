@@ -32,9 +32,10 @@
    - 예약형 봇에 표시되는 대기 시간은 오직 **규칙적 폴링이 정상 동작한다는 가정 하의 '다음 확인 예정 대기시간'(`expected_next_checkin_wait`)**일 뿐이며, 실제 답변 생성 시간·외부 플랫폼 속도 제한/장애·스케줄러 실행 지터(wake jitter)는 별개다. 응답 SLA나 평균/최대 응답 시간 보장 문구를 절대 사용하지 않는다.
    - 실측 텔레메트리나 선언된 확인 주기가 아직 없으면 UI는 반드시 **`미측정 (Unmeasured)`**으로 표시한다(가짜 평균 생성 금지).
    - 서버 챌린지 유효 기간은 기존 `broker/pairing_bootstrap.ts`의 **`CHALLENGE_MAX_TTL_MS` (30분, `1,800,000 ms`)**를 재사용해 예약형 봇의 첫 확인 주기를 충분히 수용하며, 30분 초과 초저빈도 봇은 거짓 완료나 반복 타임아웃 루프 대신 **`verification_pending_slow_cadence` (사용자 수동 확인 또는 검증 대기)**로 정직하게 전환한다.
-6. **비기술 기본 UX & 능력 기반 라우팅 (Non-Technical Default UI & Capability-First Routing)**:
+6. **비기술 기본 UX, 능력 기반 라우팅 & 검증된 경로 게이팅 (Non-Technical Default UI, Capability-First Routing & Verified-Capability Gating)**:
    - 기본 사용자 흐름(Step 1~5, 웹 모달·모바일 바텀시트)에서 원시 전송/프로토콜 약어(`MCP`, `SSE`, `HTTP`, `OAuth 2.1`, `PKCE`, `cli_sse`, `http_poll`)를 제거하고, 실제 봇/앱 이름과 쉬운 행동 안내만 노출한다. 기술 식별자는 접이식 `고급 설정 (Advanced)` 및 `진단 상세` 내부에만 배치한다.
    - 어댑터 선택은 절대 무조건 `cli_sse` 우선(CLI-first)이 아니다. 사용자의 실제 환경(클라우드 앱 vs 상시 로컬/서버), 인증/동의 지원, 실행 능력, 비용/주기, 상시 가동성에 따라 결정한다.
+   - **검증된 경로만 표준 노출 (Verified-Capability UI Gating)**: 실제 제품·워크스페이스의 설치 가능성과 안전한 자격증명 저장 능력이 검증된 연결 경로만 표준 1-클릭 경로로 노출한다. 미지원이거나 프로덕션 검증이 완료되지 않은 흐름은 표준 원클릭 경로처럼 안내하지 않고 반드시 **`미지원`** 또는 **`실험·미확인`** 배지로 명시 구분한다.
 
 ---
 
@@ -44,54 +45,56 @@
 
 ### Step 1. `'봇 추가'` 진입 및 연결할 봇/앱 선택
 
-- **기본 진입 (비기술 사용자 친화형 1-클릭 카드)**: `web/dashboard/js/18-bot-add-presets.js`를 확장하여 프로토콜 이름 대신 **실제 봇/앱 이름과 구체적 연결 방법**으로 대상을 선택한다. 네이티브 `<select>` 2-클릭 드롭다운 대신 1-클릭 카드/세그먼트 칩을 사용한다.
+- **기본 진입 (비기술 사용자 친화형 1-클릭 카드)**: `web/dashboard/js/18-bot-add-presets.js`를 확장하여 프로토콜 이름 대신 **실제 봇/앱 이름과 검증된 연결 조건**으로 대상을 선택한다. 네이티브 `<select>` 2-클릭 드롭다운 대신 1-클릭 카드/세그먼트 칩을 사용한다.
   - **`Claude 앱 연결`**: 앱 안에서 로그인 후 승인 버튼 한 번으로 연결
-  - **`ChatGPT / Dot 앱 연결`**: 별도 설치 없이 1회용 연결 링크를 붙여넣어 연결
-  - **`클라우드 · 웹 에이전트 연결`**: 호스팅된 AI 봇이나 외부 웹 서비스에 1회용 연결 링크 전달
+  - **`ChatGPT / Dot (Business · Enterprise · Edu)`**: 워크스페이스 관리자/소유자가 커스텀 앱 연결을 설정한 뒤 앱 안에서 로그인·승인으로 연결 *(Gate-0A 실측 검증 경로 · 커스텀 앱 설정을 지원하지 않는 일반/개인 요금제는 **`미지원`** 배지로 안내)*
+  - **`클라우드 · 웹 에이전트 연결`**: 안전한 자격증명 저장과 아웃바운드 요청이 확인된 호스팅 AI 봇·외부 웹 서비스에 1회용 연결 링크 전달 *(미검증 클라이언트·요금제는 **`실험·미확인`** 배지로 구분)*
   - **`내 컴퓨터 · 서버 에이전트 연결`**: 내 PC나 서버에서 직접 실행 중인 에이전트를 연결
-  - **`잘 모르겠음 (자동 안내)`**: 봇의 실행 환경을 간단히 확인해 알맞은 연결 단계를 자동 선택
+  - **`잘 모르겠음 (자동 안내)`**: 봇의 실행 환경·지원 요금제·저장 능력을 간단히 확인해 검증된 연결 단계만 자동 선택
+- **UI 노출 게이팅 규칙 (Verified-Capability Gating Rule)**: 실제 제품/워크스페이스 설치 가능성과 안전한 자격증명 저장 능력이 검증된 연결 경로만 표준 1-클릭 경로로 노출한다. **모든 ChatGPT/Dot 요금제가 단순 링크 붙여넣기만으로 연결되는 것처럼 표기하거나 암시하지 않으며**, 미지원 요금제·환경은 **`미지원`**, 합성 실행 가능성만 확인되고 프로덕션 저장·설치 검증이 끝나지 않은 흐름은 **`실험·미확인`** 배지로 명시 격리한다.
 - **최소 입력**: 봇 표시 이름(`alias`) 1개(선택: 간단한 역할 설명).
 - **고급 설정 (`Advanced`, 기본 접힘)**: 기존 수동 등록(`openRegisterModal` 레거시 분기), 호스트 멀티에이전트 설치(`herdr`/`hermes`/OpenBot host), 수동 `ohb_pt_*` 토큰 발급(`44-peer-tokens.js`), 연결 어댑터 직접 지정(`cli_sse` / `mcp_oauth` / `http_poll`), 확인 주기(`checkin_every_minutes`) 수동 입력에 접근한다.
 
 ### Step 2. 연결 승인 또는 1회용 연결 링크 전달
 
-선택한 봇/앱에 따라 **앱 내 원클릭 승인** 또는 **1회용 연결 링크 전달** 중 하나만 제시한다. **어느 경로에서도 사용자에게 원시 `CLAUDE_PEERS_HUB_TOKEN` 복사·붙여넣기를 요구하지 않는다.**
+선택한 봇/앱의 검증된 능력에 따라 **앱 내 원클릭 승인** 또는 **1회용 연결 링크 전달** 중 하나만 제시한다. **어느 경로에서도 사용자에게 원시 `CLAUDE_PEERS_HUB_TOKEN` 복사·붙여넣기를 요구하지 않는다.**
 
 - **사용자 기본 화면 안내 (비기술 문구)**:
-  - **앱 승인형 (예: `Claude 앱 연결`)**: 허브 주소를 앱에 입력한 뒤 열리는 승인 화면에서 지금 로그인된 계정으로 **`연결 승인`** 버튼만 누르면 완료된다고 안내한다.
-  - **연결 링크형 (예: `ChatGPT / Dot 앱 연결`, `클라우드 · 웹 에이전트 연결`, `내 컴퓨터 · 서버 에이전트 연결`)**: 30분 동안 유효한 **1회용 연결 링크**를 `[ 링크 복사 ]` 버튼으로 복사해 대상 봇/앱의 연결 입력창에 붙여넣도록 안내한다. 메신저에 공유해 미리보기가 떠도 링크가 소모되지 않는다는 안심 문구를 함께 표시한다.
+  - **앱 승인형 (예: `Claude 앱 연결`, `ChatGPT / Dot (Business · Enterprise · Edu)`)**: 허브 주소를 앱(또는 워크스페이스 관리자 커스텀 앱 설정)에 등록한 뒤 열리는 승인 화면에서 지금 로그인된 계정으로 **`연결 승인`** 버튼만 누르면 완료된다고 안내한다.
+  - **연결 링크형 (예: 검증된 `클라우드 · 웹 에이전트 연결`, `내 컴퓨터 · 서버 에이전트 연결`)**: 안전한 자격증명 저장과 외부 요청을 지원하는 대상 봇/에이전트에 30분 동안 유효한 **1회용 연결 링크**를 `[ 링크 복사 ]` 버튼으로 전달하도록 안내한다. 메신저에 공유해 미리보기가 떠도 링크가 소모되지 않는다는 안심 문구를 함께 표시한다. *(일반 ChatGPT/Dot 요금제에 대해 단순 링크 붙여넣기만으로 프로덕션 연결이 완료된다고 안내하지 않으며, 미검증 경로는 **`실험·미확인`** 또는 **`미지원`** 배지로 표기한다.)*
 
 #### 내부 승인 프로토콜 계약 (백엔드 구현 기준 · UI에서는 `고급 설정 / 진단 상세`로 격리)
 
 | 내부 경로 | 적용 대상 | 발급/승인 방식 | 보안 불변식 |
 | :--- | :--- | :--- | :--- |
-| **Path A: POST-only 단기 1회용 페어링** | 클라우드/웹 봇, ChatGPT/Dot 등 호스팅 에이전트, 로컬/서버 브리지(자동 클레임) | 운영자 세션으로 `POST /api/peers/:id/pairing` 호출 -> `ohb_pair_*` 단기 코드(기본 TTL 30분, `PAIRING_DEFAULT_TTL_MS`) + 안내 링크(`/pairing/<code>`) 생성. 대상 봇은 **`POST /api/pairing/claim`** JSON body로만 클레임하여 피어 전용 `ohb_pt_*` 토큰을 1회 수령. | `GET/HEAD /pairing/<code>`는 읽기 전용 미리보기(`get_consumes_code: false`). 링크 프리뷰어·크롤러·브라우저 프리페치가 코드를 절대 소모하지 못함. URL query에 코드 포함 시 `400 code_must_be_in_body`. |
-| **Path B: 플랫폼 표준 OAuth 2.1 + PKCE 동의** | 표준 원격 앱 승인을 지원하는 AI 앱 (`Claude 앱` 등) | 클라이언트가 `/mcp` 호출 -> `401` + `WWW-Authenticate` -> `/.well-known/oauth-protected-resource` / `oauth-authorization-server` -> `/register`(DCR) -> `GET /oauth/authorize` 승인 화면. 운영자는 기존 **대시보드 세션 쿠키(`ohb_sse`), Cloudflare Access, 또는 SaaS SSO**로 1-클릭 승인. | 원시 `HUB_TOKEN` 입력 0건(PR `#506`). 승인 시점에 불변 `peer_id`를 1회 확정 바인딩하고, PKCE `S256` + `family_expires_at`(최대 90일)을 적용. |
+| **Path A: POST-only 단기 1회용 페어링** | 안전한 자격증명 저장이 확인된 클라우드·웹 에이전트, 로컬/서버 브리지(자동 클레임) *(주의: `#499` Phase 0-B는 10분 주기 합성 실행 가능성 검증이며 프로덕션 Vault 저장 미해결 -> 일반 ChatGPT/Dot 범용 원클릭 온보딩 미검증, `실험·미확인` 게이팅)* | 운영자 세션으로 `POST /api/peers/:id/pairing` 호출 -> `ohb_pair_*` 단기 코드(기본 TTL 30분, `PAIRING_DEFAULT_TTL_MS`) + 안내 링크(`/pairing/<code>`) 생성. 대상 봇은 **`POST /api/pairing/claim`** JSON body로만 클레임하여 피어 전용 `ohb_pt_*` 토큰을 1회 수령. | `GET/HEAD /pairing/<code>`는 읽기 전용 미리보기(`get_consumes_code: false`). 링크 프리뷰어·크롤러·브라우저 프리페치가 코드를 절대 소모하지 못함. URL query에 코드 포함 시 `400 code_must_be_in_body`. |
+| **Path B: 플랫폼 표준 OAuth 2.1 + PKCE 동의** | 표준 원격 앱 승인을 지원하는 AI 앱 (`Claude 앱`, **Gate-0A 실측 검증된 `ChatGPT / Dot (Business · Enterprise · Edu)`** 커스텀 MCP 등; Dot은 워크스페이스 관리자/소유자의 커스텀 MCP 설정 필요) | 클라이언트가 `/mcp` 호출 -> `401` + `WWW-Authenticate` -> `/.well-known/oauth-protected-resource` / `oauth-authorization-server` -> `/register`(DCR) -> `GET /oauth/authorize` 승인 화면. 운영자는 기존 **대시보드 세션 쿠키(`ohb_sse`), Cloudflare Access, 또는 SaaS SSO**로 1-클릭 승인. | 원시 `HUB_TOKEN` 입력 0건(PR `#506`). 승인 시점에 불변 `peer_id`를 1회 확정 바인딩하고, PKCE `S256` + `family_expires_at`(최대 90일)을 적용. |
 
 ### Step 3. 능력 기반 어댑터 자동 선택 매트릭스 (Capability-Based Routing — NOT CLI-First)
 
-> **핵심 원칙 (No Unconditional CLI-First)**: `cli_sse`를 모든 사용자에게 무조건 1순위로 시도하거나 추천하지 않는다. 어댑터는 오직 **① 사용자의 실제 실행 환경 ② 인증·동의 지원 여부 ③ 실행 능력(로컬 셸 vs 원격 도구 vs 아웃바운드 요청) ④ 비용·확인 주기 ⑤ 상시 가동성**의 조합으로 결정한다.
+> **핵심 원칙 (No Unconditional CLI-First & Verified-Capability Gating)**: `cli_sse`를 모든 사용자에게 무조건 1순위로 시도하거나 추천하지 않는다. 어댑터는 오직 **① 사용자의 실제 실행 환경 ② 인증·동의 지원 여부 ③ 실행 능력(로컬 셸 vs 원격 도구 vs 아웃바운드 요청) ④ 비용·확인 주기 ⑤ 상시 가동성**과 **실제 제품·워크스페이스 설치 및 안전한 자격증명 저장 검증 여부**의 조합으로 결정한다. 미지원·미검증 경로는 표준 원클릭 경로로 노출하지 않고 **`미지원`** 또는 **`실험·미확인`** 배지로 명시 구분한다.
 
-#### 3.1 환경·능력별 결정 규칙
+#### 3.1 환경·능력별 결정 규칙 및 검증 근거 구분
 
-1. **로컬 셸이 없는 호스팅/클라우드 AI 앱 (예: Claude 앱, ChatGPT/Dot, 웹 호스팅 에이전트)**:
+1. **로컬 셸이 없는 호스팅/클라우드 AI 앱 (검증 근거를 엄격히 구분)**:
    - 로컬 CLI를 탐색(probe)하거나 터미널 설치를 제안하지 않는다.
-   - 앱이 표준 원격 앱 승인(OAuth 2.1 + Streamable HTTP)을 지원하면 곧바로 **`mcp_oauth`**를 선택한다.
-   - 앱이 원격 승인 없이 아웃바운드 요청·예약 확인만 지원하면 곧바로 **`http_poll`**을 선택한다.
+   - **Business/Enterprise/Edu Dot (Gate-0A 실측 검증 완료)**: 실제 **OAuth 2.1 Custom MCP 인터랙티브 + 예약 깨우기(`Peers Gate0A Test`)**가 검증되었으며 워크스페이스 관리자/소유자의 커스텀 MCP 설정이 필요하다 -> **`mcp_oauth`**를 선택한다. (커스텀 MCP 설정을 지원하지 않는 일반 ChatGPT/Dot 요금제는 표준 경로로 노출하지 않고 **`미지원`** 배지로 안내한다.)
+   - **Claude 앱 등 표준 원격 앱 승인 지원 앱**: OAuth 2.1 + Streamable HTTP 승인을 지원하므로 곧바로 **`mcp_oauth`**를 선택한다.
+   - **HTTPS Pairing + Poll (`#499` Phase 0-B)**: 10분 주기 **합성(synthetic) 실행 가능성**은 검증되었으나 **프로덕션 Vault 자격증명 저장이 미해결**이며, **모든 ChatGPT/Dot 요금제의 범용 1회 붙여넣기 프로덕션 온보딩으로 검증되지 않았다**. 따라서 안전한 자격증명 저장과 아웃바운드 요청이 확인된 클라우드·웹 에이전트에만 표준 **`http_poll`**을 연결하고, ChatGPT/Dot 일반 요금제 등 미검증 조합은 반드시 **`실험·미확인`** 또는 **`미지원`** 배지로 게이팅한다.
 2. **상시 가동 로컬 PC 또는 서버에서 사용자가 명시적으로 `내 컴퓨터 · 서버 에이전트 연결`을 선택한 경우**:
    - 상시 프로세스를 유지할 수 있고 사용자가 로컬 실행 의도를 명시했으므로 **`cli_sse`**를 선택한다.
-   - 반대로 덮으면 절전되는 노트북·모바일이거나 사용자가 별도 설치 없이 가볍게 연결하려는 경우, `cli_sse`를 강제하지 않고 환경에 맞는 `mcp_oauth` 또는 `http_poll`을 안내한다.
+   - 반대로 덮으면 절전되는 노트북·모바일이거나 사용자가 별도 설치 없이 가볍게 연결하려는 경우, `cli_sse`를 강제하지 않고 실제 지원이 검증된 `mcp_oauth` 또는 `http_poll`을 안내한다.
 3. **복수 능력이 공존하는 환경 (`자동 안내` 선택 시)**:
-   - 무조건 로컬 CLI를 먼저 시도하는 대신 아래 **능력 기반 의사결정 매트릭스**로 가장 마찰이 적고 지속 가능한 어댑터를 선택한다.
+   - 무조건 로컬 CLI를 먼저 시도하는 대신 아래 **능력 기반 의사결정 매트릭스**로 실제 제품 설치·보안 저장이 검증된 어댑터 중 가장 마찰이 적고 지속 가능한 경로만 선택한다.
 
 #### 3.2 능력 기반 의사결정 매트릭스 (백엔드 내부 매핑 · UI 기본 화면에는 어댑터 코드 미노출)
 
-| 사용자 환경 · 실행 조건 | 인증/동의 지원 | 실행 능력 · 상시 가동성 | 선택 어댑터 (`adapter_kind`) | 검증 모드 | 기본 UI 대기/상태 안내 (정직 표기) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| 호스팅 AI 앱 (예: Claude 앱), 로컬 셸 없음 | 표준 앱 승인(OAuth 2.1 + PKCE) 지원 | 원격 도구 호출 지원 (실시간 인터랙티브 세션 또는 예약 호출) | **`mcp_oauth`** (로컬 CLI 탐색·제안 안 함) | 라이브 세션이면 **즉시형**, 예약 깨우기면 **예약형** | 라이브: `실시간 확인 가능` · 예약형: `다음 확인 예정 대기시간` (미측정 시 **`미측정 (Unmeasured)`**) |
-| 호스팅/웹 클라우드 봇 (예: ChatGPT/Dot, 웹 에이전트), 로컬 셸·상시 소켓 없음 | 1회용 페어링 링크(`POST /api/pairing/claim`) | 아웃바운드 HTTPS 요청 + 주기 실행 (비용·주기 제약 존재) | **`http_poll`** (로컬 CLI 탐색·제안 안 함) | **예약형** (30분 초과 시 `verification_pending_slow_cadence`) | 주기 설정 시: `다음 확인 예정 대기시간` (규칙적 폴링 정상 동작 가정 · 실제 응답 생성/플랫폼 지연 별도) · 미설정/실측 전: **`미측정 (Unmeasured)`** |
-| 사용자가 명시적으로 선택한 상시 가동 PC · 서버 에이전트 | 1회용 페어링 링크 또는 기존 피어 토큰 (`ohb_pt_*`) | 로컬 셸 실행 가능 + 상시 리스너 유지 가능 | **`cli_sse`** | **즉시형** | `상시 연결 (실시간 수신)` |
-| 외부 이벤트 콜백 서명 수신을 명시적으로 지원하는 서버 (향후 확장) | 전용 HMAC/서명 시크릿 (허브 토큰과 완전 격리, `docs/security-hardening.md` §4) | 인바운드 서명 콜백 수신 가능 + 비용·보안 경계 확인됨 | **`webhook`** (옵트인 전용, 미검증 시 비활성) | 서명 콜백 왕복 확인 | 실측 지원 확인 시에만 활성화 |
+| 사용자 환경 · 실행 조건 | 검증 상태 · UI 게이팅 | 인증/동의 지원 | 실행 능력 · 상시 가동성 | 선택 어댑터 (`adapter_kind`) | 검증 모드 | 기본 UI 대기/상태 안내 (정직 표기) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 호스팅 AI 앱 (`Claude 앱`, **Business/Enterprise/Edu Dot** — 워크스페이스 관리자/소유자 커스텀 MCP 설정 필요), 로컬 셸 없음 | **검증됨 (표준 노출)** *(Business/Enterprise/Edu Dot: Gate-0A `Peers Gate0A Test` OAuth 2.1 Custom MCP 인터랙티브 + 예약 깨우기 실측 완료)* | 표준 앱 승인(OAuth 2.1 + PKCE) 지원 | 원격 도구 호출 지원 (실시간 인터랙티브 세션 또는 예약 호출) | **`mcp_oauth`** (로컬 CLI 탐색·제안 안 함) | 라이브 세션이면 **즉시형**, 예약 깨우기면 **예약형** | 라이브: `실시간 확인 가능` · 예약형: `다음 확인 예정 대기시간` (미측정 시 **`미측정 (Unmeasured)`**) |
+| 안전한 자격증명 저장과 아웃바운드 HTTPS 요청이 확인된 호스팅/웹 클라우드 에이전트 (로컬 셸·상시 소켓 없음) | **검증된 저장 환경만 표준 노출** *(주의: `#499` Phase 0-B는 10분 주기 합성 가능성 검증이며 프로덕션 Vault 저장 미해결 -> 일반 ChatGPT/Dot 1회 붙여넣기 온보딩은 **`실험·미확인`** 게이팅, 커스텀 앱 미지원 요금제는 **`미지원`** 배지)* | 1회용 페어링 링크(`POST /api/pairing/claim`) + 검증된 커넥터/시크릿 저장소 | 아웃바운드 HTTPS 요청 + 주기 실행 (비용·주기 제약 존재) | **`http_poll`** (로컬 CLI 탐색·제안 안 함) | **예약형** (30분 초과 시 `verification_pending_slow_cadence`) | 주기 설정 시: `다음 확인 예정 대기시간` (규칙적 폴링 정상 동작 가정 · 실제 응답 생성/플랫폼 지연 별도) · 미설정/실측 전: **`미측정 (Unmeasured)`** |
+| 사용자가 명시적으로 선택한 상시 가동 PC · 서버 에이전트 | **검증됨 (표준 노출)** | 1회용 페어링 링크 또는 기존 피어 토큰 (`ohb_pt_*`) | 로컬 셸 실행 가능 + 상시 리스너 유지 가능 | **`cli_sse`** | **즉시형** | `상시 연결 (실시간 수신)` |
+| 외부 이벤트 콜백 서명 수신을 명시적으로 지원하는 서버 (향후 확장) | **`실험·미확인` / 옵트인 전용** (실측 검증 전 비활성) | 전용 HMAC/서명 시크릿 (허브 토큰과 완전 격리, `docs/security-hardening.md` §4) | 인바운드 서명 콜백 수신 가능 + 비용·보안 경계 확인됨 | **`webhook`** (옵트인 전용, 미검증 시 비활성) | 서명 콜백 왕복 확인 | 실측 지원 확인 시에만 활성화 |
 
 ### Step 4. 능력·주기별 합성 검증 핸드셰이크 (Capability-Aware Verification Window)
 
@@ -123,7 +126,8 @@
 3. **30분 초과 초저빈도 주기 (`cadence > CHALLENGE_MAX_TTL_MS`)**: 예: 60분 주기, 하루 1회 실행 봇
    - 30분 서버 챌린지 상한을 넘어서는 봇에 짧은 타임아웃을 반복 발행하지 않는다.
    - 자격증명 발급 직후 **`verification_pending_slow_cadence` (사용자 수동 확인 또는 검증 대기)** 상태로 명시 전이한다.
-   - **절대 거짓으로 `왕복 검증됨` 처리하지 않으며**, **반복 타임아웃 실패 루프에 빠뜨리지 않는다**. 사용자는 모달을 닫고 다음 예정 실행 시 확인하거나, 봇을 수동 실행한 시점에 `[ 지금 확인 요청 ]`으로 1회 검증을 진행할 수 있다.
+   - **절대 거짓으로 `왕복 검증됨` 처리하지 않으며**, **반복 타임아웃 실패 루프에 빠뜨리지 않는다**.
+   - **재페어링 없는 수동 확인 계약 (`[지금 확인 요청]`)**: `verification_pending_slow_cadence` 상태에서 사용자가 **`[지금 확인 요청]`**을 누르면, 기존 승인(발급된 피어 토큰 또는 OAuth 세션)과 **불변 `peer_id`를 그대로 유지한 채** 1회 수동 검증 챌린지를 발행하고, 봇의 수동 폴링 + 정확 상관 왕복(`exact room_id + reply_to_id + nonce`)을 완료하여 **`왕복 검증됨` (`verified`)**에 도달해야 한다(**재페어링 0건, 중복 피어·연결 행 생성 0건, 신규 자격증명 발급 0건**).
 
 #### 4.2 합성 검증 시퀀스 (공통 브로커 트랜잭션)
 
@@ -203,7 +207,7 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 
 | UX 단계 | 재사용할 기존 모듈 (브랜치/PR 기준) | 기존 제공 심볼 / 엔드포인트 | PR-C 최소 추가 델타 (Minimal Delta) |
 | :--- | :--- | :--- | :--- |
-| **Step 1. 프리셋 · 대상 선택** | `web/dashboard/js/18-bot-add-presets.js` (`main`), `19-bot-discovery.js` (`main`), `apps/mobile/lib/screens/hubs_tab/get_started_onboarding_sheet.dart` (`main`) | `listBotAddPresets()`, `botAddPreset()`, `ONBOARDING_BOT_TEMPLATES`, `CLAUDE_CONNECT_GUIDE_SOURCE` | 프리셋을 실제 봇/앱 중심 비기술 라벨(`Claude 앱 연결`, `ChatGPT / Dot 앱 연결`, `내 컴퓨터 · 서버 에이전트 연결` 등)로 정리하고, 환경/능력 메타데이터(`environmentKind`, `authSupport`, `alwaysOnHint`) 추가; 단일 모달/바텀시트 진입점으로 통합 |
+| **Step 1. 프리셋 · 대상 선택** | `web/dashboard/js/18-bot-add-presets.js` (`main`), `19-bot-discovery.js` (`main`), `apps/mobile/lib/screens/hubs_tab/get_started_onboarding_sheet.dart` (`main`) | `listBotAddPresets()`, `botAddPreset()`, `ONBOARDING_BOT_TEMPLATES`, `CLAUDE_CONNECT_GUIDE_SOURCE` | 프리셋을 실제 봇/앱 중심 비기술 라벨(`Claude 앱 연결`, `ChatGPT / Dot (Business · Enterprise · Edu)`, 검증된 `클라우드 · 웹 에이전트 연결`, `내 컴퓨터 · 서버 에이전트 연결` 등)로 정리하고, 환경/능력 및 검증 게이팅 메타데이터(`environmentKind`, `authSupport`, `alwaysOnHint`, `verificationBadge`: `verified` / `experimental_unverified` / `unsupported`) 추가; 단일 모달/바텀시트 진입점으로 통합 |
 | **Step 2A. 단기 페어링 발급·클레임** | `broker/pairing_bootstrap.ts` (`main` `#499`), `broker/peer_tokens.ts` (`main`), `broker.remote-hub.ts` (`main`) | `POST /api/peers/:id/pairing`, `GET/HEAD /pairing/:code`, `POST /api/pairing/claim`, `PAIRING_DEFAULT_TTL_MS` (30분), `peerTokens.issue/revokeUnusedByLabel`, `ACTIVE_PEER_RECLAIM_GUARD_MS` | 신규 `GET /api/peers/:id/onboarding-status` (읽기 전용 집계: 4단계 상태 `authorized` / `awaiting_checkin` / `verification_pending_slow_cadence` / `verified` / `failed`, 활성 보류 `challenge_id`, `next_expected_at`, 정직한 `expected_next_checkin_wait` / `unmeasured` 반환) |
 | **Step 2B. 원격 앱 OAuth 2.1 승인** | `broker/mcp_oauth.ts` (`#506` G2 PR-A), `broker/sse_cookie.ts` (`main`), `broker.remote-hub.ts` (`#506`) | `/.well-known/*`, `/register`, `/oauth/authorize` (세션 쿠키/CF Access/SSO 무토큰 승인), `/oauth/token` (PKCE S256 + `family_expires_at`), `GET /api/mcp/oauth/sessions`, `POST /api/mcp/oauth/peers/:id/revoke` | 모달 내 쉬운 앱 연결 안내 + 활성 세션 상태 배지 + 레거시 `peer_id IS NULL` 철회 시 1-클릭 재승인 안내 연동 |
 | **Step 3. 능력 기반 어댑터 추천 · 상태 기록** | `broker/pairing_bootstrap.ts` (`#499` + `#508`), `web/dashboard/js/19-bot-discovery.js` (`main`) | `peer_adapter_state` 테이블 (`VALID_ADAPTER_KINDS`: `http_poll`, `cli_sse`, `mcp_oauth`, `webhook`), `checkin_every_minutes`, `expected_reply_latency_sec` (하위 호환 필드), `recordAdapterPoll`, `recordAdapterResponse` (`#508`) | 브로커 공용 순수 함수 `recommendAdapter(capabilities)` 추가 (환경·인증지원·실행능력·비용/주기·상시가동성 기반, **CLI-first 편향 금지**); `expected_next_checkin_wait` 정직 직렬화(실측/주기 미존재 시 `unmeasured`); `cli_sse` `/events`·`/heartbeat` 타임스탬프 일관 업데이트 |
@@ -232,8 +236,8 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 | 배포 모드 / 클라이언트 | 허용되는 자격증명 저장 방식 | 금지 사항 및 경계 |
 | :--- | :--- | :--- |
 | **셀프호스팅 로컬/서버 에이전트 브리지** | 소유자 전용 디렉터리(`chmod 700 ~/.peers-bridge`) 내부의 `chmod 600 ~/.peers-bridge/hub.env` 또는 `client.env`에 **피어 전용 `ohb_pt_*` 토큰** 저장 (`--env-file` 전달) | `curl` argv·URL query·채팅 로그에 토큰 노출 금지. 가능하면 마스터 `HUB_TOKEN` 대신 피어 토큰 발급. `0600` 파일은 단일 호스트 OS 권한 모델이며, 프로덕션 멀티테넌트 시크릿 볼트와 동등하지 않음을 명시. |
-| **원격 앱 승인 클라이언트 (셀프호스팅·관리형 공용)** | 클라이언트 플랫폼의 자체 OAuth 토큰 저장소 (Access 1h + Rotating Refresh + `family_expires_at` 90d, `aud = <canonical_origin>/mcp` 한정) | `/mcp` OAuth 토큰은 `/api/*`나 승인 API에 절대 통용 불가. 승인 시 원시 `HUB_TOKEN` 입력창 미노출. |
-| **클라우드 에이전트 (서러게이트/커넥터 지원)** | 플랫폼 내장 보안 커넥터/시크릿 저장소(surrogate injection) | 워크스페이스 내 평문 리터럴 토큰 파일 생성 금지. |
+| **원격 앱 승인 클라이언트 (`Claude 앱`, Business/Enterprise/Edu Dot 등 · 셀프호스팅·관리형 공용)** | 클라이언트 플랫폼의 자체 OAuth 토큰 저장소 (Access 1h + Rotating Refresh + `family_expires_at` 90d, `aud = <canonical_origin>/mcp` 한정). **Business/Enterprise/Edu Dot**은 Gate-0A(`Peers Gate0A Test`)에서 워크스페이스 관리자/소유자 커스텀 MCP 설정 기반 OAuth 2.1 인터랙티브 + 예약 깨우기 실측 완료. | `/mcp` OAuth 토큰은 `/api/*`나 승인 API에 절대 통용 불가. 승인 시 원시 `HUB_TOKEN` 입력창 미노출. 커스텀 MCP 미지원 일반 ChatGPT/Dot 요금제는 표준 경로 노출 금지(`미지원` 배지). |
+| **클라우드 에이전트 (검증된 서러게이트/커넥터 저장소 지원)** | 플랫폼 내장 보안 커넥터/시크릿 저장소(surrogate injection) | 워크스페이스 내 평문 리터럴 토큰 파일 생성 금지. **`#499` Phase 0-B (HTTPS Pairing + Poll)**는 10분 주기 합성(synthetic) 실행 가능성만 검증되었으며 **프로덕션 Vault 자격증명 저장이 미해결**이므로, 모든 ChatGPT/Dot 요금제의 범용 1회 붙여넣기 프로덕션 온보딩으로 노출 금지(`실험·미확인` 또는 `미지원` 배지로 게이팅). |
 | **관리형 SaaS (`openhubbot.com`, G5-Proto/Commercial)** | 워크스페이스별 KMS 봉인 `CLAUDE_PEERS_VAULT_MASTER_KEY` + Signed Edge Assertion + SSO `/oauth/authorize` | **로컬 평문 `.vault.key` 파일 폴백 전면 차단(fail-closed, `broker/vault.ts` SaaS delta)**. 사용자 브라우저 `localStorage`/`sessionStorage`에 원시 피어 토큰 저장 금지(PR-4e 메모리 `Map` 계약 준수). |
 
 ### 4.3 철회 · 재연결 · 토큰 수명 상한 · 레거시 OAuth 마이그레이션 UX
@@ -263,7 +267,7 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
   - `ack_inbox` / `ack_message_ids`는 `filterOwnedUndeliveredIds`로 호출 피어 소유 메시지만 선별 처리하며 타 피어 ID는 `skipped_ids`로 무시한다(IDOR 0건).
 - **Quiet-on-Empty 및 정직한 '다음 확인 예정 대기시간' (`expected_next_checkin_wait`) 계약**:
   - `POST /api/pairing/poll`은 미확인 메시지가 없을 때 `{ ok: true, idle: true, messages: [] }`를 반환하고 기본 `mark_delivered: false`(peek-first)로 동작해 크래시 시 메시지 유실을 막는다.
-  - **Gate-0A(Business Dot 등 원격 앱)**와 **Phase 0-B(예약 주기 폴링)**의 동작 차이를 UI에서 숨기지 않는다.
+  - **Gate-0A(Business/Enterprise/Edu Dot의 실제 OAuth 2.1 Custom MCP 인터랙티브 + 예약 깨우기, `Peers Gate0A Test`, 관리자/소유자 커스텀 MCP 설정 필요)**와 **`#499` Phase 0-B(HTTPS Pairing + Poll 10분 주기 합성 가능성 검증 · 프로덕션 Vault 저장 미해결 · 모든 ChatGPT/Dot 요금제 범용 1회 붙여넣기 온보딩 미검증)**의 능력·검증 수준 차이를 UI에서 숨기지 않는다.
   - 예약형 봇의 주기 기반 수치는 오직 **규칙적 폴링이 정상 동작한다는 가정 하의 '다음 확인 예정 대기시간' (`expected_next_checkin_wait`)**으로만 표기한다. 실제 응답 생성 시간, 플랫폼 속도 제한/장애, 스케줄러 깨우기 지터(wake jitter)는 별도임을 명시하고, 응답 시간 SLA나 보장 문구를 전면 금지한다.
   - 실측 텔레메트리(`last_poll_at` 간격)나 선언된 확인 주기(`checkin_every_minutes`)가 아직 없는 경우, UI는 반드시 **`미측정 (Unmeasured)`**으로 표시한다(가짜 평균·최대 응답 시간 생성 금지).
   - 기존 `broker/pairing_bootstrap.ts`의 `expected_reply_latency_sec` 필드는 기존 호출자 하위 호환용으로만 유지하며, 신규 `GET /api/peers/:id/onboarding-status`와 프런트도어 UI는 반드시 `expected_next_checkin_wait` 의미 체계(및 `unmeasured: true` 플래그)로 소비한다.
@@ -308,11 +312,11 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
      | (짧은 UI 스피너,   |  |  * next_expected_at 표시              |  |  (사용자 수동 확인 또는 검증 대기) |
      |  서버 챌린지 5분)  |  |  * [닫고 백그라운드에서 기다리기]       |  |  * 거짓 검증 완료 금지            |
      +----+---------+----+  |  * 닫기/재진입 시 동일 challenge_id 유지|  |  * 반복 타임아웃 루프 금지        |
-          |         |       +----+-----------------------+----------+  +----------------+-----------------+
-          |         |            |                       |                              |
-          |         |  verified_correlation=true         | expires_at 초과 /            | 수동 확인 또는
-          |         |  (exact room_id+reply_to_id+nonce) | 401/403/410/mismatch         | 다음 실행 검증 완료
-          v         |            v                       v                              |
+          |         |       +----+-----------------------+----------+  |  * [지금 확인 요청] (재페어링 0)  |
+          |         |            |                       |             +----------------+-----------------+
+          |         |  verified_correlation=true         | expires_at 초과 /            | [지금 확인 요청] ->
+          |         |  (exact room_id+reply_to_id+nonce) | 401/403/410/mismatch         | 수동 폴링 + 정확 상관 왕복
+          v         |            v                       v                              | (기존 승인·peer_id 유지)
     +---------------+------------+-----------------------+------------------------------+
     |               |            |                       |
     |    +----------+------------+------+         +------+------------------------------+
@@ -324,9 +328,10 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
     +----------------------------------------------------+ click 1 action (재발급 / 재승인 / 다시 확인)
 ```
 
-- **SSE 포커스 보호 & 재진입 상태 보존**:
+- **SSE 포커스 보호, 재진입 상태 보존 & 초저빈도 수동 확인 불변식**:
   - 백그라운드 `/events` 스냅샷 틱이 도착해도 열린 `'봇 추가'` 모달/시트 내부의 입력 필드 포커스, 현재 단계, 1회성 연결 링크 카드가 리렌더로 파괴되지 않도록 `renderSig` 분리 및 모달 활성 시 배경 갱신 defer 규칙을 적용한다.
   - `AWAITING_CHECKIN` 상태에서 사용자가 **`닫고 백그라운드에서 기다리기`**를 눌러 모달을 닫아도 서버의 보류 챌린지는 유지되며, 다시 모달을 열면 `GET /api/peers/:id/onboarding-status`가 기존 `challenge_id`와 `next_expected_at`을 그대로 복원한다(중복 챌린지 발행 0건).
+  - `VERIFICATION_PENDING_SLOW_CADENCE` 상태(`>30분` 주기, 예: 60분)에서 사용자가 **`[지금 확인 요청]`**을 트리거하면, **기존 승인과 불변 `peer_id`를 그대로 보존**한 채 수동 폴링 + 정확 상관 왕복(`exact room_id + reply_to_id + nonce`)을 완료하여 **`VERIFIED` (`왕복 검증됨`)**로 전이한다(**재페어링 0건, 중복 `peers`/연결 행 생성 0건, 신규 토큰·OAuth 자격증명 발급 0건**).
 
 ### 5.2 ASCII 와이어프레임 (Desktop Web Modal & Mobile Bottom Sheet)
 
@@ -343,16 +348,17 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 |                                                                      |
 |  어떤 봇이나 앱을 연결할까요? (1-클릭 선택, 드롭다운 미사용)            |
 |  +---------------------------+  +---------------------------+        |
-|  | [*] Claude 앱 연결        |  | [ ] ChatGPT / Dot 앱 연결 |        |
-|  |     앱 안에서 원클릭 승인  |  |     설치 없이 링크로 연결  |        |
+|  | [*] Claude 앱 연결        |  | [ ] ChatGPT / Dot         |        |
+|  |     앱 안에서 원클릭 승인  |  |     기업·교육 관리자 승인  |        |
 |  +---------------------------+  +---------------------------+        |
 |  +---------------------------+  +---------------------------+        |
 |  | [ ] 클라우드 · 웹 에이전트 |  | [ ] 내 컴퓨터 · 서버 봇   |        |
-|  |     호스팅 봇에 링크 전달  |  |     내 기기 에이전트 연결  |        |
+|  |     지원 저장소 링크 전달  |  |     내 기기 에이전트 연결  |        |
 |  +---------------------------+  +---------------------------+        |
 |  +----------------------------------------------------------+        |
-|  | [ ] 잘 모르겠음 (자동 안내: 봇 환경에 맞춰 단계 선택)      |        |
+|  | [ ] 잘 모르겠음 (자동 안내: 지원 환경에 맞춰 단계 선택)   |        |
 |  +----------------------------------------------------------+        |
+|  * 일반 ChatGPT [미지원] · 미검증 링크 연결 [실험·미확인]            |
 |                                                                      |
 |  봇 이름                                                             |
 |  [ 예: 리서치봇                                         ]            |
@@ -392,9 +398,9 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 |  [i] 연결 승인됨 · 검증 대기 (긴 확인 주기 봇)                        |
 |  리서치봇의 확인 주기(60분)가 자동 대기 한도(30분)보다 깁니다.        |
 |  오류가 아니며, 다음 실행 때 답장이 오면 자동으로 '왕복 검증됨'으로    |
-|  바뀝니다. 원하면 지금 봇을 실행해 바로 확인할 수 있습니다.            |
+|  바뀝니다. 기존 연결을 다시 맺지 않고 지금 바로 확인할 수 있습니다.    |
 |                                                                      |
-|  [ 지금 확인 요청 ]              [ 닫고 백그라운드에서 기다리기 ]      |
+|  [지금 확인 요청]                [ 닫고 백그라운드에서 기다리기 ]      |
 +----------------------------------------------------------------------+
 
 --- Step 5 (종단 상태: [4] 실패 예시) ---
@@ -416,10 +422,12 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 |  단계 1/3 · 연결할 봇 선택           |
 +--------------------------------------+
 |  [ Claude 앱 연결             > ]    |
-|  [ ChatGPT / Dot 앱 연결      > ]    |
+|  [ ChatGPT / Dot (기업·교육)  > ]    |
 |  [ 클라우드 · 웹 에이전트      > ]    |
 |  [ 내 컴퓨터 · 서버 에이전트   > ]    |
 |  [ 잘 모르겠음 (자동 안내)     > ]    |
+|  * 개인 ChatGPT [미지원]             |
+|    미검증 링크 연결 [실험·미확인]     |
 +--------------------------------------+
 |  봇 이름                             |
 |  [ 예: 리서치봇                ]     |
@@ -466,7 +474,7 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 | :--- | :--- | :--- |
 | **Broker Core** | `broker/pairing_bootstrap.ts` | 능력 기반 어댑터 추천 순수 함수(`recommendAdapter`, CLI-first 편향 금지), `CHALLENGE_MAX_TTL_MS`(30분) 기반 주기 인식 검증 창 산출(`resolveChallengeWindow`, `>30분` -> `verification_pending_slow_cadence`), 보류 챌린지 재진입 재사용(`findActivePendingChallenge`), 4단계 온보딩 상태 집계(`getOnboardingStatus`, `expected_next_checkin_wait` / `unmeasured`), `cli_sse`/`mcp_oauth` 공용 챌린지 완료 훅(`verifyChallengeReply`) |
 | **Broker Core** | `broker.remote-hub.ts` | `GET /api/peers/:id/onboarding-status` 라우트(운영자 전용, `hub_id` 스코프), `/send-message`·`/events`·`/heartbeat`에서 `cli_sse` 어댑터 상태·챌린지 훅 배선 |
-| **Web Dashboard** | `web/dashboard/js/18-bot-add-presets.js` | 비기술 봇/앱 프리셋(`Claude 앱 연결`, `ChatGPT / Dot 앱 연결`, `클라우드 · 웹 에이전트`, `내 컴퓨터 · 서버 에이전트`, `자동 안내`) 및 환경/능력 메타데이터 추가 |
+| **Web Dashboard** | `web/dashboard/js/18-bot-add-presets.js` | 비기술 봇/앱 프리셋(`Claude 앱 연결`, `ChatGPT / Dot (Business · Enterprise · Edu)`, 검증된 `클라우드 · 웹 에이전트`, `내 컴퓨터 · 서버 에이전트`, `자동 안내`) 및 환경/능력·검증 게이팅 배지(`미지원` / `실험·미확인`) 메타데이터 추가 |
 | **Web Dashboard** | `web/dashboard/js/18b-unified-add-bot.js` *(신규)* | 4단계 승인 후 상태 머신(`연결 승인됨` · `다음 확인 예정` · `왕복 검증됨` · `실패` + `verification_pending_slow_cadence`), `닫고 백그라운드에서 기다리기` 및 재진입 `challenge_id` 복원, 정직한 `expected_next_checkin_wait`/`미측정` 표기, 접이식 `진단 상세`, 비기술 실패+1액션 매퍼 (`< 800`줄 유지) |
 | **Web Dashboard** | `web/dashboard/styles/38b-unified-add-bot.css` *(신규)* | `--teal` 단일 강조색, 1-클릭 프리셋 카드, 4단계 배지, 다크/라이트 WCAG AA 대비, `<= 150ms` 전환 |
 | **Web Dashboard** | `web/dashboard/markup/10-dialogs-core.html`, `web/dashboard/index.template.html` | `#registerDialog`에 통합 프런트도어 컨테이너 + 접이식 `Advanced` 슬롯 추가, 신규 JS/CSS 번들 등록 후 `dashboard.html` 재빌드 |
@@ -488,7 +496,7 @@ PR-C는 인증·토큰·OAuth·ACK·멱등성 로직을 새로 작성하지 않�
 | **T6** | Security (Revoke & No Zombie) | 활성 `cli_sse`, `http_poll`, `mcp_oauth` 피어에 `deletePeerCascade` 실행 후 각 기존 토큰/OAuth로 `/api/pairing/poll`, `/mcp`, `/oauth/token` 재호출 | 모든 경로 즉시 `401` (또는 refresh `invalid_grant`), `stop_on_401` 유도, DB `peers` 테이블 좀비 부활 **0건** | G2 Delete-Peer Revocation |
 | **T7** | Security (Rename & OAuth Ceiling) | 피어 `alias` 변경 후 기존 `mcp_oauth` 및 `http_poll` 세션 왕복 + `>1h` access 만료 후 refresh rotation + 이전 refresh 재사용 + `family_expires_at` 초과 | rename 후에도 동일 불변 `peer_id`로 정상 왕복(alias-drift 0); 이전 refresh 재사용 시 family 전체 철회; `family_expires_at` 초과 시 거부 | G2 `>1h` Refresh + Rename |
 | **T8** | Contract (Cross-Adapter 409) | 동일 `(peer_id, idempotency_key)`로 (a) 동일 페이로드 재전송(`/api/pairing/respond` 및 `/mcp` `reply_message`), (b) 본문/수신자 변경 재전송 | (a) `duplicate: true` + 원본 `message_id`(중복 행·알림 0건), (b) **`409 idempotency_key_conflict`** (신규 행 0건); 혼합 방 부분 실패 재시도 시 `ack_inbox` IDOR 0건 | G2 Mixed-Room Partial Failure |
-| **T9** | E2E (All Adapters + Clock-Controlled Scheduled Verify + Slow Cadence + Modal Re-entry) | (a) 합성 E2E: `cli_sse` / `mcp_oauth` / `http_poll` 각 1대씩 `'봇 추가'` -> 승인 -> `challenge` -> 수신 -> 정확 상관 답장. (b) **시계 제어(clock-controlled / time-warped) 10분 주기 `http_poll` 테스트**: 챌린지 발행 후 가상 시계를 과거 고정 120초 한도를 넘는 시점(예: +6분~+10분)으로 전진시킨 뒤 첫 폴링과 답장 수행. (c) **30분 초과 초저빈도 봇(`checkin_every_minutes=60` > `CHALLENGE_MAX_TTL_MS`) 부정 테스트**. (d) **`다음 확인 예정` (`awaiting_checkin`) 중 모달 닫기(`닫고 백그라운드에서 기다리기`) 및 재진입 테스트**. (e) **능력 기반 라우팅 검증**: 호스팅 클라우드 앱 선택 시 로컬 CLI 탐색/제안 없음 확인. | (a) 전 어댑터 `verified_correlation: true`, `last_verified_at`·`last_response_at` 동시 갱신, UI `왕복 검증됨` 도달. (b) 10분 `http_poll` 봇이 **120초를 지난 뒤에도 조기 만료되지 않고** `CHALLENGE_MAX_TTL_MS`(30분, `1,800,000 ms`) 창 안에서 경량 왕복 검증을 깔끔하게 통과. (c) 30분 초과 봇은 `verification_pending_slow_cadence`에 머무르며 **거짓 `왕복 검증됨` 처리 0건**(`last_verified_at IS NULL`) 및 **반복 타임아웃 실패 루프 0건**. (d) 모달 닫기·재진입 시 **동일한 보류 `challenge_id` 그대로 복원**(DB 챌린지 행 증가 0건, 중복 챌린지 0건). (e) `http_poll`은 `expected_next_checkin_wait`(미측정 시 `미측정 (Unmeasured)`)만 정직 표기하며 응답 SLA 보장 문구 0건; 클라우드 앱은 `cli_sse`를 탐색·권유하지 않고 원격 어댑터로 직행. | G2 PR-C Core E2E |
+| **T9** | E2E (All Adapters + Clock-Controlled Scheduled Verify + Slow Cadence Manual Check-In + Modal Re-entry) | (a) 합성 E2E: `cli_sse` / `mcp_oauth` / `http_poll` 각 1대씩 `'봇 추가'` -> 승인 -> `challenge` -> 수신 -> 정확 상관 답장. (b) **시계 제어(clock-controlled / time-warped) 10분 주기 `http_poll` 테스트**: 챌린지 발행 후 가상 시계를 과거 고정 120초 한도를 넘는 시점(예: +6분~+10분)으로 전진시킨 뒤 첫 폴링과 답장 수행. (c) **30분 초과 초저빈도 봇(`checkin_every_minutes=60` > `CHALLENGE_MAX_TTL_MS`) 대기 + `[지금 확인 요청]` 수동 검증 테스트**: 먼저 `verification_pending_slow_cadence` 유지 상태를 검증한 뒤, **`[지금 확인 요청]`**을 트리거해 수동 폴링 + 정확 상관 왕복(`exact room_id + reply_to_id + nonce`)을 끝까지 수행. (d) **`다음 확인 예정` (`awaiting_checkin`) 중 모달 닫기(`닫고 백그라운드에서 기다리기`) 및 재진입 테스트**. (e) **능력 기반 라우팅 및 검증 경로 게이팅 확인**: 호스팅 클라우드 앱 선택 시 로컬 CLI 탐색/제안 없음 확인 + 미지원·미검증 경로(예: 일반 ChatGPT/Dot 단순 링크 붙여넣기)의 `미지원` / `실험·미확인` 배지 게이팅 확인. | (a) 전 어댑터 `verified_correlation: true`, `last_verified_at`·`last_response_at` 동시 갱신, UI `왕복 검증됨` 도달. (b) 10분 `http_poll` 봇이 **120초를 지난 뒤에도 조기 만료되지 않고** `CHALLENGE_MAX_TTL_MS`(30분, `1,800,000 ms`) 창 안에서 경량 왕복 검증을 깔끔하게 통과. (c) 초기에는 `verification_pending_slow_cadence`에 머무르며 **거짓 `왕복 검증됨` 처리 0건**(`last_verified_at IS NULL`) 및 **반복 타임아웃 실패 루프 0건**; 이어 **`[지금 확인 요청]`** 실행 시 수동 폴링 + 정확 상관 왕복을 거쳐 **`왕복 검증됨` (`verified`)**에 도달(`verified_correlation: true`, `last_verified_at`·`last_response_at` 기록)하되, **기존 승인과 불변 `peer_id`가 100% 보존**됨(**재페어링 0건, 중복 `peers`/연결 행 생성 0건, 신규 토큰·OAuth 자격증명 발급 0건**). (d) 모달 닫기·재진입 시 **동일한 보류 `challenge_id` 그대로 복원**(DB 챌린지 행 증가 0건, 중복 챌린지 0건). (e) `http_poll`은 `expected_next_checkin_wait`(미측정 시 `미측정 (Unmeasured)`)만 정직 표기하며 응답 SLA 보장 문구 0건; 클라우드 앱은 `cli_sse`를 탐색·권유하지 않고 원격 어댑터로 직행하며, 검증되지 않은 ChatGPT/Dot 링크 붙여넣기 경로는 표준 1-클릭 경로로 노출되지 않고 `미지원` / `실험·미확인` 배지로 명시 구분됨. | G2 PR-C Core E2E |
 | **T10** | UX (Non-Technical Copy, SSE Focus & Build Parity) | `'봇 추가'` 모달 Step 1~5 진행 중 브로커 SSE 스냅샷 틱 다수 수신 + 4단계 상태(`연결 승인됨`/`다음 확인 예정`/`왕복 검증됨`/`실패`) 전이 + 기본 UI 텍스트 감사 | 입력 포커스·입력값·1회용 링크 표시 유실 0건; 기본 사용자 라벨/버튼/힌트 내 원시 프로토콜 약어(`MCP`/`SSE`/`HTTP`/`OAuth 2.1`/`PKCE`/`cli_sse`/`http_poll`) 0건(접이식 `고급 설정`·`진단 상세` 격리); 실패 시 쉬운 원인 + 1개 액션 버튼 노출; `bun`/`node scripts/build_dashboard.mjs --check` 및 UI Gate 정적 검사(`innerHTML`/`em dash`/`<2500`줄) 통과 | UI Gate Compliance |
 | **T11** | Compatibility (Legacy & Advanced) | 기존 CLI(`peers connect` 레거시/피어 토큰), 기존 `POST /api/peers/:id/cloud-bootstrap`, `Advanced` 수동 모달 경로 실행 | 페이로드·응답 계약 변경 없이 100% 정상 왕복; PR `#506` 레거시 OAuth(`peer_id IS NULL`)만 1회 재승인 안내로 안전 유도 | G2 Legacy Compatibility |
 
