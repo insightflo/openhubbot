@@ -488,6 +488,19 @@ Widget _buildComparisonBoard(Brightness brightness) {
   );
 }
 
+String _resolveAvatarV2ShotsDir() {
+  final explicit = Platform.environment['AVATAR_V2_SHOTS_DIR']?.trim() ?? '';
+  if (explicit.isNotEmpty) return explicit;
+  final jobShots = Platform.environment['JOB_CARD_SHOTS_DIR']?.trim() ?? '';
+  if (jobShots.isNotEmpty) {
+    final normalized = jobShots.replaceFirst(RegExp(r'[/\\]+$'), '');
+    if (normalized.isNotEmpty) {
+      return '${Directory(normalized).parent.path}/avatar-v2';
+    }
+  }
+  return '/tmp/verify-avatar-v2';
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -1163,10 +1176,10 @@ void main() {
           final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
           image.dispose();
           expect(byteData, isNotNull);
-          final outDir = Directory('/tmp/verify-avatar-v2');
+          final outDir = Directory(_resolveAvatarV2ShotsDir());
           if (!outDir.existsSync()) outDir.createSync(recursive: true);
           final outFile = File(
-            '/tmp/verify-avatar-v2/mobile_avatar_v2_${brightness.name}.png',
+            '${outDir.path}/mobile_avatar_v2_${brightness.name}.png',
           );
           outFile.writeAsBytesSync(byteData!.buffer.asUint8List());
           expect(outFile.existsSync(), isTrue);
