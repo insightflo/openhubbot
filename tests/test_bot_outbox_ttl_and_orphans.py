@@ -16,20 +16,25 @@ Covers:
    `message_delivered` SSE). Also verifies degraded online vs healthy online bot.
 4. Test D (Recoverable Quarantine Restore & Explicit Cancel): Quarantined item
    returns exact original text in GET /api/queues/bot-delivery, can be restored
-   via POST /api/queues/bot-delivery/quarantine/restore (`delivery_state=''`,
-   `delivered=0`) and then actually polled/delivered by the bot, OR explicitly
-   cancelled via POST /api/queues/bot-delivery/quarantine/dismiss
-   (`delivered=1, delivery_state='dismissed'`) with ZERO `message_delivered` SSE.
+   via POST /api/queues/bot-delivery/quarantine/restore (`delivery_state='restored_pending'`,
+   `delivered=0`) and then actually polled/delivered by the bot (`delivered=1, delivery_state='delivered'`),
+   OR explicitly cancelled via POST /api/queues/bot-delivery/quarantine/dismiss
+   (`delivered=0, delivery_state='dismissed'`) with ZERO `message_delivered` SSE.
 5. Test E (Legacy Client Bounded Poll Without Cursor): 45 undelivered messages
    under default PEERS_POLL_DEFAULT_LIMIT=20 polled repeatedly WITHOUT `limit`
    or `after_id` (`mark_delivered: true`) -> 20 (has_more=true, remaining=25),
    20 (has_more=true, remaining=5), 5 (has_more=false, remaining=0) -> 45/45 in
    exact ascending order, 0 lost, 0 duplicates.
 6. Orphan dismiss guards, selective/all dismiss, history preservation, and ZERO
-   `message_delivered` SSE events.
+   `message_delivered` SSE events (`delivered=0, delivery_state='dismissed'`).
 7. Heartbeat-first reconnect pre-sweep and PEERS_POLL_DEFAULT_LIMIT=0 opt-out.
 8. Legacy DB schema upgrade migration without `delivery_state` column.
-9. Web dashboard orphan dismiss + quarantine restore/dismiss UI contract & UI Gate hygiene.
+9. Durable `restored_pending` across >220 activity events + broker restart.
+10. Untrusted `[heartbeat]` natural-language & forged client trace protection.
+11. Terminal cancel (`delivered=0, delivery_state='dismissed'`) vs real ACK (`delivered=1`)
+    across `/poll-messages`, MCP `check_inbox`/`ack_inbox`, re-registered peers,
+    `delivery_rate`, executive overview stats, and unanswered tracking.
+12. Web dashboard orphan dismiss + quarantine restore/dismiss UI contract & UI Gate hygiene.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -370,11 +376,12 @@ class OrphanDismissTests(unittest.TestCase):
                     for r in conn.execute("SELECT id, delivered, delivery_state, text FROM messages").fetchall()
                 }
             for oid in orphan_ids[:2]:
-                self.assertEqual(rows[oid][0], 1)
+                self.assertEqual(rows[oid][0], 0)
                 self.assertEqual(rows[oid][1], "dismissed")
                 self.assertTrue(rows[oid][2].startswith("orphan msg"))
             for oid in orphan_ids[2:]:
                 self.assertEqual(rows[oid][0], 0)
+                self.assertEqual(rows[oid][1] or "", "")
             self.assertEqual(rows[active_bot_msg_id][0], 0)
             self.assertEqual(rows[human_msg_id][0], 0)
 
@@ -511,24 +518,24 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                 )
                 reply_ping_id = int(cur.lastrowid)
 
-                # 6) 25h-old non-critical bot ping -> eligible for recoverable quarantine_expired
+                # 6) 25h-old server-marked machine ephemeral keepalive -> eligible for recoverable quarantine_expired
                 cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                    (sender_bot, target_bot, "[ping] routine status keepalive #1", ts_25h_ago, f"direct:{target_bot}"),
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                    (sender_bot, target_bot, "server keepalive notice #1", ts_25h_ago, f"direct:{target_bot}"),
                 )
                 old_ping_id = int(cur.lastrowid)
 
-                # 7) Fresh non-critical bot ping (10m ago) -> NOT expired, delivered normally
+                # 7) Fresh server-marked machine ephemeral notice (10m ago) -> NOT expired, delivered normally
                 cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                    (sender_bot, target_bot, "[heartbeat] fresh alive", _iso(now - timedelta(minutes=10)), f"direct:{target_bot}"),
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                    (sender_bot, target_bot, "fresh server keepalive", _iso(now - timedelta(minutes=10)), f"direct:{target_bot}"),
                 )
                 fresh_ping_id = int(cur.lastrowid)
 
-                # 8) Very old human unread message -> NEVER touched
+                # 8) Very old human unread message -> NEVER touched even if marked ephemeral_pending
                 cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                    (sender_bot, human_id, "[ping] old human msg", _iso(now - timedelta(days=5)), f"direct:{sender_bot}"),
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                    (sender_bot, human_id, "old human notice", _iso(now - timedelta(days=5)), f"direct:{sender_bot}"),
                 )
                 old_human_id = int(cur.lastrowid)
                 conn.commit()
@@ -564,10 +571,10 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                     }
                 self.assertEqual(rows[old_ping_id][0], 0)
                 self.assertEqual(rows[old_ping_id][1], "quarantined_expired")
-                self.assertEqual(rows[old_ping_id][2], "[ping] routine status keepalive #1")
+                self.assertEqual(rows[old_ping_id][2], "server keepalive notice #1")
                 for keep_id in expected_active:
                     self.assertEqual(rows[keep_id][0], 0)
-                    self.assertEqual(rows[keep_id][1] or "", "")
+                    self.assertNotIn(rows[keep_id][1] or "", ("quarantined_expired", "quarantined_overflow", "dismissed"))
                 self.assertEqual(rows[old_human_id][0], 0)
 
                 # Activity event logged as `bot_outbox_quarantined`
@@ -653,34 +660,34 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                         )
                     important_ids.append(int(cur.lastrowid))
 
-                # Add 4 non-critical ephemeral bot pings to off_bot -> overflow = 55 - 50 = 5,
-                # ONLY the 4 eligible ephemeral pings may be quarantined; ALL 51 important preserved!
+                # Add 4 server-marked ephemeral notices to off_bot -> overflow = 55 - 50 = 5,
+                # ONLY the 4 eligible server-marked ephemeral notices may be quarantined; ALL 51 important preserved!
                 off_ping_ids: list[int] = []
                 for j in range(4):
                     ts = _iso(now - timedelta(minutes=5) + timedelta(seconds=j))
                     cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (sender_bot, off_bot, f"[heartbeat] ping #{j}", ts, f"direct:{off_bot}"),
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_bot, off_bot, f"server keepalive #{j}", ts, f"direct:{off_bot}"),
                     )
                     off_ping_ids.append(int(cur.lastrowid))
 
-                # Also seed 53 ephemeral pings to degraded online bot (should quarantine oldest 3, keep newest 50)
+                # Also seed 53 server-marked ephemeral notices to degraded online bot (should quarantine oldest 3, keep newest 50)
                 deg_ping_ids: list[int] = []
                 for j in range(53):
                     ts = _iso(now - timedelta(minutes=30) + timedelta(seconds=j))
                     cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (sender_bot, deg_bot, f"[status-ping] degraded tick #{j}", ts, f"direct:{deg_bot}"),
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_bot, deg_bot, f"server degraded tick #{j}", ts, f"direct:{deg_bot}"),
                     )
                     deg_ping_ids.append(int(cur.lastrowid))
 
-                # And 53 ephemeral pings to healthy online bot (MUST NOT be quarantined!)
+                # And 53 server-marked ephemeral notices to healthy online bot (MUST NOT be quarantined!)
                 ok_ping_ids: list[int] = []
                 for j in range(53):
                     ts = _iso(now - timedelta(minutes=30) + timedelta(seconds=j))
                     cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (sender_bot, ok_bot, f"[status-ping] healthy tick #{j}", ts, f"direct:{ok_bot}"),
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_bot, ok_bot, f"server healthy tick #{j}", ts, f"direct:{ok_bot}"),
                     )
                     ok_ping_ids.append(int(cur.lastrowid))
                 conn.commit()
@@ -752,12 +759,12 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                 conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_bot,))
                 cur = conn.cursor()
                 cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
                     (sender_id, target_bot, restore_text, ts_old, f"direct:{target_bot}"),
                 )
                 restore_id = int(cur.lastrowid)
                 cur.execute(
-                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
                     (sender_id, target_bot, dismiss_text, ts_old, f"direct:{target_bot}"),
                 )
                 dismiss_id = int(cur.lastrowid)
@@ -802,7 +809,7 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
 
             sse = h.sse_capture()
             try:
-                # 3) Explicit operator dismiss of dismiss_id -> delivered=1, delivery_state='dismissed',
+                # 3) Explicit operator dismiss of dismiss_id -> delivered=0, delivery_state='dismissed',
                 #    ZERO message_delivered SSE!
                 st, dis_res = h.req(
                     "POST",
@@ -820,9 +827,9 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                         "SELECT delivered, delivery_state, text FROM messages WHERE id = ?",
                         (dismiss_id,),
                     ).fetchone()
-                    self.assertEqual((int(d_row["delivered"]), d_row["delivery_state"], d_row["text"]), (1, "dismissed", dismiss_text))
+                    self.assertEqual((int(d_row["delivered"]), d_row["delivery_state"], d_row["text"]), (0, "dismissed", dismiss_text))
 
-                # 4) Operator restore of restore_id -> delivered=0, delivery_state=''
+                # 4) Operator restore of restore_id -> delivered=0, delivery_state='restored_pending'
                 st, res_res = h.req(
                     "POST",
                     "/api/queues/bot-delivery/quarantine/restore",
@@ -839,7 +846,7 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                         "SELECT delivered, delivery_state FROM messages WHERE id = ?",
                         (restore_id,),
                     ).fetchone()
-                    self.assertEqual((int(r_row["delivered"]), r_row["delivery_state"]), (0, ""))
+                    self.assertEqual((int(r_row["delivered"]), r_row["delivery_state"]), (0, "restored_pending"))
 
                 # Neither dismiss nor restore emits message_delivered SSE!
                 time.sleep(0.25)
@@ -853,11 +860,19 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                 self.assertEqual([int(it["message_id"]) for it in q_after["items"]], [restore_id])
 
                 # 5) Bot polls with mark_delivered=True -> ACTUALLY receives restore_id (NOT re-quarantined!),
+                #    transitions to delivered=1, delivery_state='delivered',
                 #    and real bot ACK emits message_delivered SSE ONLY for restore_id (NEVER dismiss_id)!
                 st, poll1 = h.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": True})
                 self.assertEqual(st, 200, poll1)
                 self.assertEqual([int(m["id"]) for m in poll1["messages"]], [restore_id])
                 self.assertEqual(poll1["messages"][0]["text"], restore_text)
+
+                with h.sql_conn() as conn:
+                    r_after = conn.execute(
+                        "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                        (restore_id,),
+                    ).fetchone()
+                    self.assertEqual((int(r_after["delivered"]), r_after["delivery_state"]), (1, "delivered"))
 
                 delivered_ids = sse.wait_for_delivered_ids({restore_id})
                 self.assertIn(restore_id, delivered_ids)
@@ -950,11 +965,11 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
             with h.sql_conn() as conn:
                 conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (bot_hb,))
                 cur = conn.cursor()
-                # 2 expired ephemeral pings + 1 expired CEO directive + 8 fresh ephemeral pings
+                # 2 expired server-marked ephemeral notices + 1 expired CEO directive + 8 fresh server-marked ephemeral notices
                 for i in range(2):
                     cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (sender_bot, bot_hb, f"[ping] old hb ping #{i}", _iso(now - timedelta(hours=18 - i)), f"direct:{bot_hb}"),
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_bot, bot_hb, f"server old hb notice #{i}", _iso(now - timedelta(hours=18 - i)), f"direct:{bot_hb}"),
                     )
                 cur.execute(
                     "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
@@ -964,8 +979,8 @@ class BotOutboxZeroLossQuarantineTests(unittest.TestCase):
                 fresh_ping_ids: list[int] = []
                 for i in range(8):
                     cur.execute(
-                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
-                        (sender_bot, bot_hb, f"[heartbeat] fresh #{i}", _iso(now - timedelta(minutes=20 - i)), f"direct:{bot_hb}"),
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                        (sender_bot, bot_hb, f"server fresh notice #{i}", _iso(now - timedelta(minutes=20 - i)), f"direct:{bot_hb}"),
                     )
                     fresh_ping_ids.append(int(cur.lastrowid))
                 conn.commit()
@@ -1036,7 +1051,7 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                     "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES ('dashboard', 'legacy-bot', 'stale dashboard directive', ?, 0)",
                     (_iso(now - timedelta(days=2)),),
                 )
-                # Stale ephemeral bot ping -> moves to quarantined_expired with delivered=0
+                # Stale unclassified plain-text bot message (even with `[ping]` prefix) -> MUST stay active!
                 conn.execute(
                     "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES ('legacy-pinger', 'legacy-bot', '[ping] stale bot healthcheck', ?, 0)",
                     (_iso(now - timedelta(days=2)),),
@@ -1059,7 +1074,8 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                     }
                 self.assertEqual(rows["old delivered"][0], 1)
                 self.assertEqual(rows["stale dashboard directive"], (0, ""))
-                self.assertEqual(rows["[ping] stale bot healthcheck"], (0, "quarantined_expired"))
+                # Plain-text `[ping]` without trusted server ephemeral marker MUST stay protected!
+                self.assertEqual(rows["[ping] stale bot healthcheck"], (0, ""))
                 self.assertEqual(rows["legacy orphan"][0], 0)
 
                 st, res = h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True})
@@ -1069,9 +1085,496 @@ class LegacySchemaUpgradeMigrationTests(unittest.TestCase):
                     st_row = conn.execute(
                         "SELECT delivered, delivery_state FROM messages WHERE text = 'legacy orphan'",
                     ).fetchone()
-                    self.assertEqual((int(st_row[0]), st_row[1]), (1, "dismissed"))
+                    # Terminal cancel keeps delivered=0, distinct from real bot ACK!
+                    self.assertEqual((int(st_row[0]), st_row[1]), (0, "dismissed"))
             finally:
                 h.close()
+
+
+class DurableRestoredAndTrustedEphemeralAndDismissSeparationTests(unittest.TestCase):
+    def test_restored_pending_survives_over_200_activity_events_and_broker_restart(self) -> None:
+        """Durable row-level `restored_pending`: restoring a quarantined ephemeral message
+        persists `delivery_state='restored_pending'` on the row itself, survives >220
+        activity events (and clearing `activity_events`) + full broker restart + subsequent
+        TTL/cap sweeps, and delivers cleanly on bot reconnect."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "durable_restore.db"
+            env = {
+                "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
+                "PEERS_BOT_OUTBOX_MAX_PER_BOT": "1",
+            }
+            h1 = OutboxBrokerHarness(db_path=db_path, extra_env=env)
+            h1.start()
+            try:
+                sender_bot = h1.register_peer("SystemKeepaliveSender")["id"]
+                target_bot = h1.register_peer("DurableRestoreBot")["id"]
+                now = datetime.now(timezone.utc)
+                ts_48h_ago = _iso(now - timedelta(hours=48))
+                body_text = "server keepalive notice restored by operator"
+
+                with h1.sql_conn() as conn:
+                    conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_bot,))
+                    cur = conn.cursor()
+                    # Seed a server-marked ephemeral notice (both column marker and server trace flag)
+                    cur.execute(
+                        """INSERT INTO messages
+                           (from_id, to_id, text, sent_at, delivered, delivery_state, room_id, trace_json)
+                           VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?, ?)""",
+                        (
+                            sender_bot,
+                            target_bot,
+                            body_text,
+                            ts_48h_ago,
+                            f"direct:{target_bot}",
+                            json.dumps({"ephemeral_notice": True}),
+                        ),
+                    )
+                    restored_msg_id = int(cur.lastrowid)
+                    # Add a second normal message so total > MAX=1 as well
+                    cur.execute(
+                        "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                        (sender_bot, target_bot, "normal bot work item", _iso(now - timedelta(minutes=5)), f"direct:{target_bot}"),
+                    )
+                    normal_msg_id = int(cur.lastrowid)
+                    conn.commit()
+
+                # Trigger quarantine via peek poll
+                st, peek0 = h1.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": False})
+                self.assertEqual(st, 200, peek0)
+                self.assertEqual(
+                    peek0.get("outbox_sweep"),
+                    {"quarantined_expired_count": 1, "quarantined_overflow_count": 0},
+                )
+                self.assertEqual([int(m["id"]) for m in peek0["messages"]], [normal_msg_id])
+
+                # Restore quarantined message -> persists delivery_state='restored_pending' (delivered=0)
+                st, restore_res = h1.req(
+                    "POST",
+                    "/api/queues/bot-delivery/quarantine/restore",
+                    {"confirm": True, "ids": [restored_msg_id]},
+                )
+                self.assertEqual(st, 200, restore_res)
+                self.assertEqual(restore_res["restored"], 1)
+
+                with h1.sql_conn() as conn:
+                    row = conn.execute(
+                        "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                        (restored_msg_id,),
+                    ).fetchone()
+                    self.assertEqual((int(row["delivered"]), row["delivery_state"]), (0, "restored_pending"))
+
+                    # Flood >220 activity_events rows AND delete the restore activity event
+                    # to prove durability does NOT depend on activity_events history!
+                    conn.execute("DELETE FROM activity_events WHERE kind = 'bot_outbox_quarantine_restore'")
+                    for idx in range(230):
+                        conn.execute(
+                            """INSERT INTO activity_events
+                               (kind, object_key, room_id, actor_id, summary, payload_json, created_at)
+                               VALUES ('synthetic_noise', ?, NULL, 'system', ?, '{}', ?)""",
+                            (f"noise:{idx}", f"noise #{idx}", _iso(now)),
+                        )
+                    # Force bot offline again so startup + reconnect sweeps run under TTL=24h & MAX=1
+                    conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_bot,))
+                    conn.commit()
+            finally:
+                h1.stop()
+
+            # Restart broker on the same DB -> startup sweep runs immediately!
+            h2 = OutboxBrokerHarness(db_path=db_path, extra_env=env)
+            h2.start()
+            try:
+                with h2.sql_conn() as conn:
+                    row = conn.execute(
+                        "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                        (restored_msg_id,),
+                    ).fetchone()
+                    self.assertEqual(
+                        (int(row["delivered"]), row["delivery_state"]),
+                        (0, "restored_pending"),
+                        "startup sweep must NEVER re-quarantine restored_pending after >220 events + restart",
+                    )
+
+                # Heartbeat reconnect sweep + poll -> MUST NOT re-quarantine and MUST deliver!
+                st, hb = h2.req("POST", "/heartbeat", {"id": target_bot, "bridge_mode": "cloud"})
+                self.assertEqual(st, 200, hb)
+                st, poll = h2.req("POST", "/poll-messages", {"id": target_bot, "mark_delivered": True})
+                self.assertEqual(st, 200, poll)
+                self.assertNotIn("outbox_sweep", poll)
+                polled_ids = [int(m["id"]) for m in poll["messages"]]
+                self.assertIn(restored_msg_id, polled_ids)
+                self.assertIn(normal_msg_id, polled_ids)
+
+                # Real bot ACK sets delivered=1, delivery_state='delivered' (clears restored_pending)
+                with h2.sql_conn() as conn:
+                    row_after = conn.execute(
+                        "SELECT delivered, delivery_state FROM messages WHERE id = ?",
+                        (restored_msg_id,),
+                    ).fetchone()
+                    self.assertEqual((int(row_after["delivered"]), row_after["delivery_state"]), (1, "delivered"))
+            finally:
+                h2.close()
+
+    def test_untrusted_heartbeat_prefix_and_client_trace_never_auto_quarantined(self) -> None:
+        """Natural-language prefixes like `[heartbeat] urgent production alert` and client-supplied
+        trace JSON flags (`ephemeral`, `kind`, `ephemeral_notice`, `silent_routine_verified`)
+        MUST NEVER be auto-quarantined even under TTL=24h + MAX=1. ONLY explicit server-marked
+        machine ephemeral rows qualify."""
+        h = OutboxBrokerHarness(extra_env={
+            "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
+            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "1",
+        })
+        h.start()
+        try:
+            sender = h.register_peer("UntrustedSenderBot", issue_peer_token=True)
+            sender_id = sender["id"]
+            sender_token = sender["peer_token"]
+            target_id = h.register_peer("ProtectedTargetBot")["id"]
+            now = datetime.now(timezone.utc)
+            ts_48h_ago = _iso(now - timedelta(hours=48))
+
+            # 1) Send `[heartbeat] urgent production alert` via real HTTP /send-message
+            st, s1 = h.req(
+                "POST",
+                "/send-message",
+                {
+                    "from_id": sender_id,
+                    "to_id": target_id,
+                    "text": "[heartbeat] urgent production alert",
+                },
+                token=sender_token,
+            )
+            self.assertIn(st, (200, 201), s1)
+            self.assertTrue(s1.get("ok"), s1)
+
+            # 2) Send message attempting to spoof client trace flags via HTTP /send-message
+            st, s2 = h.req(
+                "POST",
+                "/send-message",
+                {
+                    "from_id": sender_id,
+                    "to_id": target_id,
+                    "text": "[ping] spoofed trace operational notice",
+                    "trace": {
+                        "ephemeral": True,
+                        "non_critical": True,
+                        "kind": "heartbeat",
+                        "message_kind": "ping",
+                        "ephemeral_notice": True,
+                        "silent_routine_verified": True,
+                        "provider": "spoof-test",
+                    },
+                },
+                token=sender_token,
+            )
+            self.assertIn(st, (200, 201), s2)
+            self.assertTrue(s2.get("ok"), s2)
+
+            # Verify sanitizeTracePayload stripped all server-only & untrusted ephemeral fields!
+            with h.sql_conn() as conn:
+                heartbeat_nl_id = int(
+                    conn.execute(
+                        "SELECT id FROM messages WHERE text = '[heartbeat] urgent production alert' ORDER BY id DESC LIMIT 1",
+                    ).fetchone()["id"],
+                )
+                spoofed_http_id = int(
+                    conn.execute(
+                        "SELECT id FROM messages WHERE text = '[ping] spoofed trace operational notice' ORDER BY id DESC LIMIT 1",
+                    ).fetchone()["id"],
+                )
+                trace_row = conn.execute(
+                    "SELECT delivery_state, trace_json FROM messages WHERE id = ?",
+                    (spoofed_http_id,),
+                ).fetchone()
+                self.assertEqual(trace_row["delivery_state"] or "", "")
+                persisted_trace = json.loads(trace_row["trace_json"]) if trace_row["trace_json"] else {}
+                for forbidden_key in ("ephemeral", "non_critical", "kind", "message_kind", "ephemeral_notice", "silent_routine_verified"):
+                    self.assertNotIn(forbidden_key, persisted_trace)
+
+                # Age both untrusted messages to 48h ago and mark target offline
+                conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_id,))
+                conn.execute("UPDATE messages SET sent_at = ? WHERE id IN (?, ?)", (ts_48h_ago, heartbeat_nl_id, spoofed_http_id))
+
+                cur = conn.cursor()
+                # 3) Even a raw DB row carrying untrusted trace flags (`ephemeral`/`kind`/`non_critical`)
+                #    WITHOUT `delivery_state='ephemeral_pending'` or server-stamped `ephemeral_notice`
+                #    MUST stay protected!
+                cur.execute(
+                    """INSERT INTO messages
+                       (from_id, to_id, text, sent_at, delivered, delivery_state, room_id, trace_json)
+                       VALUES (?, ?, ?, ?, 0, '', ?, ?)""",
+                    (
+                        sender_id,
+                        target_id,
+                        "[keepalive] raw untrusted trace flag message",
+                        ts_48h_ago,
+                        f"direct:{target_id}",
+                        json.dumps({"ephemeral": True, "non_critical": True, "kind": "heartbeat", "message_kind": "keepalive"}),
+                    ),
+                )
+                raw_untrusted_trace_id = int(cur.lastrowid)
+
+                # 4) Explicit server-marked machine ephemeral row (delivery_state='ephemeral_pending')
+                cur.execute(
+                    """INSERT INTO messages
+                       (from_id, to_id, text, sent_at, delivered, delivery_state, room_id)
+                       VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)""",
+                    (sender_id, target_id, "server machine keepalive #1", ts_48h_ago, f"direct:{target_id}"),
+                )
+                server_col_ephemeral_id = int(cur.lastrowid)
+
+                # 5) Explicit server-stamped trusted producer trace flag (`ephemeral_notice: true`)
+                cur.execute(
+                    """INSERT INTO messages
+                       (from_id, to_id, text, sent_at, delivered, delivery_state, room_id, trace_json)
+                       VALUES (?, ?, ?, ?, 0, '', ?, ?)""",
+                    (
+                        sender_id,
+                        target_id,
+                        "server machine keepalive #2",
+                        ts_48h_ago,
+                        f"direct:{target_id}",
+                        json.dumps({"ephemeral_notice": True}),
+                    ),
+                )
+                server_trace_ephemeral_id = int(cur.lastrowid)
+                conn.commit()
+
+            # Reconnect poll under TTL=24h + MAX=1:
+            # ONLY the 2 explicit server-marked machine ephemeral rows may be quarantined!
+            # ALL 3 untrusted messages (including `[heartbeat] urgent production alert`) MUST be delivered!
+            st, poll = h.req("POST", "/poll-messages", {"id": target_id, "mark_delivered": True})
+            self.assertEqual(st, 200, poll)
+            self.assertEqual(
+                poll.get("outbox_sweep"),
+                {"quarantined_expired_count": 2, "quarantined_overflow_count": 0},
+            )
+            delivered_ids = [int(m["id"]) for m in poll["messages"]]
+            self.assertEqual(
+                delivered_ids,
+                sorted([heartbeat_nl_id, spoofed_http_id, raw_untrusted_trace_id]),
+            )
+
+            with h.sql_conn() as conn:
+                q_ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM messages WHERE delivery_state = 'quarantined_expired' ORDER BY id ASC",
+                    ).fetchall()
+                ]
+                self.assertEqual(q_ids, sorted([server_col_ephemeral_id, server_trace_ephemeral_id]))
+        finally:
+            h.close()
+
+    def test_terminal_dismiss_separated_from_real_ack_across_poll_mcp_reregister_and_stats(self) -> None:
+        """Terminal explicit cancel (`delivered=0, delivery_state='dismissed'`) is strictly
+        distinct from real bot ACK (`delivered=1`):
+        - DB rows retain `delivered=0, delivery_state='dismissed'`
+        - ZERO `message_delivered` SSE events
+        - `/poll-messages`, MCP `check_inbox`, MCP `ack_inbox`, `/api/ack-messages`,
+          `/mark-message-delivered`, and a re-registered peer with the orphan's ID NEVER
+          receive or ACK dismissed rows
+        - `delivery_rate`, `delivery_delivered_24h`, `delivery_rate_pct`, and unanswered
+          tracking NEVER miscount dismissed rows as real bot-ACKed deliveries."""
+        h = OutboxBrokerHarness(extra_env={
+            "PEERS_BOT_OUTBOX_TTL_HOURS": "24",
+            "PEERS_BOT_OUTBOX_MAX_PER_BOT": "0",
+        })
+        h.start()
+        try:
+            human_id = h.create_human("CEO")
+            sender_id = h.register_peer("ProducerBot")["id"]
+            target = h.register_peer("AckSepBot", issue_peer_token=True)
+            target_id = target["id"]
+            target_token = target["peer_token"]
+            now = datetime.now(timezone.utc)
+            ts_recent = _iso(now - timedelta(minutes=10))
+            ts_old = _iso(now - timedelta(hours=30))
+            ghost_id = "reborn-orphan-bot-527"
+
+            with h.sql_conn() as conn:
+                conn.execute("PRAGMA foreign_keys = OFF")
+                conn.execute("UPDATE peers SET status = 'offline' WHERE id = ?", (target_id,))
+                cur = conn.cursor()
+                # 1) Normal recent message to target_id -> will receive REAL bot ACK
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (sender_id, target_id, "real task payload", ts_recent, f"direct:{target_id}"),
+                )
+                real_msg_id = int(cur.lastrowid)
+
+                # 2) Server-marked ephemeral message to target_id (25h+ old, sent within last 24h?
+                #    Actually make a second recent quarantined_overflow OR backdate 25h for expired
+                #    AND also insert a recent quarantined_overflow row within last 24h so overview 24h stats cover it!)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'ephemeral_pending', ?)",
+                    (sender_id, target_id, "old server ephemeral notice", ts_old, f"direct:{target_id}"),
+                )
+                old_quar_id = int(cur.lastrowid)
+
+                # 3) Recent quarantined_overflow row for target_id (within 24h window for executive_overview!)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, delivery_state, room_id) VALUES (?, ?, ?, ?, 0, 'quarantined_overflow', ?)",
+                    (sender_id, target_id, "recent overflow ephemeral notice", ts_recent, f"direct:{target_id}"),
+                )
+                recent_quar_id = int(cur.lastrowid)
+
+                # 4) Orphan message from human to ghost_id (sent 2h ago, inside 24h window AND past unanswered threshold)
+                cur.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, room_id) VALUES (?, ?, ?, ?, 0, ?)",
+                    (human_id, ghost_id, "orphan human directive to ghost", _iso(now - timedelta(hours=2)), f"direct:{ghost_id}"),
+                )
+                orphan_msg_id = int(cur.lastrowid)
+                conn.commit()
+
+            # Deliver real_msg_id via real bot poll (this also sweeps old_quar_id -> quarantined_expired)
+            st, poll_real = h.req("POST", "/poll-messages", {"id": target_id, "mark_delivered": True})
+            self.assertEqual(st, 200, poll_real)
+            self.assertEqual([int(m["id"]) for m in poll_real["messages"]], [real_msg_id])
+
+            sse = h.sse_capture()
+            try:
+                # Dismiss BOTH orphans AND quarantined rows
+                st, dis_orph = h.req("POST", "/api/queues/orphans/dismiss", {"confirm": True, "ids": [orphan_msg_id]})
+                self.assertEqual(st, 200, dis_orph)
+                self.assertEqual(dis_orph["dismissed"], 1)
+                self.assertEqual(dis_orph["remaining_orphans"], 0)
+
+                st, dis_quar = h.req(
+                    "POST",
+                    "/api/queues/bot-delivery/quarantine/dismiss",
+                    {"confirm": True, "ids": [old_quar_id, recent_quar_id]},
+                )
+                self.assertEqual(st, 200, dis_quar)
+                self.assertEqual(dis_quar["dismissed"], 2)
+                self.assertEqual(dis_quar["remaining_quarantined"], 0)
+
+                # 1) DB rows MUST still have delivered=0 and delivery_state='dismissed'
+                with h.sql_conn() as conn:
+                    rows = {
+                        int(r["id"]): (int(r["delivered"]), r["delivery_state"])
+                        for r in conn.execute("SELECT id, delivered, delivery_state FROM messages").fetchall()
+                    }
+                self.assertEqual(rows[real_msg_id], (1, "delivered"))
+                self.assertEqual(rows[old_quar_id], (0, "dismissed"))
+                self.assertEqual(rows[recent_quar_id], (0, "dismissed"))
+                self.assertEqual(rows[orphan_msg_id], (0, "dismissed"))
+
+                # 2) /poll-messages NEVER returns dismissed rows
+                st, poll_after = h.req("POST", "/poll-messages", {"id": target_id, "mark_delivered": True})
+                self.assertEqual(st, 200, poll_after)
+                self.assertEqual(poll_after["messages"], [])
+
+                # 3) MCP check_inbox NEVER returns dismissed rows
+                st, mcp_inbox = h.req(
+                    "POST",
+                    f"/mcp?peer={urllib.parse.quote(target_id)}",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "check_inbox", "arguments": {"peek": False}},
+                    },
+                    token=target_token,
+                )
+                self.assertEqual(st, 200, mcp_inbox)
+                inbox_text = mcp_inbox["result"]["content"][0]["text"]
+                inbox_payload = json.loads(inbox_text)
+                self.assertEqual(inbox_payload["messages"], [])
+
+                # 4) Explicit ACK endpoints (MCP ack_inbox, /api/ack-messages, /mark-message-delivered)
+                #    MUST NEVER flip dismissed rows to delivered=1!
+                st, mcp_ack = h.req(
+                    "POST",
+                    f"/mcp?peer={urllib.parse.quote(target_id)}",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "ack_inbox", "arguments": {"message_ids": [old_quar_id, recent_quar_id]}},
+                    },
+                    token=target_token,
+                )
+                self.assertEqual(st, 200, mcp_ack)
+                ack_payload = json.loads(mcp_ack["result"]["content"][0]["text"])
+                self.assertEqual(ack_payload["acked_ids"], [])
+
+                st, rest_ack = h.req(
+                    "POST",
+                    "/api/ack-messages",
+                    {"peer_id": target_id, "ids": [old_quar_id, recent_quar_id]},
+                )
+                self.assertEqual(st, 200, rest_ack)
+                self.assertEqual(rest_ack["acked"], 0)
+                self.assertEqual(rest_ack["ids"], [])
+
+                st, mark_res = h.req("POST", "/mark-message-delivered", {"id": recent_quar_id})
+                self.assertEqual(st, 200, mark_res)
+
+                with h.sql_conn() as conn:
+                    for did in (old_quar_id, recent_quar_id, orphan_msg_id):
+                        r = conn.execute("SELECT delivered, delivery_state FROM messages WHERE id = ?", (did,)).fetchone()
+                        self.assertEqual((int(r["delivered"]), r["delivery_state"]), (0, "dismissed"))
+
+                # 5) Re-register / reconnect a peer with the dismissed orphan's exact ID ->
+                #    NEVER receives the dismissed orphan via /poll-messages or MCP check_inbox!
+                with h.sql_conn() as conn:
+                    conn.execute(
+                        "INSERT INTO peers (id, pid, cwd, summary, role, status, registered_at, last_seen) VALUES (?, 0, '/tmp', '', 'peer', 'online', ?, ?)",
+                        (ghost_id, _iso(now), _iso(now)),
+                    )
+                    conn.commit()
+                st, ghost_hb = h.req("POST", "/heartbeat", {"id": ghost_id, "bridge_mode": "cloud"})
+                self.assertEqual(st, 200, ghost_hb)
+                st, ghost_poll = h.req("POST", "/poll-messages", {"id": ghost_id, "mark_delivered": True})
+                self.assertEqual(st, 200, ghost_poll)
+                self.assertEqual(ghost_poll["messages"], [])
+                st, ghost_mcp = h.req(
+                    "POST",
+                    f"/mcp?peer={urllib.parse.quote(ghost_id)}",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "check_inbox", "arguments": {"peek": False}},
+                    },
+                )
+                self.assertEqual(st, 200, ghost_mcp)
+                ghost_inbox = json.loads(ghost_mcp["result"]["content"][0]["text"])
+                self.assertEqual(ghost_inbox["messages"], [])
+
+                # ZERO message_delivered SSE events emitted during dismiss + ACK attempts + ghost reconnect!
+                time.sleep(0.25)
+                self.assertEqual(sse.delivered_events(), [])
+            finally:
+                sse.stop()
+
+            # 6) Verify snapshot stats: delivery_rate counts ONLY the 1 real ACKed delivery out of 4 total messages
+            #    (NEVER counting the 3 dismissed rows as delivered!) and messages_undelivered == 0,
+            #    and unanswered_count == 0 for both target_id and ghost_id!
+            st, snap = h.req("GET", "/api/snapshot")
+            self.assertEqual(st, 200, snap)
+            stats = snap["stats"]
+            self.assertEqual(stats["messages_total"], 4)
+            self.assertEqual(stats["messages_undelivered"], 0)
+            self.assertAlmostEqual(stats["delivery_rate"], 1.0 / 4.0, places=6)
+
+            peers_by_id = {p["id"]: p for p in snap["peers"]}
+            self.assertEqual(peers_by_id[target_id]["undelivered_count"], 0)
+            self.assertEqual(peers_by_id[ghost_id]["undelivered_count"], 0)
+            self.assertEqual(peers_by_id[target_id]["unanswered_count"], 0)
+            self.assertEqual(peers_by_id[ghost_id]["unanswered_count"], 0)
+
+            # 7) Verify executive overview 24h delivery stats do NOT count dismissed rows as delivered!
+            #    Within last 24h addressed to non-human peers: real_msg_id (delivered=1), recent_quar_id (dismissed),
+            #    orphan_msg_id (dismissed, ghost_id now registered as non-human peer) -> 1 delivered out of 3 = 33.3%!
+            st, overview = h.req("GET", "/api/executive-overview")
+            self.assertEqual(st, 200, overview)
+            last24 = overview["operations"]["last_24h"]
+            self.assertEqual(last24["delivery_total_24h"], 3)
+            self.assertEqual(last24["delivery_delivered_24h"], 1)
+            self.assertAlmostEqual(last24["delivery_rate_pct"], 33.3, places=1)
+        finally:
+            h.close()
 
 
 class QueueDashboardUiContractTests(unittest.TestCase):

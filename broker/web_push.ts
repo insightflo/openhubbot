@@ -23,6 +23,14 @@ export interface WebPushDeps {
 
 export function createWebPushModule(deps: WebPushDeps) {
   const { db } = deps;
+  const hasDeliveryStateCol = (() => {
+    try {
+      const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+      return cols.some((c) => c.name === "delivery_state");
+    } catch {
+      return false;
+    }
+  })();
 
   // --- PWA Service Worker & Zero-Dependency Web Push (RFC 8291 aes128gcm + RFC 8292 VAPID) ---
 
@@ -198,10 +206,14 @@ export function createWebPushModule(deps: WebPushDeps) {
 
   function countHumanUnreadMessages(): number {
     try {
+      const activeClause = hasDeliveryStateCol
+        ? "AND COALESCE(m.delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')"
+        : "";
       const row = db.query(
         `SELECT COUNT(*) AS n
            FROM messages m
           WHERE m.delivered = 0
+            ${activeClause}
             AND (
               m.to_id = 'dashboard'
               OR m.to_id IN (SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human')

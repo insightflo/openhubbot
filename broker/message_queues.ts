@@ -126,7 +126,11 @@ export interface OutboxQuarantineCandidateRow {
   reply_to_id?: number | null;
   from_kind?: string | null;
   trace_json?: string | null;
+  delivery_state?: string | null;
 }
+
+export const SERVER_EPHEMERAL_DELIVERY_STATE = "ephemeral_pending";
+export const RESTORED_PENDING_DELIVERY_STATE = "restored_pending";
 
 export const QUARANTINED_DELIVERY_STATES = new Set([
   "quarantined_expired",
@@ -141,20 +145,6 @@ export const INACTIVE_UNDELIVERED_STATES = new Set([
 
 const OUTBOX_CRITICAL_MARKER_RE =
   /\[승인\s*완료|\[승인요청|\[승인\s*필요|\[결정\s*필요|\[확인\s*필요|\[업무\s*검토|\[검토\s*요청|\[확정|\[장애|approval_id/i;
-const OUTBOX_EPHEMERAL_PREFIX_RE =
-  /^\[(?:ping|heartbeat|keepalive|healthcheck|status[\s_-]*ping|ephemeral|routine[\s_-]*ping|noop|상태\s*점검|상태\s*핑|하트비트|헬스체크|정기\s*점검)(?:\b[^\]\r\n]{0,40})?\]/i;
-const OUTBOX_EPHEMERAL_LINE_RE =
-  /^(?:ping|pong|heartbeat|keepalive|healthcheck|status[\s_-]*ping|routine[\s_-]*ping)(?:[\s:·\-–#0-9a-zA-Z가-힣._/]{0,80})?$/i;
-const ALLOWED_EPHEMERAL_TRACE_KINDS = new Set([
-  "ping",
-  "heartbeat",
-  "keepalive",
-  "healthcheck",
-  "status_ping",
-  "routine_ping",
-  "ephemeral",
-  "noop",
-]);
 
 const ACTION_TEXT_RE = /\[(승인요청|승인 필요|결정 필요|확인 필요|장애)\]/;
 const TASK_ACTION_TEXT_RE = /\[(업무 검토|검토 요청)\]/;
@@ -225,17 +215,29 @@ export interface OutboxSweepResult {
  * Strict fail-closed allowlist predicate for automatic bot outbox quarantine.
  *
  * NEVER auto-quarantines:
+ *   - Operator-restored rows (`delivery_state === 'restored_pending'`)
  *   - CEO / human-origin or dashboard-origin directives
  *   - Threaded replies (`reply_to_id != null`)
  *   - Task-room directives/updates (`room_id` starting with `task:`)
  *   - Messages carrying approval/decision/action/incident markers or error cues
- *   - Any general bot-to-bot message that is NOT explicitly an ephemeral/routine
- *     status ping, heartbeat, keepalive, healthcheck, or silent no-change routine.
+ *   - Arbitrary natural-language text (including `[heartbeat] ...`, `[ping] ...`,
+ *     etc.) or untrusted sender-supplied trace flags (`ephemeral`, `kind`, etc.)
+ *
+ * ONLY allows auto-quarantine for explicit server/trusted-producer machine-emitted
+ * ephemeral rows:
+ *   1. Explicit server-set column marker `delivery_state === 'ephemeral_pending'`, OR
+ *   2. Server-stamped `trace_json` carrying `ephemeral_notice === true` or
+ *      `silent_routine_verified === true` (both strictly stripped from client
+ *      inputs by `sanitizeTracePayload` and writable ONLY by internal broker code).
  */
 export function isAutoQuarantinableEphemeralMessage(
   row: OutboxQuarantineCandidateRow,
   humanIds: ReadonlySet<string>,
 ): boolean {
+  const deliveryState = String(row.delivery_state ?? "").trim();
+  if (deliveryState === RESTORED_PENDING_DELIVERY_STATE) return false;
+  if (INACTIVE_UNDELIVERED_STATES.has(deliveryState)) return false;
+
   const fromId = String(row.from_id ?? "").trim();
   if (!fromId || humanIds.has(fromId) || fromId.toLowerCase() === "dashboard") return false;
   if (String(row.from_kind ?? "").trim().toLowerCase() === "human") return false;
@@ -264,19 +266,21 @@ export function isAutoQuarantinableEphemeralMessage(
     }
     const prio = typeof storedMeta.priority === "string" ? storedMeta.priority.trim().toLowerCase() : "";
     if (prio === "high" || prio === "critical" || prio === "urgent") return false;
-
-    if (storedMeta.ephemeral === true || storedMeta.non_critical === true) return true;
-    const kind = typeof storedMeta.kind === "string" ? storedMeta.kind.trim().toLowerCase() : "";
-    const msgKind = typeof storedMeta.message_kind === "string" ? storedMeta.message_kind.trim().toLowerCase() : "";
-    if (ALLOWED_EPHEMERAL_TRACE_KINDS.has(kind) || ALLOWED_EPHEMERAL_TRACE_KINDS.has(msgKind)) {
-      return true;
-    }
   }
 
-  if (OUTBOX_EPHEMERAL_PREFIX_RE.test(text)) return true;
-  if (OUTBOX_EPHEMERAL_LINE_RE.test(text)) return true;
-  if (isStrictHistoricalSilentRoutineText(text)) return true;
+  // Trusted-producer server-set column marker ONLY.
+  if (deliveryState === SERVER_EPHEMERAL_DELIVERY_STATE) return true;
 
+  // Trusted-producer server-stamped trace flags ONLY (stripped from all client
+  // traces by `sanitizeTracePayload`; never settable by untrusted peers).
+  if (
+    storedMeta
+    && (storedMeta.ephemeral_notice === true || storedMeta.silent_routine_verified === true)
+  ) {
+    return true;
+  }
+
+  // Fail closed: NEVER classify natural-language prefixes or untrusted sender trace flags.
   return false;
 }
 
@@ -590,29 +594,6 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       return false;
     }
   })();
-  // Track message IDs explicitly restored from quarantine by an operator so
-  // subsequent sweeps do not immediately re-quarantine them before the bot polls.
-  const operatorRestoredIds = new Set<number>();
-  (() => {
-    try {
-      const rows = db.query(
-        `SELECT payload_json FROM activity_events
-         WHERE kind = 'bot_outbox_quarantine_restore'
-         ORDER BY seq DESC LIMIT 200`,
-      ).all() as Array<{ payload_json: string | null }>;
-      for (const row of rows) {
-        if (!row.payload_json) continue;
-        const parsed = JSON.parse(row.payload_json) as { restored_ids?: unknown };
-        if (!Array.isArray(parsed?.restored_ids)) continue;
-        for (const rawId of parsed.restored_ids) {
-          const n = Number(rawId);
-          if (Number.isSafeInteger(n) && n > 0) operatorRestoredIds.add(n);
-        }
-      }
-    } catch {
-      /* activity_events may not exist in isolated unit tests */
-    }
-  })();
   const activeDeliveryStateClause = hasDeliveryStateColumn
     ? " AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')"
     : "";
@@ -829,7 +810,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const allRows = db.query(
       `SELECT ${messageSelectCols}
        FROM messages
-       WHERE delivered = 0 AND to_id IN (${ph})
+       WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${ph})
        ORDER BY sent_at DESC, id DESC`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
 
@@ -995,7 +976,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const rows = db.query(
       `SELECT ${messageSelectCols}
        FROM messages
-       WHERE delivered = 0 AND to_id IN (${ph})`,
+       WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${ph})`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
     const sets = loadActionClassifierSets();
     let actionCount = 0;
@@ -1071,7 +1052,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const candidates = db.query(
         `SELECT ${messageSelectCols}
          FROM messages
-         WHERE delivered = 0 AND to_id IN (${humanPh0})`,
+         WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh0})`,
       ).all(...humanPeerIds) as RawUndeliveredRow[];
       const sets = loadActionClassifierSets();
       targetIds = candidates
@@ -1101,7 +1082,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const candidates = db.query(
         `SELECT ${messageSelectCols}
          FROM messages
-         WHERE delivered = 0 AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
+         WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh})${upToId !== null ? " AND id <= ?" : ""}`,
       ).all(...humanPeerIds, ...(upToId !== null ? [upToId] : [])) as RawUndeliveredRow[];
 
       const roomMatched = candidates.filter((row) =>
@@ -1131,19 +1112,19 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const idPh = chunk.map(() => "?").join(", ");
         const matched = db.query(
           `SELECT id, room_id, to_id FROM messages
-           WHERE delivered = 0 AND to_id IN (${humanPh}) AND id IN (${idPh})`,
+           WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh}) AND id IN (${idPh})`,
         ).all(...humanPeerIds, ...chunk) as DeliveredTransition[];
         if (matched.length === 0) continue;
         db.run(
-          `UPDATE messages SET delivered = 1
-           WHERE delivered = 0 AND to_id IN (${humanPh}) AND id IN (${idPh})`,
+          `UPDATE messages SET delivered = 1${hasDeliveryStateColumn ? ", delivery_state = 'delivered'" : ""}
+           WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh}) AND id IN (${idPh})`,
           [...humanPeerIds, ...chunk],
         );
         for (const row of matched) transitioned.push(row);
       }
 
       const remRow = db.query(
-        `SELECT COUNT(*) AS n FROM messages WHERE delivered = 0 AND to_id IN (${humanPh})`,
+        `SELECT COUNT(*) AS n FROM messages WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${humanPh})`,
       ).get(...humanPeerIds) as { n: number } | null;
       const remainingTotal = Number(remRow?.n ?? 0) || 0;
 
@@ -1632,10 +1613,17 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       requestedIds = [...dedup];
     }
 
-    const deliverySetSql = hasDeliveryStateColumn
-      ? "delivered = 1, delivery_state = 'dismissed'"
-      : "delivered = 1";
+    if (!hasDeliveryStateColumn) {
+      return {
+        ok: true as const,
+        dismissed: 0,
+        ids: [] as number[],
+        remaining_orphans: 0,
+      };
+    }
 
+    // Explicit terminal cancel keeps delivered = 0 so it is NEVER conflated with
+    // a real bot ACK (delivered = 1).
     const result = db.transaction(() => {
       const transitioned: DeliveredTransition[] = [];
       if (hasIds) {
@@ -1644,12 +1632,16 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           const idPh = chunk.map(() => "?").join(", ");
           const matched = db.query(
             `SELECT id, room_id, to_id FROM messages
-             WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers) AND id IN (${idPh})`,
+             WHERE delivered = 0${activeDeliveryStateClause}
+               AND to_id NOT IN (SELECT id FROM peers)
+               AND id IN (${idPh})`,
           ).all(...chunk) as DeliveredTransition[];
           if (matched.length === 0) continue;
           db.run(
-            `UPDATE messages SET ${deliverySetSql}
-             WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers) AND id IN (${idPh})`,
+            `UPDATE messages SET delivery_state = 'dismissed'
+             WHERE delivered = 0${activeDeliveryStateClause}
+               AND to_id NOT IN (SELECT id FROM peers)
+               AND id IN (${idPh})`,
             chunk,
           );
           for (const row of matched) transitioned.push(row);
@@ -1657,7 +1649,8 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       } else {
         const allOrphans = db.query(
           `SELECT id, room_id, to_id FROM messages
-           WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers)
+           WHERE delivered = 0${activeDeliveryStateClause}
+             AND to_id NOT IN (SELECT id FROM peers)
            ORDER BY id ASC`,
         ).all() as DeliveredTransition[];
         for (let i = 0; i < allOrphans.length; i += ACK_CHUNK_SIZE) {
@@ -1665,8 +1658,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           const chunkIds = chunkRows.map((r) => r.id);
           const idPh = chunkIds.map(() => "?").join(", ");
           db.run(
-            `UPDATE messages SET ${deliverySetSql}
-             WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers) AND id IN (${idPh})`,
+            `UPDATE messages SET delivery_state = 'dismissed'
+             WHERE delivered = 0${activeDeliveryStateClause}
+               AND to_id NOT IN (SELECT id FROM peers)
+               AND id IN (${idPh})`,
             chunkIds,
           );
           for (const row of chunkRows) transitioned.push(row);
@@ -1674,7 +1669,9 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       }
 
       const remRow = db.query(
-        "SELECT COUNT(*) AS n FROM messages WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers)",
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE delivered = 0${activeDeliveryStateClause}
+           AND to_id NOT IN (SELECT id FROM peers)`,
       ).get() as { n: number } | null;
       const remainingOrphans = Number(remRow?.n ?? 0) || 0;
 
@@ -1762,7 +1759,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           ).all(...chunk) as DeliveredTransition[];
           if (matched.length === 0) continue;
           db.run(
-            `UPDATE messages SET delivery_state = ''
+            `UPDATE messages SET delivery_state = '${RESTORED_PENDING_DELIVERY_STATE}'
              WHERE delivered = 0
                AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
                AND id IN (${idPh})`,
@@ -1782,7 +1779,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           const chunkIds = chunkRows.map((r) => r.id);
           const idPh = chunkIds.map(() => "?").join(", ");
           db.run(
-            `UPDATE messages SET delivery_state = ''
+            `UPDATE messages SET delivery_state = '${RESTORED_PENDING_DELIVERY_STATE}'
              WHERE delivered = 0
                AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
                AND id IN (${idPh})`,
@@ -1801,7 +1798,6 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       const affectedBots = [...new Set(restored.map((r) => r.to_id))];
 
       if (restored.length > 0) {
-        for (const row of restored) operatorRestoredIds.add(row.id);
         deps.insertActivityEvent({
           kind: "bot_outbox_quarantine_restore",
           objectKey: affectedBots.length === 1 ? `queue:bot-quarantine:${affectedBots[0]}` : "queue:bot-quarantine",
@@ -1870,8 +1866,9 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
                AND id IN (${idPh})`,
           ).all(...chunk) as DeliveredTransition[];
           if (matched.length === 0) continue;
+          // Explicit terminal cancel keeps delivered = 0 (distinct from real bot ACK delivered = 1).
           db.run(
-            `UPDATE messages SET delivered = 1, delivery_state = 'dismissed'
+            `UPDATE messages SET delivery_state = 'dismissed'
              WHERE delivered = 0
                AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
                AND id IN (${idPh})`,
@@ -1891,7 +1888,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           const chunkIds = chunkRows.map((r) => r.id);
           const idPh = chunkIds.map(() => "?").join(", ");
           db.run(
-            `UPDATE messages SET delivered = 1, delivery_state = 'dismissed'
+            `UPDATE messages SET delivery_state = 'dismissed'
              WHERE delivered = 0
                AND delivery_state IN ('quarantined_expired', 'quarantined_overflow')
                AND id IN (${idPh})`,
@@ -1975,6 +1972,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       "from_kind",
       hasReplyToIdColumn ? "reply_to_id" : "NULL AS reply_to_id",
       hasTraceJsonColumn ? "trace_json" : "NULL AS trace_json",
+      hasDeliveryStateColumn ? "delivery_state" : "NULL AS delivery_state",
     ].join(", ");
 
     const result = db.transaction(() => {
@@ -2043,8 +2041,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         const freshRows: Array<{ row: PendingOutboxRow; sentMs: number; quarantinable: boolean }> = [];
         for (const row of rows) {
           const sentMs = Date.parse(row.sent_at);
+          // Operator-restored rows (`delivery_state = 'restored_pending'`) are
+          // durably protected on the row itself and MUST NEVER be re-quarantined.
           const quarantinable =
-            !operatorRestoredIds.has(row.id)
+            String(row.delivery_state ?? "").trim() !== RESTORED_PENDING_DELIVERY_STATE
             && isAutoQuarantinableEphemeralMessage(row, humanIds);
           if (quarantinable && cutoffMs !== null && Number.isFinite(sentMs) && sentMs < cutoffMs) {
             expiredRows.push({ id: row.id, room_id: row.room_id, to_id: row.to_id });
@@ -2089,7 +2089,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           db.run(
             `UPDATE messages SET delivery_state = ?
              WHERE delivered = 0
-               AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')
+               AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed', '${RESTORED_PENDING_DELIVERY_STATE}')
                AND id IN (${ph})`,
             [state, ...chunk],
           );

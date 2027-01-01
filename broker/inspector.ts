@@ -161,9 +161,12 @@ export function sanitizeTracePayload(raw: unknown, extraSecrets?: string[]): Rec
       if (text) out[key] = text;
     }
   }
-  // Security invariant: `silent_routine_verified` is strictly server-stamped
-  // after DB verification and MUST NEVER survive client trace sanitization.
+  // Security invariant: server-only provenance markers (`silent_routine_verified`,
+  // `ephemeral_notice`, `server_ephemeral_kind`) are strictly server-stamped and
+  // MUST NEVER survive client trace sanitization.
   delete out.silent_routine_verified;
+  delete out.ephemeral_notice;
+  delete out.server_ephemeral_kind;
   if (traceBytes(out) > TRACE_MAX_JSON_BYTES && Array.isArray(out.spans)) {
     for (const detailCap of [512, 128, 32]) {
       for (const span of spans) {
