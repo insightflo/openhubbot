@@ -139,6 +139,7 @@ Map<String, Object?> _commandGuide(String command) => _guide({
   'alias': 'My-Bot',
   'action': 'run_command',
   'command': command,
+  'credential': command == 'cli' ? 'one_time_code' : 'hub_token',
   'register': null,
   'action_step': command == 'hermes' ? 1 : 0,
   'steps': [
@@ -151,7 +152,7 @@ Map<String, Object?> _commandGuide(String command) => _guide({
     {
       'title': '봇이 도는 컴퓨터의 터미널에서 연결 명령을 실행하세요',
       'code': '',
-      'note': '명령에는 허브 토큰이 들어 있어요. 터미널에만 붙여넣고 대화창에는 넣지 마세요.',
+      'note': '터미널에만 붙여넣고 대화창에는 넣지 마세요.',
     },
     {'title': '봇 목록에 새 이름이 온라인으로 보이면 끝나요', 'code': '', 'note': ''},
   ],
@@ -163,6 +164,9 @@ class _FakeHub {
   Map<String, Object?>? Function(Map<String, dynamic> body)? discover;
   final List<Map<String, dynamic>> asked = [];
   Map<String, dynamic>? created;
+  int registered = 0;
+  int pairings = 0;
+  bool pairingFails = false;
   final List<StreamController<List<int>>> _streams = [];
 
   http.StreamedResponse _json(Object data, [int status = 200]) =>
@@ -196,6 +200,7 @@ class _FakeHub {
       }
       if (path.endsWith('/api/peers') && request.method == 'POST') {
         created = jsonDecode(text) as Map<String, dynamic>;
+        registered++;
         return _json({
           'id': 'created',
           'alias': created!['alias'],
@@ -203,6 +208,16 @@ class _FakeHub {
           'kind': 'service',
           'status': 'online',
         });
+      }
+      if (path.endsWith('/api/peers/created/pairing')) {
+        if (pairingFails) return _json({'error': 'busy'}, 500);
+        pairings++;
+        return _json({
+          'ok': true,
+          'peer_id': 'created',
+          'expires_in_sec': 1800,
+          'connect_command': '(\nset -e\nHUB=... code-$pairings\n)',
+        }, 201);
       }
       if (path.endsWith('/api/snapshot')) {
         return _json({
@@ -449,14 +464,44 @@ void main() {
     expect(hub.created, isNull);
   });
 
-  testWidgets('a command hides the token on screen and holds it when copied', (
+  testWidgets('one bot gets a command of its own, without the hub token', (
     tester,
   ) async {
-    for (final (command, flag) in [
-      ('openbot', '--openbot'),
-      ('hermes', '--hermes'),
-      ('cli', '--headless auto'),
-    ]) {
+    final copies = _spyOnClipboard(tester);
+    final hub = _hubThat((_) => _commandGuide('cli'))..pairingFails = true;
+    await _openSheet(tester, hub);
+    await _pasteReply(tester);
+    expect(_key('add-bot-copy-command-btn'), findsNothing);
+    expect(_key('add-bot-own-computer-notice'), findsNothing);
+
+    await tester.ensureVisible(_key('add-bot-guide-name-field'));
+    await tester.enterText(_key('add-bot-guide-name-field'), '맥비서');
+    await _tap(tester, 'add-bot-make-command-btn');
+    expect(_key('add-bot-error'), findsOneWidget);
+
+    // Trying again makes the command, not a second bot.
+    hub.pairingFails = false;
+    await _tap(tester, 'add-bot-make-command-btn');
+    expect(hub.registered, 1);
+    expect(hub.created?['alias'], '맥비서');
+    expect(hub.created?['role'], 'cli');
+    expect(find.textContaining('30분 안에'), findsOneWidget);
+    await _shot(tester, 'add-bot-6-one-time-command');
+    await _tap(tester, 'add-bot-copy-command-btn');
+    expect(copies.single, contains('code-1'));
+    expect(copies.single, isNot(contains(_token)));
+    expect(find.text('복사했어요'), findsOneWidget);
+
+    await _tap(tester, 'add-bot-remake-command-btn');
+    await _tap(tester, 'add-bot-copy-command-btn');
+    expect(copies.last, contains('code-2'));
+    expect(hub.registered, 1);
+  });
+
+  testWidgets('a host command says whose computer it is for, and hides the token', (
+    tester,
+  ) async {
+    for (final command in ['openbot', 'hermes']) {
       final copies = _spyOnClipboard(tester);
       final hub = _hubThat((_) => _commandGuide(command));
       await _openSheet(tester, hub);
@@ -468,13 +513,13 @@ void main() {
       final shown = tester.widget<Text>(_key('add-bot-copy-text-command'));
       expect(shown.data, contains('<YOUR_HUB_TOKEN>'));
       expect(shown.data, isNot(contains(_token)));
-      if (command == 'cli') await _shot(tester, 'add-bot-6-command');
+      expect(find.textContaining('본인만 쓰는 컴퓨터에서만'), findsOneWidget);
+      if (command == 'hermes') await _shot(tester, 'add-bot-8-own-computer');
 
       await _tap(tester, 'add-bot-copy-command-btn');
       expect(copies.single, contains(_token));
-      expect(copies.single, contains(flag));
+      expect(copies.single, contains('--$command'));
       expect(copies.single, contains("--name '맥비서'"));
-      expect(find.text('복사했어요'), findsOneWidget);
       expect(hub.created, isNull);
       await tester.pumpWidget(const SizedBox());
     }
@@ -491,7 +536,7 @@ void main() {
     await _pasteReply(tester);
     final shown = tester.widget<Text>(_key('add-bot-copy-text-command'));
     expect(shown.data, isNot(contains('CLAUDE_PEERS_BROKER_AUTH')));
-    expect(find.textContaining('허브 토큰을 가렸어요'), findsNothing);
+    expect(_key('add-bot-own-computer-notice'), findsNothing);
   });
 
   testWidgets('what the hub refuses, or cannot tell, leaves a way on', (
@@ -540,6 +585,7 @@ void main() {
         _museGuide,
         _claudeGuide,
         _commandGuide('cli'),
+        _commandGuide('hermes'),
         _mcpQuestion,
         _unknown,
       ]) {

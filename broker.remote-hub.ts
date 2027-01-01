@@ -81,7 +81,7 @@ import {
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createCeoDecisionsModule } from "./broker/ceo_decisions";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
-import { discoverBot } from "./broker/bot_discovery";
+import { discoverBot, pairedConnectCommand } from "./broker/bot_discovery";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
 import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema, withReason } from "./broker/approval_merge";
 import { type SettledCards, createSettledCards, ensureSettledCardsSchema } from "./broker/settled_cards";
@@ -30884,7 +30884,18 @@ async function route(req: Request, url: URL): Promise<Response> {
       const codeIdRaw = peerPairingRoute[2];
       if (method === "POST" && !codeIdRaw) {
         const pBody = await readJsonObject(req, { allowEmpty: true });
-        return pairingBootstrap.createPairing(targetPid, inferPublicOrigin(req, url), pBody);
+        const origin = inferPublicOrigin(req, url);
+        const made = pairingBootstrap.createPairing(targetPid, origin, pBody);
+        if (made.status !== 201 || pBody.adapter_kind !== "cli_sse") return made;
+        const pairing = await made.json() as { code: string; peer_id: string; alias: string };
+        const connect_command = pairedConnectCommand({
+          hubUrl: discoveryHubUrl(req, url) || origin,
+          code: pairing.code,
+          peerId: pairing.peer_id,
+          alias: pairing.alias,
+          lang: pBody.lang === "en" ? "en" : "ko",
+        });
+        return Response.json({ ...pairing, connect_command }, { status: 201, headers: made.headers });
       }
       if (method === "GET" && !codeIdRaw) {
         return pairingBootstrap.listPairings(targetPid);

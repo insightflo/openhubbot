@@ -78,7 +78,7 @@ fn next_for_hubbot(found: &Value) -> &'static str {
                 "이 길 하나만 안내한다. 같은 턴에 add_external_bot을 bot_kind=mcp와 guide의 alias·role·provider로 불러 확인 카드를 띄우고, 등록 뒤에는 그 봇의 연결 글을 봇 대화창에 붙여넣으라고 한다."
             }
             "run_command" => {
-                "이 길 하나만 안내한다. steps에 code가 든 준비 단계가 있으면 그것부터 적는다. 허브 토큰이 든 연결 명령은 대화에 쓰지 않는다. 앱이나 웹의 '봇 추가'에서 봇의 답을 붙여넣거나 제품을 고르면 명령을 복사할 수 있다고 알려 준다. 등록은 그 명령이 하므로 add_external_bot을 부르지 않는다."
+                "이 길 하나만 안내한다. steps에 code가 든 준비 단계가 있으면 그것부터 적는다. 연결 명령은 대화에 쓰지 않는다. 앱이나 웹의 '봇 추가'에서 봇의 답을 붙여넣거나 제품을 고르면 명령을 복사할 수 있다고 알려 준다. guide.credential이 hub_token이면 본인만 쓰는 컴퓨터에서만 실행하라고 덧붙인다. 등록은 그 명령이 하므로 add_external_bot을 부르지 않는다."
             }
             "connect_in_app" => {
                 "이 길 하나만 안내한다. steps를 번호로 적고 code는 그대로 복사하게 코드로 적는다. 등록은 그 앱의 승인 화면이 하므로 add_external_bot을 부르지 않는다."

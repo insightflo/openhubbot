@@ -67,6 +67,7 @@ class BotGuide {
     required this.alias,
     required this.action,
     required this.command,
+    required this.usesHubToken,
     required this.role,
     required this.steps,
     required this.actionStep,
@@ -82,6 +83,10 @@ class BotGuide {
 
   /// `openbot`, `hermes` or `cli` for [BotGuideAction.runCommand].
   final String command;
+
+  /// The command holds the token that controls the whole hub. Otherwise it
+  /// holds a code for one bot that works once.
+  final bool usesHubToken;
 
   /// The role to register with for [BotGuideAction.register].
   final String role;
@@ -126,6 +131,7 @@ class BotGuide {
       alias: _text(raw['alias']),
       action: action,
       command: _text(raw['command']),
+      usesHubToken: _text(raw['credential']) != 'one_time_code',
       role: role,
       steps: steps,
       actionStep: actionStep,

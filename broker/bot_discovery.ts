@@ -48,8 +48,15 @@ export type DiscoveryGuide = {
   method: string;
   alias: string;
   action: DiscoveryAction;
-  /** `peers connect` flavour for action run_command; the client adds its own token. */
+  /** `peers connect` flavour for action run_command. */
   command: "openbot" | "hermes" | "cli" | "";
+  /**
+   * What the command carries. one_time_code: register the bot, then take
+   * `connect_command` from `POST /api/peers/:id/pairing`. hub_token: a host that
+   * registers its own bots still needs the operator's token, so the client must
+   * say that it is for the person's own computer only.
+   */
+  credential: "one_time_code" | "hub_token" | "";
   /** Fields for `POST /api/peers` for action register. Never holds a secret. */
   register: { adapter: "mcp"; provider: string; role: string } | null;
   steps: DiscoveryStep[];
@@ -292,9 +299,9 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
   const step = (title: string, code = "", note = ""): DiscoveryStep => ({ title, code, note });
   const guide = (
     part: Pick<DiscoveryGuide, "headline" | "reason" | "method" | "action" | "steps">
-      & Partial<Pick<DiscoveryGuide, "command" | "register" | "action_step" | "limits">>,
+      & Partial<Pick<DiscoveryGuide, "command" | "credential" | "register" | "action_step" | "limits">>,
   ): DiscoveryGuide => ({
-    branch: c.branch, rule: c.rule, alias, command: "", register: null, action_step: -1, limits: [], ...part,
+    branch: c.branch, rule: c.rule, alias, command: "", credential: "", register: null, action_step: -1, limits: [], ...part,
   });
   const check = step(t("봇 목록에 새 이름이 온라인으로 보이면 끝나요", "You are done when the new name shows as online in the bot list"));
 
@@ -344,6 +351,7 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
         method: t("컴퓨터에서 명령 실행", "Run a command on its computer"),
         action: "run_command",
         command: c.branch,
+        credential: c.branch === "cli" ? "one_time_code" : "hub_token",
         action_step: c.branch === "hermes" ? 1 : 0,
         steps: [
           ...(c.branch === "hermes"
@@ -355,7 +363,9 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
           step(
             t("봇이 도는 컴퓨터의 터미널에서 연결 명령을 실행하세요", "Run the connect command in a terminal on the bot's computer"),
             "",
-            t("명령에는 허브 토큰이 들어 있어요. 터미널에만 붙여넣고 대화창에는 넣지 마세요.", "The command holds the hub token. Paste it only into the terminal, never into a chat."),
+            c.branch === "cli"
+              ? t("터미널에만 붙여넣고 대화창에는 넣지 마세요.", "Paste it only into the terminal, never into a chat.")
+              : t("명령에 허브 전체를 관리하는 토큰이 들어가요. 본인만 쓰는 컴퓨터의 터미널에만 붙여넣으세요.", "The command holds the token that controls the whole hub. Paste it only into the terminal of a computer that is yours alone."),
           ),
           check,
         ],
@@ -404,6 +414,39 @@ function buildGuide(c: Classified, alias: string, hubUrl: string, lang: Discover
         ],
       });
   }
+}
+
+const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+/**
+ * What a person pastes into the terminal of one coding bot. It holds a pairing
+ * code that works once and runs out, never a token: the computer trades it for
+ * a token that is good for this bot only. The bot gets an env file of its own,
+ * so a hub.env that other bots there use stays as it is, and running the same
+ * command again just starts the bot.
+ */
+export function pairedConnectCommand(
+  bot: { hubUrl: string; code: string; peerId: string; alias: string; lang: DiscoveryLang },
+): string {
+  const used = bot.lang === "en"
+    ? "This command was already used or has run out. Make a new one in the app."
+    : "이미 썼거나 시간이 지난 명령이에요. 앱에서 새로 만들어 주세요.";
+  return String.raw`(
+set -e
+HUB=${shellQuote(bot.hubUrl)}
+BOT_ENV="$HOME/.peers-bridge/"${shellQuote(`${bot.peerId}.env`)}
+mkdir -p "$HOME/.peers-bridge"
+if [ ! -s "$BOT_ENV" ]; then
+  KEY="$(curl -fsS -X POST "$HUB/api/pairing/claim" -H 'Content-Type: application/json' -d '{"code":"${bot.code}"}' | sed -n 's/.*"broker_auth":"\(ohb_pt_[A-Za-z0-9_-]*\)".*/\1/p')"
+  [ -n "$KEY" ] || { echo ${shellQuote(used)} >&2; exit 1; }
+  (umask 077; printf 'CLAUDE_PEERS_BROKER_URL=%s\nCLAUDE_PEERS_BROKER_AUTH=%s\n' "$HUB" "$KEY" > "$BOT_ENV")
+fi
+sed -n 's/^CLAUDE_PEERS_BROKER_AUTH=\(.*\)/header = "Authorization: Bearer \1"/p' "$BOT_ENV" | curl -fsSL --config - "$HUB/api/bundle/install.sh" -o "$BOT_ENV.install"
+PEERS_ENV_FILE="$BOT_ENV" sh "$BOT_ENV.install"
+rm -f "$BOT_ENV.install"
+PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")"
+exec "$PEERS_BIN" connect --env-file "$BOT_ENV" --headless auto --name ${shellQuote(bot.alias)} --setup-mcp
+)`;
 }
 
 const TRI_KEYS = ["mcp", "cmd", "alwaysOn", "secretStore", "scheduled", "multiBot"] as const;

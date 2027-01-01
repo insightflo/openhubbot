@@ -10,7 +10,9 @@ import itertools
 import json
 import os
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tests import test_peer_tokens
@@ -168,6 +170,9 @@ class BotDiscoveryRouteTests(unittest.TestCase):
             own = guide["action"] in ("register", "run_command")
             self.assertEqual(guide["action_step"] >= 0, own, product)
             self.assertLess(guide["action_step"], len(guide["steps"]))
+            # Only a host that registers bots by itself is given the hub token.
+            carries = {"cli": "one_time_code", "openbot": "hub_token", "hermes": "hub_token"}
+            self.assertEqual(guide["credential"], carries.get(guide["command"], ""))
 
     def test_unreadable_and_secret_replies(self) -> None:
         found = self.find(reply=REPLIES["no form"])
@@ -217,6 +222,75 @@ class ConfiguredAddressTests(unittest.TestCase):
         status, found = self.req("POST", "/api/bot-discovery", {"answers": {"product": "Claude"}})
         self.assertEqual(status, 200)
         self.assertIn("https://hub.example.test/mcp", [step["code"] for step in found["guide"]["steps"]])
+
+
+@unittest.skipIf(os.name == "nt", "the command is for a POSIX shell")
+class OneTimeCommandTests(unittest.TestCase):
+    """Runs the command a person pastes, with a stand-in for the downloaded `peers` program."""
+
+    tearDownClass = classmethod(test_peer_tokens.PeerTokenTests.tearDownClass.__func__)
+    req = classmethod(test_peer_tokens.PeerTokenTests.req.__func__)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.files = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.files.cleanup)
+        programs = Path(cls.files.name, "programs")
+        programs.mkdir()
+        for name in ("peers-darwin-amd64", "peers-darwin-arm64", "peers-linux-amd64", "peers-linux-arm64"):
+            program = programs / name
+            program.write_text('#!/bin/sh\n[ "$1" = connect ] && echo "$@" >> "$HOME/ran"\nexit 0\n')
+            program.chmod(0o755)
+        with mock.patch.dict(os.environ, {"CLAUDE_PEERS_BIN_DIR": str(programs)}):
+            test_peer_tokens.PeerTokenTests.setUpClass.__func__(cls)
+
+    def run_in(self, home: Path, command: str) -> subprocess.CompletedProcess:
+        home.mkdir(exist_ok=True)
+        return subprocess.run(
+            ["sh", "-c", command], env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
+        )
+
+    def test_it_connects_one_bot_once_and_leaves_the_rest_alone(self) -> None:
+        status, bot = self.req("POST", "/api/peers", {
+            "alias": "맥 비서", "role": "cli", "kind": "service",
+            "service_config": {"adapter": "mcp", "provider": "cli"},
+        })
+        self.assertIn(status, (200, 201), bot)
+        status, made = self.req("POST", f"/api/peers/{bot['id']}/pairing", {"adapter_kind": "cli_sse"})
+        self.assertEqual(status, 201, made)
+        command = made["connect_command"]
+        self.assertNotIn(self.hub_token, command)
+        self.assertNotRegex(command, r"ohb_pt_[A-Za-z0-9]{20}")
+
+        home = Path(self.files.name, "home")
+        (home / ".peers-bridge").mkdir(parents=True)
+        other = home / ".peers-bridge" / "hub.env"
+        other.write_text("CLAUDE_PEERS_BROKER_URL=http://another.test\n")
+        for starts in (1, 2):  # The second time it only starts the bot again.
+            done = self.run_in(home, command)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len((home / "ran").read_text().splitlines()), starts)
+        own = home / ".peers-bridge" / f"{bot['id']}.env"
+        self.assertIn(f"connect --env-file {own} --headless auto --name 맥 비서 --setup-mcp", (home / "ran").read_text())
+        self.assertEqual(own.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(other.read_text(), "CLAUDE_PEERS_BROKER_URL=http://another.test\n")
+        self.assertEqual(sorted(f.name for f in own.parent.glob("*")), sorted([own.name, "hub.env"]))
+
+        token = own.read_text().split("CLAUDE_PEERS_BROKER_AUTH=")[1].strip()
+        self.assertTrue(token.startswith("ohb_pt_"))
+        self.assertEqual(self.req("GET", "/api/peers", token=token)[0], 200)
+        self.assertEqual(self.req("POST", "/api/peers", {"alias": "x"}, token=token)[0], 403)
+
+        elsewhere = self.run_in(Path(self.files.name, "elsewhere"), command)
+        self.assertNotEqual(elsewhere.returncode, 0)
+        self.assertIn("앱에서 새로 만들어 주세요", elsewhere.stderr)
+        self.assertFalse(Path(self.files.name, "elsewhere", "ran").exists())
+
+    def test_other_ways_to_pair_are_as_before(self) -> None:
+        _, bot = self.req("POST", "/api/peers", {"alias": "cloud", "role": "muse"})
+        status, made = self.req("POST", f"/api/peers/{bot['id']}/pairing", {})
+        self.assertEqual(status, 201)
+        self.assertNotIn("connect_command", made)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,10 @@ class _AddBotSheetState extends State<_AddBotSheet> {
   bool _busy = false;
   String? _error;
 
+  /// The bot registered for a command of its own, and that command.
+  PeerInfo? _made;
+  ({String command, int minutes})? _once;
+
   /// The box copied last, so that its button can say so.
   String? _copied;
 
@@ -152,12 +156,56 @@ class _AddBotSheetState extends State<_AddBotSheet> {
     _answers.clear();
     _replyCtrl.clear();
     _found = null;
+    _made = null;
+    _once = null;
     _open(_AddBotView.ask);
   }
 
   Future<void> _copy(String id, String text) async {
     await Clipboard.setData(ClipboardData(text: text));
     if (mounted) setState(() => _copied = id);
+  }
+
+  /// Registers the bot and gets a command that holds a code for it alone. Asked
+  /// again, it only makes a new command for the same bot.
+  Future<void> _makeCommand() async {
+    final alias = _nameCtrl.text.trim();
+    if (alias.isEmpty) {
+      setState(
+        () => _error = s.t('봇 이름을 입력해 주세요.', 'Please enter a bot name.'),
+      );
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _once = null;
+      _copied = null;
+    });
+    try {
+      final bot =
+          _made ??
+          await widget.controller.createMcpBot(alias: alias, role: 'cli');
+      _made = bot;
+      final once = await widget.controller.createConnectCommand(
+        bot.id,
+        lang: s.languageCode,
+      );
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _once = once;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = s.t(
+          '연결 명령을 만들지 못했어요: $e',
+          'Could not make the connect command: $e',
+        );
+      });
+    }
   }
 
   Future<void> _register(BotGuide guide) async {
@@ -460,7 +508,7 @@ class _AddBotSheetState extends State<_AddBotSheet> {
           ),
         ],
         if (index == guide.actionStep) ...[
-          const SizedBox(height: 8),
+          const SizedBox(height: 14),
           ..._buildGuideAction(theme, guide),
         ],
         const SizedBox(height: 14),
@@ -476,53 +524,114 @@ class _AddBotSheetState extends State<_AddBotSheet> {
   }
 
   /// What is done on this phone: registering the bot, or copying its command.
-  List<Widget> _buildGuideAction(ThemeData theme, BotGuide guide) {
-    final command = _connectCommand(guide, includeToken: true);
-    final shown = _connectCommand(guide, includeToken: false);
-    final runs = guide.action == BotGuideAction.runCommand;
+  List<Widget> _buildGuideAction(ThemeData theme, BotGuide guide) => [
+    TextField(
+      key: const ValueKey('add-bot-guide-name-field'),
+      controller: _nameCtrl,
+      enabled: !_busy && _made == null,
+      onChanged: (_) => setState(() {
+        _error = null;
+        _copied = null;
+      }),
+      decoration: InputDecoration(
+        labelText: s.t('봇 이름 (한글 가능)', 'Bot Name'),
+      ),
+    ),
+    const SizedBox(height: 10),
+    if (guide.action == BotGuideAction.register)
+      _primary(
+        'add-bot-guide-register-btn',
+        s.t('등록하고 연결 글 받기', 'Register and get the setup text'),
+        () => unawaited(_register(guide)),
+      )
+    else if (guide.usesHubToken || !_hubHasToken)
+      ..._buildHubTokenCommand(theme, guide)
+    else
+      ..._buildOneTimeCommand(theme),
+  ];
+
+  bool get _hubHasToken =>
+      (widget.controller.activeHub?.token.trim() ?? '').isNotEmpty;
+
+  /// For one bot: the command trades a code for a token that is good for this
+  /// bot only.
+  List<Widget> _buildOneTimeCommand(ThemeData theme) {
+    final once = _once;
+    if (once == null) {
+      return [
+        _muted(
+          theme,
+          s.t(
+            '이 봇만 쓰는 1회용 명령을 만들어요. 허브 전체 토큰은 넣지 않아요.',
+            'Makes a one-time command for this bot only. It never holds the hub token.',
+          ),
+        ),
+        const SizedBox(height: 10),
+        _primary(
+          'add-bot-make-command-btn',
+          s.t('연결 명령 만들기', 'Make the connect command'),
+          () => unawaited(_makeCommand()),
+        ),
+      ];
+    }
     return [
-      TextField(
-        key: const ValueKey('add-bot-guide-name-field'),
-        controller: _nameCtrl,
-        enabled: !_busy,
-        onChanged: (_) => setState(() {
-          _error = null;
-          _copied = null;
-        }),
-        decoration: InputDecoration(
-          labelText: s.t('봇 이름 (한글 가능)', 'Bot Name'),
+      _CopyBox(s: s, id: 'command', text: once.command, maxLines: 4),
+      const SizedBox(height: 4),
+      _muted(
+        theme,
+        s.t(
+          '${once.minutes}분 안에 컴퓨터 한 대에서만 쓸 수 있어요.',
+          'Works on one computer, within ${once.minutes} minutes.',
         ),
       ),
       const SizedBox(height: 10),
-      if (runs) ...[
-        _CopyBox(s: s, id: 'command', text: shown),
-        // A hub without a token has nothing to hide.
-        if (shown != command) ...[
-          const SizedBox(height: 4),
-          _muted(
-            theme,
-            s.t(
-              '화면에는 허브 토큰을 가렸어요. 복사하면 들어가요.',
-              'The hub token is hidden here and included when you copy.',
-            ),
-          ),
-        ],
-        const SizedBox(height: 10),
-        _primary(
-          'add-bot-copy-command-btn',
-          _copied == 'command'
-              ? s.t('복사했어요', 'Copied')
-              : s.t('연결 명령 복사', 'Copy the connect command'),
-          () => _copy('command', command),
-        ),
-      ] else
-        _primary(
-          'add-bot-guide-register-btn',
-          s.t('등록하고 연결 글 받기', 'Register and get the setup text'),
-          () => unawaited(_register(guide)),
-        ),
+      _copyCommand(once.command, s.t('연결 명령 복사', 'Copy the connect command')),
+      _link(
+        'add-bot-remake-command-btn',
+        s.t('시간이 지났으면 새로 만들기', 'Make a new one if it ran out'),
+        () => unawaited(_makeCommand()),
+      ),
     ];
   }
+
+  /// For a host that registers bots by itself, which still takes the hub token.
+  List<Widget> _buildHubTokenCommand(ThemeData theme, BotGuide guide) {
+    final command = _connectCommand(guide, includeToken: true);
+    final shown = _connectCommand(guide, includeToken: false);
+    return [
+      _CopyBox(s: s, id: 'command', text: shown),
+      // A hub without a token has nothing to guard.
+      if (_hubHasToken) ...[
+        const SizedBox(height: 8),
+        Text(
+          s.t(
+            '본인만 쓰는 컴퓨터에서만 실행하세요. 복사한 명령에는 허브 전체를 관리하는 토큰이 들어가요. 화면에는 가렸어요.',
+            'Run it only on a computer that is yours alone. The copied command holds the token that controls the whole hub. It is hidden here.',
+          ),
+          key: const ValueKey('add-bot-own-computer-notice'),
+          style: TextStyle(
+            fontSize: 12.5,
+            height: 1.4,
+            fontWeight: FontWeight.w600,
+            color: AppColors.amberTextFor(theme.brightness),
+          ),
+        ),
+      ],
+      const SizedBox(height: 10),
+      _copyCommand(
+        command,
+        _hubHasToken
+            ? s.t('내 컴퓨터용 명령 복사', 'Copy for my own computer')
+            : s.t('연결 명령 복사', 'Copy the connect command'),
+      ),
+    ];
+  }
+
+  Widget _copyCommand(String command, String label) => _primary(
+    'add-bot-copy-command-btn',
+    _copied == 'command' ? s.t('복사했어요', 'Copied') : label,
+    () => _copy('command', command),
+  );
 }
 
 /// Text to take somewhere else, with its own copy button when [onCopy] is set.

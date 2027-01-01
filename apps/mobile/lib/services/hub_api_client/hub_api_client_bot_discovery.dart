@@ -14,4 +14,24 @@ extension HubApiClientBotDiscovery on HubApiClient {
       body: {'reply': reply, 'answers': answers, 'lang': lang},
     ),
   );
+
+  /// The command that connects one registered bot from its own computer. It
+  /// works once, for [minutes], and holds no token.
+  Future<({String command, int minutes})> createConnectCommand(
+    String peerId, {
+    required String lang,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/peers/${Uri.encodeComponent(peerId)}/pairing',
+      body: {'adapter_kind': 'cli_sse', 'lang': lang},
+    );
+    final command = (data['connect_command'] ?? '').toString();
+    final seconds = data['expires_in_sec'];
+    if (command.isEmpty) throw HubApiException('no connect_command');
+    return (
+      command: command,
+      minutes: seconds is num ? (seconds / 60).floor() : 30,
+    );
+  }
 }

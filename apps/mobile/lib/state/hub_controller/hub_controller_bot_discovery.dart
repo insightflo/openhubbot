@@ -11,4 +11,13 @@ extension HubControllerBotDiscoveryExt on HubController {
     if (c == null || isDemoMode) return null;
     return c.discoverBot(reply: reply, answers: answers, lang: lang);
   }
+
+  Future<({String command, int minutes})> createConnectCommand(
+    String peerId, {
+    required String lang,
+  }) {
+    final c = _client;
+    if (c == null) throw HubApiException('허브에 연결되지 않았습니다.');
+    return c.createConnectCommand(peerId, lang: lang);
+  }
 }
