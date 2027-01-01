@@ -1047,7 +1047,7 @@ function maybeEnqueuePersistentRoutineFailureAlert(
     saved.retry_skipped_reason === "side_effects_present"
       ? `부작용 도구(${saved.run.side_effect_actions.join(", ") || "mutating"}) 실행으로 자동 재시도 생략`
       : saved.retry_skipped_reason === "unknown_side_effects"
-        ? "부작용 여부 미확인(구버전 사이드카)으로 자동 재시도 생략"
+        ? "부작용 여부 미확인(응답 유실/구버전 사이드카)으로 자동 재시도 생략"
         : `연속 ${saved.routine.consecutive_failures}회 실패 (재시도 소진)`;
   const flags: string[] = [];
   if (saved.run.timed_out) flags.push("타임아웃");
@@ -1378,6 +1378,18 @@ async function executeAndRecordHubBotRoutine(
           ? rustResult.error
           : `HTTP ${rustResult.status}${typeof rustResult.data?.summary === "string" && rustResult.data.summary ? ` (${rustResult.data.summary})` : ""}`;
         const isPreExecSkip = isSafePreExecFallback;
+        const isPreConnectTransportRefusal =
+          !rustResult.ok
+          && rustResult.status === 0
+          && (rustResult.error === "json_encode_failed"
+            || /econnrefused|connectionrefused|unable to connect|enotfound|ehostunreach|eaddrnotavail/i.test(rustResult.error));
+        const isConfirmedZeroSideEffects =
+          isPreConnectTransportRefusal
+          || rustResult.status === 404
+          || rustResult.status === 405
+          || rustResult.status === 501
+          || rustResult.status === 503
+          || (rustResult.ok && rustResult.data?.ok === false && rustResult.data?.started === false);
         console.warn(`[hubbot] rust /internal/routine-run ${isPreExecSkip ? "unavailable (no ts fallback)" : "aborted without retry"} for routine #${id}: ${reason}`);
         outcome = {
           status: "error",
@@ -1388,9 +1400,11 @@ async function executeAndRecordHubBotRoutine(
             : `Rust 루틴 응답 지연/중단(중복 방지를 위해 재실행 생략): ${reason}`,
           timed_out: !isPreExecSkip && !rustResult.ok && rustResult.error.startsWith("timeout after "),
           partial_result: false,
-          // Pre-exec skips never started sidecar tools; mid-flight aborts stay
-          // fail-closed (`has_side_effects` omitted with non-empty `actions`).
-          ...(isPreExecSkip ? { has_side_effects: false, side_effect_actions: [] } : {}),
+          // Only genuine pre-execution refusals (`started: false`, ECONNREFUSED,
+          // 404/405/501/503) confirm zero side effects; mid-flight timeouts and
+          // ambiguous disconnects (e.g. ECONNRESET) omit `has_side_effects` so
+          // the store fails closed and never schedules early auto-retry.
+          ...(isConfirmedZeroSideEffects ? { has_side_effects: false, side_effect_actions: [] } : {}),
         };
       }
     } else {

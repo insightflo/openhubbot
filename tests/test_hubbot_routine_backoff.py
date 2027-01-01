@@ -507,12 +507,36 @@ class RoutineBackoffBrokerTests(unittest.TestCase):
         self.assertEqual(res_legacy["routine"]["retry_count"], 0)
         self.assertGreaterEqual(res_legacy["routine"]["next_run_at"], base_ts + 200 * 60_000)
 
-        # Both emitted deduplicated blocker alerts in hubbot_briefing_items.
+        # Case 3: Broker HTTP timeout / crashing sidecar omits has_side_effects WITH actions=[] ->
+        # STILL FAIL-CLOSED! Never auto-retry when zero side effects is not explicitly confirmed.
+        r_empty_unknown = self.create_routine("응답 유실 루틴", interval_minutes=240)
+        res_empty_unknown = self.record_run(
+            r_empty_unknown["id"],
+            {
+                "trigger": "schedule",
+                "status": "error",
+                "summary": "broker http timeout after sidecar started",
+                "actions": [],
+                "timed_out": True,
+                "started_at": base_ts - 5_000,
+                "finished_at": base_ts,
+                "slot_key": "empty-unknown-1",
+            },
+        )
+        self.assertFalse(res_empty_unknown.get("retry_scheduled", False), res_empty_unknown)
+        self.assertEqual(res_empty_unknown.get("retry_skipped_reason"), "unknown_side_effects")
+        self.assertTrue(res_empty_unknown.get("persistent_failure_alert_needed"), res_empty_unknown)
+        self.assertEqual(res_empty_unknown["routine"]["retry_count"], 0)
+        self.assertGreaterEqual(res_empty_unknown["routine"]["next_run_at"], base_ts + 200 * 60_000)
+
+        # All three emitted deduplicated blocker alerts in hubbot_briefing_items.
         alerts = {item["dedup_key"]: item for item in self.pending_briefing_items()}
         self.assertIn(f"routine:persistent_failure:{r_se['id']}:2026-04-20", alerts)
         self.assertIn(f"routine:persistent_failure:{r_legacy['id']}:2026-04-20", alerts)
+        self.assertIn(f"routine:persistent_failure:{r_empty_unknown['id']}:2026-04-20", alerts)
         self.assertIn("send_message_to_bot", alerts[f"routine:persistent_failure:{r_se['id']}:2026-04-20"]["summary"])
         self.assertIn("구버전 사이드카", alerts[f"routine:persistent_failure:{r_legacy['id']}:2026-04-20"]["summary"])
+        self.assertIn("부작용 여부 미확인", alerts[f"routine:persistent_failure:{r_empty_unknown['id']}:2026-04-20"]["summary"])
 
 
 if __name__ == "__main__":

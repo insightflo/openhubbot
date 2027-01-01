@@ -167,7 +167,7 @@ export interface RecordRoutineRunInput {
   slot_key?: string | null;
   timed_out?: boolean;
   partial_result?: boolean;
-  /** Explicitly confirmed side-effect flag; omitted/undefined is fail-closed when actions are non-empty. */
+  /** Explicitly confirmed side-effect flag; omitted/undefined always fails closed (no early auto-retry). */
   has_side_effects?: boolean;
   side_effect_actions?: string[];
 }
@@ -1583,8 +1583,9 @@ export class HubBotRoutinesStore {
           nextRunAt = normalNextRunAt;
           retrySkippedReason = "side_effects_present";
           persistentFailureAlertNeeded = true;
-        } else if (explicitHasSideEffects === undefined && actions.length > 0) {
-          // Fail-closed for legacy sidecars that omit `has_side_effects` when actions ran.
+        } else if (explicitHasSideEffects !== false) {
+          // Fail-closed whenever `has_side_effects` is not explicitly confirmed false
+          // (e.g., broker HTTP timeout, crashing transport, or legacy sidecar even with `actions: []`).
           nextRetry = 0;
           nextRunAt = normalNextRunAt;
           retrySkippedReason = "unknown_side_effects";
