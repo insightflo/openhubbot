@@ -1,5 +1,6 @@
 import 'dart:convert';
 import '../state/notify_policy.dart';
+export 'ceo_decision_models.dart';
 part 'hub_models/hubbot_decision_and_ops_models.dart';
 part 'hub_models/vault_admin_key_models.dart';
 part 'hub_models/voice_config_models.dart';
@@ -4498,7 +4499,7 @@ class HubBotTestResult {
 }
 
 class HubSnapshot {
-  const HubSnapshot({required this.peers, required this.recentMessages, required this.rooms, required this.tasks, required this.taskCounts, required this.autoTaskEnabled, this.approvals = const [], this.pendingApprovalsCount = 0, this.hubbot, this.schedulesSummary, this.eventSeq, this.alertMessageIds});
+  const HubSnapshot({required this.peers, required this.recentMessages, required this.rooms, required this.tasks, required this.taskCounts, required this.autoTaskEnabled, this.approvals = const [], this.pendingApprovalsCount = 0, this.hubbot, this.schedulesSummary, this.eventSeq, this.alertMessageIds, this.ceoDecisionsCount, this.ceoOpsIssuesCount, this.ceoDecisionsRevision});
 
   final List<PeerInfo> peers;
   final List<ChatMessage> recentMessages;
@@ -4520,6 +4521,9 @@ class HubSnapshot {
   final int? eventSeq;
   /// `snapshot.hub.alert_message_ids`; `null` when absent (legacy hubs).
   final Set<int>? alertMessageIds;
+  final int? ceoDecisionsCount;
+  final int? ceoOpsIssuesCount;
+  final String? ceoDecisionsRevision;
 
   factory HubSnapshot.fromJson(Map<String, dynamic> json) {
     final rawPeers = (json['peers'] as List? ?? const [])
@@ -4583,6 +4587,9 @@ class HubSnapshot {
           : null,
       eventSeq: (json['event_seq'] as num?)?.toInt(),
       alertMessageIds: parseAlertMessageIds(json),
+      ceoDecisionsCount: (json['ceo_decisions_count'] as num?)?.toInt(),
+      ceoOpsIssuesCount: (json['ceo_ops_issues_count'] as num?)?.toInt(),
+      ceoDecisionsRevision: _stringOrNull(json['ceo_decisions_revision']),
     );
   }
 }

@@ -535,3 +535,417 @@
             "post-mutation read must reflect fresh broker state: {post_mutation_fresh}"
         );
     }
+
+    #[tokio::test]
+    async fn routine_mid_loop_hung_llm_cut_off_by_per_call_timeout_and_synthesizes() {
+        // Reproduces real A1 Job #1907 on reduced time scale:
+        // Budget = 900ms, synthesis_reserve = 225ms, max_single_call = 220ms.
+        // Round 0 returns `list_tasks` immediately; round 1 hangs for 3000ms
+        // and MUST be cut off at ~220ms BEFORE eating into synthesis_reserve,
+        // then cleanly complete synthesis within budget with partial_result=true.
+        let (llm_base, recorded_requests, llm_task) = start_delayed_llm_server(vec![
+            (
+                Duration::ZERO,
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (
+                Duration::from_millis(3_000),
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (
+                Duration::ZERO,
+                openai_response_text("부분 수집 근거(배포 점검 1건)로 즉시 요약 완료."),
+            ),
+        ])
+        .await;
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": [], "tasks": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [{"id": 201, "title": "승인카드 점검", "status": "in_progress"}],
+                        "counts": {"in_progress": 1}
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 9401}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let started = std::time::Instant::now();
+        let resp = engine
+            .execute_routine_turn_with_limits(
+                RoutineRunRequest {
+                    routine: routine_fixture(
+                        10,
+                        "승인카드 수거 점검",
+                        "승인 대기 카드를 점검해줘",
+                        "always",
+                        false,
+                    ),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("{llm_base}/v1"))),
+                    timeout_ms: Some(300_000),
+                },
+                Duration::from_millis(900),
+                220,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        llm_task.abort();
+
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "per-call timeout must cut off hung round before outer deadline, took {elapsed:?}"
+        );
+        assert!(resp.ok, "synthesis after mid-loop cutoff must succeed: {resp:?}");
+        assert_eq!(resp.status, "ok");
+        assert!(resp.posted);
+        assert!(resp.partial_result, "mid-loop cutoff must mark partial_result: {resp:?}");
+        assert!(!resp.timed_out, "completed synthesis must not mark timed_out: {resp:?}");
+        assert!(!resp.has_side_effects);
+        assert!(resp.side_effect_actions.is_empty());
+        assert!(resp.summary.contains("부분 수집 근거"), "{resp:?}");
+
+        let llm_reqs = recorded_requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(
+            llm_reqs.len(),
+            3,
+            "expected round 0 + timed-out round 1 + synthesis call"
+        );
+        assert_anthropic_wire_has_no_tool_blocks(&llm_reqs[2]);
+        let synth_wire = llm_reqs[2].to_string();
+        assert!(synth_wire.contains("승인카드 점검"), "{synth_wire}");
+        assert!(synth_wire.contains(ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION), "{synth_wire}");
+
+        let job = engine
+            .pool()
+            .get_job(resp.job_id.expect("routine job id"))
+            .expect("get job")
+            .expect("job row");
+        let trace = job.trace.expect("job trace");
+        assert!(
+            trace
+                .spans
+                .iter()
+                .any(|span| span.label == "routine-tool-round-timeout" && span.status == "warning"),
+            "non-fatal round timeout warning span must be recorded: {trace:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_multi_round_latency_stops_before_synthesis_reserve_and_completes() {
+        // Reproduces real A1 Job #1928 on reduced time scale:
+        // Budget = 1000ms, synthesis_reserve = 250ms, min_tool_call_window = 66ms.
+        // Rounds 0, 1, 2 accumulate ~700ms so < (synthesis_reserve + min_tool_call_window)
+        // remains. Round 3 MUST NOT start another tool round and MUST synthesize
+        // cleanly using the full synthesis reserve.
+        let (llm_base, recorded_requests, llm_task) = start_delayed_llm_server(vec![
+            (
+                Duration::from_millis(230),
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (
+                Duration::from_millis(230),
+                openai_response_tool(&[("list_bot_schedules", json!({}))]),
+            ),
+            (
+                Duration::from_millis(240),
+                openai_response_tool(&[("list_tasks", json!({"status": "review"}))]),
+            ),
+            (
+                Duration::from_millis(40),
+                openai_response_text("다중 라운드 누적 지연 후 예약 합성 완료."),
+            ),
+        ])
+        .await;
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": [], "tasks": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [{"id": 202, "title": "리뷰 대기 태스크", "status": "review"}],
+                        "counts": {"review": 1}
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+                (200, json!({"ok": true, "schedules": []}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 9402}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn_with_limits(
+                RoutineRunRequest {
+                    routine: routine_fixture(
+                        11,
+                        "다중 라운드 누적 점검",
+                        "태스크와 일정을 점검해줘",
+                        "always",
+                        false,
+                    ),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("{llm_base}/v1"))),
+                    timeout_ms: Some(300_000),
+                },
+                Duration::from_millis(1_000),
+                500,
+            )
+            .await;
+        llm_task.abort();
+
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.status, "ok");
+        assert!(resp.posted);
+        assert!(resp.partial_result, "deadline wrap-up must set partial_result: {resp:?}");
+        assert!(!resp.timed_out);
+        assert!(!resp.has_side_effects);
+        assert!(resp.summary.contains("다중 라운드 누적 지연 후 예약 합성 완료."), "{resp:?}");
+
+        let llm_reqs = recorded_requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert_eq!(llm_reqs.len(), 4, "3 tool rounds + 1 synthesis-only round");
+        assert_anthropic_wire_has_no_tool_blocks(&llm_reqs[3]);
+        assert!(llm_reqs[3].to_string().contains(ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION));
+    }
+
+    #[tokio::test]
+    async fn routine_synthesis_timeout_and_round0_timeout_return_explicit_error_without_posting() {
+        // Case A: Round 0 hangs past per-call cap with 0 evidence.
+        let (llm_base_a, _reqs_a, llm_task_a) = start_delayed_llm_server(vec![(
+            Duration::from_millis(3_000),
+            openai_response_text("never returned"),
+        )])
+        .await;
+        let broker_a = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true, "message_id": 9403}))
+            }
+        })
+        .await;
+        let (engine_a, _dir_a) = test_engine(broker_a.base_url.clone()).await;
+        let resp_a = engine_a
+            .execute_routine_turn_with_limits(
+                RoutineRunRequest {
+                    routine: routine_fixture(12, "라운드0 타임아웃", "점검", "always", false),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("{llm_base_a}/v1"))),
+                    timeout_ms: Some(300_000),
+                },
+                Duration::from_millis(450),
+                120,
+            )
+            .await;
+        llm_task_a.abort();
+
+        assert!(!resp_a.ok, "{resp_a:?}");
+        assert_eq!(resp_a.status, "error");
+        assert!(resp_a.timed_out, "{resp_a:?}");
+        assert!(!resp_a.partial_result, "{resp_a:?}");
+        assert!(!resp_a.posted);
+        assert!(!resp_a.notified);
+        assert!(!resp_a.has_side_effects);
+        assert!(resp_a.summary.contains("deadline exceeded"), "{resp_a:?}");
+        assert!(
+            !broker_a
+                .requests()
+                .iter()
+                .any(|req| req.path == "/api/hubbot/internal/post"),
+            "round-0 timeout must never post a normal chat message"
+        );
+
+        // Case B: Round 0 gathers read-only evidence, round 1 hangs (cut off),
+        // then final synthesis itself hangs past remaining budget - save reserve.
+        let (llm_base_b, _reqs_b, llm_task_b) = start_delayed_llm_server(vec![
+            (
+                Duration::ZERO,
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (
+                Duration::from_millis(3_000),
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (
+                Duration::from_millis(3_000),
+                openai_response_text("never finishes synthesis"),
+            ),
+        ])
+        .await;
+        let broker_b = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [{"id": 203, "title": "점검 항목", "status": "queued"}]}))
+            } else {
+                (200, json!({"ok": true, "message_id": 9404}))
+            }
+        })
+        .await;
+        let (engine_b, _dir_b) = test_engine(broker_b.base_url.clone()).await;
+        let resp_b = engine_b
+            .execute_routine_turn_with_limits(
+                RoutineRunRequest {
+                    routine: routine_fixture(13, "합성 타임아웃", "점검", "always", false),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("{llm_base_b}/v1"))),
+                    timeout_ms: Some(300_000),
+                },
+                Duration::from_millis(500),
+                140,
+            )
+            .await;
+        llm_task_b.abort();
+
+        assert!(!resp_b.ok, "{resp_b:?}");
+        assert_eq!(resp_b.status, "error");
+        assert!(resp_b.timed_out, "{resp_b:?}");
+        assert!(resp_b.partial_result, "gathered evidence must set partial_result=true: {resp_b:?}");
+        assert!(!resp_b.posted);
+        assert!(!resp_b.notified);
+        assert!(!resp_b.has_side_effects);
+        assert!(resp_b.summary.contains("deadline exceeded"), "{resp_b:?}");
+        assert!(resp_b.summary.contains("synthesis_llm_timeout"), "{resp_b:?}");
+        assert!(
+            !broker_b
+                .requests()
+                .iter()
+                .any(|req| req.path == "/api/hubbot/internal/post"),
+            "synthesis timeout must never post a normal chat message"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_side_effect_tracking_separates_readonly_vs_mutating_even_on_timeout() {
+        // Case A: Read-only tool -> has_side_effects=false, side_effect_actions=[].
+        let (llm_ro_base, _ro_reqs, llm_ro_task) = start_delayed_llm_server(vec![
+            (
+                Duration::ZERO,
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (Duration::ZERO, openai_response_text("읽기 전용 점검 완료.")),
+        ])
+        .await;
+        let broker_ro = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": []}))
+            } else {
+                (200, json!({"ok": true, "message_id": 9405}))
+            }
+        })
+        .await;
+        let (engine_ro, _dir_ro) = test_engine(broker_ro.base_url.clone()).await;
+        let resp_ro = engine_ro
+            .execute_routine_turn_with_budget(
+                RoutineRunRequest {
+                    routine: routine_fixture(14, "읽기 전용 점검", "점검", "always", false),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("{llm_ro_base}/v1"))),
+                    timeout_ms: Some(30_000),
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        llm_ro_task.abort();
+
+        assert!(resp_ro.ok, "{resp_ro:?}");
+        assert!(!resp_ro.has_side_effects);
+        assert!(resp_ro.side_effect_actions.is_empty());
+        assert!(!resp_ro.timed_out);
+        assert!(!resp_ro.partial_result);
+
+        // Case B: Mutating tool (`upsert_bot_schedule`) followed by timeout ->
+        // has_side_effects=true and side_effect_actions=["upsert_bot_schedule"]
+        // MUST be preserved on the timeout response so broker never auto-retries.
+        let (llm_mut_base, _mut_reqs, llm_mut_task) = start_delayed_llm_server(vec![
+            (
+                Duration::ZERO,
+                openai_response_tool(&[(
+                    "upsert_bot_schedule",
+                    json!({
+                        "bot_id": "bot-1",
+                        "theme": "점검",
+                        "title": "부작용 추적 테스트 일정",
+                        "why": "부작용 기록 검증",
+                        "scheduled_at": "2026-12-18T09:00:00+09:00"
+                    }),
+                )]),
+            ),
+            (
+                Duration::from_millis(3_000),
+                openai_response_tool(&[("list_tasks", json!({}))]),
+            ),
+            (
+                Duration::from_millis(3_000),
+                openai_response_text("never finishes"),
+            ),
+        ])
+        .await;
+        let broker_mut = MockHttpServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/hubbot/internal/context") => (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "bot-1", "name": "Alpha", "kind": "agent", "status": "online"}],
+                        "schedules": []
+                    }),
+                ),
+                ("POST", "/api/schedules") => (
+                    200,
+                    json!({"ok": true, "schedule": {"id": 99, "title": "부작용 추적 테스트 일정"}}),
+                ),
+                _ => (200, json!({"ok": true})),
+            }
+        })
+        .await;
+        let (engine_mut, _dir_mut) = test_engine(broker_mut.base_url.clone()).await;
+        let resp_mut = engine_mut
+            .execute_routine_turn_with_limits(
+                RoutineRunRequest {
+                    routine: routine_fixture(15, "부작용 후 타임아웃", "일정 등록", "always", true),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("{llm_mut_base}/v1"))),
+                    timeout_ms: Some(300_000),
+                },
+                Duration::from_millis(500),
+                140,
+            )
+            .await;
+        llm_mut_task.abort();
+
+        assert!(!resp_mut.ok, "{resp_mut:?}");
+        assert_eq!(resp_mut.status, "error");
+        assert!(resp_mut.timed_out, "{resp_mut:?}");
+        assert!(resp_mut.partial_result, "{resp_mut:?}");
+        assert!(resp_mut.has_side_effects, "{resp_mut:?}");
+        assert_eq!(resp_mut.side_effect_actions.len(), 1, "{resp_mut:?}");
+        assert!(
+            resp_mut.side_effect_actions[0].starts_with("upsert_bot_schedule"),
+            "{resp_mut:?}"
+        );
+        assert!(resp_mut.summary.contains("side_effects=1"), "{resp_mut:?}");
+    }

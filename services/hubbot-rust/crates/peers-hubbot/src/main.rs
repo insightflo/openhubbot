@@ -192,7 +192,12 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     let internal = Router::new()
         .route("/turn", post(handle_turn))
+        .route("/config", post(handle_sync_config))
         .route("/bot-report", post(handle_bot_report))
+        .route(
+            "/bot-report/{report_message_id}/status",
+            get(handle_bot_report_status),
+        )
         .route("/routine-run", post(handle_routine_run))
         .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/task-status-check", post(handle_task_status_check))
@@ -310,12 +315,83 @@ async fn handle_turn(
     Json(state.engine.handle_turn(request).await)
 }
 
+#[derive(serde::Deserialize)]
+struct SyncConfigPayload {
+    config: hubbot_rig::HubBotConfig,
+}
+
+async fn handle_sync_config(
+    State(state): State<AppState>,
+    Json(payload): Json<SyncConfigPayload>,
+) -> Json<Value> {
+    let usable = state.engine.apply_synced_runtime_config(&payload.config);
+    Json(json!({ "ok": true, "usable": usable }))
+}
+
 async fn handle_bot_report(
     State(state): State<AppState>,
     Json(report): Json<BotReportInput>,
-) -> Json<Value> {
+) -> (StatusCode, Json<Value>) {
     let ack = state.engine.handle_bot_report(report).await;
-    Json(json!({"ok": true, "accepted": ack.accepted, "digested": ack.digested}))
+    let status = StatusCode::from_u16(ack.status_code).unwrap_or(StatusCode::OK);
+    tracing::debug!(
+        status = status.as_u16(),
+        accepted = ack.accepted,
+        digested = ack.digested,
+        staged = ack.staged,
+        duplicate = ack.duplicate,
+        "bot-report ingress acknowledged"
+    );
+    (
+        status,
+        Json(json!({
+            "ok": status.is_success(),
+            "accepted": ack.accepted,
+            "digested": ack.digested,
+            "staged": ack.staged,
+            "duplicate": ack.duplicate,
+            "status": ack.status,
+            "reason": ack.reason,
+        })),
+    )
+}
+
+async fn handle_bot_report_status(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<Value>, Response> {
+    let report_message_id = raw_id
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid report_message_id"))?;
+    let row = state
+        .engine
+        .pool()
+        .lookup_pending_report_by_message_id(report_message_id)
+        .map_err(|error| {
+            tracing::error!(error = %error, report_message_id, "failed to look up pending bot-report status");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "bot_report_status_lookup_failed")
+        })?;
+    match row {
+        Some(entry) => Ok(Json(json!({
+            "ok": true,
+            "found": true,
+            "report_message_id": entry.report_message_id,
+            "status": entry.status,
+            "target_job_id": entry.target_job_id,
+            "drain_attempts": entry.drain_attempts,
+            "reason": entry.reason,
+            "updated_at_ms": entry.updated_at_ms,
+        }))),
+        None => Ok(Json(json!({
+            "ok": true,
+            "found": false,
+            "report_message_id": report_message_id,
+            "status": "not_found",
+        }))),
+    }
 }
 
 async fn handle_routine_run(
@@ -629,6 +705,40 @@ fn job_error_response(error: hubbot_rig::JobsError, fallback: &'static str) -> R
     }
 }
 
+/// Period of the lightweight live pending-inbox reconciler: closes stranded
+/// `queued` inbox rows and drains durably `pending` reports (including
+/// `awaiting_config` rows after credential recovery) without any restart.
+/// Quiet no-op when the inbox has no actionable rows.
+const LIVE_RECONCILE_INTERVAL_MS: u64 = 15_000;
+
+/// Spawn the lightweight live reconciler loop. Every tick runs
+/// [`HubBotEngine::run_live_reconcile_tick`]: stranded-row reconciliation
+/// plus a CAS-claimed drain of the durable pending inbox. Concurrent ticks
+/// and the engine's own config-recovery drain triggers coexist safely —
+/// the SQLite CAS claim guarantees disjoint claim sets.
+fn spawn_live_reconciler(
+    engine: Arc<HubBotEngine>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(LIVE_RECONCILE_INTERVAL_MS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    engine.run_live_reconcile_tick().await;
+                }
+            }
+        }
+        tracing::info!("live pending-inbox reconciler loop stopped");
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -656,6 +766,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.configure_routine_scheduler(routine_interval_ms > 0, routine_interval_ms);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let live_reconciler_task = spawn_live_reconciler(Arc::clone(&engine), shutdown_rx.clone());
+    tracing::info!(
+        interval_ms = LIVE_RECONCILE_INTERVAL_MS,
+        "starting live pending-inbox reconciler loop"
+    );
     let scheduler_task = if routine_interval_ms > 0 {
         tracing::info!(
             interval_ms = routine_interval_ms,
@@ -688,6 +803,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(handle) = scheduler_task {
         let _ = handle.await;
     }
+    live_reconciler_task.abort();
     serve_result?;
     tracing::info!("peers-hubbot rust sidecar stopped");
     Ok(())
@@ -1104,6 +1220,276 @@ mod tests {
         assert_eq!(cleared.status(), 200);
         let cleared_body: Value = cleared.json().await.expect("clear json");
         assert_eq!(cleared_body["ok"], true);
+        task.abort();
+    }
+
+    /// AppState for the G1-B bot-report router tests: a 60s coalesce window
+    /// so no RAM flush timer can fire inside the test window — every
+    /// acknowledgement reflects the ingress decision alone.
+    async fn bot_report_state(broker_url: String, db_path: std::path::PathBuf) -> AppState {
+        let broker = Arc::new(BrokerClient::new(broker_url, HUB_TOKEN).expect("broker"));
+        let engine = HubBotEngine::open(broker, db_path, 3)
+            .expect("engine")
+            .with_report_coalesce_ms(60_000);
+        AppState::new(Arc::new(engine), HUB_TOKEN)
+    }
+
+    /// One `POST /internal/bot-report` payload. `report_message_id` absent
+    /// models the legacy id-less report; `inline_config` embeds the
+    /// credentials in the payload (how an authenticated turn reaches the
+    /// engine).
+    fn bot_report_payload(
+        bot_id: &str,
+        text: &str,
+        report_message_id: Option<i64>,
+        inline_config: Option<Value>,
+    ) -> Value {
+        let mut payload = json!({
+            "bot_id": bot_id,
+            "bot_name": format!("Bot {bot_id}"),
+            "text": text,
+            "origin_room_id": "direct:hubbot",
+            "origin_room_resolved": true,
+        });
+        if let Some(report_message_id) = report_message_id {
+            payload["report_message_id"] = json!(report_message_id);
+        }
+        if let Some(config) = inline_config {
+            payload["config"] = config;
+        }
+        payload
+    }
+
+    /// G1-B HTTP layer — staged ingress answers 202 `digested: false`, the
+    /// duplicate replay of a still-`pending` row answers 202 again, and the
+    /// legacy id-less report with a usable broker config keeps the
+    /// backward-compatible 200 `digested: true` — through the REAL router
+    /// (bearer auth + axum routing + JSON acknowledgement shape).
+    #[tokio::test]
+    async fn router_bot_report_answers_202_staged_202_duplicate_and_200_legacy() {
+        let llm =
+            MockHttpServer::start(|_| MockResponse::json(openai_text("보고를 반영했습니다.")))
+                .await;
+        let llm_url = llm.url("/v1");
+        // The broker serves the full digestion config: the engine cache
+        // stays empty, so no config transition ever triggers the live drain
+        // inside the test window (the 60s coalesce timer never fires either).
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                MockResponse::json(broker_context(&llm_url))
+            } else {
+                MockResponse::json(json!({"ok": true, "message_id": 9_801}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let state = bot_report_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+        let endpoint = format!("{base}/internal/bot-report");
+
+        // Bearer auth still guards the ingestion route.
+        let unauthorized = http
+            .post(&endpoint)
+            .json(&bot_report_payload(
+                "bot-http",
+                "인증 없는 보고",
+                Some(9_101),
+                None,
+            ))
+            .send()
+            .await
+            .expect("unauthorized bot report");
+        assert_eq!(unauthorized.status(), 401);
+
+        // First ingress with a trusted id: durably staged, NOT digested.
+        let staged = http
+            .post(&endpoint)
+            .bearer_auth(HUB_TOKEN)
+            .json(&bot_report_payload(
+                "bot-http",
+                "라우터 202 검증용 최초 보고입니다",
+                Some(9_101),
+                None,
+            ))
+            .send()
+            .await
+            .expect("staged bot report");
+        assert_eq!(staged.status(), 202);
+        let body: Value = staged.json().await.expect("staged ack json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["accepted"], true);
+        assert_eq!(body["staged"], true);
+        assert_eq!(body["digested"], false);
+        assert_eq!(body["duplicate"], false);
+        assert_eq!(body["status"], "pending");
+
+        // Duplicate replay of the still-pending row: 202, never digested.
+        let replay = http
+            .post(&endpoint)
+            .bearer_auth(HUB_TOKEN)
+            .json(&bot_report_payload(
+                "bot-http",
+                "라우터 202 검증용 중복 보고입니다",
+                Some(9_101),
+                None,
+            ))
+            .send()
+            .await
+            .expect("duplicate bot report");
+        assert_eq!(replay.status(), 202);
+        let replay_body: Value = replay.json().await.expect("duplicate ack json");
+        assert_eq!(replay_body["ok"], true);
+        assert_eq!(replay_body["accepted"], true);
+        assert_eq!(replay_body["staged"], true);
+        assert_eq!(replay_body["digested"], false);
+        assert_eq!(replay_body["duplicate"], true);
+        assert_eq!(replay_body["status"], "pending");
+
+        // Legacy id-less report with a usable config: 200 digested: true.
+        let legacy = http
+            .post(&endpoint)
+            .bearer_auth(HUB_TOKEN)
+            .json(&bot_report_payload(
+                "bot-http",
+                "라우터 200 검증용 id 없는 보고입니다",
+                None,
+                None,
+            ))
+            .send()
+            .await
+            .expect("legacy bot report");
+        assert_eq!(legacy.status(), 200);
+        let legacy_body: Value = legacy.json().await.expect("legacy ack json");
+        assert_eq!(legacy_body["ok"], true);
+        assert_eq!(legacy_body["accepted"], true);
+        assert_eq!(legacy_body["staged"], false);
+        assert_eq!(legacy_body["digested"], true);
+        task.abort();
+    }
+
+    /// G1-B HTTP layer — with no usable configuration anywhere: an id-less
+    /// report (nothing durable to stage) is refused 503
+    /// `unstageable_config_absent`, while a trusted-id report is still
+    /// durably staged and answered 202 `awaiting_config`.
+    #[tokio::test]
+    async fn router_bot_report_answers_503_unstageable_and_202_awaiting_config() {
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                MockResponse::json(json!({"config": {}, "peers": [], "recent_messages": []}))
+            } else {
+                MockResponse::json(json!({"ok": true, "message_id": 9_802}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let state = bot_report_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+        let endpoint = format!("{base}/internal/bot-report");
+
+        let unstageable = http
+            .post(&endpoint)
+            .bearer_auth(HUB_TOKEN)
+            .json(&bot_report_payload(
+                "bot-noconf",
+                "설정 없을 때 id 없는 보고입니다",
+                None,
+                None,
+            ))
+            .send()
+            .await
+            .expect("unstageable bot report");
+        assert_eq!(unstageable.status(), 503);
+        let body: Value = unstageable.json().await.expect("unstageable ack json");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["accepted"], false);
+        assert_eq!(body["staged"], false);
+        assert_eq!(body["digested"], false);
+        assert_eq!(body["reason"], "unstageable_config_absent");
+
+        let awaiting = http
+            .post(&endpoint)
+            .bearer_auth(HUB_TOKEN)
+            .json(&bot_report_payload(
+                "bot-await",
+                "설정 복구 대기용 보고입니다",
+                Some(9_201),
+                None,
+            ))
+            .send()
+            .await
+            .expect("awaiting-config bot report");
+        assert_eq!(awaiting.status(), 202);
+        let awaiting_body: Value = awaiting.json().await.expect("awaiting ack json");
+        assert_eq!(awaiting_body["ok"], true);
+        assert_eq!(awaiting_body["accepted"], true);
+        assert_eq!(awaiting_body["staged"], true);
+        assert_eq!(awaiting_body["digested"], false);
+        assert_eq!(awaiting_body["status"], "pending");
+        assert_eq!(awaiting_body["reason"], "awaiting_config");
+        task.abort();
+    }
+
+    /// G1-B HTTP layer — coalesce capacity overflow is an explicit 503
+    /// backpressure refusal (never a false `accepted: true`), checked BEFORE
+    /// staging so the refused report leaves no durable row.
+    #[tokio::test]
+    async fn router_bot_report_answers_503_backpressure_on_capacity_overflow() {
+        let llm =
+            MockHttpServer::start(|_| MockResponse::json(openai_text("보고를 반영했습니다.")))
+                .await;
+        let llm_url = llm.url("/v1");
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                MockResponse::json(broker_context(&llm_url))
+            } else {
+                MockResponse::json(json!({"ok": true, "message_id": 9_803}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let state = bot_report_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+        let endpoint = format!("{base}/internal/bot-report");
+
+        // Ten distinct trusted ids fill MAX_BUFFERED_PER_BOT for one bot.
+        for idx in 1..=10 {
+            let buffered = http
+                .post(&endpoint)
+                .bearer_auth(HUB_TOKEN)
+                .json(&bot_report_payload(
+                    "bot-load",
+                    &format!("라우터 용량 확인 보고 #{idx}"),
+                    Some(9_300 + idx),
+                    None,
+                ))
+                .send()
+                .await
+                .expect("buffered bot report");
+            assert_eq!(buffered.status(), 202, "buffered report #{idx}");
+        }
+        // The eleventh overflows: real 503, nothing staged, nothing accepted.
+        let overflow = http
+            .post(&endpoint)
+            .bearer_auth(HUB_TOKEN)
+            .json(&bot_report_payload(
+                "bot-load",
+                "라우터 용량 초과 보고 #11",
+                Some(9_311),
+                None,
+            ))
+            .send()
+            .await
+            .expect("overflow bot report");
+        assert_eq!(overflow.status(), 503);
+        let body: Value = overflow.json().await.expect("overflow ack json");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["accepted"], false);
+        assert_eq!(body["staged"], false);
+        assert_eq!(body["digested"], false);
+        assert_eq!(body["reason"], "backpressure_capacity");
         task.abort();
     }
 
@@ -1874,5 +2260,124 @@ mod tests {
             seen_tokens.iter().any(|token| token == "claim-token-61"),
             "a renewal heartbeat must carry routine 61's claim token while it executes: {seen_tokens:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn internal_config_sync_requires_bearer_and_enforces_revocation_fence() {
+        let dir = TestTempDir::new();
+        let state = test_state("http://127.0.0.1:9".to_owned(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        let payload = json!({
+            "config": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": "http://127.0.0.1:9999/v1",
+                "api_key": "sk-push-sync-test"
+            }
+        });
+
+        let unauth = http
+            .post(format!("{base}/internal/config"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("unauth request");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let authed = http
+            .post(format!("{base}/internal/config"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&payload)
+            .send()
+            .await
+            .expect("authed request");
+        assert_eq!(authed.status(), reqwest::StatusCode::OK);
+        let body: Value = authed.json().await.expect("authed json");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["usable"], json!(true));
+
+        let revoked_payload = json!({
+            "config": {
+                "provider": "none",
+                "model": "",
+                "base_url": "",
+                "api_key": ""
+            }
+        });
+        let revoked = http
+            .post(format!("{base}/internal/config"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&revoked_payload)
+            .send()
+            .await
+            .expect("revoked request");
+        assert_eq!(revoked.status(), reqwest::StatusCode::OK);
+        let revoked_body: Value = revoked.json().await.expect("revoked json");
+        assert_eq!(revoked_body["ok"], json!(true));
+        assert_eq!(revoked_body["usable"], json!(false));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn internal_bot_report_status_requires_bearer_and_reports_found_vs_not_found() {
+        let dir = TestTempDir::new();
+        let state = test_state("http://127.0.0.1:9".to_owned(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        // Unauthenticated status probe must be rejected (401).
+        let unauth = http
+            .get(format!("{base}/internal/bot-report/4242/status"))
+            .send()
+            .await
+            .expect("unauth status request");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Unknown message id -> confirmed not_found (found: false).
+        let missing = http
+            .get(format!("{base}/internal/bot-report/4242/status"))
+            .bearer_auth(HUB_TOKEN)
+            .send()
+            .await
+            .expect("missing status request");
+        assert_eq!(missing.status(), reqwest::StatusCode::OK);
+        let missing_body: Value = missing.json().await.expect("missing json");
+        assert_eq!(missing_body["ok"], json!(true));
+        assert_eq!(missing_body["found"], json!(false));
+        assert_eq!(missing_body["status"], json!("not_found"));
+
+        // Stage a report via POST /internal/bot-report (no LLM configured -> pending),
+        // then confirm GET /internal/bot-report/4242/status reports found=true, status=pending.
+        let stage = http
+            .post(format!("{base}/internal/bot-report"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({
+                "bot_id": "bot-status-probe",
+                "bot_name": "StatusBot",
+                "text": "probe durable status",
+                "attachments": [],
+                "report_message_id": 4242,
+                "room_id": "direct:bot-status-probe"
+            }))
+            .send()
+            .await
+            .expect("stage report");
+        assert_eq!(stage.status(), reqwest::StatusCode::ACCEPTED);
+
+        let found = http
+            .get(format!("{base}/internal/bot-report/4242/status"))
+            .bearer_auth(HUB_TOKEN)
+            .send()
+            .await
+            .expect("found status request");
+        assert_eq!(found.status(), reqwest::StatusCode::OK);
+        let found_body: Value = found.json().await.expect("found json");
+        assert_eq!(found_body["ok"], json!(true));
+        assert_eq!(found_body["found"], json!(true));
+        assert_eq!(found_body["report_message_id"], json!(4242));
+        assert_eq!(found_body["status"], json!("pending"));
+        task.abort();
     }
 }

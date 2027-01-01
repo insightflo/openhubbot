@@ -12,6 +12,16 @@
 //   stored as SHA-256 hashes only.
 // - OAuth access tokens are scoped to `aud = <canonical origin>/mcp` and are
 //   only honored by `/mcp` (never `/api/*` or any other route).
+// - The peer bound at approval is immutable: codes and tokens carry `peer_id`
+//   verbatim, `/mcp` looks it up by id only (never re-resolving, never
+//   auto-creating), and deleting the peer revokes its whole OAuth footprint.
+//   Legacy pre-`peer_id` rows fail closed everywhere (revoked by the migration,
+//   rejected by access/refresh/code validation): an alias alone can never
+//   re-prove the originally approved peer, so those connectors re-approve.
+// - Every token family has an absolute `family_expires_at` ceiling (default
+//   90d): refresh rotation preserves it and clamps both token expiries to it.
+// - Operator session listing and family/peer revocation never expose raw
+//   tokens or token hashes.
 // - Client redirect URIs are matched exactly against the registered list.
 //   RFC 8252 section 7.3 would allow ignoring loopback ports, but exact match
 //   is deliberately used here (Claude Code re-registers per run).
@@ -23,6 +33,11 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Absolute ceiling on a token family's total lifetime: sliding refresh can
+// never extend past `family_expires_at`, which is fixed at the first code
+// exchange. Default 90 days; `McpOAuthOptions.familyMaxTtlMs` overrides it for
+// deterministic tests.
+export const FAMILY_MAX_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const AUTHORIZE_REQUEST_TTL_MS = 10 * 60 * 1000;
 const MAX_CLIENTS = 200;
@@ -83,10 +98,14 @@ export interface McpOAuthTokenRow {
   resource: string;
   scope: string;
   alias: string;
+  /** Immutable peer binding (G2): resolved once at approval, never re-resolved. */
+  peer_id: string | null;
   token_fingerprint: string;
   hub_id: string;
   created_at: number;
   expires_at: number;
+  /** Absolute family ceiling; preserved across every refresh rotation. */
+  family_expires_at: number | null;
   used_at: number | null;
   revoked_at: number | null;
 }
@@ -94,9 +113,27 @@ export interface McpOAuthTokenRow {
 export interface McpOAuthAccessInfo {
   client_id: string;
   family_id: string;
+  /** Bound peer id. Null only for legacy rows, which every validator rejects. */
+  peer_id: string | null;
   alias: string;
   resource: string;
   scope: string;
+}
+
+/** Operator-facing OAuth family summary. Never contains raw tokens or hashes. */
+export interface McpOAuthSessionSummary {
+  family_id: string;
+  client_id: string;
+  client_name: string | null;
+  peer_id: string | null;
+  alias: string;
+  scope: string;
+  created_at: number;
+  expires_at: number;
+  family_expires_at: number | null;
+  revoked_at: number | null;
+  active_access_count: number;
+  active_refresh_count: number;
 }
 
 export interface McpOAuthOptions {
@@ -109,6 +146,21 @@ export interface McpOAuthOptions {
   /** Existing broker origin resolver (`reportHtmlViewOrigin`). */
   fallbackOrigin?: (req: Request, url: URL) => string;
   enabled?: boolean;
+  /** Absolute family lifetime ceiling override (default 90 days; tests only). */
+  familyMaxTtlMs?: number;
+  /**
+   * Resolve (creating if needed) the non-privileged peer bound to an approved
+   * OAuth alias. Called exactly once per approval; the returned id is stored
+   * immutably on the code and every token it mints. Returning null fails the
+   * approval closed (no code is issued).
+   */
+  resolvePeerForBinding?: (alias: string) => string | null;
+  /**
+   * True when the request carries an operator credential (api-scoped dashboard
+   * session cookie or a verified Cloudflare Access JWT). Such callers may
+   * approve `/oauth/authorize` in one click without the raw hub token.
+   */
+  isAuthorizedOperator?: (req: Request) => boolean | Promise<boolean>;
 }
 
 export interface McpOAuthModule {
@@ -123,6 +175,12 @@ export interface McpOAuthModule {
   accessInfoForRequest(req: Request, url: URL): McpOAuthAccessInfo | null;
   cleanup(nowMs?: number): void;
   startCleanup(intervalMs?: number): () => void;
+  /** Operator-only: active/recent OAuth families. Never returns raw tokens or hashes. */
+  listSessions(limit?: number): McpOAuthSessionSummary[];
+  /** Operator-only: revoke every active token in a family. Returns the newly-revoked count. */
+  revokeFamilyForOperator(familyId: string, atMs?: number): { family_id: string; revoked_count: number };
+  /** Revoke every active token AND unused auth code bound to a peer (deletePeerCascade). */
+  revokeAllForPeer(peerId: string, atMs?: number): number;
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -206,9 +264,18 @@ function normalizeResource(raw: string): string | null {
 }
 
 function normalizeScope(raw: string | null | undefined): string {
-  // Only the MCP scope is defined; unknown/absent scopes collapse to `mcp`.
-  void raw;
-  return "mcp";
+  // Whitespace-separated tokens; only `mcp` and `offline_access` are defined.
+  // `mcp` is always granted, `offline_access` is preserved when requested, and
+  // unknown/empty/whitespace-only input collapses to `mcp` without ever
+  // raising `invalid_scope` (unknown scopes are simply not granted).
+  const wanted = new Set<string>();
+  for (const token of (raw ?? "").split(/\s+/)) {
+    const trimmed = token.trim();
+    if (trimmed === "mcp" || trimmed === "offline_access") wanted.add(trimmed);
+  }
+  const parts = ["mcp"];
+  if (wanted.has("offline_access")) parts.push("offline_access");
+  return parts.join(" ");
 }
 
 function pkceChallengeValid(challenge: string): boolean {
@@ -357,6 +424,10 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
   const enabled = options.enabled ?? (
     Boolean(hubToken) && ((process.env.CLAUDE_PEERS_MCP_OAUTH ?? "1").trim() !== "0")
   );
+  const rawFamilyMaxTtlMs = options.familyMaxTtlMs;
+  const familyMaxTtlMs = typeof rawFamilyMaxTtlMs === "number" && Number.isFinite(rawFamilyMaxTtlMs) && rawFamilyMaxTtlMs > 0
+    ? Math.floor(rawFamilyMaxTtlMs)
+    : FAMILY_MAX_TTL_MS;
 
   if (!enabled) {
     const disabledMetadataUrl = (req: Request, url: URL): string => {
@@ -388,6 +459,9 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
       accessInfoForRequest: () => null,
       cleanup: () => {},
       startCleanup: () => () => {},
+      listSessions: () => [],
+      revokeFamilyForOperator: (familyId) => ({ family_id: familyId, revoked_count: 0 }),
+      revokeAllForPeer: () => 0,
     };
   }
 
@@ -429,6 +503,7 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
       resource TEXT NOT NULL,
       scope TEXT NOT NULL,
       alias TEXT NOT NULL DEFAULT '',
+      peer_id TEXT,
       token_fingerprint TEXT NOT NULL,
       hub_id TEXT NOT NULL DEFAULT 'default',
       created_at INTEGER NOT NULL,
@@ -445,10 +520,12 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
       resource TEXT NOT NULL,
       scope TEXT NOT NULL,
       alias TEXT NOT NULL DEFAULT '',
+      peer_id TEXT,
       token_fingerprint TEXT NOT NULL,
       hub_id TEXT NOT NULL DEFAULT 'default',
       created_at INTEGER NOT NULL,
       expires_at INTEGER NOT NULL,
+      family_expires_at INTEGER,
       used_at INTEGER,
       revoked_at INTEGER
     )
@@ -457,6 +534,70 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_expires ON mcp_oauth_tokens(expires_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_expires ON mcp_oauth_codes(expires_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_requests_expires ON mcp_oauth_authorize_requests(expires_at)");
+  // idx_mcp_oauth_tokens_peer / idx_mcp_oauth_codes_peer are created strictly
+  // AFTER the ALTER TABLE migrations below, never here: on a real legacy
+  // (pre-peer_id) database the CREATE TABLE IF NOT EXISTS statements above are
+  // no-ops, so indexing peer_id before the column exists crashed startup with
+  // `SQLiteError: no such column: peer_id` (PR #506 blocker 1).
+
+  // --- additive migrations (idempotent; existing DBs keep every row) --------
+  // Immutable peer binding: `peer_id` is resolved exactly once at approval and
+  // copied to every token the code mints. Legacy rows are NEVER backfilled by
+  // alias: an alias string alone cannot prove the current peer is the peer the
+  // operator originally approved (aliases can be deleted and re-registered by
+  // anyone), so pre-migration rows fail closed below and require a fresh OAuth
+  // approval instead of an alias guess.
+  function tableColumns(table: string): Set<string> {
+    const rows = db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return new Set(rows.map((r) => r.name));
+  }
+  const codeColumns = tableColumns("mcp_oauth_codes");
+  if (!codeColumns.has("peer_id")) db.run("ALTER TABLE mcp_oauth_codes ADD COLUMN peer_id TEXT");
+  const tokenColumns = tableColumns("mcp_oauth_tokens");
+  if (!tokenColumns.has("peer_id")) db.run("ALTER TABLE mcp_oauth_tokens ADD COLUMN peer_id TEXT");
+  if (!tokenColumns.has("family_expires_at")) db.run("ALTER TABLE mcp_oauth_tokens ADD COLUMN family_expires_at INTEGER");
+  // Peer-id indexes only once the columns are guaranteed to exist: fresh
+  // databases got them from CREATE TABLE above, legacy databases from the
+  // ALTER TABLE migrations that just ran.
+  if (tableColumns("mcp_oauth_tokens").has("peer_id")) {
+    db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_peer ON mcp_oauth_tokens(peer_id)");
+  }
+  if (tableColumns("mcp_oauth_codes").has("peer_id")) {
+    db.run("CREATE INDEX IF NOT EXISTS idx_mcp_oauth_codes_peer ON mcp_oauth_codes(peer_id)");
+  }
+
+  // Fail closed on legacy rows without an immutable peer binding (blocker 2):
+  // every pre-migration token is revoked and every unused pre-migration code
+  // is consumed, so a deleted + re-created same-alias peer can never inherit a
+  // pre-migration token and `revokeAllForPeer` can never miss an active token
+  // (rows without a peer binding are never active). COALESCE keeps the original
+  // revocation timestamp, so re-running the migration stays idempotent.
+  const migrationAt = now();
+  db.run(
+    "UPDATE mcp_oauth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE peer_id IS NULL OR peer_id = ''",
+    [migrationAt],
+  );
+  db.run(
+    "UPDATE mcp_oauth_codes SET used_at = COALESCE(used_at, ?) WHERE used_at IS NULL AND (peer_id IS NULL OR peer_id = '')",
+    [migrationAt],
+  );
+  // Family-consistent absolute ceiling for legacy rows (blocker 3): every row
+  // in a family shares family_expires_at = MIN(created_at) + familyMaxTtlMs
+  // (anchored at the family's first issue, never the migration instant, never
+  // per-row), so rotated rows cannot slide the ceiling forward. Families whose
+  // rows never got an immutable peer binding (legacy peer_id IS NULL, or a
+  // pruned root with no bound rows left) fail closed above instead of being
+  // handed a freshly invented ceiling: they stay revoked, family_expires_at
+  // stays NULL, and re-approval is required.
+  db.run(
+    `UPDATE mcp_oauth_tokens
+     SET family_expires_at = (
+       SELECT MIN(s.created_at) FROM mcp_oauth_tokens AS s
+       WHERE s.hub_id = mcp_oauth_tokens.hub_id AND s.family_id = mcp_oauth_tokens.family_id
+     ) + ?
+     WHERE family_expires_at IS NULL AND peer_id IS NOT NULL AND peer_id != ''`,
+    [familyMaxTtlMs],
+  );
 
   const tokenFingerprint = createHmac("sha256", hubToken).update("mcp-oauth").digest("hex");
   const fingerprintOk = (stored: string | null | undefined): boolean => {
@@ -598,11 +739,26 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
     if (row.kind !== "access") return null;
     if (row.revoked_at !== null) return null;
     if (row.used_at !== null) return null;
+    // Fail closed on legacy rows without an immutable peer binding (blocker
+    // 2): a token that never recorded which peer the operator approved can
+    // never prove its sender — an alias match proves nothing once the alias
+    // could have been deleted and re-registered — so it is 401 invalid_token.
+    if (row.peer_id === null || row.peer_id === undefined || String(row.peer_id).trim() === "") return null;
     if (row.expires_at <= at) return null;
+    // Belt-and-braces: the absolute family ceiling always bounds access tokens
+    // too, even for rows written before the clamp existed.
+    if (row.family_expires_at !== null && row.family_expires_at <= at) return null;
     if (row.resource !== expectedResource) return null;
     if (row.hub_id !== hubId) return null;
     if (!fingerprintOk(row.token_fingerprint)) return null;
-    return { client_id: row.client_id, family_id: row.family_id, alias: row.alias, resource: row.resource, scope: row.scope };
+    return {
+      client_id: row.client_id,
+      family_id: row.family_id,
+      peer_id: row.peer_id ?? null,
+      alias: row.alias,
+      resource: row.resource,
+      scope: row.scope,
+    };
   }
 
   function accessInfoForRequest(req: Request, url: URL): McpOAuthAccessInfo | null {
@@ -918,6 +1074,8 @@ button:active{transform:scale(.98)}
     errorMessage?: string | null;
     duplicateWarning?: { existing: string; suggested: string } | null;
     status?: number;
+    /** True when an operator cookie / CF Access identity already authenticated this browser. */
+    operatorSession?: boolean;
   }): Response {
     const botName = input.botNameValue ?? input.clientName;
     const errHtml = input.errorMessage
@@ -933,9 +1091,21 @@ button:active{transform:scale(.98)}
  <label style="display:flex;align-items:center;gap:8px;font-weight:600;margin:0"><input type="radio" name="connect_mode" value="reconnect"> 다시 로그인 (기존 <code>${escapeHtml(input.duplicateWarning.existing)}</code> 봇으로 이어서 연결) / Reconnect existing</label>
 </div>`
       : "";
+    const operator = input.operatorSession === true;
+    const introHtml = operator
+      ? `<p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 운영자 세션으로 로그인되어 있어 허브 토큰 입력 없이 한 번에 승인할 수 있습니다.</p>
+<p lang="en">An AI app below wants to connect to this hub's MCP endpoint. You are signed in as the hub operator, so you can approve in one click without entering the hub token.</p>`
+      : `<p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.</p>
+<p lang="en">An AI app below wants to connect to this hub's MCP endpoint. Enter the hub token you use to sign in to the dashboard (your existing password) to approve.</p>`;
+    // The raw hub token is never shown to (or required from) an already
+    // authenticated operator; every other security check (same-origin CSRF,
+    // single-use nonce, PKCE, duplicate/privileged bot names) still applies.
+    const tokenFieldHtml = operator
+      ? `<p class="hint" style="margin:12px 0 0">운영자 세션으로 확인되었습니다 (대시보드 쿠키 또는 Cloudflare Access). / Verified operator session (dashboard cookie or Cloudflare Access).</p>`
+      : `<label for="hub_token">허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)</label>
+ <input id="hub_token" name="hub_token" type="password" required autocomplete="off" spellcheck="false">`;
     const body = `<h1>허브 연결 승인</h1>
-<p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.</p>
-<p lang="en">An AI app below wants to connect to this hub's MCP endpoint. Enter the hub token you use to sign in to the dashboard (your existing password) to approve.</p>
+${introHtml}
 <div class="kv">
  <div><span>앱 / App</span><span>${escapeHtml(input.clientName)}</span></div>
  <div><span>연결 대상 / Redirect host</span><span>${escapeHtml(input.redirectHost)}</span></div>
@@ -946,8 +1116,7 @@ button:active{transform:scale(.98)}
  <input type="hidden" name="nonce" value="${escapeHtml(input.nonce)}">
  ${errHtml}
  ${dupHtml}
- <label for="hub_token">허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)</label>
- <input id="hub_token" name="hub_token" type="password" required autocomplete="off" spellcheck="false">
+ ${tokenFieldHtml}
  <label for="bot_name">봇 이름 (Bot name)</label>
  <input id="bot_name" name="bot_name" type="text" maxlength="80" value="${escapeHtml(botName)}" autocomplete="off">
  <p class="hint">계정마다 다른 이름을 적으세요 (예: Claude-2). / Use a unique name per account.</p>
@@ -961,6 +1130,17 @@ button:active{transform:scale(.98)}
     // POST, so the (already exact-matched) registered redirect origin must be
     // allowed alongside 'self' or the approval 302 would be blocked.
     return htmlPage("허브 연결 승인 / Approve hub connection", body, input.status ?? 200, input.redirectOrigin);
+  }
+
+  /** True when the injected operator check accepts this request (never throws). */
+  async function isOperatorRequest(req: Request): Promise<boolean> {
+    const check = options.isAuthorizedOperator;
+    if (!check) return false;
+    try {
+      return Boolean(await check(req));
+    } catch {
+      return false;
+    }
   }
 
   async function handleAuthorizeGet(req: Request, url: URL, atMs: number): Promise<Response> {
@@ -1000,6 +1180,9 @@ button:active{transform:scale(.98)}
       resource = normalized;
     }
     const scope = normalizeScope(url.searchParams.get("scope"));
+    // An operator already authenticated elsewhere (dashboard cookie / CF
+    // Access) gets the 1-click form: no raw hub token is shown or required.
+    const operatorSession = await isOperatorRequest(req);
     cleanup(atMs);
     const nonce = randomToken("mcp_nonce");
     const nonceHash = sha256Hex(nonce);
@@ -1018,6 +1201,7 @@ button:active{transform:scale(.98)}
       redirectOrigin: redirectTarget.origin,
       resource,
       scope,
+      operatorSession,
     });
   }
 
@@ -1084,9 +1268,15 @@ button:active{transform:scale(.98)}
       return errorPage(400, "invalid_request", "approval request expired or was already used");
     }
 
+    // Operator fast path: an api-scoped dashboard session or a verified
+    // Cloudflare Access JWT already proves the operator, so the raw hub token
+    // is neither shown nor required. The same-origin Origin check above, the
+    // single-use nonce, PKCE and all peer-name checks still apply unchanged.
+    const operatorAuthed = await isOperatorRequest(req);
+
     // Verify the hub token in constant time. The nonce is NOT consumed on a
     // wrong password so the human can retry the same page while it is valid.
-    if (!safeEqualStrings(hubTokenInput, hubToken)) {
+    if (!operatorAuthed && !safeEqualStrings(hubTokenInput, hubToken)) {
       recordLoginFailure(atMs);
       if (atMs < loginBackoffUntil) {
         const retry = Math.max(1, Math.ceil((loginBackoffUntil - atMs) / 1000));
@@ -1133,6 +1323,7 @@ button:active{transform:scale(.98)}
         resource: pending.resource,
         scope: pending.scope,
         botNameValue,
+        operatorSession: operatorAuthed,
         errorMessage: "사람·시스템·호스트 봇 이름은 OAuth 연결에 사용할 수 없습니다. 다른 봇 이름을 입력해 주세요. / Cannot bind an OAuth token to a human, system, or host peer. Choose a different bot name.",
         status: 403,
       });
@@ -1162,6 +1353,7 @@ button:active{transform:scale(.98)}
           scope: pending.scope,
           botNameValue: dup.suggested,
           duplicateWarning: dup,
+          operatorSession: operatorAuthed,
           status: 409,
         });
       }
@@ -1171,6 +1363,22 @@ button:active{transform:scale(.98)}
       | { kind: "used" }
       | { kind: "deny"; redirect_uri: string; state: string }
       | { kind: "code"; redirect_uri: string; state: string; code: string };
+
+    // Resolve/create the bound non-privileged peer exactly once, here at
+    // approval time. From this point the id is immutable: the code stores it,
+    // every token the code mints copies it, and /mcp only ever looks it up by
+    // id (zero zombie peer resurrection, zero phantom duplicates on rename).
+    let boundPeerId: string | null = null;
+    if (decision === "approve" && options.resolvePeerForBinding) {
+      try {
+        boundPeerId = options.resolvePeerForBinding(alias);
+      } catch {
+        boundPeerId = null;
+      }
+      if (!boundPeerId) {
+        return errorPage(403, "access_denied", "cannot bind an OAuth token to that peer");
+      }
+    }
 
     const outcome = db.transaction((): Outcome => {
       const consumed = db.query(
@@ -1184,9 +1392,9 @@ button:active{transform:scale(.98)}
       const codeHash = sha256Hex(code);
       db.run(
         `INSERT INTO mcp_oauth_codes
-          (code_hash, client_id, redirect_uri, code_challenge, resource, scope, alias,
+          (code_hash, client_id, redirect_uri, code_challenge, resource, scope, alias, peer_id,
            token_fingerprint, hub_id, created_at, expires_at, used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         [
           codeHash,
           pending.client_id,
@@ -1195,6 +1403,7 @@ button:active{transform:scale(.98)}
           pending.resource,
           pending.scope,
           alias,
+          boundPeerId,
           tokenFingerprint,
           hubId,
           atMs,
@@ -1272,14 +1481,24 @@ button:active{transform:scale(.98)}
     scope: string,
     alias: string,
     atMs: number,
+    opts?: { peerId?: string | null; familyExpiresAt?: number },
   ): { access_token: string; refresh_token: string; token_type: string; expires_in: number; scope: string } {
+    // A family's absolute ceiling is fixed at the first code exchange and
+    // preserved verbatim by every refresh rotation; both token expiries are
+    // clamped to it so sliding refresh can never extend past the ceiling.
+    const familyExpiresAt = typeof opts?.familyExpiresAt === "number" && Number.isFinite(opts.familyExpiresAt)
+      ? Math.floor(opts.familyExpiresAt)
+      : atMs + familyMaxTtlMs;
+    const peerId = opts?.peerId ?? null;
+    const accessExpiry = Math.min(atMs + ACCESS_TOKEN_TTL_MS, familyExpiresAt);
+    const refreshExpiry = Math.min(atMs + REFRESH_TOKEN_TTL_MS, familyExpiresAt);
     const accessToken = randomToken("mcp_at");
     const refreshToken = randomToken("mcp_rt");
     db.run(
       `INSERT INTO mcp_oauth_tokens
-        (token_hash, kind, family_id, client_id, resource, scope, alias, token_fingerprint,
-         hub_id, created_at, expires_at, used_at, revoked_at)
-       VALUES (?, 'access', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        (token_hash, kind, family_id, client_id, resource, scope, alias, peer_id, token_fingerprint,
+         hub_id, created_at, expires_at, family_expires_at, used_at, revoked_at)
+       VALUES (?, 'access', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       [
         sha256Hex(accessToken),
         familyId,
@@ -1287,17 +1506,19 @@ button:active{transform:scale(.98)}
         resource,
         scope,
         alias,
+        peerId,
         tokenFingerprint,
         hubId,
         atMs,
-        atMs + ACCESS_TOKEN_TTL_MS,
+        accessExpiry,
+        familyExpiresAt,
       ],
     );
     db.run(
       `INSERT INTO mcp_oauth_tokens
-        (token_hash, kind, family_id, client_id, resource, scope, alias, token_fingerprint,
-         hub_id, created_at, expires_at, used_at, revoked_at)
-       VALUES (?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+        (token_hash, kind, family_id, client_id, resource, scope, alias, peer_id, token_fingerprint,
+         hub_id, created_at, expires_at, family_expires_at, used_at, revoked_at)
+       VALUES (?, 'refresh', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
       [
         sha256Hex(refreshToken),
         familyId,
@@ -1305,19 +1526,21 @@ button:active{transform:scale(.98)}
         resource,
         scope,
         alias,
+        peerId,
         tokenFingerprint,
         hubId,
         atMs,
-        atMs + REFRESH_TOKEN_TTL_MS,
+        refreshExpiry,
+        familyExpiresAt,
       ],
     );
     db.run("UPDATE mcp_oauth_clients SET last_token_at = ? WHERE client_id = ?", [atMs, clientId]);
     return {
       access_token: accessToken,
       token_type: "Bearer",
-      expires_in: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+      expires_in: Math.max(0, Math.floor((accessExpiry - atMs) / 1000)),
       refresh_token: refreshToken,
-      scope: "mcp",
+      scope,
     };
   }
 
@@ -1375,6 +1598,7 @@ button:active{transform:scale(.98)}
             resource: string;
             scope: string;
             alias: string;
+            peer_id: string | null;
             token_fingerprint: string;
             hub_id: string;
             expires_at: number;
@@ -1383,6 +1607,13 @@ button:active{transform:scale(.98)}
         | null;
       if (!codeRow) return jsonError("invalid_grant", "invalid authorization code", 400, undefined, true);
       if (codeRow.hub_id !== hubId) return jsonError("invalid_grant", "invalid authorization code", 400, undefined, true);
+      // Fail closed on codes without an immutable peer binding (blocker 2):
+      // legacy rows migrated in without peer_id, or a deployment without a
+      // peer-binding resolver. The exchange refuses to mint tokens that can
+      // never prove their sender; the connector must re-approve.
+      if (codeRow.peer_id === null || codeRow.peer_id === undefined || String(codeRow.peer_id).trim() === "") {
+        return jsonError("invalid_grant", "authorization code has no bound peer; re-approve the connection", 400, undefined, true);
+      }
       if (!fingerprintOk(codeRow.token_fingerprint)) {
         return jsonError("invalid_grant", "authorization code is no longer valid", 400, undefined, true);
       }
@@ -1416,6 +1647,7 @@ button:active{transform:scale(.98)}
           normalizeScope(codeRow.scope),
           codeRow.alias,
           atMs,
+          { peerId: codeRow.peer_id ?? null },
         );
         return { ok: true, tokens };
       })();
@@ -1430,13 +1662,22 @@ button:active{transform:scale(.98)}
     if (!refreshToken) return jsonError("invalid_request", "refresh_token is required", 400, undefined, true);
     const refreshHash = sha256Hex(refreshToken);
 
-    type RefreshOutcome = { ok: false; error: string } | { ok: true; tokens: Record<string, unknown> };
+    type RefreshOutcome =
+      | { ok: false; error: string; family_expired?: boolean }
+      | { ok: true; tokens: Record<string, unknown> };
     const outcome = db.transaction((): RefreshOutcome => {
       const row = db.query("SELECT * FROM mcp_oauth_tokens WHERE token_hash = ?").get(refreshHash) as McpOAuthTokenRow | null;
       if (!row) return { ok: false, error: "invalid_grant" };
       if (row.kind !== "refresh" || row.hub_id !== hubId) return { ok: false, error: "invalid_grant" };
       if (!fingerprintOk(row.token_fingerprint)) return { ok: false, error: "invalid_grant" };
       if (row.client_id !== client.client_id) return { ok: false, error: "invalid_grant" };
+      // Fail closed on legacy rows without an immutable peer binding (blocker
+      // 2): refresh must never re-attach a token to whatever peer happens to
+      // own the alias today. The migration revoked these rows; even a row that
+      // lost its binding afterwards stays unusable.
+      if (row.peer_id === null || row.peer_id === undefined || String(row.peer_id).trim() === "") {
+        return { ok: false, error: "invalid_grant" };
+      }
       if (row.used_at !== null) {
         // Replay of an already-rotated refresh token: revoke the whole family.
         revokeFamily(row.family_id, atMs);
@@ -1447,6 +1688,16 @@ button:active{transform:scale(.98)}
       }
       if (row.resource !== expectedResource) {
         return { ok: false, error: "invalid_target" };
+      }
+      // Absolute family ceiling: the first code exchange fixed it, every
+      // rotation preserves it verbatim, and past it the whole family dies —
+      // sliding refresh can never extend beyond the hard cap.
+      const familyExpiresAt = typeof row.family_expires_at === "number" && row.family_expires_at !== null
+        ? Number(row.family_expires_at)
+        : Number(row.created_at) + familyMaxTtlMs;
+      if (atMs >= familyExpiresAt) {
+        revokeFamily(row.family_id, atMs);
+        return { ok: false, error: "invalid_grant", family_expired: true };
       }
       const rotated = db.query(
         `UPDATE mcp_oauth_tokens SET used_at = ?
@@ -1463,6 +1714,7 @@ button:active{transform:scale(.98)}
         normalizeScope(row.scope),
         row.alias,
         atMs,
+        { peerId: row.peer_id ?? null, familyExpiresAt },
       );
       return { ok: true, tokens };
     })();
@@ -1472,7 +1724,9 @@ button:active{transform:scale(.98)}
         outcome.error,
         outcome.error === "invalid_target"
           ? "refresh token is bound to another resource"
-          : "refresh token invalid, expired, revoked, or already rotated",
+          : outcome.family_expired
+            ? "token family reached its absolute expiry ceiling"
+            : "refresh token invalid, expired, revoked, or already rotated",
         status,
         undefined,
         true,
@@ -1528,7 +1782,7 @@ button:active{transform:scale(.98)}
         resource: `${origin}/mcp`,
         authorization_servers: [origin],
         bearer_methods_supported: ["header"],
-        scopes_supported: ["mcp"],
+        scopes_supported: ["mcp", "offline_access"],
       }),
       { status: 200, headers: metaBaseHeaders(true) },
     );
@@ -1548,7 +1802,7 @@ button:active{transform:scale(.98)}
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
-        scopes_supported: ["mcp"],
+        scopes_supported: ["mcp", "offline_access"],
       }),
       { status: 200, headers: metaBaseHeaders(true) },
     );
@@ -1564,6 +1818,104 @@ button:active{transform:scale(.98)}
         ...(cors ? corsHeaders(allow) : {}),
       },
     });
+  }
+
+  // --- operator session listing & revocation (G2 PR-A item 4) ----------------
+  /** Active/recent OAuth families. Never returns raw tokens or token hashes. */
+  function listSessions(limit = 200): McpOAuthSessionSummary[] {
+    const at = now();
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 500) : 200;
+    const rows = db
+      .query(
+        `SELECT family_id, client_id, MAX(alias) AS alias, MAX(peer_id) AS peer_id, MAX(scope) AS scope,
+                MIN(created_at) AS created_at, MAX(expires_at) AS expires_at,
+                MAX(family_expires_at) AS family_expires_at, MIN(revoked_at) AS revoked_at,
+                SUM(CASE WHEN kind = 'access' AND revoked_at IS NULL AND used_at IS NULL AND expires_at > ?
+                         THEN 1 ELSE 0 END) AS active_access_count,
+                SUM(CASE WHEN kind = 'refresh' AND revoked_at IS NULL AND used_at IS NULL AND expires_at > ?
+                         THEN 1 ELSE 0 END) AS active_refresh_count
+         FROM mcp_oauth_tokens
+         WHERE hub_id = ?
+         GROUP BY family_id
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(at, at, hubId, safeLimit) as Array<{
+        family_id: string;
+        client_id: string;
+        alias: string | null;
+        peer_id: string | null;
+        scope: string | null;
+        created_at: number | null;
+        expires_at: number | null;
+        family_expires_at: number | null;
+        revoked_at: number | null;
+        active_access_count: number | null;
+        active_refresh_count: number | null;
+      }>;
+    const clientNames = new Map<string, string | null>();
+    for (const row of rows) {
+      if (!clientNames.has(row.client_id)) {
+        clientNames.set(row.client_id, getClient(row.client_id)?.client_name ?? null);
+      }
+    }
+    return rows.map((row) => ({
+      family_id: row.family_id,
+      client_id: row.client_id,
+      client_name: clientNames.get(row.client_id) ?? null,
+      peer_id: row.peer_id ?? null,
+      alias: row.alias ?? "",
+      scope: row.scope ?? "mcp",
+      created_at: Number(row.created_at ?? 0),
+      expires_at: Number(row.expires_at ?? 0),
+      family_expires_at: row.family_expires_at === null || row.family_expires_at === undefined
+        ? null
+        : Number(row.family_expires_at),
+      revoked_at: row.revoked_at === null || row.revoked_at === undefined ? null : Number(row.revoked_at),
+      active_access_count: Number(row.active_access_count ?? 0),
+      active_refresh_count: Number(row.active_refresh_count ?? 0),
+    }));
+  }
+
+  /** Immediately revoke every active token in a family (operator action). */
+  function revokeFamilyForOperator(familyId: string, atMs?: number): { family_id: string; revoked_count: number } {
+    const at = atMs ?? now();
+    if (!familyId || !familyId.trim()) return { family_id: familyId, revoked_count: 0 };
+    const updated = db
+      .query("UPDATE mcp_oauth_tokens SET revoked_at = ? WHERE hub_id = ? AND family_id = ? AND revoked_at IS NULL")
+      .run(at, hubId, familyId);
+    return { family_id: familyId, revoked_count: Number(updated.changes ?? 0) };
+  }
+
+  /**
+   * Peer-scoped fail-closed revocation: revokes EVERY active token across ALL
+   * OAuth families bound to `peer_id` (`mcp_oauth_tokens.revoked_at`), AND
+   * marks every unused (`used_at IS NULL`) authorization code bound to the
+   * peer as used so it can never be exchanged later. Already-exchanged codes
+   * need no touch here: single-use `used_at` plus TTL enforcement on
+   * `/oauth/token` keep them dead, and every token they minted is revoked by
+   * the first UPDATE. Scope vs. the other revocation paths: this is the whole
+   * footprint of ONE peer (deletePeerCascade, operator
+   * `POST /api/mcp/oauth/peers/:id/revoke`); `revokeFamilyForOperator` kills
+   * one family regardless of peer; RFC 7009 `POST /oauth/revoke` kills the
+   * presented token (and its family when it is a refresh token).
+   * Called from `deletePeerCascade` so deleting an OAuth bot kills its whole
+   * OAuth footprint at once: `401` on the next `/mcp` call, `invalid_grant` on
+   * refresh and on any not-yet-exchanged code.
+   */
+  function revokeAllForPeer(peerId: string, atMs?: number): number {
+    const at = atMs ?? now();
+    const id = (peerId ?? "").trim();
+    if (!id) return 0;
+    // No wrapping db.transaction here: deletePeerCascade already runs this
+    // inside its own transaction, and each UPDATE is atomic on its own.
+    const tokens = db
+      .query("UPDATE mcp_oauth_tokens SET revoked_at = ? WHERE hub_id = ? AND peer_id = ? AND revoked_at IS NULL")
+      .run(at, hubId, id);
+    const codes = db
+      .query("UPDATE mcp_oauth_codes SET used_at = ? WHERE hub_id = ? AND peer_id = ? AND used_at IS NULL")
+      .run(at, hubId, id);
+    return Number(tokens.changes ?? 0) + Number(codes.changes ?? 0);
   }
 
   function handlePublicRoute(req: Request, rawPath: string, method: string, url: URL): Promise<Response> | Response | null {
@@ -1618,5 +1970,8 @@ button:active{transform:scale(.98)}
     accessInfoForRequest,
     cleanup,
     startCleanup,
+    listSessions,
+    revokeFamilyForOperator,
+    revokeAllForPeer,
   };
 }

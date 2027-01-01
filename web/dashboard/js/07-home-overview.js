@@ -865,6 +865,9 @@ function renderHomeOverview(force) {
 }
 
 function renderHomeOverviewIfVisible() {
+ if (typeof maybeRefreshExecDecisionWorkspaceOnSnapshot === 'function' && typeof displayed !== 'undefined') {
+  maybeRefreshExecDecisionWorkspaceOnSnapshot(displayed);
+ }
  if (document.body && document.body.classList.contains('overview-mode')) {
   renderHomeOverview(false);
  }

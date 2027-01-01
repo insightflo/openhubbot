@@ -24,6 +24,13 @@
 //   5. `POST /api/pairing/respond` preserves `room_id` / `reply_to_id`, enforces
 //      per-peer `idempotency_key` deduplication, and scopes `ack_message_ids`
 //      strictly to messages owned by the calling peer (zero IDOR).
+//   6. G2 PR-B shared delivery/ACK/idempotency contract: `recordAdapterPoll`,
+//      `recordAdapterResponse`, `ackOwnedMessages` and
+//      `executeIdempotentSendOrReply` expose the SAME SQLite transactions,
+//      tables (`peer_adapter_state`, `pairing_respond_idempotency`), owned-ack
+//      filter and room/reply validators to the `/mcp` surface
+//      (`check_inbox`, `ack_inbox`, `send_message`, `reply_message`) — one
+//      contract, zero diverged third ACK track.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -113,6 +120,8 @@ interface IdempotencyRow {
   message_id: number;
   room_id: string | null;
   reply_to_id: number | null;
+  /** Canonical G2 PR-B request fingerprint (NULL on pre-migration #499 rows). */
+  request_fingerprint: string | null;
 }
 
 export interface PairingPeerSummary {
@@ -128,7 +137,73 @@ export interface PairingMessageOwnershipRow {
   from_id: string;
   to_id: string;
   room_id: string | null;
+  /** Needed by the legacy NULL-fingerprint replay verification. */
+  text: string | null;
 }
+
+/** Shared `ack_inbox` / `ack_message_ids` result (IDOR-proof subset report). */
+export interface AckOwnedMessagesResult {
+  ok: true;
+  acked_ids: number[];
+  acked_count: number;
+  skipped_ids: number[];
+}
+
+/**
+ * Options for the shared single-transaction send/reply contract used by BOTH
+ * `/api/pairing/respond` (#499) and the MCP `send_message` / `reply_message`
+ * tools. One immediate SQLite transaction covers validation, dedup, message
+ * insert, owned acks, idempotency reservation and adapter-state bookkeeping;
+ * notify/push/broadcast side-effects collected by
+ * `runWithDeferredSideEffects` fire only after the commit.
+ */
+export interface ExecuteIdempotentSendOrReplyOpts {
+  peerId: string;
+  text: string;
+  /** Adapter kind recorded on `peer_adapter_state` (existing rows keep theirs). */
+  adapterType?: AdapterKind;
+  toId?: string;
+  roomId?: string;
+  replyToId?: number;
+  /** Trimmed 1..128 chars; invalid values fail closed with a clean 400. */
+  idempotencyKey?: string | null;
+  /** Candidate message IDs to atomically ack in the same tx (owned subset only). */
+  ackIds?: number[];
+  isHumanCaller?: boolean;
+  /**
+   * Default true: a reply target is an implicit ack candidate (the #499
+   * `ack_reply_target !== false` contract and the MCP unified path share it,
+   * so the fingerprint is adapter-agnostic).
+   */
+  autoAckReplyTarget?: boolean;
+  /** #499 strict reply-parent contract: exact non-null room match + direct-room ownership. */
+  strictReplyParent?: boolean;
+  bridgeMode?: string;
+  /** In-transaction post-send hook; returning true marks a verified correlation. */
+  onSent?: (ctx: {
+    messageId: number;
+    roomId: string | null;
+    replyToId: number | undefined;
+    replyParent: PairingMessageOwnershipRow | null;
+  }) => boolean;
+}
+
+export type IdempotentSendOrReplyResult =
+  | { ok: true; duplicate: true; message_id: number; room_id: string | null; reply_to_id: number | null }
+  | {
+      ok: true;
+      duplicate: false;
+      message_id: number;
+      to_id: string | null;
+      to_alias: string | null;
+      room_id: string | null;
+      reply_to_id: number | null;
+      acked_ids: number[];
+      verified_correlation: boolean;
+      last_response_at: string | null;
+      last_verified_at: string | null;
+    }
+  | { ok: false; status: number; error: string; message?: string };
 
 export interface PairingBootstrapDeps {
   db: Database;
@@ -138,6 +213,12 @@ export interface PairingBootstrapDeps {
   getPeer: (peerId: string) => PairingPeerSummary | null;
   isPeerRevoked: (peerId: string) => boolean;
   resolveChallengeSenderId: (preferredFromId?: string) => string | null;
+  /**
+   * Resolve an explicit `to` target (peer id, alias, display name, 'human')
+   * to its canonical peer id for the request fingerprint. Returning null
+   * keeps the raw trimmed string (the send itself still validates).
+   */
+  resolvePeerId?: (raw: string) => string | null;
   pollMessages: (input: {
     id: string;
     after_id?: number;
@@ -168,6 +249,22 @@ export interface PairingBootstrapDeps {
   markMessagesDelivered: (ids: number[]) => void;
   getMessageById: (messageId: number) => PairingMessageOwnershipRow | null;
   isPeerMemberOfRoom: (peerId: string, roomId: string) => boolean;
+  /**
+   * Owned-id filter (IDOR-proof, ignoring delivered state) used to normalize
+   * the request fingerprint's `ack_ids`: only ids the peer could possibly ack
+   * count as part of the logical request. Defaults to
+   * `filterOwnedUndeliveredIds` when not injected.
+   */
+  filterOwnedIds?: (peerId: string, candidateIds: number[]) => number[];
+  /**
+   * Shared reply-correlation validator (same semantics as the broker's
+   * `canPeerReplyToMessage`). Defaults to a composition of `getMessageById` +
+   * `isPeerMemberOfRoom` when not injected.
+   */
+  canPeerReplyToMessage?: (
+    orig: { from_id: string; to_id: string; room_id: string | null },
+    peerId: string,
+  ) => boolean;
   runWithDeferredSideEffects: <T>(fn: () => T) => T;
   now?: () => Date;
 }
@@ -190,6 +287,44 @@ const NO_STORE_HEADERS = {
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/** Version tag baked into every canonical request fingerprint. */
+const REQUEST_FINGERPRINT_VERSION = "ohb-idem-v1";
+
+/**
+ * Canonical SHA-256 request fingerprint shared by BOTH `/api/pairing/respond`
+ * (#499) and the MCP `send_message` / `reply_message` unified path.
+ *
+ * Covers the normalized LOGICAL request only — `{ room_id, to_id,
+ * reply_to_id, text, ack_ids }` — and deliberately EXCLUDES the adapter name,
+ * so the exact same logical request deduplicates cleanly across adapters
+ * (HTTP #499 vs MCP) while ANY payload difference conflicts (409):
+ *   - `room_id`: trimmed explicit room, or the reply parent's room for replies,
+ *   - `to_id`: explicit target resolved to a canonical peer id ("" when absent),
+ *   - `reply_to_id`: explicit reply target (0 when absent),
+ *   - `text`: exact text,
+ *   - `ack_ids`: sorted unique positive ints of the ack candidates (explicit
+ *     ids + the reply target when auto-ack is on) filtered to the ids the
+ *     calling peer owns — order-insensitive, deduplicated, and time-invariant
+ *     (delivered state is excluded so a retry after delivery still matches).
+ */
+function computeCanonicalRequestFingerprint(input: {
+  roomId: string | null;
+  toId: string;
+  replyToId: number | null;
+  text: string;
+  ackIds: number[];
+}): string {
+  return sha256Hex(
+    REQUEST_FINGERPRINT_VERSION + ":" + JSON.stringify({
+      room_id: input.roomId ?? "",
+      to_id: input.toId,
+      reply_to_id: input.replyToId ?? 0,
+      text: input.text,
+      ack_ids: input.ackIds,
+    }),
+  );
 }
 
 function timingSafeHexEqual(a: string, b: string): boolean {
@@ -296,9 +431,19 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
       room_id TEXT,
       reply_to_id INTEGER,
       created_at TEXT NOT NULL,
+      request_fingerprint TEXT,
       PRIMARY KEY (hub_id, peer_id, idempotency_key)
     )
   `);
+  // G2 PR-B additive migration: pre-existing #499 rows keep working — they
+  // simply carry `request_fingerprint IS NULL` and fail closed on replay
+  // unless every persisted field matches (see executeIdempotentSendOrReply).
+  {
+    const columns = db.query("PRAGMA table_info(pairing_respond_idempotency)").all() as { name: string }[];
+    if (!columns.some((column) => column.name === "request_fingerprint")) {
+      db.run("ALTER TABLE pairing_respond_idempotency ADD COLUMN request_fingerprint TEXT");
+    }
+  }
 
   db.run(`
     CREATE TABLE IF NOT EXISTS pairing_verification_challenges (
@@ -383,6 +528,411 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
       "SELECT * FROM peer_adapter_state WHERE hub_id = ? AND peer_id = ?",
     ).get(hubId, peerId) as PeerAdapterStateRow | null;
     return row ? toPublicAdapterState(row) : null;
+  }
+
+  /**
+   * Shared reply-correlation validator used by the idempotent send/reply
+   * contract when the broker does not inject its own `canPeerReplyToMessage`.
+   */
+  function canPeerReplyToMessageDefault(
+    orig: { from_id: string; to_id: string; room_id: string | null },
+    peerId: string,
+  ): boolean {
+    if (orig.to_id === peerId || orig.from_id === peerId) return true;
+    const roomId = (orig.room_id ?? "").trim();
+    if (!roomId) return false;
+    if (roomId === `direct:${peerId}`) return true;
+    if (roomId.startsWith("peer:") || roomId.startsWith("grp:") || roomId.startsWith("task:")) {
+      return deps.isPeerMemberOfRoom(peerId, roomId);
+    }
+    return false;
+  }
+
+  /**
+   * Keep an existing non-empty `adapter_kind` on the state row; only rows
+   * without one adopt the caller's adapter type. Delivery state is never
+   * downgraded by a different adapter polling the same peer.
+   */
+  function preservedAdapterKind(
+    peerId: string,
+    adapterType: AdapterKind | undefined,
+    fallback: AdapterKind,
+  ): AdapterKind {
+    const existing = getAdapterState(peerId)?.adapter_kind;
+    if (existing && existing.trim()) return existing as AdapterKind;
+    return adapterType ?? fallback;
+  }
+
+  /**
+   * G2 PR-B shared adapter-poll bookkeeping. Records `last_poll_at` (and
+   * `last_delivery_at` when `deliveredCount > 0`) on the SAME
+   * `peer_adapter_state` row the #499 HTTP pairing surface uses, so every
+   * adapter surface (http_poll, mcp, cli) shares one truthful presence row.
+   * Unknown or revoked peers are skipped (never an orphan row).
+   */
+  function recordAdapterPoll(
+    peerId: string,
+    adapterType: AdapterKind,
+    deliveredCount: number,
+    nowIso?: string,
+  ): PeerAdapterStatePublic | null {
+    if (!deps.getPeer(peerId) || deps.isPeerRevoked(peerId)) return null;
+    const iso = nowIso ?? now().toISOString();
+    return db.transaction(() =>
+      upsertAdapterState(peerId, {
+        adapter_kind: preservedAdapterKind(peerId, adapterType, "http_poll"),
+        last_poll_at: iso,
+        ...(deliveredCount > 0 ? { last_delivery_at: iso } : {}),
+      }),
+    ).immediate();
+  }
+
+  /**
+   * G2 PR-B shared `last_response_at` bookkeeping for legacy (non-idempotent)
+   * MCP sends: the response shape stays 100% legacy, but a bound registered
+   * peer still gets a truthful response timestamp.
+   */
+  function recordAdapterResponse(
+    peerId: string,
+    adapterType: AdapterKind = "mcp_oauth",
+  ): PeerAdapterStatePublic | null {
+    if (!deps.getPeer(peerId) || deps.isPeerRevoked(peerId)) return null;
+    return db.transaction(() =>
+      upsertAdapterState(peerId, {
+        adapter_kind: preservedAdapterKind(peerId, adapterType, "mcp_oauth"),
+        last_response_at: now().toISOString(),
+      }),
+    ).immediate();
+  }
+
+  /**
+   * G2 PR-B shared IDOR-proof ack: filters through
+   * `filterOwnedUndeliveredIds` (foreign / non-existent / already-delivered
+   * IDs are ignored), marks ONLY the owned undelivered rows `delivered = 1`,
+   * runs `advanceTasksOnMessageDelivered`, and touches
+   * `peer_adapter_state.last_delivery_at` when anything was acked. Deferred
+   * side-effects (SSE `message_delivered`, snapshot broadcast) fire only after
+   * the transaction commits.
+   */
+  function ackOwnedMessages(
+    peerId: string,
+    messageIds: number[],
+    adapterType: AdapterKind = "mcp_oauth",
+  ): AckOwnedMessagesResult {
+    const clean = [...new Set(messageIds)].filter((n) => Number.isInteger(n) && n > 0);
+    let ackedIds: number[] = [];
+    if (clean.length > 0) {
+      ackedIds = deps.runWithDeferredSideEffects(() =>
+        db.transaction(() => {
+          const owned = new Set(deps.filterOwnedUndeliveredIds(peerId, clean));
+          // Preserve the caller's ordering so responses are deterministic.
+          const acked = clean.filter((id) => owned.has(id));
+          if (acked.length > 0) {
+            deps.markMessagesDelivered(acked);
+            upsertAdapterState(peerId, {
+              adapter_kind: preservedAdapterKind(peerId, adapterType, "mcp_oauth"),
+              last_delivery_at: now().toISOString(),
+            });
+          }
+          return acked;
+        }).immediate(),
+      );
+    }
+    return {
+      ok: true,
+      acked_ids: ackedIds,
+      acked_count: ackedIds.length,
+      skipped_ids: clean.filter((id) => !ackedIds.includes(id)),
+    };
+  }
+
+  /**
+   * G2 PR-B unified transactional send/reply contract shared by `/mcp` and
+   * `/api/pairing/respond` (#499). See `ExecuteIdempotentSendOrReplyOpts`.
+   *
+   * Order of operations inside ONE immediate transaction:
+   *   1. validate `idempotency_key` (clean 400 on whitespace-only / > 128),
+   *   2. validate reply ownership + exact room correlation (fail closed 403,
+   *      zero writes),
+   *   3. dedup-check `pairing_respond_idempotency` -> replay returns the
+   *      original outcome with ZERO new rows and ZERO deferred side-effects,
+   *   4. snapshot owned undelivered ack IDs,
+   *   5. `sendMessage` (side-effects deferred),
+   *   6. ack owned IDs in the SAME transaction,
+   *   7. optional `onSent` hook (challenge verification),
+   *   8. insert the idempotency reservation + update
+   *      `peer_adapter_state.last_response_at`,
+   *   9. deferred side-effects run ONLY after the transaction commits.
+   */
+  function executeIdempotentSendOrReply(
+    opts: ExecuteIdempotentSendOrReplyOpts,
+  ): IdempotentSendOrReplyResult {
+    const rawKey = typeof opts.idempotencyKey === "string" ? opts.idempotencyKey.trim() : "";
+    if (opts.idempotencyKey !== undefined && opts.idempotencyKey !== null && (!rawKey || rawKey.length > 128)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_idempotency_key",
+        message: "idempotency_key must be 1..128 chars",
+      };
+    }
+    if (!String(opts.text ?? "").trim()) {
+      return { ok: false, status: 400, error: "text_required" };
+    }
+
+    const canReply = deps.canPeerReplyToMessage ?? canPeerReplyToMessageDefault;
+
+    type TxOutcome =
+      | { duplicate: true; existing: IdempotencyRow }
+      | {
+          duplicate: false;
+          messageId: number;
+          toId: string | null;
+          toAlias: string | null;
+          roomId: string | null;
+          ackedIds: number[];
+          verifiedCorrelation: boolean;
+          state: PeerAdapterStatePublic;
+        };
+
+    let outcome: TxOutcome;
+    try {
+      outcome = deps.runWithDeferredSideEffects(() =>
+        db.transaction((): TxOutcome => {
+          // 1. Strict reply ownership & exact room correlation (before any write).
+          let replyParent: PairingMessageOwnershipRow | null = null;
+          if (opts.replyToId !== undefined) {
+            replyParent = deps.getMessageById(opts.replyToId);
+            if (!replyParent) {
+              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+            }
+            const parentRoom = typeof replyParent.room_id === "string" && replyParent.room_id.trim()
+              ? replyParent.room_id.trim()
+              : null;
+            if (opts.strictReplyParent) {
+              // #499 contract: a reply parent must carry a non-null room, the
+              // caller's room must match it exactly, and a non-human caller may
+              // only answer in its own (or hubbot's) direct room.
+              if (!parentRoom) {
+                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+              }
+              if (opts.roomId && parentRoom !== opts.roomId) {
+                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+              }
+              if (parentRoom.startsWith("direct:")) {
+                const directOwner = parentRoom.slice("direct:".length).trim();
+                if (!opts.isHumanCaller && directOwner !== opts.peerId && directOwner !== "hubbot") {
+                  throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+                }
+              }
+              const isDirectParticipant = replyParent.to_id === opts.peerId || replyParent.from_id === opts.peerId;
+              const isGroupParticipant = !isDirectParticipant
+                && (parentRoom.startsWith("grp:") || parentRoom.startsWith("task:"))
+                && deps.isPeerMemberOfRoom(opts.peerId, parentRoom);
+              if (!isDirectParticipant && !isGroupParticipant) {
+                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+              }
+            } else {
+              // Shared MCP contract: exact room match (when both are known) and
+              // the shared reply-correlation validator.
+              if (parentRoom && opts.roomId && opts.roomId !== parentRoom) {
+                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+              }
+              if (!canReply(replyParent, opts.peerId)) {
+                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
+              }
+            }
+          }
+
+          // 2. Canonical request fingerprint + atomic idempotency dedup inside
+          //    the SAME immediate transaction. Same (peer, key) + identical
+          //    fingerprint -> clean replay; any payload mismatch -> 409
+          //    conflict with ZERO new rows, ZERO acks, ZERO side-effects.
+          const autoAck = opts.autoAckReplyTarget !== false;
+          let fingerprint = "";
+          if (rawKey) {
+            const explicitRoomId = typeof opts.roomId === "string" ? opts.roomId.trim() : "";
+            const parentRoomId = replyParent !== null && typeof replyParent.room_id === "string"
+              ? replyParent.room_id.trim()
+              : "";
+            const normRoomId = explicitRoomId || parentRoomId || null;
+            const rawTo = typeof opts.toId === "string" ? opts.toId.trim() : "";
+            // Resolved AFTER target/room/reply normalization: an explicit `to`
+            // resolves to its canonical peer id; a reply WITHOUT an explicit to
+            // targets the parent's sender (mirroring the reply fallback), so
+            // the same logical reply fingerprints identically whether it came
+            // from MCP `reply_message` (explicit to = parent sender) or an
+            // HTTP #499 respond (implicit reply fallback).
+            const resolvedToId = rawTo
+              ? (deps.resolvePeerId ? (deps.resolvePeerId(rawTo) ?? rawTo) : rawTo)
+              : (replyParent !== null && typeof replyParent.from_id === "string"
+                && replyParent.from_id.trim() && replyParent.from_id.trim() !== opts.peerId
+                ? replyParent.from_id.trim()
+                : "");
+            const fpAckCandidates = new Set<number>();
+            for (const id of opts.ackIds ?? []) {
+              if (Number.isInteger(id) && id > 0) fpAckCandidates.add(id);
+            }
+            if (autoAck && opts.replyToId !== undefined && Number.isInteger(opts.replyToId) && opts.replyToId > 0) {
+              fpAckCandidates.add(opts.replyToId);
+            }
+            const ownedFilter = deps.filterOwnedIds ?? deps.filterOwnedUndeliveredIds;
+            const fingerprintAckIds = fpAckCandidates.size > 0
+              ? [...new Set(ownedFilter(opts.peerId, [...fpAckCandidates]))].sort((a, b) => a - b)
+              : [];
+            fingerprint = computeCanonicalRequestFingerprint({
+              roomId: normRoomId,
+              toId: resolvedToId,
+              replyToId: opts.replyToId ?? null,
+              text: opts.text,
+              ackIds: fingerprintAckIds,
+            });
+
+            const existing = db.query(
+              `SELECT message_id, room_id, reply_to_id, request_fingerprint
+                 FROM pairing_respond_idempotency
+                WHERE hub_id = ? AND peer_id = ? AND idempotency_key = ?`,
+            ).get(hubId, opts.peerId, rawKey) as IdempotencyRow | null;
+            if (existing) {
+              if (existing.request_fingerprint === fingerprint) {
+                return { duplicate: true, existing };
+              }
+              if (existing.request_fingerprint !== null && existing.request_fingerprint !== undefined) {
+                // Same key, DIFFERENT canonical payload: reject with 409 and
+                // zero side-effects (no new message, no ack, no state update).
+                throw new TxAbortError(409, "idempotency_key_conflict");
+              }
+              // Legacy pre-fingerprint row (request_fingerprint IS NULL):
+              // fail closed UNLESS the replay provably matches the persisted
+              // message AND carries no unverifiable explicit ack intent.
+              const explicitAckPresent = (opts.ackIds ?? []).some((id) => Number.isInteger(id) && id > 0);
+              if (explicitAckPresent) {
+                throw new TxAbortError(409, "idempotency_key_fingerprint_unknown");
+              }
+              const stored = deps.getMessageById(existing.message_id);
+              if (!stored) {
+                throw new TxAbortError(409, "idempotency_key_fingerprint_unknown");
+              }
+              if (
+                (existing.room_id ?? "") !== (normRoomId ?? "")
+                || (existing.reply_to_id ?? null) !== (opts.replyToId ?? null)
+                || (stored.to_id ?? "") !== resolvedToId
+                || (stored.text ?? "") !== opts.text
+              ) {
+                throw new TxAbortError(409, "idempotency_key_conflict");
+              }
+              return { duplicate: true, existing };
+            }
+          }
+
+          // 3. Snapshot owned undelivered IDs BEFORE sendMessage (which may
+          //    auto-settle reply targets), then mark the remaining owned IDs
+          //    delivered inside this tx. The reply target joins the ack
+          //    candidates whenever auto-ack is enabled (#499 default and the
+          //    unified MCP path), matching the fingerprint normalization.
+          const ackCandidates: number[] = [];
+          for (const id of opts.ackIds ?? []) {
+            if (Number.isInteger(id) && id > 0) ackCandidates.push(id);
+          }
+          if (autoAck && opts.replyToId !== undefined && Number.isInteger(opts.replyToId) && opts.replyToId > 0) {
+            ackCandidates.push(opts.replyToId);
+          }
+          const ownedAckIds = ackCandidates.length > 0
+            ? deps.filterOwnedUndeliveredIds(opts.peerId, ackCandidates)
+            : [];
+
+          // 4. Insert the message row (external notify/broadcast deferred until commit).
+          const sent = deps.sendMessage({
+            from_id: opts.peerId,
+            to_id: opts.toId,
+            ...(opts.roomId ? { room_id: opts.roomId } : {}),
+            ...(opts.replyToId !== undefined ? { reply_to_id: opts.replyToId } : {}),
+            text: opts.text,
+            ...(opts.bridgeMode ? { bridge_mode: opts.bridgeMode } : {}),
+          });
+          if (!sent.ok || !sent.message_id) {
+            throw new TxAbortError(400, sent.error ?? "send_failed");
+          }
+
+          const nowIso = now().toISOString();
+
+          // 5. Mark remaining owned undelivered IDs delivered inside the same tx.
+          if (ownedAckIds.length > 0) {
+            deps.markMessagesDelivered(ownedAckIds);
+          }
+
+          // 6. Caller-supplied in-tx hook (challenge verification, ...).
+          let verifiedCorrelation = false;
+          if (opts.onSent) {
+            const sentRoomId = typeof sent.room_id === "string" && sent.room_id.trim()
+              ? sent.room_id.trim()
+              : null;
+            verifiedCorrelation = opts.onSent({
+              messageId: sent.message_id,
+              roomId: sentRoomId,
+              replyToId: opts.replyToId,
+              replyParent,
+            }) === true;
+          }
+
+          // 7. Persist the idempotency reservation (with the canonical request
+          //    fingerprint) inside the SAME transaction (zero crash window).
+          if (rawKey) {
+            db.query(
+              `INSERT INTO pairing_respond_idempotency
+                 (hub_id, peer_id, idempotency_key, message_id, room_id, reply_to_id, created_at, request_fingerprint)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).run(hubId, opts.peerId, rawKey, sent.message_id, sent.room_id ?? null, opts.replyToId ?? null, nowIso, fingerprint || null);
+          }
+
+          // 8. Adapter state inside the SAME transaction.
+          const state = upsertAdapterState(opts.peerId, {
+            adapter_kind: preservedAdapterKind(opts.peerId, opts.adapterType, "http_poll"),
+            last_response_at: nowIso,
+            ...(verifiedCorrelation ? { last_verified_at: nowIso } : {}),
+          });
+
+          return {
+            duplicate: false,
+            messageId: sent.message_id,
+            toId: sent.to_id ?? null,
+            toAlias: sent.to_alias ?? null,
+            roomId: sent.room_id ?? null,
+            ackedIds: ownedAckIds,
+            verifiedCorrelation,
+            state,
+          };
+        }).immediate(),
+      );
+    } catch (err) {
+      if (err instanceof TxAbortError) {
+        return { ok: false, status: err.status, error: err.errorCode };
+      }
+      throw err;
+    }
+
+    if (outcome.duplicate) {
+      return {
+        ok: true,
+        duplicate: true,
+        message_id: outcome.existing.message_id,
+        room_id: outcome.existing.room_id,
+        reply_to_id: outcome.existing.reply_to_id,
+      };
+    }
+    return {
+      ok: true,
+      duplicate: false,
+      message_id: outcome.messageId,
+      to_id: outcome.toId,
+      to_alias: outcome.toAlias,
+      room_id: outcome.roomId,
+      reply_to_id: opts.replyToId ?? null,
+      acked_ids: outcome.ackedIds,
+      verified_correlation: outcome.verifiedCorrelation,
+      last_response_at: outcome.state.last_response_at,
+      last_verified_at: outcome.state.last_verified_at,
+    };
   }
 
   function upsertAdapterState(
@@ -984,185 +1534,84 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
       }
     }
 
-    type TxOutcome =
-      | { duplicate: true; existing: IdempotencyRow }
-      | {
-          duplicate: false;
-          messageId: number;
-          toId: string | null;
-          roomId: string | null;
-          ackedIds: number[];
-          verifiedCorrelation: boolean;
-          state: PeerAdapterStatePublic;
-        };
+    // Shared G2 PR-B single-transaction send/reply contract (identical to the
+    // /mcp idempotent path): validation, dedup, message insert, owned acks,
+    // challenge verification, idempotency reservation and adapter state all
+    // commit atomically, with deferred side-effects firing only post-commit.
+    const nowMs = now().getTime();
+    const outcome = executeIdempotentSendOrReply({
+      peerId: peer.id,
+      adapterType: "http_poll",
+      text,
+      toId: rawTo,
+      ...(roomId ? { roomId } : {}),
+      ...(replyToId !== undefined ? { replyToId } : {}),
+      idempotencyKey: rawKey || null,
+      ackIds: ackCandidates,
+      autoAckReplyTarget: body.ack_reply_target !== false,
+      isHumanCaller,
+      strictReplyParent: true,
+      bridgeMode: "cloud",
+      onSent: (ctx) => {
+        // Strict challenge-backed verified_correlation proof.
+        if (
+          ctx.replyToId === undefined
+          || ctx.replyParent === null
+          || ctx.replyParent.to_id !== peer.id
+          || ctx.replyParent.room_id === null
+          || ctx.roomId === null
+          || ctx.roomId !== ctx.replyParent.room_id.trim()
+          || (hasExplicitChallengeId && reqChallengeId === null)
+          || (hasExplicitNonce && reqNonce === null)
+        ) {
+          return false;
+        }
+        const candidates = db.query(
+          `SELECT id, challenge_id, nonce, expires_at
+             FROM pairing_verification_challenges
+            WHERE hub_id = ?
+              AND peer_id = ?
+              AND room_id = ?
+              AND message_id = ?
+              AND polled_at IS NOT NULL
+              AND verified_at IS NULL
+            ORDER BY id DESC`,
+        ).all(hubId, peer.id, ctx.roomId, ctx.replyToId) as Array<{
+          id: number;
+          challenge_id: string;
+          nonce: string;
+          expires_at: string;
+        }>;
 
-    let outcome: TxOutcome;
-    try {
-      outcome = deps.runWithDeferredSideEffects(() =>
-        db.transaction((): TxOutcome => {
-          // 1. Strict reply ownership & exact non-null room check.
-          let replyParent: PairingMessageOwnershipRow | null = null;
-          if (replyToId !== undefined) {
-            replyParent = deps.getMessageById(replyToId);
-            if (!replyParent) {
-              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
-            }
-            const parentRoom = typeof replyParent.room_id === "string" && replyParent.room_id.trim()
-              ? replyParent.room_id.trim()
-              : null;
-            if (!parentRoom) {
-              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
-            }
-            if (roomId && parentRoom !== roomId) {
-              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
-            }
-            if (parentRoom.startsWith("direct:")) {
-              const directOwner = parentRoom.slice("direct:".length).trim();
-              if (!isHumanCaller && directOwner !== peer.id && directOwner !== "hubbot") {
-                throw new TxAbortError(403, "foreign_room_or_message_forbidden");
-              }
-            }
-            const isDirectParticipant = replyParent.to_id === peer.id || replyParent.from_id === peer.id;
-            const isGroupParticipant = !isDirectParticipant
-              && (parentRoom.startsWith("grp:") || parentRoom.startsWith("task:"))
-              && deps.isPeerMemberOfRoom(peer.id, parentRoom);
-            if (!isDirectParticipant && !isGroupParticipant) {
-              throw new TxAbortError(403, "foreign_room_or_message_forbidden");
-            }
+        for (const ch of candidates) {
+          const expMs = Date.parse(ch.expires_at);
+          if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+          if (hasExplicitChallengeId && (!reqChallengeId || !timingSafeStringEqual(reqChallengeId, ch.challenge_id))) {
+            continue;
           }
+          const nonceMatched = hasExplicitNonce
+            ? (reqNonce !== null && timingSafeStringEqual(reqNonce, ch.nonce))
+            : textContainsExactToken(text, ch.nonce);
+          if (!nonceMatched) continue;
 
-          // 2. Atomic idempotency check inside the SAME immediate transaction.
-          if (rawKey) {
-            const existing = db.query(
-              `SELECT message_id, room_id, reply_to_id
-                 FROM pairing_respond_idempotency
-                WHERE hub_id = ? AND peer_id = ? AND idempotency_key = ?`,
-            ).get(hubId, peer.id, rawKey) as IdempotencyRow | null;
-            if (existing) {
-              return { duplicate: true, existing };
-            }
+          const consume = db.query(
+            `UPDATE pairing_verification_challenges
+                SET verified_at = ?
+              WHERE id = ? AND verified_at IS NULL`,
+          ).run(new Date().toISOString(), ch.id);
+          if (consume.changes === 1) {
+            return true;
           }
+        }
+        return false;
+      },
+    });
 
-          // Snapshot owned undelivered IDs BEFORE sendMessage (which may auto-settle
-          // reply_to_id), then mark any remaining owned IDs delivered inside this tx.
-          const ownedAckIds = ackCandidates.length > 0
-            ? deps.filterOwnedUndeliveredIds(peer.id, ackCandidates)
-            : [];
-
-          // 3. Insert message row (external notify/broadcast deferred until commit).
-          const sent = deps.sendMessage({
-            from_id: peer.id,
-            to_id: rawTo,
-            ...(roomId ? { room_id: roomId } : {}),
-            ...(replyToId !== undefined ? { reply_to_id: replyToId } : {}),
-            text,
-            bridge_mode: "cloud",
-          });
-          if (!sent.ok || !sent.message_id) {
-            throw new TxAbortError(400, sent.error ?? "send_failed");
-          }
-
-          const nowDate = now();
-          const nowIso = nowDate.toISOString();
-          const nowMs = nowDate.getTime();
-
-          // 4. Mark remaining owned undelivered IDs delivered inside the same tx.
-          if (ownedAckIds.length > 0) {
-            deps.markMessagesDelivered(ownedAckIds);
-          }
-
-          // 5. Strict challenge-backed verified_correlation proof.
-          let matchedChallengeRowId: number | null = null;
-          const sentRoomId = typeof sent.room_id === "string" && sent.room_id.trim()
-            ? sent.room_id.trim()
-            : null;
-          if (
-            replyToId !== undefined
-            && replyParent !== null
-            && replyParent.to_id === peer.id
-            && replyParent.room_id !== null
-            && sentRoomId !== null
-            && sentRoomId === replyParent.room_id.trim()
-            && (!hasExplicitChallengeId || reqChallengeId !== null)
-            && (!hasExplicitNonce || reqNonce !== null)
-          ) {
-            const candidates = db.query(
-              `SELECT id, challenge_id, nonce, expires_at
-                 FROM pairing_verification_challenges
-                WHERE hub_id = ?
-                  AND peer_id = ?
-                  AND room_id = ?
-                  AND message_id = ?
-                  AND polled_at IS NOT NULL
-                  AND verified_at IS NULL
-                ORDER BY id DESC`,
-            ).all(hubId, peer.id, sentRoomId, replyToId) as Array<{
-              id: number;
-              challenge_id: string;
-              nonce: string;
-              expires_at: string;
-            }>;
-
-            for (const ch of candidates) {
-              const expMs = Date.parse(ch.expires_at);
-              if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
-              if (hasExplicitChallengeId && (!reqChallengeId || !timingSafeStringEqual(reqChallengeId, ch.challenge_id))) {
-                continue;
-              }
-              const nonceMatched = hasExplicitNonce
-                ? (reqNonce !== null && timingSafeStringEqual(reqNonce, ch.nonce))
-                : textContainsExactToken(text, ch.nonce);
-              if (!nonceMatched) continue;
-
-              const consume = db.query(
-                `UPDATE pairing_verification_challenges
-                    SET verified_at = ?
-                  WHERE id = ? AND verified_at IS NULL`,
-              ).run(nowIso, ch.id);
-              if (consume.changes === 1) {
-                matchedChallengeRowId = ch.id;
-                break;
-              }
-            }
-          }
-
-          const verifiedCorrelation = matchedChallengeRowId !== null;
-
-          // 6. Persist idempotency reservation inside the SAME transaction (zero crash window).
-          if (rawKey) {
-            db.query(
-              `INSERT INTO pairing_respond_idempotency
-                 (hub_id, peer_id, idempotency_key, message_id, room_id, reply_to_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            ).run(hubId, peer.id, rawKey, sent.message_id, sent.room_id ?? null, replyToId ?? null, nowIso);
-          }
-
-          // 7. Update adapter state inside the SAME transaction.
-          const state = upsertAdapterState(peer.id, {
-            adapter_kind: "http_poll",
-            last_response_at: nowIso,
-            ...(verifiedCorrelation ? { last_verified_at: nowIso } : {}),
-          });
-
-          return {
-            duplicate: false,
-            messageId: sent.message_id,
-            toId: sent.to_id ?? null,
-            roomId: sent.room_id ?? null,
-            ackedIds: ownedAckIds,
-            verifiedCorrelation,
-            state,
-          };
-        }).immediate(),
+    if (!outcome.ok) {
+      return Response.json(
+        { ok: false, error: outcome.error },
+        { status: outcome.status, headers: NO_STORE_HEADERS },
       );
-    } catch (err) {
-      if (err instanceof TxAbortError) {
-        return Response.json(
-          { ok: false, error: err.errorCode },
-          { status: err.status, headers: NO_STORE_HEADERS },
-        );
-      }
-      throw err;
     }
 
     if (outcome.duplicate) {
@@ -1170,9 +1619,9 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
         {
           ok: true,
           duplicate: true,
-          message_id: outcome.existing.message_id,
-          room_id: outcome.existing.room_id,
-          reply_to_id: outcome.existing.reply_to_id,
+          message_id: outcome.message_id,
+          room_id: outcome.room_id,
+          reply_to_id: outcome.reply_to_id,
         },
         { status: 200, headers: NO_STORE_HEADERS },
       );
@@ -1182,14 +1631,14 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
       {
         ok: true,
         duplicate: false,
-        message_id: outcome.messageId,
-        to_id: outcome.toId,
-        room_id: outcome.roomId,
+        message_id: outcome.message_id,
+        to_id: outcome.to_id,
+        room_id: outcome.room_id,
         reply_to_id: replyToId ?? null,
-        acked_ids: outcome.ackedIds,
-        verified_correlation: outcome.verifiedCorrelation,
-        last_response_at: outcome.state.last_response_at,
-        last_verified_at: outcome.state.last_verified_at,
+        acked_ids: outcome.acked_ids,
+        verified_correlation: outcome.verified_correlation,
+        last_response_at: outcome.last_response_at,
+        last_verified_at: outcome.last_verified_at,
       },
       { status: 201, headers: NO_STORE_HEADERS },
     );
@@ -1206,5 +1655,10 @@ export function createPairingBootstrapModule(deps: PairingBootstrapDeps) {
     handleCloudPoll,
     handleCloudRespond,
     getAdapterState,
+    // G2 PR-B shared delivery/ACK/idempotency contract (also used by /mcp).
+    recordAdapterPoll,
+    recordAdapterResponse,
+    ackOwnedMessages,
+    executeIdempotentSendOrReply,
   };
 }

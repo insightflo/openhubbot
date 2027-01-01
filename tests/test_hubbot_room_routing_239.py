@@ -65,7 +65,20 @@ class RustSidecarStub:
                     outer.posts.append((path, body))
                 if path == "/internal/bot-report":
                     if "FALLBACK" in str(body.get("text") or ""):
-                        self._json(500, {"ok": False, "error": "forced rust failure"})
+                        # Explicit typed G1-B 503 rejection proves the sidecar
+                        # did not stage the report (untyped 500/502 stays in
+                        # durable `unknown` reconciliation instead of raw relay).
+                        self._json(
+                            503,
+                            {
+                                "ok": False,
+                                "accepted": False,
+                                "staged": False,
+                                "status": "rejected",
+                                "reason": "forced_rust_rejection",
+                                "digested": False,
+                            },
+                        )
                     else:
                         self._json(200, {"ok": True, "digested": True})
                     return
@@ -376,7 +389,7 @@ class HubBotRoomRouting239Tests(unittest.TestCase):
                 for m in self._messages(task_room)),
         )
 
-        # Bun fallback path (rust 500) after >120s still relays into the recovered task room.
+        # Bun fallback path (typed G1-B rust 503 rejection) after >120s still relays into the recovered task room.
         fallback_outreach = self._seed_message(
             from_id="hubbot",
             to_id=bot_id,

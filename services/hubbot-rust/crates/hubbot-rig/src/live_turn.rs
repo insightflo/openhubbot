@@ -65,6 +65,22 @@ pub fn steering_channel() -> (SteeringSender, SteeringReceiver) {
 pub struct SteeringSender(Arc<Mutex<SteeringQueue>>);
 
 impl SteeringSender {
+    /// Whether a note would be accepted right now, without pushing one.
+    /// The check is advisory — between it and a later `send` the queue may
+    /// close or fill, so only `send` decides atomically — but it lets a
+    /// caller commit durable side effects first and still refuse early
+    /// when the live end is already gone.
+    pub fn can_accept(&self) -> Result<(), SteeringRefused> {
+        let queue = lock_steering(&self.0);
+        if queue.closed {
+            return Err(SteeringRefused::Closed);
+        }
+        if queue.notes.len() >= STEERING_CAPACITY {
+            return Err(SteeringRefused::Full);
+        }
+        Ok(())
+    }
+
     pub fn send(&self, note: &str) -> Result<(), SteeringRefused> {
         let mut queue = lock_steering(&self.0);
         if queue.closed {

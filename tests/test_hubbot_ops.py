@@ -3733,7 +3733,22 @@ class RustDetachedGuidanceTests(HubBotOpsTestCase):
 
 
 class BotToHubBotReportTests(HubBotOpsTestCase):
-    """Bounded bot→HubBot replies and zero-loop CEO relay."""
+    """Bounded bot→HubBot replies and zero-loop CEO raw-relay fallback.
+
+    Exercises the broker's confirmed pre-connect fallback (`ECONNREFUSED` when
+    no Rust sidecar is listening): reports are stored in `direct:<bot>`, rate
+    limits and reply caps hold, `replied_at` is stamped, zero bot-to-bot reply
+    is emitted, and the CEO receives the `📩 **<Bot> 보고 도착**` fallback relay.
+    Live G1-B sidecar staging (`202 awaiting_config` -> 0 premature raw relays)
+    is verified separately in `BotToHubBotReportG1bStagingTests`.
+    """
+
+    def setUp(self) -> None:
+        self.env_overrides = {
+            "HUBBOT_RUST_URL": f"http://127.0.0.1:{_free_port()}",
+            "HUBBOT_RUST_TIMEOUT_MS": "2000",
+        }
+        super().setUp()
 
     def _outreach(self, bot_id: str, text: str = "Task #6 상태 알려줘") -> int:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3966,6 +3981,52 @@ class BotToHubBotReportTests(HubBotOpsTestCase):
             (bot,),
         )
         self.assertEqual(int(to_bot[0]), 1)  # only the original outreach
+
+
+class BotToHubBotReportG1bStagingTests(HubBotOpsTestCase):
+    """Live G1-B Rust sidecar (`#507` + `#508`) with no LLM configured:
+    bot reports are durably staged in `hubbot_pending_report_inbox` (`pending`)
+    and the broker suppresses premature raw `보고 도착` fallback relays so
+    subsequent credential restoration digests once without duplicate reports.
+    """
+
+    def test_live_sidecar_awaiting_config_stages_durably_without_raw_fallback(self) -> None:
+        self.create_peer("ceo", role="human")
+        bot = self.create_peer("HunterG1b")
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "G1-B 대기 스테이징 확인"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_proactive_report")
+        report_id = int(payload["id"])
+
+        rust_db = self.root / "hubbot-rust.db"
+
+        def _staged_pending() -> bool:
+            if not rust_db.exists():
+                return False
+            with sqlite3.connect(rust_db) as rconn:
+                row = rconn.execute(
+                    "SELECT status FROM hubbot_pending_report_inbox WHERE report_message_id = ?",
+                    (report_id,),
+                ).fetchone()
+            return bool(row and row[0] == "pending")
+
+        _wait_for(_staged_pending, timeout=10.0, description="G1-B durable pending staging")
+        time.sleep(0.5)
+        relays = [
+            m for m in self.messages("direct:hubbot")
+            if m.get("from_id") == "hubbot" and "보고 도착" in str(m.get("text"))
+        ]
+        self.assertEqual(relays, [], "202 staged pending must not emit premature raw fallback relay")
+        to_bot = self.sqlite_one(
+            "SELECT COUNT(*) FROM messages WHERE from_id = 'hubbot' AND to_id = ?",
+            (bot,),
+        )
+        self.assertEqual(int(to_bot[0]), 0)
 
 
 class CardNormalizationTests(HubBotOpsTestCase):
