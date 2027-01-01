@@ -1642,3 +1642,81 @@ func TestRequestApprovalWithSpecForwardsInteractiveFields(t *testing.T) {
 		t.Fatal("expected invalid fields JSON to error")
 	}
 }
+
+func TestPollInboxLimitAndPaginationMetadata(t *testing.T) {
+	t.Run("env_and_clamping", func(t *testing.T) {
+		t.Setenv("PEERS_POLL_LIMIT", "")
+		if got := PollInboxLimit(); got != 20 {
+			t.Fatalf("default limit=%d, want 20", got)
+		}
+		t.Setenv("PEERS_POLL_LIMIT", "35")
+		if got := PollInboxLimit(); got != 35 {
+			t.Fatalf("custom limit=%d, want 35", got)
+		}
+		t.Setenv("PEERS_POLL_LIMIT", "0")
+		if got := PollInboxLimit(); got != 1 {
+			t.Fatalf("zero clamp=%d, want 1", got)
+		}
+		t.Setenv("PEERS_POLL_LIMIT", "-5")
+		if got := PollInboxLimit(); got != 1 {
+			t.Fatalf("negative clamp=%d, want 1", got)
+		}
+		t.Setenv("PEERS_POLL_LIMIT", "500")
+		if got := PollInboxLimit(); got != 100 {
+			t.Fatalf("max clamp=%d, want 100", got)
+		}
+		t.Setenv("PEERS_POLL_LIMIT", "not-a-number")
+		if got := PollInboxLimit(); got != 20 {
+			t.Fatalf("invalid fallback=%d, want 20", got)
+		}
+	})
+
+	t.Run("sends_limit_and_decodes_pagination_fields", func(t *testing.T) {
+		t.Setenv("PEERS_POLL_LIMIT", "15")
+		var gotLimit float64
+		calls := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/register":
+				fmt.Fprint(w, `{"id":"me"}`)
+			case "/heartbeat":
+				fmt.Fprint(w, `{"ok":true}`)
+			case "/poll-messages":
+				calls++
+				b, _ := io.ReadAll(r.Body)
+				var payload map[string]any
+				_ = json.Unmarshal(b, &payload)
+				gotLimit, _ = payload["limit"].(float64)
+				if calls == 1 {
+					fmt.Fprint(w, `{"messages":[{"id":41,"from_id":"human","text":"hello"}],"has_more":true,"remaining_count":7,"next_after_id":41}`)
+				} else {
+					fmt.Fprint(w, `{"messages":[],"has_more":false,"remaining_count":0,"next_after_id":null}`)
+				}
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer ts.Close()
+		c := testClient(ts.URL)
+		defer c.close()
+
+		res, err := c.PollInbox(context.Background(), true, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotLimit != 15 {
+			t.Fatalf("sent limit=%v, want 15", gotLimit)
+		}
+		if !res.HasMore || res.RemainingCount != 7 || res.NextAfterID != 41 {
+			t.Fatalf("unexpected pagination fields: %+v", res)
+		}
+
+		res2, err := c.PollInbox(context.Background(), true, true, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.HasMore || res2.RemainingCount != 0 || res2.NextAfterID != 0 {
+			t.Fatalf("unexpected empty pagination fields: %+v", res2)
+		}
+	})
+}

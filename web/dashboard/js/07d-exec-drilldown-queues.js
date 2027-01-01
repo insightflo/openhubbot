@@ -714,6 +714,38 @@ async function executeExecBotRetry() {
  }
 }
 
+async function executeExecOrphanDismiss() {
+ const st = execDrawersState.bot, cfg = st.pendingConfirm;
+ if (!cfg || cfg.kind !== 'orphan_dismiss' || st.busy || typeof api !== 'function') return;
+ st.busy = true; st.error = ''; st.status = '';
+ if (typeof renderExecConfirmModal === 'function') renderExecConfirmModal();
+ renderExecBotDeliveryDrawer();
+ try {
+  const payload = cfg.mode === 'ids' && Array.isArray(cfg.ids)
+   ? { confirm: true, ids: cfg.ids }
+   : { confirm: true };
+  const res = await api('/api/queues/orphans/dismiss', { method: 'POST', body: JSON.stringify(payload) });
+  st.pendingConfirm = null;
+  if (typeof closeExecConfirmModal === 'function') closeExecConfirmModal(false);
+  const dismissedCnt = execNum(res && res.dismissed);
+  st.status = execT(
+   '레거시 · 미등록 대상 정리 완료: ' + dismissedCnt + '건 처리됨. 대화 원문은 보존됩니다.',
+   'Dismissed ' + dismissedCnt + ' legacy orphan messages. Chat history preserved.',
+  );
+  st.statusTone = '';
+  const nextOrphanOffset = (cfg.mode === 'all' || st.orphans.length <= dismissedCnt) ? 0 : st.orphanOffset;
+  await loadExecBotDelivery({ offset: st.offset, orphanOffset: nextOrphanOffset });
+  if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4();
+  if (typeof refresh === 'function') void refresh();
+ } catch (err) {
+  st.error = (err && err.message) ? String(err.message) : execT('레거시 미전달 정리에 실패했습니다.', 'Failed to dismiss legacy orphan messages.');
+  if (typeof renderExecConfirmModal === 'function') renderExecConfirmModal();
+ } finally {
+  st.busy = false;
+  renderExecBotDeliveryDrawer();
+ }
+}
+
 // --- 4. Render & Entry Dispatchers (delegating to Full-Width `#execDetailSpace`) ---
 function renderExecDrilldownDrawer() {
  if (typeof renderExecDetailWorkspace === 'function') renderExecDetailWorkspace();
@@ -757,4 +789,5 @@ if (typeof window !== 'undefined') {
  window.fetchExecDrilldownTasks = fetchExecDrilldownTasks;
  window.execBuildDrilldownTaskParams = execBuildDrilldownTaskParams;
  window.execBuildDrilldownFallbackItems = execBuildDrilldownFallbackItems;
+ window.executeExecOrphanDismiss = executeExecOrphanDismiss;
 }

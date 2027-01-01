@@ -147,6 +147,36 @@ const DISALLOWED_SCHEDULE_STATUSES = new Set([
 const ACK_CHUNK_SIZE = 100;
 const MAX_ACK_IDS = 10_000;
 const RETRY_COOLDOWN_MS = 15_000;
+const DEFAULT_BOT_OUTBOX_TTL_HOURS = 24;
+const DEFAULT_BOT_OUTBOX_MAX_PER_BOT = 50;
+
+export function parseBotOutboxTtlHours(raw = process.env.PEERS_BOT_OUTBOX_TTL_HOURS): number {
+  if (raw === undefined || raw === null) return DEFAULT_BOT_OUTBOX_TTL_HOURS;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return DEFAULT_BOT_OUTBOX_TTL_HOURS;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_BOT_OUTBOX_TTL_HOURS;
+  return parsed;
+}
+
+export function parseBotOutboxMaxPerBot(raw = process.env.PEERS_BOT_OUTBOX_MAX_PER_BOT): number {
+  if (raw === undefined || raw === null) return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return DEFAULT_BOT_OUTBOX_MAX_PER_BOT;
+  return parsed;
+}
+
+export interface OutboxSweepResult {
+  expired_count: number;
+  compacted_count: number;
+  total_settled: number;
+  expired_ids: number[];
+  compacted_ids: number[];
+  affected_bots: string[];
+}
 
 function isPlainRecord(raw: unknown): raw is Record<string, unknown> {
   return raw !== null && typeof raw === "object" && !Array.isArray(raw);
@@ -438,6 +468,14 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     try {
       const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
       return cols.some((c) => c.name === "trace_json");
+    } catch {
+      return false;
+    }
+  })();
+  const hasDeliveryStateColumn = (() => {
+    try {
+      const cols = db.query("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+      return cols.some((c) => c.name === "delivery_state");
     } catch {
       return false;
     }
@@ -1356,6 +1394,304 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     };
   }
 
+  function dismissOrphans(
+    body: Record<string, unknown>,
+    opts?: { actorId?: string | null },
+  ) {
+    if (body.confirm !== true) {
+      throw new RequestValidationError("confirm: true is required to dismiss orphan undelivered messages");
+    }
+    const hasIds = Object.prototype.hasOwnProperty.call(body, "ids") && body.ids !== undefined && body.ids !== null;
+    let requestedIds: number[] = [];
+    if (hasIds) {
+      if (!Array.isArray(body.ids)) {
+        throw new RequestValidationError("ids must be an array of positive integers");
+      }
+      if (body.ids.length > MAX_ACK_IDS) {
+        throw new RequestValidationError(`ids cannot exceed ${MAX_ACK_IDS} items`);
+      }
+      const dedup = new Set<number>();
+      for (const raw of body.ids) {
+        if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+          throw new RequestValidationError("each id must be a positive integer");
+        }
+        dedup.add(raw);
+      }
+      requestedIds = [...dedup];
+    }
+
+    const deliverySetSql = hasDeliveryStateColumn
+      ? "delivered = 1, delivery_state = 'dismissed'"
+      : "delivered = 1";
+
+    const result = db.transaction(() => {
+      const transitioned: DeliveredTransition[] = [];
+      if (hasIds) {
+        for (let i = 0; i < requestedIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = requestedIds.slice(i, i + ACK_CHUNK_SIZE);
+          const idPh = chunk.map(() => "?").join(", ");
+          const matched = db.query(
+            `SELECT id, room_id, to_id FROM messages
+             WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers) AND id IN (${idPh})`,
+          ).all(...chunk) as DeliveredTransition[];
+          if (matched.length === 0) continue;
+          db.run(
+            `UPDATE messages SET ${deliverySetSql}
+             WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers) AND id IN (${idPh})`,
+            chunk,
+          );
+          for (const row of matched) transitioned.push(row);
+        }
+      } else {
+        const allOrphans = db.query(
+          `SELECT id, room_id, to_id FROM messages
+           WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers)
+           ORDER BY id ASC`,
+        ).all() as DeliveredTransition[];
+        for (let i = 0; i < allOrphans.length; i += ACK_CHUNK_SIZE) {
+          const chunkRows = allOrphans.slice(i, i + ACK_CHUNK_SIZE);
+          const chunkIds = chunkRows.map((r) => r.id);
+          const idPh = chunkIds.map(() => "?").join(", ");
+          db.run(
+            `UPDATE messages SET ${deliverySetSql}
+             WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers) AND id IN (${idPh})`,
+            chunkIds,
+          );
+          for (const row of chunkRows) transitioned.push(row);
+        }
+      }
+
+      const remRow = db.query(
+        "SELECT COUNT(*) AS n FROM messages WHERE delivered = 0 AND to_id NOT IN (SELECT id FROM peers)",
+      ).get() as { n: number } | null;
+      const remainingOrphans = Number(remRow?.n ?? 0) || 0;
+
+      if (transitioned.length > 0) {
+        deps.insertActivityEvent({
+          kind: "queue_orphan_dismiss",
+          objectKey: "queue:orphans",
+          roomId: null,
+          actorId: opts?.actorId ?? "dashboard",
+          summary: `레거시 · 미등록 대상 미전달 정리: ${transitioned.length}건`,
+          payload: {
+            mode: hasIds ? "ids" : "all",
+            dismissed: transitioned.length,
+            remaining_orphans: remainingOrphans,
+            requested_count: hasIds ? requestedIds.length : null,
+            sample_ids: transitioned.slice(0, 20).map((r) => r.id),
+          },
+        });
+      }
+
+      return { transitioned, remainingOrphans };
+    })();
+
+    if (result.transitioned.length > 0) {
+      deps.broadcastMessagesDelivered(result.transitioned);
+      deps.broadcastSnapshot();
+    }
+
+    return {
+      ok: true as const,
+      dismissed: result.transitioned.length,
+      ids: result.transitioned.map((r) => r.id),
+      remaining_orphans: result.remainingOrphans,
+    };
+  }
+
+  function sweepBotOutbox(
+    nowMs = Date.now(),
+    opts?: { targetIds?: string[]; reason?: string; skipBroadcastSnapshot?: boolean },
+  ): OutboxSweepResult {
+    const ttlHours = parseBotOutboxTtlHours();
+    const maxPerBot = parseBotOutboxMaxPerBot();
+    if (ttlHours <= 0 && maxPerBot <= 0) {
+      return {
+        expired_count: 0,
+        compacted_count: 0,
+        total_settled: 0,
+        expired_ids: [],
+        compacted_ids: [],
+        affected_bots: [],
+      };
+    }
+
+    let scopedPeerIds: string[] | null = null;
+    if (opts?.targetIds !== undefined) {
+      scopedPeerIds = [...new Set(opts.targetIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+      if (scopedPeerIds.length === 0) {
+        return {
+          expired_count: 0,
+          compacted_count: 0,
+          total_settled: 0,
+          expired_ids: [],
+          compacted_ids: [],
+          affected_bots: [],
+        };
+      }
+    }
+
+    const reason = opts?.reason ?? "sweep";
+    const expiredSetSql = hasDeliveryStateColumn
+      ? "delivered = 1, delivery_state = 'expired'"
+      : "delivered = 1";
+    const compactedSetSql = hasDeliveryStateColumn
+      ? "delivered = 1, delivery_state = 'compacted'"
+      : "delivered = 1";
+
+    const result = db.transaction(() => {
+      type SweepPeerRow = {
+        id: string;
+        status: string;
+        backend_status: string | null;
+      };
+      let botPeers: SweepPeerRow[];
+      if (scopedPeerIds !== null) {
+        botPeers = [];
+        for (let i = 0; i < scopedPeerIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = scopedPeerIds.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const rows = db.query(
+            `SELECT id, status, backend_status FROM peers
+             WHERE LOWER(COALESCE(role, '')) != 'human' AND id IN (${ph})`,
+          ).all(...chunk) as SweepPeerRow[];
+          for (const row of rows) botPeers.push(row);
+        }
+      } else {
+        botPeers = db.query(
+          "SELECT id, status, backend_status FROM peers WHERE LOWER(COALESCE(role, '')) != 'human'",
+        ).all() as SweepPeerRow[];
+      }
+
+      if (botPeers.length === 0) {
+        return {
+          expiredRows: [] as DeliveredTransition[],
+          compactedRows: [] as DeliveredTransition[],
+          affectedBots: [] as string[],
+        };
+      }
+
+      const peerById = new Map<string, SweepPeerRow>();
+      const botIds: string[] = [];
+      for (const peer of botPeers) {
+        peerById.set(peer.id, peer);
+        botIds.push(peer.id);
+      }
+
+      type PendingOutboxRow = {
+        id: number;
+        to_id: string;
+        room_id: string | null;
+        sent_at: string;
+      };
+      const pendingByBot = new Map<string, PendingOutboxRow[]>();
+      for (let i = 0; i < botIds.length; i += ACK_CHUNK_SIZE) {
+        const chunk = botIds.slice(i, i + ACK_CHUNK_SIZE);
+        const ph = chunk.map(() => "?").join(", ");
+        const rows = db.query(
+          `SELECT id, to_id, room_id, sent_at FROM messages
+           WHERE delivered = 0 AND to_id IN (${ph})
+           ORDER BY id ASC`,
+        ).all(...chunk) as PendingOutboxRow[];
+        for (const row of rows) {
+          let list = pendingByBot.get(row.to_id);
+          if (!list) {
+            list = [];
+            pendingByBot.set(row.to_id, list);
+          }
+          list.push(row);
+        }
+      }
+
+      const expiredRows: DeliveredTransition[] = [];
+      const compactedRows: DeliveredTransition[] = [];
+      const affectedBotSet = new Set<string>();
+      const cutoffMs = ttlHours > 0 ? nowMs - ttlHours * 3_600_000 : null;
+
+      for (const [botId, rows] of pendingByBot.entries()) {
+        const peer = peerById.get(botId);
+        if (!peer) continue;
+        const freshRows: Array<{ row: PendingOutboxRow; sentMs: number }> = [];
+        for (const row of rows) {
+          const sentMs = Date.parse(row.sent_at);
+          if (cutoffMs !== null && Number.isFinite(sentMs) && sentMs < cutoffMs) {
+            expiredRows.push({ id: row.id, room_id: row.room_id, to_id: row.to_id });
+            affectedBotSet.add(botId);
+          } else {
+            freshRows.push({ row, sentMs: Number.isFinite(sentMs) ? sentMs : 0 });
+          }
+        }
+
+        const isOfflineOrDegraded =
+          peer.status !== "online"
+          || String(peer.backend_status ?? "").trim().toLowerCase() === "degraded";
+        if (maxPerBot > 0 && isOfflineOrDegraded && freshRows.length > maxPerBot) {
+          // Keep newest `maxPerBot` rows pending; settle older overflow rows.
+          freshRows.sort((a, b) => (b.sentMs - a.sentMs) || (b.row.id - a.row.id));
+          for (const overflow of freshRows.slice(maxPerBot)) {
+            compactedRows.push({
+              id: overflow.row.id,
+              room_id: overflow.row.room_id,
+              to_id: overflow.row.to_id,
+            });
+            affectedBotSet.add(botId);
+          }
+        }
+      }
+
+      const settleBatch = (rows: DeliveredTransition[], setSql: string) => {
+        for (let i = 0; i < rows.length; i += ACK_CHUNK_SIZE) {
+          const chunk = rows.slice(i, i + ACK_CHUNK_SIZE).map((r) => r.id);
+          const ph = chunk.map(() => "?").join(", ");
+          db.run(`UPDATE messages SET ${setSql} WHERE delivered = 0 AND id IN (${ph})`, chunk);
+        }
+      };
+
+      if (expiredRows.length > 0) settleBatch(expiredRows, expiredSetSql);
+      if (compactedRows.length > 0) settleBatch(compactedRows, compactedSetSql);
+
+      const affectedBots = [...affectedBotSet];
+      if (expiredRows.length > 0 || compactedRows.length > 0) {
+        deps.insertActivityEvent({
+          kind: "bot_outbox_sweep",
+          objectKey: affectedBots.length === 1 ? `queue:bot-outbox:${affectedBots[0]}` : "queue:bot-outbox",
+          roomId: affectedBots.length === 1 ? `direct:${affectedBots[0]}` : null,
+          actorId: "system",
+          summary: `봇 아웃박스 정리 (${reason}): 만료 ${expiredRows.length}건, 압축 ${compactedRows.length}건`,
+          payload: {
+            reason,
+            expired_count: expiredRows.length,
+            compacted_count: compactedRows.length,
+            ttl_hours: ttlHours,
+            max_per_bot: maxPerBot,
+            affected_bots: affectedBots,
+            sample_expired_ids: expiredRows.slice(0, 20).map((r) => r.id),
+            sample_compacted_ids: compactedRows.slice(0, 20).map((r) => r.id),
+          },
+        });
+      }
+
+      return { expiredRows, compactedRows, affectedBots };
+    })();
+
+    const allTransitioned = [...result.expiredRows, ...result.compactedRows];
+    if (allTransitioned.length > 0) {
+      deps.broadcastMessagesDelivered(allTransitioned);
+      if (!opts?.skipBroadcastSnapshot) {
+        deps.broadcastSnapshot();
+      }
+    }
+
+    return {
+      expired_count: result.expiredRows.length,
+      compacted_count: result.compactedRows.length,
+      total_settled: allTransitioned.length,
+      expired_ids: result.expiredRows.map((r) => r.id),
+      compacted_ids: result.compactedRows.map((r) => r.id),
+      affected_bots: result.affectedBots,
+    };
+  }
+
   return {
     getHumanPeers,
     resolveHumanScope,
@@ -1364,5 +1700,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     ackHumanUnread,
     getBotDelivery,
     retryBotDelivery,
+    dismissOrphans,
+    sweepBotOutbox,
   };
 }

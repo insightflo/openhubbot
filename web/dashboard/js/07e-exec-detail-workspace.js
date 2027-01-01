@@ -504,6 +504,9 @@ function openExecConfirmModal(kind, cfg, triggerEl) {
  } else if (kind === 'bot_retry') {
   execDrawersState.bot.pendingConfirm = cfg;
   execDrawersState.human.pendingConfirm = null;
+ } else if (kind === 'orphan_dismiss') {
+  execDrawersState.bot.pendingConfirm = { ...(cfg || {}), kind: 'orphan_dismiss' };
+  execDrawersState.human.pendingConfirm = null;
  }
  const dlg = execEnsureConfirmModal();
  renderExecConfirmModal();
@@ -570,6 +573,23 @@ function renderExecConfirmModal() {
   const cancelBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => closeExecConfirmModal(true), { 'data-exec-confirm-cancel': '1' });
   cancelBtn.disabled = st.busy;
   const okBtn = execBtn('exec-cta-btn', st.busy ? execT('처리 중…', 'Processing…') : execT('읽음 확인 실행', 'Confirm Read Ack'), () => { void executeExecHumanAck(); }, { id: 'execHumanAckConfirmSubmit' });
+  okBtn.disabled = st.busy;
+  foot.append(cancelBtn, okBtn);
+ } else if (bCfg && bCfg.kind === 'orphan_dismiss') {
+  const st = execDrawersState.bot;
+  inner.id = 'execOrphanDismissConfirmBox';
+  titleEl.textContent = execT('레거시 · 미등록 대상 정리 확인', 'Confirm Legacy Orphan Dismiss');
+  const msg = bCfg.mode === 'ids' && Array.isArray(bCfg.ids) && bCfg.ids.length === 1
+   ? execT('레거시 미전달 메시지 #' + bCfg.ids[0] + '을(를) 정리할까요?', 'Dismiss legacy undelivered message #' + bCfg.ids[0] + '?')
+   : execT('레거시 · 미등록 대상 미전달 ' + execNum(bCfg.count) + '건을 전체 정리할까요?', 'Dismiss all ' + execNum(bCfg.count) + ' legacy / unregistered undelivered messages?');
+  body.append(
+   execEl('p', 'exec-confirm-modal-msg', msg),
+   execEl('p', 'exec-confirm-modal-note', execT('대화 기록 원문은 삭제되지 않고 보존되며, 정상 봇 전달 큐와 사람 미확인 큐는 변경되지 않습니다.', 'Original chat history stays intact; active bot delivery and human unread queues are untouched.')),
+  );
+  if (st.error) body.append(execEl('div', 'exec-dw-status is-error', st.error));
+  const cancelBtn = execBtn('exec-mini-btn', execT('취소', 'Cancel'), () => closeExecConfirmModal(true), { 'data-exec-confirm-cancel': '1' });
+  cancelBtn.disabled = st.busy;
+  const okBtn = execBtn('exec-cta-btn', st.busy ? execT('정리 중…', 'Dismissing…') : execT('정리 실행', 'Confirm Dismiss'), () => { void executeExecOrphanDismiss(); }, { id: 'execOrphanDismissConfirmSubmit' });
   okBtn.disabled = st.busy;
   foot.append(cancelBtn, okBtn);
  } else if (bCfg) {

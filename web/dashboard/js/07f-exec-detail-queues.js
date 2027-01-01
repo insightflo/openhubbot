@@ -30,6 +30,16 @@ function execDwRenderQueueDetail(host) {
   else void loadExecBotDelivery({ offset: bSt.offset, orphanOffset: bSt.orphanOffset });
  }, { 'data-exec-detail-refresh': '1' });
 
+ const topRightNodes = [];
+ if (tab === 'orphan') {
+  const dismissAllBtn = execBtn('exec-cta-btn', execT('전체 정리', 'Dismiss all'), ev => {
+   openExecConfirmModal('orphan_dismiss', { mode: 'all', count: orphanServerTotal }, ev.currentTarget);
+  }, { id: 'execOrphanDismissAllBtn', 'data-dismiss-all-orphans': '1' });
+  dismissAllBtn.disabled = orphanServerTotal === 0 || bSt.busy;
+  topRightNodes.push(dismissAllBtn);
+ }
+ topRightNodes.push(refreshBtn);
+
  const topBar = execDwMakeTopBar({
   title: execT('미전달 메시지 큐 상세', 'Undelivered Message Queues'),
   badgeText: tab === 'human'
@@ -38,7 +48,7 @@ function execDwRenderQueueDetail(host) {
     ? execT('봇 전달 ' + (bSt.botId ? bSt.filteredTotal : botServerTotal) + '건', 'Bot ' + (bSt.botId ? bSt.filteredTotal : botServerTotal))
     : execT('레거시 고아 ' + orphanServerTotal + '건', 'Orphans ' + orphanServerTotal),
   badgeCls: tab === 'bot' && execNum(bSt.data && bSt.data.online_bot_stuck_total) > 0 ? 'is-red' : 'is-amber',
-  rightNodes: [refreshBtn],
+  rightNodes: topRightNodes,
  });
 
  const shell = execEl('div', 'exec-dw-shell');
@@ -554,7 +564,16 @@ function execDwRenderQueueDetail(host) {
 
     const acts = execEl('div', 'exec-dw-row-acts');
     if (oRoom) acts.append(execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomSafe(oRoom), { 'data-open-room-id': oRoom }));
-    else acts.append(execEl('span', 'exec-dw-route-meta', execT('보존됨', 'Preserved')));
+    const dismissBtn = execBtn('exec-cta-btn', execT('정리', 'Dismiss'), ev => {
+     openExecConfirmModal('orphan_dismiss', {
+      mode: 'ids',
+      ids: [Number(orp.message_id)],
+      count: 1,
+      targetId: execStr(orp.to_id),
+     }, ev.currentTarget);
+    }, { 'data-dismiss-orphan-id': String(orp.message_id) });
+    dismissBtn.disabled = bSt.busy;
+    acts.append(dismissBtn);
 
     tr.append(
      execDwCell('#ID', '#' + orp.message_id, 'exec-dw-col-id'),
