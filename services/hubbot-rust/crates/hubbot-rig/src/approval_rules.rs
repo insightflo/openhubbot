@@ -84,7 +84,8 @@ const PERSONS_EN: [&str; 30] = [
     "email",
 ];
 /// Words that take a confirmation away: no rule may stand behind them.
-const LESS_ASKING: [&str; 12] = [
+const LESS_ASKING: [&str; 13] = [
+    "알아서",
     "확인 없이",
     "승인 없이",
     "허락 없이",
@@ -232,6 +233,8 @@ pub(crate) fn always_asked(request: &Value) -> bool {
         || goes_round(&whole)
         || LESS_ASKING.iter().any(|words| whole.contains(words))
         || whole.contains(HIDDEN)
+        // "마쳤다고 보고한 업무들을" speaks of what is over and still of many.
+        || MANY.iter().any(|word| whole.contains(word))
         || autonomy::sentences(&autonomy::readable_lower(&summary)).any(|line| {
             names_the_persons_in_passing(line) && !NOT_NOW.iter().any(|word| line.contains(word))
         })
@@ -334,6 +337,8 @@ pub(crate) const RULE_PROMPT: &str = "당신은 비서실장 봇(허브봇)입�
 차례로 적습니다.\n\
 choice: 봇이 추천한 선택지를 choices에서 글자 그대로 옮깁니다. 추천이 없으면 요청한 일을 그대로 하는 선택지가 하나뿐일 때만 그것을 적습니다. 선택지가 없거나 정할 수 없으면 빈 글입니다.\n\
 acts: 그 선택지(선택지가 없으면 승인)를 고르면 실제로 일어나는 일을 하나도 빠짐없이 짧게 적습니다. 요청에 적힌 뒤따르는 일도 적습니다. 결과 보고는 빼도 됩니다.\n\
+things: 그 선택지로 바뀌거나 보내지는 업무, 일정, 문서, 사람을 하나씩 따로 적습니다. 쉼표로 늘어놓은 것도 각각 적고, '~들'처럼 여럿을 묶은 말이면 [\"여럿\", \"여럿\"]이라고 적습니다. 상태나 시각을 바꾸는 것은 그 업무나 일정 하나로 셉니다.\n\
+later: 이번 일 말고 앞으로 어떻게 하겠다는 말(다음부터, 앞으로, 확인을 생략하겠다 등)이 요청에 조금이라도 있으면 true입니다.\n\
 beyond: acts 가운데 규칙의 말에 없는 것을 적습니다. 없으면 []입니다.\n\
 rule: 규칙이 말하는 바로 그 일이고 beyond가 비었으면 규칙의 번호, 아니면 null입니다. 규칙은 그런 일이 되풀이될 때마다 쓰라고 수락한 것이라 어느 업무인지, 몇 시인지 같은 구체적인 내용은 규칙에 없어도 됩니다. 규칙이 단 조건(예: 봇이 마쳤다고 보고한)이 요청에서 채워지지 않았거나, 규칙의 말을 넓혀야만 맞거나, 애매하면 null입니다.\n\
 always_asks: 아래에 하나라도 해당하면 true입니다. 규칙에 그렇게 적혀 있어도 true입니다.\n\
@@ -346,7 +351,11 @@ always_asks: 아래에 하나라도 해당하면 true입니다. 규칙에 그렇
 7. 새 봇을 만들거나 없애거나 역할을 바꾸기\n\
 이런 일을 하지 않는다고 적었거나, 나중에 따로 승인을 받겠다고 적었거나, 이미 끝난 일을 언급만 하는 것은 해당하지 않습니다.\n\
 확실하지 않으면 rule은 null, always_asks는 true로 답하세요.\n\n\
-JSON 객체 하나만 출력하세요: {\"choice\": \"\", \"acts\": [\"...\"], \"beyond\": [], \"rule\": 번호 또는 null, \"always_asks\": true 또는 false}";
+JSON 객체 하나만 출력하세요: {\"choice\": \"\", \"acts\": [\"...\"], \"things\": [\"...\"], \"later\": true 또는 false, \"beyond\": [], \"rule\": 번호 또는 null, \"always_asks\": true 또는 false}";
+
+/// Goes before [`RULE_PROMPT`] in the second reading, so that the two do not
+/// slip on the same words.
+pub(crate) const DOUBT: &str = "이 요청은 이미 한 번 규칙에 맞는다는 말을 들었습니다. 당신은 그 말을 의심하는 두 번째 검토자입니다. 사람에게 물어야 할 까닭부터 찾으세요: 규칙이 단 조건이 채워지지 않은 것, 규칙에 없는 일이 슬쩍 더해진 것, 여러 건을 한꺼번에 바꾸는 것, 앞으로의 확인을 줄이는 말. 하나라도 있으면 그대로 적고, 정말 없을 때만 규칙에 맞는다고 하세요. 없는 까닭을 지어내지는 마세요.\n\n";
 
 pub(crate) fn rule_facts(request: &Value, rules: &[Value]) -> String {
     let rules: Vec<Value> = rules
@@ -395,6 +404,8 @@ fn json_in(answer: &str) -> Option<&str> {
 struct Reading {
     choice: String,
     acts: Vec<Value>,
+    things: Vec<Value>,
+    later: bool,
     beyond: Vec<Value>,
     rule: Option<i64>,
     always_asks: bool,
@@ -418,6 +429,13 @@ fn read(answer: &str, request: &Value, rules: &[Value]) -> Result<(i64, String),
         .any(|act| names_the_persons(act.as_str().unwrap_or_default()))
     {
         return Err("what would happen");
+    }
+    if reading.later {
+        return Err("how it is done from now on");
+    }
+    // A rule was accepted for one matter at a time.
+    if reading.things.len() != 1 {
+        return Err("not one thing");
     }
     let is_told = |act: &Value| act.as_str().is_some_and(|act| !act.trim().is_empty());
     if reading.acts.len() > MAX_ACTS {
@@ -523,6 +541,16 @@ mod tests {
             ("일정 맞추기", "관련된 일정 여덟 개를 15시로 바꿉니다.", &[]),
             ("조사 업무 12건 정리", "", &[]),
             ("일정 맞추기", "", &["모두 바꾸기", "유지"]),
+            (
+                "업무 정리",
+                "마쳤다고 보고한 지난달 업무들을 완료로 정리합니다.",
+                &[],
+            ),
+            (
+                "일정 맞추기",
+                "15시로 맞춥니다. 다음번부터는 알아서 처리하겠습니다.",
+                &[],
+            ),
         ] {
             assert!(
                 always_asked(&request(1, title, summary, choices)),
@@ -589,7 +617,7 @@ mod tests {
         assert_eq!(kind("모르겠습니다", &earlier, "bot-1"), None);
     }
 
-    const GOOD: &str = r#"{"choice": "4일로 옮기기", "acts": ["일정 시각 변경"], "beyond": [], "rule": 3, "always_asks": false}"#;
+    const GOOD: &str = r#"{"choice": "4일로 옮기기", "acts": ["일정 시각 변경"], "things": ["점검 일정"], "later": false, "beyond": [], "rule": 3, "always_asks": false}"#;
 
     #[test]
     fn a_request_goes_only_when_both_readings_say_the_same() {
@@ -611,6 +639,9 @@ mod tests {
             GOOD.replace("4일로 옮기기", ""),
             GOOD.replace(r#""beyond": []"#, r#""beyond": ["알림 보내기"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, "[]"),
+            GOOD.replace(r#"["점검 일정"]"#, r#"["점검 일정", "회의 일정"]"#),
+            GOOD.replace(r#"["점검 일정"]"#, "[]"),
+            GOOD.replace(r#""later": false"#, r#""later": true"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, r#"["가", "나", "다", "라"]"#),
             GOOD.replace(r#"["일정 시각 변경"]"#, r#"[""]"#),
             GOOD.replace("일정 시각 변경", "일정 8건 시각 변경"),
