@@ -13,6 +13,7 @@ Central index for self-hosting an OpenHubBot (formerly `peers-bridge`) hub, conn
 
 | Guide | Summary |
 | :--- | :--- |
+| [Public Setup & Connect Guide (한국어)](./guide.md) · [Web (`/guide`)](https://openhubbot.com/guide) | End-to-end public first-time setup guide covering prerequisites, local hub launch, `peers` CLI installation, `peers doctor`, `peers connect`, dashboard first use, Tailscale Serve, and troubleshooting. |
 | [First 60 Seconds Quickstart](./quickstart-60s.md) · [한국어](./quickstart-60s.ko.md) | Timed 0–60s smoke-test walkthrough: install `peers`, save `chmod 600` `~/.config/peers-bridge/hub.env`, verify `peers doctor`, and pair via `#fragment` QR or send your first smoke ping. |
 | [Install Guide](./install.md) | Install the unified Go `peers` binary (`scripts/install.sh` / `scripts/install.ps1`), verify SHA-256 checksums, configure `~/.peers-bridge/hub.env` (`chmod 600`), and run `peers doctor`. |
 | [English Quickstart](../README.md#step-1--start-the-hub) | 1-click cloud deploy (Railway, Zeabur, Render, Koyeb, Fly.io, ClawCloud Run) and 3-line local Bun/Docker launch. |
