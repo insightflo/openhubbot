@@ -25,6 +25,45 @@ export type HubBotRoutineNotifyPolicy = "changes_only" | "always" | "on_blocker"
 export type HubBotRoutineLastStatus = "idle" | "running" | "ok" | "silent" | "error";
 export type HubBotRoutineRunStatus = "ok" | "silent" | "error";
 export type HubBotRoutineTrigger = "schedule" | "manual";
+export type HubBotRoutineSideEffectState = "unknown" | "none" | "present";
+
+export interface PersistentRoutineFailureAlert {
+  routine_id: number;
+  routine_title: string;
+  report_room_id: string;
+  timezone: string;
+  run_id: number;
+  finished_at: number;
+  consecutive_failures: number;
+  retry_skipped_reason: string;
+  dedup_key: string;
+  timed_out: boolean;
+  partial_result: boolean;
+  side_effect_state: HubBotRoutineSideEffectState;
+  has_side_effects: boolean | null;
+  side_effect_actions: string[];
+  summary: string;
+}
+
+export interface PersistentRoutineFailureAlertResult {
+  id: number;
+  dedup_key: string;
+}
+
+export type EnqueuePersistentRoutineFailureAlertInTx = (
+  db: Database,
+  alert: PersistentRoutineFailureAlert,
+) => PersistentRoutineFailureAlertResult | null | undefined;
+
+export interface HubBotRoutinesStoreOptions {
+  enqueuePersistentFailureAlertInTx?: EnqueuePersistentRoutineFailureAlertInTx;
+}
+
+export interface ReconcilePendingPersistentAlertsResult {
+  drained: number;
+  remaining: number;
+  items: Array<{ run_id: number; routine_id: number; id: number; dedup_key: string }>;
+}
 
 export const HUBBOT_ROUTINE_SCHEDULE_KINDS: readonly HubBotRoutineScheduleKind[] = Object.freeze([
   "interval",
@@ -76,7 +115,8 @@ export interface HubBotRoutineRunPublic {
   slot_key?: string | null;
   timed_out: boolean;
   partial_result: boolean;
-  has_side_effects: boolean;
+  side_effect_state: HubBotRoutineSideEffectState;
+  has_side_effects: boolean | null;
   side_effect_actions: string[];
 }
 
@@ -243,8 +283,13 @@ interface HubBotRoutineRunRow {
   slot_key: string | null;
   timed_out: number;
   partial_result: number;
-  has_side_effects: number;
+  has_side_effects: number | null;
+  side_effect_state: string;
   side_effect_actions_json: string;
+  retry_skipped_reason: string;
+  persistent_alert_dedup_key: string;
+  persistent_alert_pending: number;
+  persistent_alert_consecutive_failures: number;
 }
 
 interface NormalizedRoutineUsageReceipt {
@@ -271,7 +316,7 @@ const HUBBOT_ROUTINE_USAGE_COLUMNS = Object.freeze([
   "cost_status",
 ] as const);
 
-const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status, slot_key, timed_out, partial_result, has_side_effects, side_effect_actions_json";
+const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status, slot_key, timed_out, partial_result, has_side_effects, side_effect_state, side_effect_actions_json, retry_skipped_reason, persistent_alert_dedup_key, persistent_alert_pending, persistent_alert_consecutive_failures";
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -349,13 +394,33 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
     db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN partial_result INTEGER NOT NULL DEFAULT 0");
   }
   if (!runColumns.has("has_side_effects")) {
-    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN has_side_effects INTEGER NOT NULL DEFAULT 0");
+    // Nullable so legacy/unattested rows stay NULL instead of collapsing into false.
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN has_side_effects INTEGER");
+  }
+  if (!runColumns.has("side_effect_state")) {
+    // Additive 3-state migration: existing/legacy rows always default to 'unknown', never 'none'.
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN side_effect_state TEXT NOT NULL DEFAULT 'unknown'");
   }
   if (!runColumns.has("side_effect_actions_json")) {
     db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN side_effect_actions_json TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!runColumns.has("retry_skipped_reason")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN retry_skipped_reason TEXT NOT NULL DEFAULT ''");
+  }
+  if (!runColumns.has("persistent_alert_dedup_key")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN persistent_alert_dedup_key TEXT NOT NULL DEFAULT ''");
+  }
+  if (!runColumns.has("persistent_alert_pending")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN persistent_alert_pending INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!runColumns.has("persistent_alert_consecutive_failures")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN persistent_alert_consecutive_failures INTEGER NOT NULL DEFAULT 0");
+  }
   db.run(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_routine_runs_slot_key ON hubbot_routine_runs(routine_id, slot_key) WHERE slot_key IS NOT NULL AND slot_key <> ''",
+  );
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_hubbot_routine_runs_pending_alert ON hubbot_routine_runs(persistent_alert_pending) WHERE persistent_alert_pending = 1",
   );
   // Idempotent migration for databases created before report_room_id existed
   // (e.g. the A1 deployment): additive column, safe to run on every boot.
@@ -1042,7 +1107,20 @@ function normalizeRoutineUsageReceipt(run: RecordRoutineRunInput): NormalizedRou
   };
 }
 
+function normalizeSideEffectState(value: unknown): HubBotRoutineSideEffectState {
+  if (value === "present") return "present";
+  if (value === "none") return "none";
+  return "unknown";
+}
+
+function sideEffectStateToHasSideEffects(state: HubBotRoutineSideEffectState): boolean | null {
+  if (state === "present") return true;
+  if (state === "none") return false;
+  return null;
+}
+
 function rowToRunPublic(row: HubBotRoutineRunRow): HubBotRoutineRunPublic {
+  const sideEffectState = normalizeSideEffectState(row.side_effect_state);
   return {
     id: row.id,
     routine_id: row.routine_id,
@@ -1067,7 +1145,8 @@ function rowToRunPublic(row: HubBotRoutineRunRow): HubBotRoutineRunPublic {
     slot_key: row.slot_key ?? null,
     timed_out: Boolean(row.timed_out),
     partial_result: Boolean(row.partial_result),
-    has_side_effects: Boolean(row.has_side_effects),
+    side_effect_state: sideEffectState,
+    has_side_effects: sideEffectStateToHasSideEffects(sideEffectState),
     side_effect_actions: parseStoredActions(row.side_effect_actions_json ?? "[]"),
   };
 }
@@ -1079,8 +1158,18 @@ export interface ListRoutinesOptions {
 }
 
 export class HubBotRoutinesStore {
-  constructor(private readonly db: Database) {
+  private readonly hasSideEffectsNullable: boolean;
+  private readonly enqueuePersistentFailureAlertInTx?: EnqueuePersistentRoutineFailureAlertInTx;
+
+  constructor(
+    private readonly db: Database,
+    options: HubBotRoutinesStoreOptions = {},
+  ) {
     ensureHubBotRoutinesSchema(db);
+    this.enqueuePersistentFailureAlertInTx = options.enqueuePersistentFailureAlertInTx;
+    const runCols = db.query("PRAGMA table_info(hubbot_routine_runs)").all() as Array<{ name: string; notnull: number }>;
+    const hasSideEffectsCol = runCols.find((col) => col.name === "has_side_effects");
+    this.hasSideEffectsNullable = hasSideEffectsCol ? Number(hasSideEffectsCol.notnull) === 0 : true;
   }
 
   // -- reads -------------------------------------------------------------
@@ -1390,8 +1479,8 @@ export class HubBotRoutinesStore {
   /**
    * Records one finished run, prunes history and updates the routine counters.
    * A repeated `slot_key` returns the stored run with `deduplicated: true` and
-   * changes nothing. Keys are only remembered while their run row survives the
-   * `HUBBOT_ROUTINE_KEEP_RUNS` pruning.
+   * changes nothing (except draining any still-pending durable failure alert).
+   * Keys are only remembered while their run row survives `HUBBOT_ROUTINE_KEEP_RUNS`.
    */
   recordRunResult(
     id: number,
@@ -1405,8 +1494,118 @@ export class HubBotRoutinesStore {
     retry_scheduled?: boolean;
     retry_skipped_reason?: string;
     persistent_failure_alert_needed?: boolean;
+    persistent_failure_alert_id?: number;
+    persistent_failure_alert_dedup_key?: string;
   } {
     return this.db.transaction(() => this.writeRunResult(id, run)).immediate();
+  }
+
+  /**
+   * Drains any durable `persistent_alert_pending = 1` rows from
+   * `hubbot_routine_runs` using `enqueuePersistentFailureAlertInTx` inside a
+   * single SQLite transaction (used on broker startup and recovery tests).
+   */
+  reconcilePendingPersistentAlerts(
+    enqueueOverride?: EnqueuePersistentRoutineFailureAlertInTx,
+  ): ReconcilePendingPersistentAlertsResult {
+    const enqueue = enqueueOverride ?? this.enqueuePersistentFailureAlertInTx;
+    if (!enqueue) {
+      const pendingRow = this.db.query(
+        "SELECT COUNT(*) AS cnt FROM hubbot_routine_runs WHERE persistent_alert_pending = 1",
+      ).get() as { cnt: number } | null;
+      return { drained: 0, remaining: Math.max(0, Number(pendingRow?.cnt ?? 0)), items: [] };
+    }
+    return this.db.transaction(() => {
+      const rows = this.db.query(
+        `SELECT
+          r.id, r.routine_id, r.summary, r.finished_at, r.timed_out, r.partial_result,
+          r.side_effect_state, r.side_effect_actions_json, r.retry_skipped_reason,
+          r.persistent_alert_dedup_key, r.persistent_alert_consecutive_failures,
+          rt.title AS routine_title, rt.report_room_id AS routine_report_room_id,
+          rt.timezone AS routine_timezone, rt.consecutive_failures AS routine_consecutive_failures
+         FROM hubbot_routine_runs r
+         LEFT JOIN hubbot_routines rt ON rt.id = r.routine_id
+         WHERE r.persistent_alert_pending = 1
+         ORDER BY r.finished_at ASC, r.id ASC`,
+      ).all() as Array<{
+        id: number;
+        routine_id: number;
+        summary: string;
+        finished_at: number;
+        timed_out: number;
+        partial_result: number;
+        side_effect_state: string;
+        side_effect_actions_json: string;
+        retry_skipped_reason: string;
+        persistent_alert_dedup_key: string;
+        persistent_alert_consecutive_failures: number;
+        routine_title: string | null;
+        routine_report_room_id: string | null;
+        routine_timezone: string | null;
+        routine_consecutive_failures: number | null;
+      }>;
+      let drained = 0;
+      let remaining = 0;
+      const items: Array<{ run_id: number; routine_id: number; id: number; dedup_key: string }> = [];
+      for (const row of rows) {
+        if (!row.persistent_alert_dedup_key || row.routine_title === null) {
+          this.db.run("UPDATE hubbot_routine_runs SET persistent_alert_pending = 0 WHERE id = ?", [row.id]);
+          continue;
+        }
+        const sideEffectState = normalizeSideEffectState(row.side_effect_state);
+        const alert: PersistentRoutineFailureAlert = {
+          routine_id: row.routine_id,
+          routine_title: row.routine_title,
+          report_room_id: row.routine_report_room_id ?? "",
+          timezone: normalizeTimeZone(row.routine_timezone),
+          run_id: row.id,
+          finished_at: Number(row.finished_at) || Date.now(),
+          consecutive_failures: Math.max(
+            Number(row.persistent_alert_consecutive_failures) || 0,
+            Number(row.routine_consecutive_failures) || 0,
+            1,
+          ),
+          retry_skipped_reason: row.retry_skipped_reason ?? "",
+          dedup_key: row.persistent_alert_dedup_key,
+          timed_out: Boolean(row.timed_out),
+          partial_result: Boolean(row.partial_result),
+          side_effect_state: sideEffectState,
+          has_side_effects: sideEffectStateToHasSideEffects(sideEffectState),
+          side_effect_actions: parseStoredActions(row.side_effect_actions_json ?? "[]"),
+          summary: row.summary ?? "",
+        };
+        const result = this.tryDrainPersistentAlertInTx(row.id, alert, enqueue);
+        if (result) {
+          drained += 1;
+          items.push({ run_id: row.id, routine_id: row.routine_id, id: result.id, dedup_key: result.dedup_key });
+        } else {
+          remaining += 1;
+        }
+      }
+      return { drained, remaining, items };
+    }).immediate();
+  }
+
+  private tryDrainPersistentAlertInTx(
+    runId: number,
+    alert: PersistentRoutineFailureAlert,
+    enqueue: EnqueuePersistentRoutineFailureAlertInTx | undefined = this.enqueuePersistentFailureAlertInTx,
+  ): PersistentRoutineFailureAlertResult | null {
+    if (!enqueue) return null;
+    try {
+      const result = this.db.transaction(() => enqueue(this.db, alert))();
+      if (result && Number.isFinite(Number(result.id)) && typeof result.dedup_key === "string" && result.dedup_key) {
+        this.db.run("UPDATE hubbot_routine_runs SET persistent_alert_pending = 0 WHERE id = ?", [runId]);
+        return { id: Number(result.id), dedup_key: result.dedup_key };
+      }
+      return null;
+    } catch (error) {
+      console.warn(
+        `[hubbot] failed to enqueue persistent failure alert in TX for routine #${alert.routine_id} run #${runId}; keeping pending outbox:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      return null;
+    }
   }
 
   /**
@@ -1447,6 +1646,8 @@ export class HubBotRoutinesStore {
     retry_scheduled?: boolean;
     retry_skipped_reason?: string;
     persistent_failure_alert_needed?: boolean;
+    persistent_failure_alert_id?: number;
+    persistent_failure_alert_dedup_key?: string;
   } {
     const numericId = Number(id);
     const row = this.getRow(numericId);
@@ -1468,70 +1669,25 @@ export class HubBotRoutinesStore {
       ? run.side_effect_actions.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).slice(0, 20)
       : [];
     const explicitHasSideEffects = typeof run.has_side_effects === "boolean" ? run.has_side_effects : undefined;
-    const hasSideEffects = explicitHasSideEffects === true || sideEffectActions.length > 0;
+    const sideEffectState: HubBotRoutineSideEffectState =
+      explicitHasSideEffects === true || sideEffectActions.length > 0
+        ? "present"
+        : explicitHasSideEffects === false
+          ? "none"
+          : "unknown";
+    const hasSideEffectsDbValue =
+      sideEffectState === "present"
+        ? 1
+        : sideEffectState === "none"
+          ? 0
+          : (this.hasSideEffectsNullable ? null : 0);
     const timedOut = run.timed_out === true;
     const partialResult = run.partial_result === true;
     const receipt = normalizeRoutineUsageReceipt(run);
     const slotKey = typeof run.slot_key === "string" && run.slot_key.trim() ? run.slot_key.trim() : null;
-    const inserted = this.db.run(
-      `INSERT OR IGNORE INTO hubbot_routine_runs (
-        routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at,
-        input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status,
-        slot_key, timed_out, partial_result, has_side_effects, side_effect_actions_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        numericId,
-        trigger,
-        status,
-        run.notified === true ? 1 : 0,
-        JSON.stringify(actions),
-        summary,
-        startedAt,
-        finishedAt,
-        receipt.input_tokens,
-        receipt.output_tokens,
-        receipt.total_tokens,
-        receipt.tool_calls,
-        receipt.duration_ms,
-        receipt.provider,
-        receipt.model,
-        receipt.cost_usd,
-        receipt.cost_status,
-        slotKey,
-        timedOut ? 1 : 0,
-        partialResult ? 1 : 0,
-        hasSideEffects ? 1 : 0,
-        JSON.stringify(sideEffectActions),
-      ],
-    );
-    if (inserted.changes === 0 && slotKey) {
-      const existing = this.db.query(
-        `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
-         FROM hubbot_routine_runs WHERE routine_id = ? AND slot_key = ?`,
-      ).get(numericId, slotKey) as HubBotRoutineRunRow | null;
-      if (!existing) {
-        throw new Error(`routine #${numericId}: run insert ignored but no run holds slot_key`);
-      }
-      return {
-        routine: this.getRoutine(numericId, true)!,
-        run: rowToRunPublic(existing),
-        deduplicated: true,
-      };
-    }
-    // Read back before pruning, which may drop a run older than the kept window.
-    const runRow = this.db.query(
-      `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
-       FROM hubbot_routine_runs WHERE id = ?`,
-    ).get(Number(inserted.lastInsertRowid)) as HubBotRoutineRunRow;
-    // Keep the newest HUBBOT_ROUTINE_KEEP_RUNS rows per routine.
-    this.db.run(
-      `DELETE FROM hubbot_routine_runs
-       WHERE routine_id = ? AND id NOT IN (
-         SELECT id FROM hubbot_routine_runs WHERE routine_id = ?
-         ORDER BY finished_at DESC, id DESC LIMIT ?
-       )`,
-      [numericId, numericId, HUBBOT_ROUTINE_KEEP_RUNS],
-    );
+
+    // Pre-compute deterministic retry and persistent-failure alert intent in memory
+    // so both the run row and the alert intent persist in one INSERT inside this TX.
     const failures = status === "error" ? Number(row.consecutive_failures || 0) + 1 : 0;
     const currentRetry = Math.max(0, Number(row.retry_count) || 0);
     let nextRetry = currentRetry;
@@ -1541,6 +1697,7 @@ export class HubBotRoutinesStore {
     let retryScheduled = false;
     let retrySkippedReason: string | undefined;
     let persistentFailureAlertNeeded = false;
+    const normalizedTimeZone = normalizeTimeZone(row.timezone);
     if (trigger === "schedule" && Boolean(row.is_daily_briefing)) {
       if (status === "error") {
         if (currentRetry < HUBBOT_BRIEFING_MAX_RETRIES) {
@@ -1567,7 +1724,7 @@ export class HubBotRoutinesStore {
           interval_minutes: clampRoutineIntervalMinutes(row.interval_minutes),
           time_of_day: normalizeTimeOfDay(row.time_of_day) ?? HUBBOT_ROUTINE_DEFAULT_TIME_OF_DAY,
           days_of_week: parseStoredDays(row.days_of_week_json),
-          timezone: normalizeTimeZone(row.timezone),
+          timezone: normalizedTimeZone,
           quiet_hours_start: normalizeTimeOfDay(row.quiet_hours_start) ?? "",
           quiet_hours_end: normalizeTimeOfDay(row.quiet_hours_end) ?? "",
         };
@@ -1577,14 +1734,14 @@ export class HubBotRoutinesStore {
           : (currentRetry === 0 && Number(row.next_run_at) > finishedAt
             ? Math.min(Number(row.next_run_at), computedNormalNext)
             : computedNormalNext);
-        if (hasSideEffects) {
+        if (sideEffectState === "present") {
           // Fail-closed: never auto-retry a run that executed or attempted mutating tools.
           nextRetry = 0;
           nextRunAt = normalNextRunAt;
           retrySkippedReason = "side_effects_present";
           persistentFailureAlertNeeded = true;
-        } else if (explicitHasSideEffects !== false) {
-          // Fail-closed whenever `has_side_effects` is not explicitly confirmed false
+        } else if (sideEffectState !== "none") {
+          // Fail-closed whenever `side_effect_state` is not explicitly confirmed `"none"`
           // (e.g., broker HTTP timeout, crashing transport, or legacy sidecar even with `actions: []`).
           nextRetry = 0;
           nextRunAt = normalNextRunAt;
@@ -1628,12 +1785,141 @@ export class HubBotRoutinesStore {
         }
       }
     }
+
+    const persistentAlertDedupKey = persistentFailureAlertNeeded
+      ? `routine:persistent_failure:${numericId}:${formatRoutineLocalDate(finishedAt, normalizedTimeZone)}`
+      : "";
+    const persistentAlertPendingInitial = persistentFailureAlertNeeded ? 1 : 0;
+    const persistentAlertConsecutiveFailures = persistentFailureAlertNeeded ? failures : 0;
+
+    const inserted = this.db.run(
+      `INSERT OR IGNORE INTO hubbot_routine_runs (
+        routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at,
+        input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status,
+        slot_key, timed_out, partial_result, has_side_effects, side_effect_state, side_effect_actions_json,
+        retry_skipped_reason, persistent_alert_dedup_key, persistent_alert_pending, persistent_alert_consecutive_failures
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        numericId,
+        trigger,
+        status,
+        run.notified === true ? 1 : 0,
+        JSON.stringify(actions),
+        summary,
+        startedAt,
+        finishedAt,
+        receipt.input_tokens,
+        receipt.output_tokens,
+        receipt.total_tokens,
+        receipt.tool_calls,
+        receipt.duration_ms,
+        receipt.provider,
+        receipt.model,
+        receipt.cost_usd,
+        receipt.cost_status,
+        slotKey,
+        timedOut ? 1 : 0,
+        partialResult ? 1 : 0,
+        hasSideEffectsDbValue,
+        sideEffectState,
+        JSON.stringify(sideEffectActions),
+        retrySkippedReason ?? "",
+        persistentAlertDedupKey,
+        persistentAlertPendingInitial,
+        persistentAlertConsecutiveFailures,
+      ],
+    );
+    if (inserted.changes === 0 && slotKey) {
+      const existing = this.db.query(
+        `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
+         FROM hubbot_routine_runs WHERE routine_id = ? AND slot_key = ?`,
+      ).get(numericId, slotKey) as HubBotRoutineRunRow | null;
+      if (!existing) {
+        throw new Error(`routine #${numericId}: run insert ignored but no run holds slot_key`);
+      }
+      let drainedAlert: PersistentRoutineFailureAlertResult | null = null;
+      if (Number(existing.persistent_alert_pending) === 1 && existing.persistent_alert_dedup_key) {
+        const existingSideEffectState = normalizeSideEffectState(existing.side_effect_state);
+        drainedAlert = this.tryDrainPersistentAlertInTx(existing.id, {
+          routine_id: numericId,
+          routine_title: row.title,
+          report_room_id: row.report_room_id ?? "",
+          timezone: normalizedTimeZone,
+          run_id: existing.id,
+          finished_at: Number(existing.finished_at) || finishedAt,
+          consecutive_failures: Math.max(
+            Number(existing.persistent_alert_consecutive_failures) || 0,
+            Number(row.consecutive_failures) || 0,
+            1,
+          ),
+          retry_skipped_reason: existing.retry_skipped_reason ?? "",
+          dedup_key: existing.persistent_alert_dedup_key,
+          timed_out: Boolean(existing.timed_out),
+          partial_result: Boolean(existing.partial_result),
+          side_effect_state: existingSideEffectState,
+          has_side_effects: sideEffectStateToHasSideEffects(existingSideEffectState),
+          side_effect_actions: parseStoredActions(existing.side_effect_actions_json ?? "[]"),
+          summary: existing.summary ?? "",
+        });
+      }
+      return {
+        routine: this.getRoutine(numericId, true)!,
+        run: rowToRunPublic(existing),
+        deduplicated: true,
+        ...(existing.retry_skipped_reason ? { retry_skipped_reason: existing.retry_skipped_reason } : {}),
+        ...(existing.persistent_alert_dedup_key
+          ? {
+            persistent_failure_alert_needed: true,
+            persistent_failure_alert_dedup_key: existing.persistent_alert_dedup_key,
+          }
+          : {}),
+        ...(drainedAlert ? { persistent_failure_alert_id: drainedAlert.id } : {}),
+      };
+    }
+
+    const insertedRunId = Number(inserted.lastInsertRowid);
     this.db.run(
       `UPDATE hubbot_routines SET
         last_run_at = ?, last_status = ?, last_summary = ?, run_count = run_count + 1,
         consecutive_failures = ?, retry_count = ?, next_run_at = ?, updated_at = ?
        WHERE id = ?`,
       [finishedAt, status, summary, failures, nextRetry, nextRunAt, finishedAt, numericId],
+    );
+
+    let alertResult: PersistentRoutineFailureAlertResult | null = null;
+    if (persistentFailureAlertNeeded) {
+      alertResult = this.tryDrainPersistentAlertInTx(insertedRunId, {
+        routine_id: numericId,
+        routine_title: row.title,
+        report_room_id: row.report_room_id ?? "",
+        timezone: normalizedTimeZone,
+        run_id: insertedRunId,
+        finished_at: finishedAt,
+        consecutive_failures: failures,
+        retry_skipped_reason: retrySkippedReason ?? "",
+        dedup_key: persistentAlertDedupKey,
+        timed_out: timedOut,
+        partial_result: partialResult,
+        side_effect_state: sideEffectState,
+        has_side_effects: sideEffectStateToHasSideEffects(sideEffectState),
+        side_effect_actions: sideEffectActions,
+        summary,
+      });
+    }
+
+    // Read back before pruning, which may drop a run older than the kept window.
+    const runRow = this.db.query(
+      `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
+       FROM hubbot_routine_runs WHERE id = ?`,
+    ).get(insertedRunId) as HubBotRoutineRunRow;
+    // Keep the newest HUBBOT_ROUTINE_KEEP_RUNS rows per routine (never prune an undrained alert row).
+    this.db.run(
+      `DELETE FROM hubbot_routine_runs
+       WHERE routine_id = ? AND persistent_alert_pending = 0 AND id NOT IN (
+         SELECT id FROM hubbot_routine_runs WHERE routine_id = ?
+         ORDER BY finished_at DESC, id DESC LIMIT ?
+       )`,
+      [numericId, numericId, HUBBOT_ROUTINE_KEEP_RUNS],
     );
     return {
       routine: this.getRoutine(numericId, true)!,
@@ -1643,6 +1929,8 @@ export class HubBotRoutinesStore {
       ...(retryScheduled ? { retry_scheduled: true } : {}),
       ...(retrySkippedReason ? { retry_skipped_reason: retrySkippedReason } : {}),
       ...(persistentFailureAlertNeeded ? { persistent_failure_alert_needed: true } : {}),
+      ...(persistentFailureAlertNeeded ? { persistent_failure_alert_dedup_key: persistentAlertDedupKey } : {}),
+      ...(alertResult ? { persistent_failure_alert_id: alertResult.id } : {}),
     };
   }
 }

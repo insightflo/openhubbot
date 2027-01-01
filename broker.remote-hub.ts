@@ -222,12 +222,12 @@ import {
   HubBotRoutinesError,
   HubBotRoutinesStore,
   ensureHubBotRoutinesSchema,
-  formatRoutineLocalDate,
   resolveZonedWallClockOccurrence,
   shiftLocalDateStr,
   type CreateHubBotRoutineInput,
   type HubBotRoutinePublic,
   type HubBotRoutineRunPublic,
+  type PersistentRoutineFailureAlert,
   type RecordRoutineRunInput,
   type UpdateHubBotRoutineInput,
 } from "./hubbot_routines";
@@ -963,9 +963,50 @@ function hubBotHostPeerRejection(
   return null;
 }
 
+/**
+ * Atomically enqueues a deduplicated operator alert into `hubbot_briefing_items`
+ * inside `HubBotRoutinesStore.recordRunResult()`'s own SQLite transaction (and
+ * during startup / `slot_key`-replay reconciliation for any pending outbox rows).
+ */
+function enqueuePersistentRoutineFailureAlertInTx(
+  targetDb: Database,
+  alert: PersistentRoutineFailureAlert,
+): { id: number; dedup_key: string } {
+  const reasonLabel =
+    alert.retry_skipped_reason === "side_effects_present"
+      ? `부작용 도구(${alert.side_effect_actions.join(", ") || "mutating"}) 실행으로 자동 재시도 생략`
+      : alert.retry_skipped_reason === "unknown_side_effects"
+        ? "부작용 여부 미확인(응답 유실/구버전 사이드카)으로 자동 재시도 생략"
+        : `연속 ${alert.consecutive_failures}회 실패 (재시도 소진)`;
+  const flags: string[] = [];
+  if (alert.timed_out) flags.push("타임아웃");
+  if (alert.partial_result) flags.push("부분 진행");
+  if (alert.side_effect_state === "present") flags.push("부작용 포함");
+  const flagText = flags.length ? ` [${flags.join(", ")}]` : "";
+  const title = `루틴 반복 실패: ${clipTaskSnippet(alert.routine_title, 80)}`;
+  const summary = `루틴 #${alert.routine_id} (${alert.routine_title}) — ${reasonLabel}${flagText}. 최근 오류: ${clipTaskSnippet(alert.summary || "원인 미상", 320)}`;
+  const item = enqueueBriefingItem(
+    targetDb,
+    {
+      bot_id: HUBBOT_ID,
+      source_room_id: alert.report_room_id || HUBBOT_ROOM_ID,
+      kind: "blocker",
+      priority: 5,
+      title,
+      summary,
+      dedup_key: alert.dedup_key,
+    },
+    Math.max(alert.finished_at, Date.now()),
+  );
+  return { id: item.id, dedup_key: item.dedup_key };
+}
+
 ensureHubBotRoutinesSchema(db);
 ensureHubBotBriefingSchema(db);
-const hubBotRoutines = new HubBotRoutinesStore(db);
+const hubBotRoutines = new HubBotRoutinesStore(db, {
+  enqueuePersistentFailureAlertInTx: enqueuePersistentRoutineFailureAlertInTx,
+});
+hubBotRoutines.reconcilePendingPersistentAlerts();
 
 /**
  * Posts a raw Korean 1-line-per-item fallback briefing after a daily briefing
@@ -1020,64 +1061,6 @@ function maybeDispatchBriefingFallback(
   });
   const routine = hubBotRoutines.completeBriefingFallback(routineId, finishedAt);
   return { posted: true, message_id: posted.message_id, acked: ack.acked, routine };
-}
-
-/**
- * Enqueues a deduplicated operator alert into `hubbot_briefing_items` when a
- * non-briefing scheduled routine exhausts bounded retries, skips auto-retry due
- * to possible side effects, or fails consecutively after retry skip.
- */
-function maybeEnqueuePersistentRoutineFailureAlert(
-  routineId: number,
-  saved: {
-    routine: HubBotRoutinePublic;
-    run: HubBotRoutineRunPublic;
-    deduplicated?: true;
-    retry_skipped_reason?: string;
-    persistent_failure_alert_needed?: boolean;
-  },
-  finishedAt: number,
-): { enqueued: boolean; id?: number; dedup_key?: string } {
-  if (!saved.persistent_failure_alert_needed || saved.deduplicated) {
-    return { enqueued: false };
-  }
-  const dayKey = formatRoutineLocalDate(finishedAt, saved.routine.timezone);
-  const dedupKey = `routine:persistent_failure:${routineId}:${dayKey}`;
-  const reasonLabel =
-    saved.retry_skipped_reason === "side_effects_present"
-      ? `부작용 도구(${saved.run.side_effect_actions.join(", ") || "mutating"}) 실행으로 자동 재시도 생략`
-      : saved.retry_skipped_reason === "unknown_side_effects"
-        ? "부작용 여부 미확인(응답 유실/구버전 사이드카)으로 자동 재시도 생략"
-        : `연속 ${saved.routine.consecutive_failures}회 실패 (재시도 소진)`;
-  const flags: string[] = [];
-  if (saved.run.timed_out) flags.push("타임아웃");
-  if (saved.run.partial_result) flags.push("부분 진행");
-  if (saved.run.has_side_effects) flags.push("부작용 포함");
-  const flagText = flags.length ? ` [${flags.join(", ")}]` : "";
-  const title = `루틴 반복 실패: ${clipTaskSnippet(saved.routine.title, 80)}`;
-  const summary = `루틴 #${routineId} (${saved.routine.title}) — ${reasonLabel}${flagText}. 최근 오류: ${clipTaskSnippet(saved.run.summary || "원인 미상", 320)}`;
-  try {
-    const item = enqueueBriefingItem(
-      db,
-      {
-        bot_id: HUBBOT_ID,
-        source_room_id: saved.routine.report_room_id || HUBBOT_ROOM_ID,
-        kind: "blocker",
-        priority: 5,
-        title,
-        summary,
-        dedup_key: dedupKey,
-      },
-      Math.max(finishedAt, Date.now()),
-    );
-    return { enqueued: true, id: item.id, dedup_key: item.dedup_key };
-  } catch (error) {
-    console.warn(
-      `[hubbot] failed to enqueue persistent failure alert for routine #${routineId}:`,
-      error instanceof Error ? error.message : String(error),
-    );
-    return { enqueued: false };
-  }
 }
 
 /** Marks what a briefing said as said. A question to the person stays open until it is answered (broker/person_questions.ts). */
@@ -1447,7 +1430,6 @@ async function executeAndRecordHubBotRoutine(
       slot_key: trigger === "manual" ? `manual:${claimToken}` : claimedSlotKey,
     });
     const fallback = maybeDispatchBriefingFallback(id, saved, saved.run.finished_at);
-    maybeEnqueuePersistentRoutineFailureAlert(id, saved, saved.run.finished_at);
     const finalRoutine = fallback.routine ?? saved.routine;
     broadcastSnapshot();
     return { routine: finalRoutine, run: saved.run };
@@ -5558,7 +5540,6 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
           || (claimToken ? `claim:${claimToken}` : undefined),
       });
       const fallback = maybeDispatchBriefingFallback(routineId, saved, finishedAt);
-      const persistentAlert = maybeEnqueuePersistentRoutineFailureAlert(routineId, saved, finishedAt);
       const finalRoutine = fallback.routine ?? saved.routine;
       if (claimToken !== "") {
         hubBotCompletedRoutineClaims.set(claimToken, {
@@ -5578,7 +5559,8 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         ...(saved.retry_scheduled ? { retry_scheduled: true } : {}),
         ...(saved.retry_skipped_reason ? { retry_skipped_reason: saved.retry_skipped_reason } : {}),
         ...(saved.persistent_failure_alert_needed ? { persistent_failure_alert_needed: true } : {}),
-        ...(persistentAlert.enqueued ? { persistent_failure_alert_id: persistentAlert.id, persistent_failure_alert_dedup_key: persistentAlert.dedup_key } : {}),
+        ...(saved.persistent_failure_alert_id !== undefined ? { persistent_failure_alert_id: saved.persistent_failure_alert_id } : {}),
+        ...(saved.persistent_failure_alert_dedup_key ? { persistent_failure_alert_dedup_key: saved.persistent_failure_alert_dedup_key } : {}),
         routine: finalRoutine,
         run: saved.run,
       });
