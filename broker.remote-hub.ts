@@ -29004,10 +29004,10 @@ function correctedOr<T>(fallback: T, act: () => T): T {
   }
 }
 
-function sendAsHubBot(botId: string, text: string): number | null {
+function sendAsHubBot(botId: string, text: string, key?: string): number | null {
   try {
     // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
-    const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true });
+    const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true, ...(key ? { idempotency_key: key } : {}) });
     return sent.ok && sent.message_id ? sent.message_id : null;
   } catch {
     return null;
@@ -29888,6 +29888,7 @@ const carryOn = createCarryOnModule({
   timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   sendToBot: sendAsHubBot,
+  sentAs: (key) => (db.query("SELECT message_id AS id FROM pairing_respond_idempotency WHERE hub_id = 'default' AND peer_id = ? AND idempotency_key = ?").get(HUBBOT_ID, key) as { id: number } | null)?.id ?? null,
   noteAnswer: (taskId, botId, text, at) => {
     const task = getTaskById(taskId);
     if (!task) return;

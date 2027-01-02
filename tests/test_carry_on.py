@@ -150,8 +150,14 @@ class StoppedWorkTests(CarryOnCase):
         self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (gone,))
         self.begin()
         self.after_rounds()
+        self.assertEqual(self.briefing(), [], "the review takes it first")
+        self.sqlite_exec("INSERT OR REPLACE INTO org_review_cases (key, area, state, summary) VALUES (?, 'owner', 'problem', '대신 맡을 봇을 못 찾음')", (f"task:{first}",))
+        self.sqlite_exec("UPDATE carry_on_absent SET passed_at = ?", (ago(hours=21),))
+        _wait_for(self.briefing, description="the briefing line")
+        self.after_rounds()
         [(kind, title, summary)] = self.briefing()
-        self.assertEqual((kind, title), ("digest", "맡을 봇이 없어 멈춘 업무 3건"))
+        self.assertEqual((kind, title), ("digest", "이어서 맡을 봇을 찾지 못한 업무 3건"))
+        self.assertIn("대신 맡을 봇을 못 찾음", summary)
         for task_id in (first, second, nobody):
             self.assertIn(f"#{task_id} ", summary)
         self.assertIn("Away 끊김", summary)
@@ -170,6 +176,20 @@ class StoppedWorkTests(CarryOnCase):
         _wait_for(lambda: [self.ask(task_id)["message_id"] for task_id in (first, second)] == [sent, sent], description="the number")
         self.after_rounds()
         self.assertEqual(len(self.told()), 1)
+
+    def test_a_stop_right_before_sending_is_no_try(self) -> None:
+        task_id = self.task()
+        self.begin()
+        self.wait_ask(task_id)
+        self.after_rounds(1)
+        self._stop_broker()
+        # Written down for the second time, but nothing went out under this key.
+        self.sqlite_exec("UPDATE carry_on_asks SET message_id = 0, seen_id = 0, tries = 2, send_key = 'carry-on:never-sent'")
+        self.sqlite_exec("UPDATE messages SET sent_at = ?", (ago(hours=2),))
+        self._start_broker()
+        self.begin()
+        _wait_for(lambda: len(self.told()) == 2, description="the message that was due")
+        self.assertEqual(self.wait_ask(task_id, 2)["tries"], 2)
 
     def test_one_message_holds_a_few_tasks_most_pressing_first(self) -> None:
         for index in range(4):
@@ -233,18 +253,46 @@ class AnswerTests(CarryOnCase):
         self.assertEqual((self.log(given), self.log(closed)), ([], []))
         self.assertEqual(self.sqlite_all("SELECT task_id FROM task_status_checks"), [(kept,)])
 
-    def test_a_number_in_passing_is_no_answer(self) -> None:
+    def test_only_a_reply_to_the_last_message_is_news(self) -> None:
         task_id = self.task()
-        code, payload = self.request("POST", "/send-message", {"from_id": self.worker, "to_id": "hubbot", "text": "다른 이야기"})
-        self.assertEqual(code, 200, payload)
-        elsewhere = int(self.sqlite_all("SELECT MAX(id) FROM messages")[0][0])
-        self.sqlite_exec("UPDATE messages SET sent_at = ?", (ago(hours=5),))
         self.begin()
-        self.wait_ask(task_id)
-        self.answer(elsewhere, f"PR #{task_id} 남은 일 없음")
-        self.answer(elsewhere, f"업무 #{task_id}은 내일 10시에 이어서 합니다")
-        _wait_for(lambda: self.log(task_id), description="the log")
-        self.assertEqual(self.log(task_id), [f"업무 #{task_id}은 내일 10시에 이어서 합니다"])
+        old = self.wait_ask(task_id)["message_id"]
+        self.hours_pass()
+        new = self.wait_ask(task_id, 2)["message_id"]
+        self.assertNotEqual(old, new)
+        # Late, and about something else with the same number: no answer.
+        self.answer(old, f"PR #{task_id} 남은 일 없음")
+        self.after_rounds()
+        self.assertEqual((self.log(task_id), self.ask(task_id)["answered"]), ([], 0))
+        self.answer(new, "지금 이어서 합니다")
+        _wait_for(lambda: self.log(task_id) == ["지금 이어서 합니다"], description="the answer")
+
+    def test_naming_the_task_elsewhere_shows_that_the_bot_is_there(self) -> None:
+        task_id = self.task()
+        self.begin()
+        old = self.wait_ask(task_id)["message_id"]
+        self.hours_pass()
+        self.wait_ask(task_id, 2)
+        self.answer(old, f"업무 #{task_id}은 남은 일 없음")
+        _wait_for(lambda: self.ask(task_id)["answered"], description="a sign of life")
+        self.assertEqual((self.log(task_id), self.sqlite_all("SELECT task_id FROM task_status_checks")), ([], []))
+
+    def test_work_that_went_away_and_came_back_is_asked_anew(self) -> None:
+        task_id = self.task()
+        self.begin()
+        old = self.wait_ask(task_id)["message_id"]
+        other = self.create_peer("Other")
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (other,))
+        give = lambda bot: self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([bot]), task_id))
+        give(other)
+        _wait_for(lambda: self.ask(task_id) is None, description="the old count to go")
+        self.hours_pass()
+        give(self.worker)
+        row = self.wait_ask(task_id)
+        self.answer(old, "남은 일 없음")
+        self.after_rounds()
+        self.assertEqual((self.log(task_id), self.ask(task_id)["answered"]), ([], 0))
+        self.assertGreater(row["message_id"], old)
 
     def test_an_answer_about_one_task_is_none_about_the_others(self) -> None:
         first, second = self.task("첫 일"), self.task("둘째 일")
@@ -301,6 +349,11 @@ class AnswerTests(CarryOnCase):
         slot = self.slot(task_id, "pending", ahead(days=1), ago(minutes=1))
         self.after_rounds()
         self.assertEqual(self.left(), {"scheduled": 1})
+        self.assertEqual(opened()[0][1], "open")
+        # Nor does a word of the bot about something else.
+        code, payload = self.request("POST", "/send-message", {"from_id": self.worker, "to_id": self.human, "text": "다른 이야기"})
+        self.assertEqual(code, 200, payload)
+        self.after_rounds()
         self.assertEqual(opened()[0][1], "open")
         self.sqlite_exec("UPDATE bot_schedules SET updated_by = ?, updated_at = ? WHERE id = ?", (self.worker, ahead(seconds=1), slot))
         _wait_for(lambda: opened()[0][1] == "resolved", description="the end of the incident")
@@ -371,7 +424,7 @@ class PutOffSlotTests(CarryOnCase):
 
     def test_a_bot_that_sets_a_new_time_is_woken_then(self) -> None:
         slot = self.slot(self.task("옮긴 일"), "deferred", ago(hours=30), ago(hours=40))
-        code, payload = self.request("PATCH", f"/api/schedules/{slot}", {"status": "deferred", "scheduled_at": ahead(seconds=1), "updated_by": self.worker})
+        code, payload = self.request("PATCH", f"/api/schedules/{slot}", {"status": "deferred", "scheduled_at": ahead(seconds=3), "updated_by": self.worker})
         self.assertEqual(code, 200, payload)
         _wait_for(lambda: self.state(slot) == ("pending", 1), description="the wake-up at the new time")
 
