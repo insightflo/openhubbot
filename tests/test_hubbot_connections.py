@@ -445,7 +445,7 @@ class ConnectionsTest(HubBotOpsTestCase):
         schema = {"properties": {"query": {"type": "string"}, "space": {"type": "string"}, "sort": {"enum": ["newest"]}, "limit": {"type": "integer"}}}
         cases = [
             ({"query": "부산 날씨"}, True), ({"query": "부산", "space": "날씨"}, True), ({}, True),
-            ({"query": "부산의 비밀"}, False), ({"query": "산"}, False), ({"부산 날씨": "부산"}, False), ({"sort": "newest"}, False), ({"limit": 20}, False),
+            ({"query": "부산의 비밀"}, False), ({"query": "산"}, False), ({"query": " \t부산"}, False), ({"query": "부산\u3000\u2003"}, False), ({"부산 날씨": "부산"}, False), ({"sort": "newest"}, False), ({"limit": 20}, False),
             ({"query": ["부산"]}, False), ({"query": [[True, False]]}, False), ({"query": None}, False), ({"type": "부산"}, False)]
         script = "import { onlyOwnWords } from './broker/connectors.ts'; const [words, schema, cases] = JSON.parse(process.argv.at(-1)); console.log(JSON.stringify(cases.map((one) => onlyOwnWords(one, words, schema))));"
         done = subprocess.run(["bun", "-e", script, json.dumps(["메일 보고 부산 날씨 알려 줘", schema, [case for case, _ in cases]])], cwd=REPO, capture_output=True, text=True, timeout=20, check=False)

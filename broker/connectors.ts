@@ -201,14 +201,14 @@ export function shortSchema(schema: Record<string, any>): unknown {
 
 /**
  * Whether these arguments are a few unbroken phrases of the person's own, each
- * in an argument that the tool names. No numbers, switches or lists: those could
- * spell out something else.
+ * in an argument that the tool names. No numbers, switches, lists or blanks at
+ * the ends: those could spell out something else.
  */
 export function onlyOwnWords(args: Record<string, unknown>, words: string, schema: Record<string, any>): boolean {
   const named = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
   const all = Object.entries(args);
   return all.length <= 3 && all.every(([key, value]) =>
-    Object.hasOwn(named, key) && typeof value === "string" && value.trim().length >= 2 && words.includes(value.trim()));
+    Object.hasOwn(named, key) && typeof value === "string" && value.length >= 2 && value === value.trim() && words.includes(value));
 }
 
 export function createConnectors(deps: ConnectorsDeps) {
