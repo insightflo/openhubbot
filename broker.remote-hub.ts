@@ -29908,7 +29908,7 @@ const carryOn = createCarryOnModule({
   },
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {
-      kind: "digest", priority: 1, bot_id: item.botId, source_room_id: `task:${item.taskId}`, title: item.title, summary: item.summary, dedup_key: item.key,
+      kind: "digest", priority: 1, bot_id: item.botId, source_room_id: item.taskId ? `task:${item.taskId}` : undefined, title: item.title, summary: item.summary, dedup_key: item.key,
     });
   },
   hubBotId: HUBBOT_ID,

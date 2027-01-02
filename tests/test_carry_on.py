@@ -70,7 +70,8 @@ class CarryOnCase(OrgReviewCase):
     def wait_ask(self, task_id: int, tries: int = 1) -> dict[str, Any]:
         def found() -> dict[str, Any] | None:
             row = self.ask(task_id)
-            return row if row and row["tries"] == tries else None
+            # Written down before it is sent: the number comes a moment later.
+            return row if row and row["tries"] == tries and row["message_id"] else None
         return _wait_for(found, description=f"ask {tries} about #{task_id}")
 
     def hours_pass(self, hours: float = 2) -> None:
@@ -134,6 +135,42 @@ class StoppedWorkTests(CarryOnCase):
         self.assertEqual((self.told(), self.told(gone)), ([], []))
         self.assertEqual(self.left(), {"scheduled": 3, "held": 3, "person": 1, "recent": 1, "away": 1})
 
+    def test_work_whose_bot_is_gone_is_one_line_of_the_briefing(self) -> None:
+        gone = self.create_peer("Away")
+        first = self.task("끊긴 봇의 일", hours=30, owner=gone)
+        second = self.task("쉬게 된 일", hours=30, owner=gone)
+        self.slot(second, "hold", ago(hours=30), ago(hours=30), skip="bot_offline_auto_hold")
+        self.sqlite_exec("UPDATE bot_schedules SET bot_id = ?", (gone,))
+        nobody = self.task("맡은 봇 없는 일", hours=30)
+        self.sqlite_exec("UPDATE tasks SET assignees_json = '[]' WHERE id = ?", (nobody,))
+        muted = self.create_peer("Muted")
+        self.task("쉬라고 한 봇의 일", hours=30, owner=muted)
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (muted,))
+        self.task("사람의 일", hours=30, owner=self.human)
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (gone,))
+        self.begin()
+        self.after_rounds()
+        [(kind, title, summary)] = self.briefing()
+        self.assertEqual((kind, title), ("digest", "맡을 봇이 없어 멈춘 업무 3건"))
+        for task_id in (first, second, nobody):
+            self.assertIn(f"#{task_id} ", summary)
+        self.assertIn("Away 끊김", summary)
+        self.assertEqual((self.told(gone), self.told(muted)), ([], []))
+
+    def test_a_stop_right_after_sending_asks_nobody_twice(self) -> None:
+        first, second = self.task("첫 일"), self.task("둘째 일")
+        self.begin()
+        sent = self.wait_ask(second)["message_id"]
+        self.after_rounds(1)
+        # As the hub leaves it when it dies between the message and its number.
+        self._stop_broker()
+        self.sqlite_exec("UPDATE carry_on_asks SET message_id = 0, seen_id = 0")
+        self._start_broker()
+        self.begin()
+        _wait_for(lambda: [self.ask(task_id)["message_id"] for task_id in (first, second)] == [sent, sent], description="the number")
+        self.after_rounds()
+        self.assertEqual(len(self.told()), 1)
+
     def test_one_message_holds_a_few_tasks_most_pressing_first(self) -> None:
         for index in range(4):
             self.task(f"일 {index}", hours=5 + index)
@@ -183,6 +220,31 @@ class AnswerTests(CarryOnCase):
         self.assertEqual(checks, [(first,)], "only the finished one is judged")
         self.after_rounds()
         self.assertEqual(len(self.told()), 1, "it just answered")
+
+    def test_an_answer_counts_only_for_open_work_of_that_bot(self) -> None:
+        given, closed, kept = self.task("넘긴 일"), self.task("닫은 일"), self.task("남은 일")
+        self.begin()
+        row = self.wait_ask(kept)
+        self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([self.create_peer("Other")]), given))
+        self.sqlite_exec("UPDATE tasks SET status = 'done' WHERE id = ?", (closed,))
+        self.answer(row["message_id"], "\n".join(f"#{task_id}: 남은 일 없음" for task_id in (given, closed, kept)))
+        _wait_for(lambda: self.log(kept), description="the log")
+        self.after_rounds()
+        self.assertEqual((self.log(given), self.log(closed)), ([], []))
+        self.assertEqual(self.sqlite_all("SELECT task_id FROM task_status_checks"), [(kept,)])
+
+    def test_a_number_in_passing_is_no_answer(self) -> None:
+        task_id = self.task()
+        code, payload = self.request("POST", "/send-message", {"from_id": self.worker, "to_id": "hubbot", "text": "다른 이야기"})
+        self.assertEqual(code, 200, payload)
+        elsewhere = int(self.sqlite_all("SELECT MAX(id) FROM messages")[0][0])
+        self.sqlite_exec("UPDATE messages SET sent_at = ?", (ago(hours=5),))
+        self.begin()
+        self.wait_ask(task_id)
+        self.answer(elsewhere, f"PR #{task_id} 남은 일 없음")
+        self.answer(elsewhere, f"업무 #{task_id}은 내일 10시에 이어서 합니다")
+        _wait_for(lambda: self.log(task_id), description="the log")
+        self.assertEqual(self.log(task_id), [f"업무 #{task_id}은 내일 10시에 이어서 합니다"])
 
     def test_an_answer_about_one_task_is_none_about_the_others(self) -> None:
         first, second = self.task("첫 일"), self.task("둘째 일")
@@ -235,7 +297,12 @@ class AnswerTests(CarryOnCase):
         self.after_rounds()
         self.assertEqual(opened(), [(f"업무 #{task_id} 멈춤", "open")])
         self.assertEqual(len(self.told()), 3)
-        self.slot(task_id, "pending", ahead(days=1), ago(minutes=1))
+        # A date that somebody else set does not make the bot speak.
+        slot = self.slot(task_id, "pending", ahead(days=1), ago(minutes=1))
+        self.after_rounds()
+        self.assertEqual(self.left(), {"scheduled": 1})
+        self.assertEqual(opened()[0][1], "open")
+        self.sqlite_exec("UPDATE bot_schedules SET updated_by = ?, updated_at = ? WHERE id = ?", (self.worker, ahead(seconds=1), slot))
         _wait_for(lambda: opened()[0][1] == "resolved", description="the end of the incident")
         self.assertIsNone(self.ask(task_id))
 

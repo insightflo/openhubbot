@@ -18,6 +18,9 @@
 //   - The answer goes to HubBot like any report. What it says about a task also
 //     goes on that task's log. A "nothing left" is judged by the status check:
 //     nothing is closed here.
+//   - Nobody can be told about work whose bot is gone. The review reads it, and a
+//     person hears of all of it in one line of the daily briefing. No bot is
+//     woken or replaced for it here.
 //
 // Runtime dependencies are injected, so this module never imports the broker.
 
@@ -36,6 +39,11 @@ const MAX_BOTS_PER_ROUND = 8;
 const PASSED_MS = DAY_MS;
 /** The wake-up looks this far back. An older slot is nobody's any more. */
 const WAKE_REACH_MS = DAY_MS;
+/** Work without a bot to tell: a day of standing still, one line for all of it a day, each task once a week. */
+const ABSENT_IDLE_MS = DAY_MS;
+const ABSENT_GAP_MS = 20 * HOUR_MS;
+const ABSENT_AGAIN_MS = 7 * DAY_MS;
+const ABSENT_SHOWN = 6;
 const ANSWER_SETTLE_MS = 2 * MINUTE_MS;
 const LOG_MAX = 220;
 
@@ -73,20 +81,22 @@ export interface CarryOnDeps {
   passOn: (taskId: number) => void;
   /** Posts or clears one incident line. For a bot that says nothing at all. False when alerts are off. */
   setIncident: (target: string, detail: string, open: boolean) => boolean;
-  queueBriefing: (item: { taskId: number; botId: string; title: string; summary: string; key: string }) => void;
+  queueBriefing: (item: { taskId?: number; botId?: string; title: string; summary: string; key: string }) => void;
   hubBotId: string;
   settings: { tickMs: number; gapMs: number; idleMs: number; againMs: number };
 }
 
 /** Why an open task is left alone, or that it has stopped. */
-export type Standing = "scheduled" | "held" | "person" | "looked_after" | "no_bot" | "away" | "busy" | "recent" | "stopped";
+export type Standing = "scheduled" | "held" | "person" | "looked_after" | "no_bot" | "away" | "muted" | "busy" | "recent" | "stopped";
 
 interface TaskRow { id: number; title: string; status: string; priority: string | null; assignees_json: string; updates_json: string; room_id: string | null; created_at: string; due_at: string | null }
 interface SlotRow { id: number; task_id: number; bot_id: string; title: string; scheduled_at: string; status: string; last_wakeup_skip_reason: string | null; updated_at: string; updated_by: string | null }
 interface AskRow { task_id: number; bot_id: string; tries: number; first_asked_at: string; asked_at: string; message_id: number; seen_id: number; answered: number; passed_at: string; incident: string }
 
 type Stopped = { task: TaskRow; bot: CarryOnBot; why: string; lastWord: string; ask: AskRow | null };
-type Look = { standing: Standing; stopped?: Stopped };
+/** Stopped work whose bot is not there to be told. */
+type Absent = { task: TaskRow; who: string };
+type Look = { standing: Standing; stopped?: Stopped; absent?: Absent };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
@@ -104,6 +114,8 @@ function parseList(raw: string | null | undefined): unknown[] {
   }
 }
 
+/** The tasks one of our messages was about. */
+const askedAbout = (text: string): number[] => [...text.matchAll(/^• 업무 #(\d+) “/gmu)].map((match) => Number(match[1]));
 const mentions = (line: string, id: number): boolean => new RegExp(`#${id}(?!\\d)`).test(line);
 
 /**
@@ -139,6 +151,7 @@ export function ensureCarryOnSchema(db: Database): void {
     passed_at TEXT NOT NULL DEFAULT '',
     incident TEXT NOT NULL DEFAULT ''
   )`);
+  db.run("CREATE TABLE IF NOT EXISTS carry_on_absent (task_id INTEGER PRIMARY KEY, told_at TEXT NOT NULL)");
   db.run(`CREATE TABLE IF NOT EXISTS carry_on_rounds (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -240,16 +253,24 @@ export function createCarryOnModule(deps: CarryOnDeps) {
     const carried = open.map((slot) => carries(slot, nowMs));
     if (around.series.has(task.id) || carried.includes("scheduled")) return { standing: "scheduled" };
     if (around.person.has(task.id)) return { standing: "person" };
-    if (carried.includes("held")) return { standing: "held" };
-    if (around.lookedAfter.has(task.id)) return { standing: "looked_after" };
     const owners = parseList(task.assignees_json).map(String).filter((id) => id && id !== deps.hubBotId);
     const workers = owners.map((id) => around.bots.get(id)).filter((bot): bot is CarryOnBot => bot !== undefined);
-    if (!workers.length) return { standing: "no_bot" };
+    // Parked only because its bot is gone: that is work nobody does, not a hold with a reason.
+    const parked = workers.length > 0 && workers.every((bot) => !bot.online)
+      && open.every((slot, index) => carried[index] !== "held" || slot.last_wakeup_skip_reason === "bot_offline_auto_hold");
+    if (carried.includes("held") && !parked) return { standing: "held" };
+    if (around.lookedAfter.has(task.id)) return { standing: "looked_after" };
+    if (!workers.length && owners.some(deps.isHuman)) return { standing: "person" };
     const there = workers.filter((bot) => bot.online && !bot.muted);
-    if (!there.length) return { standing: "away" };
+    if (!there.length && workers.some((bot) => bot.muted)) return { standing: "muted" };
     if (there.some((bot) => bot.working)) return { standing: "busy" };
     const ask = askOf(task.id);
     const lastWord = lastWordAt(task, owners, ask);
+    if (!there.length) {
+      const long = Date.parse(lastWord) <= nowMs - ABSENT_IDLE_MS;
+      const who = workers.length ? `${workers.map((bot) => bot.name).join(", ")} 끊김` : "맡은 봇 없음";
+      return { standing: workers.length ? "away" : "no_bot", ...(long ? { absent: { task, who } } : {}) };
+    }
     if (Date.parse(lastWord) > nowMs - settings.idleMs) return { standing: "recent" };
     const late = open.at(-1);
     const bot = there.find((one) => one.id === late?.bot_id) ?? there[0]!;
@@ -278,31 +299,53 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       "",
       "이 메시지에 답글로, 업무 번호마다 한 줄씩 적어 주세요.",
       "- 이어서 할 수 있으면: 지금 하고, 한 일과 다음 단계·날짜",
-      "- 이미 끝났으면: “남은 일 없음”과 근거. 허브에서 직접 바꿀 수 있으면 완료로 바꿔 주세요.",
+      "- 이미 끝났으면: “남은 일 없음”과 확인할 수 있는 근거. 완료 기준에 맞는지는 허브봇이 확인합니다.",
       "- 대표님만 정하실 수 있으면: 무엇을 언제까지 정하셔야 하는지",
       `(${WITHIN_LIMITS})`,
     ].join("\n");
   }
 
-  /** Puts what came back on the task it is about. */
+  /** A message that went out right before the hub stopped still counts: its number is looked up. */
+  function bindSent(): void {
+    for (const ask of db.query("SELECT * FROM carry_on_asks WHERE message_id = 0 AND asked_at != ''").all() as AskRow[]) {
+      const sent = (db.query("SELECT id, text FROM messages WHERE from_id = ? AND to_id = ? AND sent_at >= ? ORDER BY id").all(deps.hubBotId, ask.bot_id, ask.asked_at) as Array<{ id: number; text: string }>)
+        .find((row) => row.text.startsWith(CARRY_ON_MESSAGE_PREFIX) && askedAbout(row.text).includes(ask.task_id));
+      if (sent) db.run("UPDATE carry_on_asks SET message_id = ?1, seen_id = ?1 WHERE task_id = ?2", [sent.id, ask.task_id]);
+    }
+  }
+
+  /** Still open, and still this bot's. An answer that comes later than that says nothing any more. */
+  function stillTheirs(ask: AskRow): boolean {
+    const task = db.query("SELECT status, assignees_json FROM tasks WHERE id = ?").get(ask.task_id) as { status: string; assignees_json: string } | null;
+    return task !== null && (task.status === "queued" || task.status === "in_progress") && parseList(task.assignees_json).map(String).includes(ask.bot_id);
+  }
+
+  /**
+   * Puts what came back on the task it is about. That is a reply to one of our
+   * messages about the task, or a message to HubBot that says "업무 #N" itself: a
+   * bare "#N" may be the number of something else.
+   */
   function readAnswers(nowMs: number): void {
     const asks = db.query("SELECT * FROM carry_on_asks WHERE message_id > 0").all() as AskRow[];
     for (const ask of asks) {
+      if (!stillTheirs(ask)) continue;
       const rows = db.query(
-        `SELECT id, text, sent_at, reply_to_id FROM messages
-          WHERE from_id = ? AND id > ? AND (reply_to_id = ? OR to_id = ?) AND sent_at <= ? AND COALESCE(from_kind, '') != 'system' ORDER BY id LIMIT 10`,
-      ).all(ask.bot_id, Math.max(ask.seen_id, ask.message_id), ask.message_id, deps.hubBotId, iso(nowMs - Math.min(ANSWER_SETTLE_MS, settings.gapMs))) as
-        Array<{ id: number; text: string; sent_at: string; reply_to_id: number | null }>;
-      const others = asks.filter((other) => other.message_id === ask.message_id && other.task_id !== ask.task_id).map((other) => other.task_id);
+        `SELECT m.id, m.text, m.sent_at, m.to_id, CASE WHEN q.from_id = ?1 AND q.to_id = ?2 THEN q.text END AS quoted FROM messages m LEFT JOIN messages q ON q.id = m.reply_to_id
+          WHERE m.from_id = ?2 AND m.id > ?3 AND (m.to_id = ?1 OR q.from_id = ?1) AND m.sent_at <= ?4 AND COALESCE(m.from_kind, '') != 'system' ORDER BY m.id LIMIT 10`,
+      ).all(deps.hubBotId, ask.bot_id, Math.max(ask.seen_id, ask.message_id), iso(nowMs - Math.min(ANSWER_SETTLE_MS, settings.gapMs))) as
+        Array<{ id: number; text: string; sent_at: string; to_id: string; quoted: string | null }>;
       let answered = ask.answered;
       for (const row of rows) {
-        if (FAILED_TURN.test(row.text ?? "")) continue;
-        const quoted = row.reply_to_id === ask.message_id;
-        if (!quoted && !mentions(row.text ?? "", ask.task_id)) continue;
+        const words = row.text ?? "";
+        if (FAILED_TURN.test(words)) continue;
+        const together = row.quoted?.startsWith(CARRY_ON_MESSAGE_PREFIX) ? askedAbout(row.quoted) : [];
+        const reply = together.includes(ask.task_id);
+        if (!reply && !(row.to_id === deps.hubBotId && new RegExp(`업무\\s*#${ask.task_id}(?!\\d)`, "u").test(words))) continue;
+        const others = (reply ? together : asks.filter((other) => other.bot_id === ask.bot_id).map((other) => other.task_id)).filter((id) => id !== ask.task_id);
         // An answer about one of several tasks says nothing about the others. One
         // that names none of them ("on it") is about all, and no news about any.
-        const about = partAbout(row.text ?? "", ask.task_id, others);
-        if (about.trim() || !others.some((other) => mentions(row.text ?? "", other))) answered = 1;
+        const about = partAbout(words, ask.task_id, others);
+        if (about.trim() || !others.some((other) => mentions(words, other))) answered = 1;
         if (!about.trim()) continue;
         deps.noteAnswer(ask.task_id, ask.bot_id, text(about, LOG_MAX), row.sent_at);
         if (saysNothingLeft(about)) deps.checkFinished(ask.task_id);
@@ -336,21 +379,56 @@ export function createCarryOnModule(deps: CarryOnDeps) {
     deps.passOn(task.id);
   }
 
-  /** Work that moves again, waits for somebody or is over needs no count any more. */
+  /** The silent bot said something, or moved a slot of the task itself. */
+  function spoke(ask: AskRow): boolean {
+    const said = db.query("SELECT text FROM messages WHERE from_id = ? AND id > ? AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 20").all(ask.bot_id, ask.message_id) as Array<{ text: string }>;
+    return said.some((row) => !FAILED_TURN.test(row.text ?? ""))
+      || db.query("SELECT 1 FROM bot_schedules WHERE task_id = ? AND updated_by = ? AND updated_at > ?").get(ask.task_id, ask.bot_id, ask.asked_at) !== null;
+  }
+
+  /**
+   * Work that moves again, waits for somebody or is over needs no count any more.
+   * An incident says that a bot is silent. A new date or a hold that others put on
+   * the task does not change that, so it ends only when the bot speaks or the task is over.
+   */
   function settle(standings: Map<number, Standing>, nowMs: number): void {
     for (const ask of db.query("SELECT * FROM carry_on_asks").all() as AskRow[]) {
       const standing = standings.get(ask.task_id);
       const over = standing === undefined || standing === "scheduled" || standing === "held" || standing === "person";
-      const expired = ask.passed_at !== "" && Date.parse(ask.passed_at) <= nowMs - PASSED_MS;
-      if (!over && !expired) continue;
       if (over && ask.incident) {
-        const how = standing === "person" ? "대표님께 여쭙는 일로 넘어갔습니다." : standing === "held" ? "보류로 정리됐습니다." : "업무가 다시 움직입니다.";
+        if (standing !== undefined && !spoke(ask)) continue;
+        const how = standing === undefined ? "업무가 닫히거나 확인으로 넘어갔습니다." : "담당 봇이 다시 응답했습니다.";
         // While alerts are off the line stays open, and is cleared once they are back.
         if (!deps.setIncident(ask.incident, how, false)) continue;
       }
-      if (over || !ask.incident) db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [ask.task_id]);
+      if (over) {
+        db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [ask.task_id]);
+        continue;
+      }
+      if (ask.passed_at === "" || Date.parse(ask.passed_at) > nowMs - PASSED_MS) continue;
+      if (!ask.incident) db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [ask.task_id]);
       // The incident still stands. Only the count starts again.
       else db.run("UPDATE carry_on_asks SET tries = 0, passed_at = '', first_asked_at = '', answered = 0 WHERE task_id = ?", [ask.task_id]);
+    }
+  }
+
+  /** Work whose bot is gone: the review reads it, and a person hears of all of it in one line. */
+  function reportAbsent(absent: Absent[], standings: Map<number, Standing>, nowMs: number): void {
+    const told = new Map((db.query("SELECT * FROM carry_on_absent").all() as Array<{ task_id: number; told_at: string }>).map((row) => [row.task_id, row.told_at]));
+    for (const id of told.keys()) {
+      if (standings.get(id) !== "away" && standings.get(id) !== "no_bot") db.run("DELETE FROM carry_on_absent WHERE task_id = ?", [id]);
+    }
+    if ([...told.values()].some((at) => at > iso(nowMs - ABSENT_GAP_MS))) return;
+    const news = absent.filter(({ task }) => (told.get(task.id) ?? "") <= iso(nowMs - ABSENT_AGAIN_MS));
+    if (!news.length) return;
+    const shown = news.slice(0, ABSENT_SHOWN).map(({ task, who }) => `#${task.id} ${text(task.title, 30)}(${who})`).join(", ");
+    deps.queueBriefing({
+      key: `carry-on-absent:${iso(nowMs)}`, title: `맡을 봇이 없어 멈춘 업무 ${news.length}건`,
+      summary: `${shown}${news.length > ABSENT_SHOWN ? ` 외 ${news.length - ABSENT_SHOWN}건` : ""}. 봇을 다시 연결하거나 다른 봇에게 맡기면 이어집니다.`,
+    });
+    for (const { task } of news) {
+      db.run("INSERT OR REPLACE INTO carry_on_absent (task_id, told_at) VALUES (?, ?)", [task.id, iso(nowMs)]);
+      deps.passOn(task.id);
     }
   }
 
@@ -362,17 +440,21 @@ export function createCarryOnModule(deps: CarryOnDeps) {
   /** One round, when it is time for it. Everything here is plain code and quick. */
   function sweep(nowMs = Date.now()): { open: number; stopped: number; asked: number; passed: number } | null {
     if (settings.tickMs <= 0 || !deps.isReady() || nowMs - lastRoundAt() < settings.gapMs) return null;
+    bindSent();
     readAnswers(nowMs);
     const around = surroundings(nowMs);
     const tasks = db.query("SELECT * FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY id").all() as TaskRow[];
     const standings = new Map<number, Standing>();
     const stopped: Stopped[] = [];
+    const absent: Absent[] = [];
     for (const task of tasks) {
-      const { standing, stopped: one } = look(task, around, nowMs);
+      const { standing, stopped: one, absent: gone } = look(task, around, nowMs);
       standings.set(task.id, standing);
       if (one) stopped.push(one);
+      if (gone) absent.push(gone);
     }
     settle(standings, nowMs);
+    reportAbsent(absent, standings, nowMs);
     const perBot = new Map<string, Stopped[]>();
     let passed = 0;
     // What runs out first goes first, then what has stood still longest.
@@ -391,17 +473,28 @@ export function createCarryOnModule(deps: CarryOnDeps) {
     let asked = 0;
     const now = iso(nowMs);
     for (const [botId, items] of perBot) {
+      // Written down first, all tasks of the message at once. Should the hub stop
+      // in between, nobody is asked twice: `bindSent` finds what did go out.
+      db.transaction(() => {
+        for (const { task } of items) {
+          db.run(
+            `INSERT INTO carry_on_asks (task_id, bot_id, tries, first_asked_at, asked_at) VALUES (?1, ?2, 1, ?3, ?3)
+             ON CONFLICT(task_id) DO UPDATE SET bot_id = ?2, tries = tries + 1, first_asked_at = CASE WHEN first_asked_at = '' THEN ?3 ELSE first_asked_at END,
+               asked_at = ?3, message_id = 0, seen_id = 0`,
+            [task.id, botId, now],
+          );
+        }
+      })();
       const messageId = deps.sendToBot(botId, messageFor(items));
-      if (messageId === null) continue;
-      for (const { task } of items) {
-        db.run(
-          `INSERT INTO carry_on_asks (task_id, bot_id, tries, first_asked_at, asked_at, message_id, seen_id) VALUES (?1, ?2, 1, ?3, ?3, ?4, ?4)
-           ON CONFLICT(task_id) DO UPDATE SET bot_id = ?2, tries = tries + 1, first_asked_at = CASE WHEN first_asked_at = '' THEN ?3 ELSE first_asked_at END,
-             asked_at = ?3, message_id = ?4, seen_id = ?4`,
-          [task.id, botId, now, messageId],
-        );
-        asked += 1;
-      }
+      db.transaction(() => {
+        for (const { task, ask } of items) {
+          if (messageId !== null) db.run("UPDATE carry_on_asks SET message_id = ?1, seen_id = ?1 WHERE task_id = ?2", [messageId, task.id]);
+          else if (!ask) db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [task.id]);
+          else db.run("UPDATE carry_on_asks SET bot_id = ?, tries = ?, first_asked_at = ?, asked_at = ?, message_id = ?, seen_id = ? WHERE task_id = ?",
+            [ask.bot_id, ask.tries, ask.first_asked_at, ask.asked_at, ask.message_id, ask.seen_id, task.id]);
+        }
+      })();
+      if (messageId !== null) asked += items.length;
     }
     const left: Record<string, number> = {};
     for (const standing of standings.values()) if (standing !== "stopped") left[standing] = (left[standing] ?? 0) + 1;
