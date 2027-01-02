@@ -7767,6 +7767,23 @@ pub fn is_broker_error_result(result: &ActionExecutionResult) -> bool {
         && result.data.get("error").and_then(Value::as_str) == Some(BROKER_ERROR_RESULT_MARKER)
 }
 
+/// Whether a failed broker action result is ambiguous (transport drop,
+/// timeout, response decode error, or HTTP 5xx) so the caller cannot be sure
+/// whether the action took effect, vs a clean pre-execution or HTTP 4xx refusal.
+pub fn is_ambiguous_broker_error_result(result: &ActionExecutionResult) -> bool {
+    if result.ok {
+        return false;
+    }
+    if result.data.get("ambiguous").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    result
+        .data
+        .get("http_status")
+        .and_then(Value::as_u64)
+        .is_some_and(|status| status >= 500)
+}
+
 /// Structured result returned by every broker/job execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionExecutionResult {
@@ -7892,9 +7909,22 @@ fn message_id_value(value: &Value) -> Option<i64> {
 }
 
 fn broker_error(action: &str, error: BrokerError) -> ActionExecutionResult {
+    let mut data = serde_json::Map::new();
+    data.insert("error".to_owned(), json!(BROKER_ERROR_RESULT_MARKER));
+    match &error {
+        BrokerError::Status { status, .. } => {
+            data.insert("http_status".to_owned(), json!(status));
+        }
+        BrokerError::Transport(_) | BrokerError::Decode(_) => {
+            data.insert("ambiguous".to_owned(), json!(true));
+        }
+        BrokerError::InvalidBaseUrl(_)
+        | BrokerError::NonLoopbackBaseUrl
+        | BrokerError::Encode(_) => {}
+    }
     ActionExecutionResult::failure_with_data(
         format!("{action} 실행 실패: {error}"),
-        json!({"error": BROKER_ERROR_RESULT_MARKER}),
+        Value::Object(data),
     )
 }
 

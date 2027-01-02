@@ -2410,4 +2410,68 @@ mod tests {
         assert_eq!(found_body["status"], json!("pending"));
         task.abort();
     }
+
+    #[tokio::test]
+    async fn internal_act_by_rule_returns_structured_rule_execution_status() {
+        let dir = TestTempDir::new();
+        let broker = MockHttpServer::start(|request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => MockResponse::json(json!({
+                "config": {},
+                "rooms": [],
+                "ask_rules": [],
+                "peers": [
+                    {"id": "human", "alias": "대표", "role": "human", "status": "online"},
+                    {"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"},
+                ],
+            })),
+            _ => MockResponse::json(json!({"ok": true})),
+        })
+        .await;
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        // 1. Missing/invalid approval_decision -> ok:false + rule_execution_status:not_run.
+        let invalid = http
+            .post(format!("{base}/internal/act-by-rule"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({
+                "sender_id": "dashboard",
+                "text": "✅ [승인 완료 #1]",
+                "mode": "chat",
+                "scope_room_id": "direct:hubbot"
+            }))
+            .send()
+            .await
+            .expect("invalid act-by-rule");
+        assert_eq!(invalid.status(), reqwest::StatusCode::OK);
+        let invalid_body: Value = invalid.json().await.expect("invalid json");
+        assert_eq!(invalid_body["ok"], json!(false));
+        assert_eq!(invalid_body["rule_execution_status"], json!("not_run"));
+
+        // 2. Disabled rule / missing binding (`still_stands` fails) -> ok:true + rule_execution_status:not_run.
+        let not_standing = http
+            .post(format!("{base}/internal/act-by-rule"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({
+                "sender_id": "dashboard",
+                "text": "✅ [승인 완료 #99]",
+                "mode": "chat",
+                "scope_room_id": "direct:hubbot",
+                "approval_decision": {
+                    "id": 99,
+                    "approved": true,
+                    "by_rule": 5,
+                    "options": []
+                }
+            }))
+            .send()
+            .await
+            .expect("still_stands fail act-by-rule");
+        assert_eq!(not_standing.status(), reqwest::StatusCode::OK);
+        let body: Value = not_standing.json().await.expect("not_standing json");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["rule_execution_status"], json!("not_run"));
+        task.abort();
+    }
 }

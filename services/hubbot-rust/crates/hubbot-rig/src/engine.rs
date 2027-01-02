@@ -94,10 +94,10 @@ use crate::tools::{
     action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
     classify_peer_info, denial_message, evaluate_action, execute_broker_action_with_jobs,
     execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
-    hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, report_answer, resolve_internal_agent_peer, resolve_peer,
-    resolve_peer_id, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    hubbot_tool_definitions, is_ambiguous_broker_error_result, is_broker_error_result,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, report_answer,
+    resolve_internal_agent_peer, resolve_peer, resolve_peer_id, resolve_requester_display_label,
+    resolve_room_display_label, routine_base_tool_names, routine_outreach_opt_in_tool_names,
     routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
 use crate::verified_deploy::{self, VerifiedDeployResponse};
@@ -794,6 +794,16 @@ pub struct ApprovalDecision {
     pub by_rule: Option<i64>,
 }
 
+/// Structured execution outcome for `/internal/act-by-rule` so the broker
+/// persists `confirmed` / `not_run` / `unheard` without parsing reply prose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleExecutionStatus {
+    Confirmed,
+    NotRun,
+    Unheard,
+}
+
 /// What became of one approved card.
 struct CardRun {
     output: TurnExecutionOutput,
@@ -801,6 +811,8 @@ struct CardRun {
     carry_on: Option<new_work::CarryOn>,
     /// The actions that did not go through, for another try.
     failed: Vec<HubBotAction>,
+    /// Structured outcome of running this card's actions.
+    rule_execution_status: RuleExecutionStatus,
 }
 
 /// Result of a confirmed card whose turn carries on (see `new_work`).
@@ -895,6 +907,10 @@ pub struct HubBotTurnResponse {
     /// `empty_response` failure). Omitted from the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
+    /// Structured execution outcome for `/internal/act-by-rule` responses
+    /// (`confirmed` | `not_run` | `unheard`). Omitted on normal foreground turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_execution_status: Option<RuleExecutionStatus>,
 }
 
 impl HubBotTurnResponse {
@@ -908,6 +924,7 @@ impl HubBotTurnResponse {
             detached: false,
             trace: None,
             cancelled: false,
+            rule_execution_status: None,
         }
     }
 
@@ -921,6 +938,7 @@ impl HubBotTurnResponse {
             detached,
             trace: None,
             cancelled: false,
+            rule_execution_status: None,
         }
     }
 
@@ -941,6 +959,7 @@ impl HubBotTurnResponse {
             detached: false,
             trace: None,
             cancelled: false,
+            rule_execution_status: None,
         }
     }
 }
@@ -1332,6 +1351,7 @@ struct TurnExecutionOutput {
     action_id: Option<String>,
     job_id: Option<i64>,
     trace: Option<TurnTrace>,
+    rule_execution_status: Option<RuleExecutionStatus>,
 }
 
 #[derive(Debug)]
@@ -10568,7 +10588,10 @@ impl HubBotEngine {
             .as_ref()
             .is_some_and(|decision| decision.approved && decision.by_rule.is_some());
         if !by_rule || request.sender_id.trim().is_empty() {
-            return HubBotTurnResponse::fallback();
+            return HubBotTurnResponse {
+                rule_execution_status: Some(RuleExecutionStatus::NotRun),
+                ..HubBotTurnResponse::fallback()
+            };
         }
         let engine = self.clone();
         // A hub that hangs up does not stop an act half way.
@@ -10591,8 +10614,17 @@ impl HubBotEngine {
                 .await
         });
         match act.await {
-            Ok(result) => Self::settle_turn_result(Ok(result), false),
-            Err(_) => HubBotTurnResponse::fallback(),
+            Ok(result) => {
+                let mut response = Self::settle_turn_result(Ok(result), false);
+                if response.rule_execution_status.is_none() {
+                    response.rule_execution_status = Some(RuleExecutionStatus::Unheard);
+                }
+                response
+            }
+            Err(_) => HubBotTurnResponse {
+                rule_execution_status: Some(RuleExecutionStatus::Unheard),
+                ..HubBotTurnResponse::fallback()
+            },
         }
     }
 
@@ -10716,6 +10748,7 @@ impl HubBotEngine {
                         detached: true,
                         trace: None,
                         cancelled: false,
+                        rule_execution_status: None,
                     };
                 }
                 Err(error) => {
@@ -10891,6 +10924,7 @@ impl HubBotEngine {
                         detached: true,
                         trace: None,
                         cancelled: false,
+                        rule_execution_status: None,
                     }
                 }
             }
@@ -10940,6 +10974,7 @@ impl HubBotEngine {
                 detached: false,
                 trace: output.trace,
                 cancelled: false,
+                rule_execution_status: output.rule_execution_status,
             },
             Ok(Err(error)) => match error {
                 // A cancelled turn is not a detach: no background job was
@@ -11146,6 +11181,7 @@ impl HubBotEngine {
                 Cards(&self.pool).approve(decision.id, &decision.options, false);
                 return Ok(TurnExecutionOutput {
                     text: RULE_CAME_TO_NOTHING.to_owned(),
+                    rule_execution_status: Some(RuleExecutionStatus::NotRun),
                     ..TurnExecutionOutput::default()
                 });
             }
@@ -11164,9 +11200,15 @@ impl HubBotEngine {
                 return Ok(followed.map_or_else(
                     || TurnExecutionOutput {
                         text: RULE_CAME_TO_NOTHING.to_owned(),
+                        rule_execution_status: Some(RuleExecutionStatus::NotRun),
                         ..TurnExecutionOutput::default()
                     },
-                    |(output, ..)| output,
+                    |(mut output, ..)| {
+                        if output.rule_execution_status.is_none() {
+                            output.rule_execution_status = Some(RuleExecutionStatus::Unheard);
+                        }
+                        output
+                    },
                 ));
             }
         } else {
@@ -11195,6 +11237,7 @@ impl HubBotEngine {
                         mut output,
                         carry_on,
                         failed,
+                        ..
                     } = ran?;
                     cards.finish(
                         &card.id,
@@ -13102,6 +13145,7 @@ impl HubBotEngine {
                         action_id: None,
                         job_id: None,
                         trace: None,
+                        rule_execution_status: None,
                     });
                 }
             }
@@ -13757,6 +13801,7 @@ impl HubBotEngine {
             action_id: Some(id),
             job_id: None,
             trace: None,
+            rule_execution_status: None,
         }
     }
 
@@ -13861,10 +13906,16 @@ impl HubBotEngine {
         };
         let request_text = batch.request_text.clone();
         let CardRun {
-            output, carry_on, ..
+            mut output,
+            carry_on,
+            rule_execution_status,
+            ..
         } = self
             .run_card(batch, request, cancellation.clone(), trace)
             .await?;
+        if decision.by_rule.is_some() {
+            output.rule_execution_status = Some(rule_execution_status);
+        }
         let next = approved_request(&request.text, &request_text, &output.text);
         let carry_on = carry_on.unwrap_or(new_work::CarryOn {
             request: request_text,
@@ -13938,6 +13989,7 @@ impl HubBotEngine {
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
         let mut succeeded = 0_usize;
         let mut failed_actions: Vec<HubBotAction> = Vec::new();
+        let mut had_ambiguous_failure = false;
         let mut sections = Vec::new();
         let mut last_job_id = None;
         let confirmation_scope_key = scope_key_for_turn_scope(&TurnScope::foreground(
@@ -14062,6 +14114,9 @@ impl HubBotEngine {
                             original_request: request.text.as_str(),
                         });
                     }
+                    if !result.ok && is_ambiguous_broker_error_result(&result) {
+                        had_ambiguous_failure = true;
+                    }
                     confirmation_outcomes.push(format!(
                         "{}:{}",
                         if result.ok { "ok" } else { "err" },
@@ -14154,6 +14209,13 @@ impl HubBotEngine {
             request: batch.request_text,
             hired,
         });
+        let rule_execution_status = if succeeded > 0 && failed == 0 {
+            RuleExecutionStatus::Confirmed
+        } else if succeeded > 0 || had_ambiguous_failure {
+            RuleExecutionStatus::Unheard
+        } else {
+            RuleExecutionStatus::NotRun
+        };
         Ok(CardRun {
             output: TurnExecutionOutput {
                 text,
@@ -14161,9 +14223,11 @@ impl HubBotEngine {
                 action_id: Some(batch.id),
                 job_id: last_job_id,
                 trace: None,
+                rule_execution_status: None,
             },
             carry_on,
             failed: failed_actions,
+            rule_execution_status,
         })
     }
 }
