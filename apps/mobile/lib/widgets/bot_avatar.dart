@@ -6,56 +6,9 @@ import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
+import 'bot_avatar_character_assets.dart';
 
-/// Live behavioral animation & eye expression state for a slime avatar.
-enum BotSlimeState { online, busy, offline }
-
-/// Resolves the live [BotSlimeState] from peer [status], optional [activity],
-/// and explicit [isBusy] flag (`'offline'` -> `offline`, `'busy'` or `isBusy`
-/// -> `busy`, else `online`).
-BotSlimeState resolveBotSlimeState({
-  String? status,
-  bool isBusy = false,
-  String? activity,
-}) {
-  final cleanStatus = (status ?? '').trim().toLowerCase();
-  if (cleanStatus == 'offline') return BotSlimeState.offline;
-  final cleanActivity = (activity ?? '').trim().toLowerCase();
-  if (isBusy ||
-      cleanStatus == 'busy' ||
-      cleanActivity == 'busy' ||
-      cleanActivity == 'working') {
-    return BotSlimeState.busy;
-  }
-  return BotSlimeState.online;
-}
-
-/// True when a bot's raw [activity]/[status] pair represents live engagement
-/// (`busy`, `working`, `thinking`, `listening`, or `speaking`) that warrants a
-/// continuous slime ticker. Idle and offline bots never drive tickers, so
-/// static list and timeline message rows stay battery-neutral.
-bool isBotActivelyEngaged({String? activity, String? status}) {
-  final cleanStatus = (status ?? '').trim().toLowerCase();
-  if (cleanStatus == 'offline') return false;
-  if (cleanStatus == 'busy') return true;
-  return switch ((activity ?? '').trim().toLowerCase()) {
-    'busy' || 'working' || 'thinking' || 'listening' || 'speaking' => true,
-    _ => false,
-  };
-}
-
-String? hubbotCharacterOverride(String? avatarId) {
-  final clean = (avatarId ?? '').trim();
-  if (clean.isEmpty) return null;
-  final lower = clean.toLowerCase();
-  if (lower == 'hubbot' || lower == 'spark') return null;
-  return clean;
-}
-
-String? hubbotColorOverride(String? avatarColor) {
-  final clean = (avatarColor ?? '').trim();
-  return clean.isEmpty ? null : clean;
-}
+export 'bot_avatar_character_assets.dart';
 
 /// Canonical minimalist charcoal eye expression styles for the 14 slimes.
 enum SlimeEyeStyle {
@@ -476,8 +429,19 @@ final Set<String> kBotAvatarCharacterIds = {
 final Set<String> kBotAvatarShapeIds = {for (final s in kBotAvatarShapes) s.id};
 final Set<String> kBotAvatarColorIds = {for (final c in kBotAvatarColors) c.id};
 
-BotAvatarCharacterSpec findBotAvatarCharacter(String id) {
+bool isValidBotAvatarCharacterId(String id) {
   final clean = id.trim().toLowerCase();
+  return kBotAvatarCharacterIds.contains(clean) || kBotAvatarV2OptInIds.contains(clean);
+}
+
+String botAvatarCharacterLabel(String id, AppStrings s) {
+  final optIn = findBotAvatarV2OptInCharacter(id);
+  if (optIn != null) return optIn.label(s);
+  return findBotAvatarCharacter(id).label(s);
+}
+
+BotAvatarCharacterSpec findBotAvatarCharacter(String id) {
+  final clean = stripBotAvatarV2Prefix(id);
   for (final c in kBotAvatarCharacters) {
     if (c.id == clean) return c;
   }
@@ -498,44 +462,6 @@ BotAvatarColorSpec findBotAvatarColor(String id) {
     if (c.id == clean) return c;
   }
   return kBotAvatarColors.last;
-}
-
-/// Resolved bot avatar tuple (`character`, `shape`, `color`) with metadata.
-class ResolvedBotAvatar {
-  const ResolvedBotAvatar({
-    required this.character,
-    required this.shape,
-    required this.color,
-    required this.autoCharacter,
-    required this.autoColor,
-    this.isCustom = false,
-  });
-
-  final String character;
-  final String shape;
-  final String color;
-  final String autoCharacter;
-  final String autoColor;
-  final bool isCustom;
-
-  String get assetPath => 'assets/bot-avatars/$character.png';
-
-  @override
-  bool operator ==(Object other) =>
-      other is ResolvedBotAvatar &&
-      other.character == character &&
-      other.shape == shape &&
-      other.color == color &&
-      other.autoCharacter == autoCharacter &&
-      other.autoColor == autoColor &&
-      other.isCustom == isCustom;
-
-  @override
-  int get hashCode =>
-      Object.hash(character, shape, color, autoCharacter, autoColor, isCustom);
-
-  @override
-  String toString() => 'ResolvedBotAvatar($character, $shape, $color)';
 }
 
 class _AutoMatchRule {
@@ -572,7 +498,12 @@ int _fnv1aHash(String seed) {
   return h;
 }
 
-({String character, String color}) _inferDefaultBotAvatar(PeerInfo peer) {
+({
+  String character,
+  String color,
+  bool matchedByFamily,
+  BotAvatarMatchSource matchSource,
+}) _inferDefaultBotAvatar(PeerInfo peer) {
   final primaryHay = [
     peer.alias,
     peer.displayName,
@@ -585,7 +516,12 @@ int _fnv1aHash(String seed) {
 
   for (final rule in _autoMatchRules) {
     if (rule.pattern.hasMatch(primaryHay)) {
-      return (character: rule.character, color: rule.color);
+      return (
+        character: rule.character,
+        color: rule.color,
+        matchedByFamily: true,
+        matchSource: BotAvatarMatchSource.explicitFamily,
+      );
     }
   }
 
@@ -594,7 +530,12 @@ int _fnv1aHash(String seed) {
     peer.clientAdapter,
   ].whereType<String>().where((v) => v.trim().isNotEmpty).join(' ').toLowerCase();
   if (kindHay.contains('openbot')) {
-    return (character: 'openbot', color: 'coral');
+    return (
+      character: 'openbot',
+      color: 'coral',
+      matchedByFamily: true,
+      matchSource: BotAvatarMatchSource.explicitFamily,
+    );
   }
 
   final seed = peer.id.trim().isNotEmpty
@@ -606,6 +547,8 @@ int _fnv1aHash(String seed) {
   return (
     character: kBotAvatarCharacters[h % kBotAvatarCharacters.length].id,
     color: kBotAvatarColors[(h >> 4) % kBotAvatarColors.length].id,
+    matchedByFamily: false,
+    matchSource: BotAvatarMatchSource.hashFallback,
   );
 }
 
@@ -617,21 +560,24 @@ ResolvedBotAvatar resolveBotAvatar(PeerInfo peer) {
   final rawShape = peer.avatarShape.trim().toLowerCase();
   final rawColor = peer.avatarColor.trim().toLowerCase();
 
-  final explicitChar = kBotAvatarCharacterIds.contains(rawChar) ? rawChar : '';
+  final explicitChar = isValidBotAvatarCharacterId(rawChar) ? rawChar : '';
   final explicitShape = kBotAvatarShapeIds.contains(rawShape) ? rawShape : '';
   final explicitColor = kBotAvatarColorIds.contains(rawColor) ? rawColor : '';
 
   final auto = _inferDefaultBotAvatar(peer);
+  final isCustom =
+      explicitChar.isNotEmpty ||
+      explicitShape.isNotEmpty ||
+      explicitColor.isNotEmpty;
   return ResolvedBotAvatar(
     character: explicitChar.isNotEmpty ? explicitChar : auto.character,
     shape: explicitShape.isNotEmpty ? explicitShape : 'circle',
     color: explicitColor.isNotEmpty ? explicitColor : auto.color,
     autoCharacter: auto.character,
     autoColor: auto.color,
-    isCustom:
-        explicitChar.isNotEmpty ||
-        explicitShape.isNotEmpty ||
-        explicitColor.isNotEmpty,
+    isCustom: isCustom,
+    matchedByFamily: explicitChar.isEmpty && auto.matchedByFamily,
+    matchSource: isCustom ? BotAvatarMatchSource.custom : auto.matchSource,
   );
 }
 
@@ -1453,10 +1399,7 @@ class SlimeAvatarPainter extends CustomPainter {
     ..quadraticBezierTo(65.5, 42, 73, 53);
 }
 
-/// Renders a bot peer's frameless floating 3D vector slime
-/// (`SlimeAvatarPainter`) whose body outline morphs directly by `avatar.shape`
-/// (`circle`, `squircle`, `hex`, `badge`), with GPU-smooth state-aware
-/// breathing, blinking, busy bounce, and offline sleepy eyes.
+/// Renders a bot avatar (HubBot Concept A, v2 3D clay character, or vector slime).
 class BotAvatarWidget extends StatefulWidget {
   const BotAvatarWidget({
     super.key,
@@ -1470,16 +1413,15 @@ class BotAvatarWidget extends StatefulWidget {
     this.slimeState,
     this.animate = true,
     this.forceAnimateInTest = false,
+    this.preferFullCharacter = false,
+    this.hideRoleBadge = false,
+    this.forceSlime = false,
     this.fallbackMonogram,
     this.semanticLabel,
     this.onTap,
   });
 
   final PeerInfo? peer;
-
-  /// Logical peer id for identity-only lookups (e.g. `'hubbot'`) when no full
-  /// [PeerInfo] exists — HubBot is virtual and lives on the controller, not
-  /// in the peer list.
   final String? peerId;
   final String? characterOverride;
   final String? shapeOverride;
@@ -1489,6 +1431,9 @@ class BotAvatarWidget extends StatefulWidget {
   final BotSlimeState? slimeState;
   final bool animate;
   final bool forceAnimateInTest;
+  final bool preferFullCharacter;
+  final bool hideRoleBadge;
+  final bool forceSlime;
   final String? fallbackMonogram;
   final String? semanticLabel;
   final VoidCallback? onTap;
@@ -1528,37 +1473,62 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     return BotSlimeState.online;
   }
 
-  /// Path of the bundled Concept A HubBot character avatar PNG.
   static const String kHubBotConceptAAsset =
       'assets/images/hubbot_avatar_a.png';
 
-  /// True when this widget renders HubBot and no explicit non-hubbot
-  /// character override was requested, in which case the Concept A character
-  /// PNG is preferred over the vector slime.
   bool get _prefersHubBotConceptAImage {
     final cleanPeerId =
         (widget.peerId ?? widget.peer?.id ?? '').trim().toLowerCase();
     final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
     final isHubBot = cleanPeerId == 'hubbot' || rawChar == 'hubbot';
-    final hasExplicitOtherCharacter =
-        rawChar.isNotEmpty && rawChar != 'hubbot';
-    return isHubBot && !hasExplicitOtherCharacter;
+    return isHubBot && !(rawChar.isNotEmpty && rawChar != 'hubbot');
   }
 
-  String _resolvedCharacter() {
-    final resolved = widget.peer != null
-        ? resolveBotAvatar(widget.peer!)
-        : const ResolvedBotAvatar(
-            character: 'openbot',
-            shape: 'circle',
-            color: 'coral',
-            autoCharacter: 'openbot',
-            autoColor: 'coral',
-          );
+  bool get _isHubBotExplicitNonHubOverride {
+    final cleanPeerId =
+        (widget.peerId ?? widget.peer?.id ?? '').trim().toLowerCase();
     final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
-    return kBotAvatarCharacterIds.contains(rawChar)
+    return cleanPeerId == 'hubbot' && rawChar.isNotEmpty && rawChar != 'hubbot';
+  }
+
+  ResolvedBotAvatar _resolvedPeerAvatar() => widget.peer != null
+      ? resolveBotAvatar(widget.peer!)
+      : const ResolvedBotAvatar(
+          character: 'openbot',
+          shape: 'circle',
+          color: 'coral',
+          autoCharacter: 'openbot',
+          autoColor: 'coral',
+        );
+
+  BotAvatarV2RenderPlan? _v2PlanFor(ResolvedBotAvatar resolved) {
+    if (_prefersHubBotConceptAImage || _isHubBotExplicitNonHubOverride) {
+      return null;
+    }
+    final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
+    final rawShape = (widget.shapeOverride ?? '').trim().toLowerCase();
+    final rawColor = (widget.colorOverride ?? '').trim().toLowerCase();
+    final hasWidgetOverride =
+        rawChar.isNotEmpty || rawShape.isNotEmpty || rawColor.isNotEmpty;
+    final character = isValidBotAvatarCharacterId(rawChar)
         ? rawChar
         : resolved.character;
+    final shape = kBotAvatarShapeIds.contains(rawShape)
+        ? rawShape
+        : resolved.shape;
+    final colorId = kBotAvatarColorIds.contains(rawColor)
+        ? rawColor
+        : resolved.color;
+    return resolveBotAvatarV2RenderPlan(
+      character: character,
+      isCustom: resolved.isCustom,
+      shape: shape,
+      color: colorId,
+      peer: widget.peer,
+      matchedByFamily: resolved.matchedByFamily,
+      forceSlime: widget.forceSlime,
+      hasWidgetOverride: hasWidgetOverride,
+    );
   }
 
   double _phaseOffsetFor(String character) {
@@ -1604,12 +1574,8 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
   }
 
   bool _shouldRunContinuousTicker() {
-    if (!widget.animate) return false;
-    if (_disableAnimations) return false;
-    // Battery gate: idle and offline bots never run a continuous ticker;
-    // only actively engaged bots (busy/working/thinking/listening/speaking)
-    // animate. `forceAnimateInTest` only bypasses the test-binding guard
-    // below, never this gate.
+    if (!widget.animate || _disableAnimations) return false;
+    if (_v2PlanFor(_resolvedPeerAvatar()) != null) return false;
     if (!_botIsActivelyEngaged) return false;
     if (_lifecycleBlocksTicker(WidgetsBinding.instance.lifecycleState)) {
       return false;
@@ -1717,20 +1683,15 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
 
   @override
   Widget build(BuildContext context) {
-    final resolved = widget.peer != null
-        ? resolveBotAvatar(widget.peer!)
-        : const ResolvedBotAvatar(
-            character: 'openbot',
-            shape: 'circle',
-            color: 'coral',
-            autoCharacter: 'openbot',
-            autoColor: 'coral',
-          );
-
+    final resolved = _resolvedPeerAvatar();
+    final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
     final rawShape = (widget.shapeOverride ?? '').trim().toLowerCase();
     final rawColor = (widget.colorOverride ?? '').trim().toLowerCase();
 
-    final character = _resolvedCharacter();
+    final character = isValidBotAvatarCharacterId(rawChar)
+        ? rawChar
+        : resolved.character;
+    final slimeChar = stripBotAvatarV2Prefix(character);
     final shape = kBotAvatarShapeIds.contains(rawShape)
         ? rawShape
         : resolved.shape;
@@ -1739,11 +1700,23 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
         : resolved.color;
 
     final palette = findBotAvatarColor(colorId);
+    final brightness = Theme.of(context).brightness;
     final slimeState = _effectiveSlimeState;
     final effectiveOffline =
         widget.isOffline || slimeState == BotSlimeState.offline;
     final shouldAnimate = _shouldRunContinuousTicker();
     final phaseOffset = _phaseOffsetFor(character);
+    final v2Plan = _v2PlanFor(resolved);
+    final usesV2 = v2Plan != null;
+
+    Widget buildSlime() => _buildVectorSlimeVisual(
+      character: slimeChar,
+      shape: shape,
+      palette: palette,
+      slimeState: slimeState,
+      shouldAnimate: shouldAnimate,
+      phaseOffset: phaseOffset,
+    );
 
     Widget visual = _prefersHubBotConceptAImage
         ? SizedBox(
@@ -1755,27 +1728,31 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
                 width: widget.size,
                 height: widget.size,
                 fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => _buildVectorSlimeVisual(
-                  character: character,
-                  shape: shape,
-                  palette: palette,
-                  slimeState: slimeState,
-                  shouldAnimate: shouldAnimate,
-                  phaseOffset: phaseOffset,
-                ),
+                errorBuilder: (_, _, _) => buildSlime(),
               ),
             ),
           )
-        : _buildVectorSlimeVisual(
-            character: character,
-            shape: shape,
-            palette: palette,
-            slimeState: slimeState,
-            shouldAnimate: shouldAnimate,
-            phaseOffset: phaseOffset,
-          );
+        : usesV2
+        ? BotAvatarV2CharacterFrame(
+            character: v2Plan.assetKey,
+            size: widget.size,
+            peer: widget.peer,
+            isOffline: effectiveOffline,
+            preferFullCharacter: widget.preferFullCharacter,
+            hideRoleBadge: widget.hideRoleBadge,
+            applyShapeAndColor: v2Plan.applyShapeAndColor,
+            shape: v2Plan.applyShapeAndColor ? v2Plan.shape : shape,
+            colorId: v2Plan.applyShapeAndColor ? v2Plan.color : colorId,
+            tintSurfaceColor: palette.bgFor(brightness),
+            tintRimColor: palette.ringFor(brightness),
+            shapePath: v2Plan.applyShapeAndColor
+                ? buildSlimeBodyPathForShape(v2Plan.shape)
+                : null,
+            fallbackBuilder: buildSlime,
+          )
+        : buildSlime();
 
-    if (effectiveOffline) {
+    if (effectiveOffline && !usesV2) {
       visual = Opacity(opacity: widget.isOffline ? 0.76 : 0.84, child: visual);
     }
 
@@ -1852,7 +1829,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
     final rawChar = widget.peer.avatarCharacter.trim().toLowerCase();
     final rawShape = widget.peer.avatarShape.trim().toLowerCase();
     final rawColor = widget.peer.avatarColor.trim().toLowerCase();
-    _character = kBotAvatarCharacterIds.contains(rawChar) ? rawChar : '';
+    _character = isValidBotAvatarCharacterId(rawChar) ? rawChar : '';
     _shape = kBotAvatarShapeIds.contains(rawShape) ? rawShape : '';
     _color = kBotAvatarColorIds.contains(rawColor) ? rawColor : '';
     _previewState = resolveBotSlimeState(
@@ -1862,15 +1839,13 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
     );
   }
 
-  ResolvedBotAvatar get _previewResolved {
-    return resolveBotAvatar(
-      widget.peer.copyWith(
-        avatarCharacter: _character,
-        avatarShape: _shape,
-        avatarColor: _color,
-      ),
-    );
-  }
+  PeerInfo get _draftPeer => widget.peer.copyWith(
+    avatarCharacter: _character,
+    avatarShape: _shape,
+    avatarColor: _color,
+  );
+
+  ResolvedBotAvatar get _previewResolved => resolveBotAvatar(_draftPeer);
 
   void _randomize() {
     setState(() {
@@ -1953,7 +1928,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
 
     final summaryText =
-        '${findBotAvatarCharacter(preview.character).label(s)} · '
+        '${botAvatarCharacterLabel(preview.character, s)} · '
         '${findBotAvatarShape(effectiveShape).label(s)} · '
         '${findBotAvatarColor(effectiveColor).label(s)}';
 
@@ -2017,12 +1992,22 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                     children: [
                       BotAvatarWidget(
                         key: const ValueKey('bot-avatar-live-preview'),
-                        peer: widget.peer,
-                        characterOverride: preview.character,
-                        shapeOverride: effectiveShape,
-                        colorOverride: effectiveColor,
+                        peer: _draftPeer,
                         slimeState: _previewState,
                         size: 76,
+                        preferFullCharacter: true,
+                        onTap: () => showBotAvatarFullPreviewDialog(
+                          context,
+                          title: widget.peer.label,
+                          subtitle: summaryText,
+                          avatar: BotAvatarWidget(
+                            peer: _draftPeer,
+                            slimeState: _previewState,
+                            size: 160,
+                            preferFullCharacter: true,
+                            hideRoleBadge: true,
+                          ),
+                        ),
                         semanticLabel: s.t(
                           '선택된 아바타 미리보기: $summaryText',
                           'Selected avatar preview: $summaryText',
@@ -2081,10 +2066,10 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                     key: const ValueKey('bot-avatar-state-preview-row'),
                     children: [
                       Expanded(
-                        child: _buildPreviewStateChip(
-                          context: context,
+                        child: BotAvatarPreviewStateChip(
                           s: s,
                           state: BotSlimeState.online,
+                          selected: _previewState == BotSlimeState.online,
                           label: s.t('온라인', 'Online'),
                           dotColor: isDark
                               ? AppColors.emerald
@@ -2092,14 +2077,19 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                           accentFg: accentFg,
                           borderCol: borderCol,
                           isDark: isDark,
+                          onTap: _saving
+                              ? null
+                              : () => setState(
+                                  () => _previewState = BotSlimeState.online,
+                                ),
                         ),
                       ),
                       const SizedBox(width: 6),
                       Expanded(
-                        child: _buildPreviewStateChip(
-                          context: context,
+                        child: BotAvatarPreviewStateChip(
                           s: s,
                           state: BotSlimeState.busy,
+                          selected: _previewState == BotSlimeState.busy,
                           label: s.t('작업중', 'Busy'),
                           dotColor: isDark
                               ? AppColors.cyan
@@ -2107,19 +2097,29 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                           accentFg: accentFg,
                           borderCol: borderCol,
                           isDark: isDark,
+                          onTap: _saving
+                              ? null
+                              : () => setState(
+                                  () => _previewState = BotSlimeState.busy,
+                                ),
                         ),
                       ),
                       const SizedBox(width: 6),
                       Expanded(
-                        child: _buildPreviewStateChip(
-                          context: context,
+                        child: BotAvatarPreviewStateChip(
                           s: s,
                           state: BotSlimeState.offline,
+                          selected: _previewState == BotSlimeState.offline,
                           label: s.t('수면', 'Sleep'),
                           dotColor: mutedFg,
                           accentFg: accentFg,
                           borderCol: borderCol,
                           isDark: isDark,
+                          onTap: _saving
+                              ? null
+                              : () => setState(
+                                  () => _previewState = BotSlimeState.offline,
+                                ),
                         ),
                       ),
                     ],
@@ -2153,6 +2153,29 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  BotAvatarV2OptInPickerSection(
+                    s: s,
+                    selectedCharacter: _character,
+                    accentFg: accentFg,
+                    borderCol: borderCol,
+                    cardBg: cardBg,
+                    isDark: isDark,
+                    textScale: textScale,
+                    saving: _saving,
+                    onSelect: (id) => setState(() {
+                      _error = null;
+                      _character = id;
+                    }),
+                    avatarBuilder: (spec) => BotAvatarWidget(
+                      peer: widget.peer,
+                      characterOverride: spec.id,
+                      shapeOverride: effectiveShape,
+                      colorOverride: effectiveColor,
+                      slimeState: _previewState,
+                      size: 38,
+                      hideRoleBadge: true,
+                    ),
+                  ),
                   Text(
                     s.t('캐릭터 (14종)', 'Character (14)'),
                     style: const TextStyle(
@@ -2244,13 +2267,14 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                                           clipBehavior: Clip.none,
                                           children: [
                                             BotAvatarWidget(
-                                              peer: widget.peer,
-                                              characterOverride:
-                                                  preview.autoCharacter,
-                                              shapeOverride: effectiveShape,
-                                              colorOverride: effectiveColor,
+                                              peer: widget.peer.copyWith(
+                                                avatarCharacter: '',
+                                                avatarShape: '',
+                                                avatarColor: '',
+                                              ),
                                               slimeState: _previewState,
                                               size: 38,
+                                              hideRoleBadge: true,
                                             ),
                                             Positioned(
                                               right: -3,
@@ -2286,6 +2310,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                                           colorOverride: effectiveColor,
                                           slimeState: _previewState,
                                           size: 38,
+                                          hideRoleBadge: true,
                                         ),
                                       const SizedBox(height: 4),
                                       Text(
@@ -2330,7 +2355,9 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                           context: context,
                           s: s,
                           shapeSpec: shapeSpec,
-                          previewCharacter: preview.character,
+                          previewCharacter: stripBotAvatarV2Prefix(
+                            preview.character,
+                          ),
                           previewColor: effectiveColor,
                           selected: effectiveShape == shapeSpec.id,
                           accentFg: accentFg,
@@ -2427,84 +2454,6 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
     );
   }
 
-  Widget _buildPreviewStateChip({
-    required BuildContext context,
-    required AppStrings s,
-    required BotSlimeState state,
-    required String label,
-    required Color dotColor,
-    required Color accentFg,
-    required Color borderCol,
-    required bool isDark,
-  }) {
-    final cs = Theme.of(context).colorScheme;
-    final selected = _previewState == state;
-    final bg = selected
-        ? accentFg.withValues(alpha: isDark ? 0.22 : 0.14)
-        : (isDark ? AppColors.darkBg : Colors.white).withValues(alpha: 0.65);
-
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: s.t('표정 미리보기: $label', 'Preview state: $label'),
-      child: Material(
-        color: bg,
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: InkWell(
-          key: ValueKey('bot-avatar-preview-state-${state.name}'),
-          borderRadius: BorderRadius.circular(AppRadius.sm),
-          onTap: _saving
-              ? null
-              : () => setState(() {
-                  _previewState = state;
-                }),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(AppRadius.sm),
-                border: Border.all(
-                  color: selected ? accentFg : borderCol,
-                  width: selected ? 1.8 : 1.0,
-                ),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: dotColor,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: selected
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: selected ? accentFg : cs.onSurface,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildShapeChip({
     required BuildContext context,
     required AppStrings s,
@@ -2559,6 +2508,7 @@ class _BotAvatarPickerSheetState extends State<_BotAvatarPickerSheet> {
                     slimeState: BotSlimeState.online,
                     size: 22,
                     animate: false,
+                    forceSlime: true,
                   ),
                   const SizedBox(width: 6),
                   Text(

@@ -392,6 +392,117 @@ class LimitTests(OrgCasesCase):
             self.wait_state(f"task:{task_id}", "problem", "person")
 
 
+class ReserveTests(OrgCasesCase):
+    """Four of these five readings are for everything, the last one only for work that nobody is on."""
+
+    extra = {"PEERS_ORG_CASES_PER_DAY": "5"}
+
+    def test_a_busy_day_leaves_room_for_work_that_nobody_is_on(self) -> None:
+        busy = [self.stalled_task(f"일 {n}", owner=self.other) for n in range(6)]
+        self.engine.answer = lambda case: problem(case, bot_id=self.other)
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude("waiting", evidence=[])
+        self.begin()
+        for task_id in busy:
+            self.wait_state(f"task:{task_id}", "waiting")
+        self.settle()
+        self.assertEqual(len(self.engine.studied()), 4)
+        silent = self.silent_task(due_hours=100)
+        self.assertEqual(self.note(f"task:{silent}")["source"], "review")
+        self.assertEqual(len(self.engine.studied()), 5)
+
+
+class CalledBackTests(OrgCasesCase):
+    extra = {"PEERS_ORG_CASES_PER_DAY": "1"}
+
+    def cut_off(self, title: str) -> int:
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (self.worker,))
+        return self.stalled_task(title, hours=30)
+
+    def looked_at(self, key: str) -> list[dict[str, Any]]:
+        return [case for case in self.engine.cases() if case["key"] == key]
+
+    def test_a_bot_that_is_cut_off_is_called_back_at_once_and_its_work_read_when_it_does_not_come(self) -> None:
+        self.alone()
+        first, second = (f"task:{self.cut_off(title)}" for title in ("영상 제작", "썸네일 제작"))
+        self.engine.answer = lambda case: {"key": case["key"], "verdict": "waiting", "check_after_hours": 12}
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude("waiting", evidence=[])
+        self.begin()
+        self.wait_state(first, "problem")
+        self.wait_state(second, "waiting")
+        self.settle()
+        self.assertEqual(self.sqlite_all("SELECT act, bot_id, state FROM org_corrections"), [("reconnect", self.worker, "watching")], "once, for both")
+        self.assertEqual(self.looked_at(first) + self.looked_at(second), [], "no reading was needed for that")
+        self.assertEqual(self.engine.steps, [])
+        self.sqlite_exec("UPDATE org_corrections SET at = ?, check_at = ?", (ago(hours=3), ago(minutes=1)))
+        _wait_for(lambda: self.looked_at(first) or None, description="the reading after it did not come")
+        self.assertEqual(self.sqlite_all("SELECT act, state FROM org_corrections"), [("reconnect", "failed")])
+        self.assertEqual([offer["act"] for offer in self.looked_at(first)[0]["can_fix"]], ["reassign"])
+
+    def test_with_several_owners_the_one_that_may_be_called_is_called(self) -> None:
+        self.alone()
+        task_id = self.cut_off("영상 제작")
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (self.other,))
+        self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([self.worker, self.other]), task_id))
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (self.worker,))
+        self.begin()
+        self.wait_state(f"task:{task_id}", "problem")
+        self.assertEqual(self.sqlite_all("SELECT act, bot_id FROM org_corrections"), [("reconnect", self.other)])
+
+    def test_nobody_is_called_back_while_the_person_wants_to_be_asked(self) -> None:
+        key = f"task:{self.cut_off('영상 제작')}"
+        self.engine.answer = lambda case: {"key": case["key"], "verdict": "waiting", "check_after_hours": 12}
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude("waiting", evidence=[])
+        status, payload = self.put_config({"action_autonomy": "confirm"})
+        self.assertEqual(status, 200, payload)
+        self.begin()
+        _wait_for(lambda: self.looked_at(key) or None, description="the reading")
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM org_corrections"), [(0,)])
+
+
+class BrokenReadingTests(OrgCasesCase):
+    def test_what_was_read_is_not_lost_when_the_conclusion_is_forgotten_once(self) -> None:
+        key = f"task:{self.stalled_task()}"
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        answers = [{"text": "담당이 멈춰 있는 것 같습니다."}, conclude("waiting", check_after_hours=20, evidence=[{"ref": key, "quote": "성능 평가"}])]
+
+        def step(kind: str, _talk: list[dict[str, Any]]) -> dict[str, Any]:
+            if kind == "pick":
+                return {"text": '{"open":[]}'}
+            return read("read_item", key=key) if kind == "read" else answers.pop(0)
+        self.engine.step = step
+        self.begin()
+        note = self.note(key)
+        self.assertEqual((note["error"], note["final_verdict"]), ("", "waiting"))
+        kinds = [kind for kind, _ in self.engine.steps if kind != "pick"]
+        self.assertEqual(kinds, ["read"] * 7 + ["conclude"] * 2)
+        self.assertIn("더 읽을 수 없습니다", self.engine.steps[len(kinds) - 1][1][-1]["content"])
+
+    def test_a_conclusion_that_never_comes_ends_the_reading(self) -> None:
+        key = f"task:{self.stalled_task()}"
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else read("read_item", key=key)
+        self.begin()
+        self.assertEqual(self.note(key)["error"], "no conclusion")
+        self.assertEqual(len([kind for kind, _ in self.engine.steps if kind != "pick"]), 9)
+
+    def test_a_reading_that_breaks_off_again_waits_longer(self) -> None:
+        key = f"task:{self.stalled_task()}"
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else conclude(
+            "problem", "ask_bot", bot_id=self.worker, message="지금 상태를 알려 주세요.", evidence=[{"ref": key, "quote": "성능 평가"}])
+        self.begin()
+        self.note(key)
+        _wait_for(lambda: self.sent() or None, description="the question")
+        # The question goes out a moment before its case is written down.
+        _wait_for(lambda: self.row(key)["next_at"] > ago() or None, description="the case to be written")
+        self.engine.step = lambda kind, _talk: {"text": '{"open":[]}'} if kind == "pick" else None
+        for count, hours in ((2, 1), (3, 4), (4, 16), (5, 16)):
+            self.make_due(key)
+            self.assertEqual(self.note(key, count)["error"], "no answer")
+            row = _wait_for(lambda: (lambda found: found if found["next_at"] > ago() else None)(self.row(key)), description="the next time")
+            self.assertTrue(ago(hours=-hours - 0.1) > row["next_at"] > ago(hours=-hours + 0.1), (hours, row["next_at"]))
+
+
 class OffTests(OrgCasesCase):
     mode = ""
 

@@ -247,7 +247,7 @@
     // A case is read with tools that only read; picking has none at all.
     #[tokio::test]
     async fn a_case_offers_its_tools_and_a_failure_is_no_answer() {
-        for (step, tools) in [(OrgCaseStep::Pick, 0), (OrgCaseStep::Read, 5), (OrgCaseStep::Conclude, 1), (OrgCaseStep::CompanyMeasure, 0), (OrgCaseStep::CompanyPlanRead, 5), (OrgCaseStep::CompanyJudge, 1)] {
+        for (step, tools) in [(OrgCaseStep::Pick, 0), (OrgCaseStep::Read, 5), (OrgCaseStep::Conclude, 1), (OrgCaseStep::CompanyMeasure, 0), (OrgCaseStep::CompanyFinished, 0), (OrgCaseStep::CompanyPlanRead, 5), (OrgCaseStep::CompanyJudge, 1)] {
             let llm = MockHttpServer::start(|_| (200, openai_response_text("{\"open\":[]}"))).await;
             let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
             let request = OrgCaseRequest { step, messages: vec![LlmMessage::user("사건 task:4")], config: Some(test_config(&llm.base_url)) };

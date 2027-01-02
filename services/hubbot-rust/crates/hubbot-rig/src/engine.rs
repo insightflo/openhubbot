@@ -2077,6 +2077,7 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::GetReport { .. }
             | HubBotAction::ListPendingApprovals
             | HubBotAction::ListBackgroundJobs { .. }
+            | HubBotAction::BotSetupGuide { .. }
             | HubBotAction::ListHostCapabilities { .. }
             | HubBotAction::ListMissions
             | HubBotAction::DiagnoseStuckTask { .. }

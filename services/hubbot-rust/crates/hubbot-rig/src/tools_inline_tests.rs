@@ -6809,11 +6809,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_81_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        80,
-        "TOOL_REGISTRY must cover exactly 80 tools"
+        81,
+        "TOOL_REGISTRY must cover exactly 81 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6827,8 +6827,8 @@ fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        80,
-        "tool definitions must expose 80 tools"
+        81,
+        "tool definitions must expose 81 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6921,7 +6921,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 42, "ACTION_READ must cover exactly 42");
+    assert_eq!(count(ACTION_READ), 43, "ACTION_READ must cover exactly 43");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 9);
@@ -6936,7 +6936,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 25, "exactly 25 read-only inspections");
+    assert_eq!(inspections, 26, "exactly 26 read-only inspections");
 }
 
 #[test]
@@ -7396,12 +7396,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_58_core_and_81_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        57,
-        "hubbot_core_tool_definitions must expose exactly 57 Core tools"
+        58,
+        "hubbot_core_tool_definitions must expose exactly 58 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7468,6 +7468,8 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
         "list_skills",
         "create_custom_skill",
         "update_custom_skill",
+        // How an outside bot connects (1)
+        "bot_setup_guide",
         // Host inventory and provisioning (3)
         "list_host_capabilities",
         "register_host_agent",
@@ -7491,7 +7493,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 57);
+    assert_eq!(chat_default.len(), 58);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7502,7 +7504,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 80);
+    assert_eq!(chat_extended.len(), 81);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -9936,7 +9938,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (57, 23, 80)
+        (58, 23, 81)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);

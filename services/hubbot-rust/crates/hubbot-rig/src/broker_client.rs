@@ -1805,6 +1805,11 @@ impl BrokerClient {
         Ok(envelope.peers)
     }
 
+    /// Which setup path fits a bot (`POST /api/bot-discovery`). Read only.
+    pub async fn bot_discovery(&self, body: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/bot-discovery", body).await
+    }
+
     /// Create a managed peer (HTTP 201). Used both for standalone peers and
     /// for registering a host sub-agent (`kind: "openbot"` with `host_id` +
     /// `agent_id`).

@@ -57,8 +57,9 @@ pub enum OrgCaseStep {
     /// The reading is over: conclude.
     Conclude,
     /// The steps of a department's round (see [`crate::company`]). The first
-    /// has no tools, the `Read` ones read with the same tools as a case.
+    /// two have no tools, the `Read` ones read with the same tools as a case.
     CompanyMeasure,
+    CompanyFinished,
     CompanyJudgeRead,
     CompanyJudge,
     CompanyPlanRead,
@@ -71,6 +72,7 @@ impl OrgCaseStep {
             Self::Pick => PICK_PROMPT,
             Self::Read | Self::Conclude => CASE_PROMPT,
             Self::CompanyMeasure => company::MEASURE_PROMPT,
+            Self::CompanyFinished => company::FINISHED_PROMPT,
             Self::CompanyJudgeRead | Self::CompanyJudge => company::JUDGE_PROMPT,
             Self::CompanyPlanRead | Self::CompanyPlan => company::PLAN_PROMPT,
         }
@@ -83,7 +85,7 @@ impl OrgCaseStep {
             tools
         };
         match self {
-            Self::Pick | Self::CompanyMeasure => Vec::new(),
+            Self::Pick | Self::CompanyMeasure | Self::CompanyFinished => Vec::new(),
             Self::Read => reading(conclude()),
             Self::Conclude => vec![conclude()],
             Self::CompanyJudgeRead => reading(company::judge()),
@@ -210,6 +212,7 @@ mod tests {
         );
         assert_eq!(names(OrgCaseStep::Conclude), ["conclude"]);
         assert!(OrgCaseStep::CompanyMeasure.tools().is_empty());
+        assert!(OrgCaseStep::CompanyFinished.tools().is_empty());
         assert_eq!(names(OrgCaseStep::CompanyJudge), ["judge"]);
         assert_eq!(names(OrgCaseStep::CompanyPlan), ["plan"]);
         for (step, last) in [

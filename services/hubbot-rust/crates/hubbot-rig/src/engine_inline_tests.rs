@@ -5027,6 +5027,11 @@ fn read_only_tool_names_match_action_set() {
         },
         HubBotAction::OpsSelfAudit,
         HubBotAction::ExecutiveBriefing,
+        HubBotAction::BotSetupGuide {
+            bot_reply: None,
+            answers: json!({}),
+            lang: None,
+        },
         HubBotAction::ListHostCapabilities { host_id: None },
         HubBotAction::ListMissions,
         HubBotAction::DiagnoseStuckTask {
@@ -7632,14 +7637,24 @@ async fn scoped_topic_room_offload_replies_landing_in_scope_room() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offloaded_numbered_multi_item_turn_keeps_interactive_permissions() {
     let llm_calls = Arc::new(AtomicUsize::new(0));
+    // The model answers only once the person has the ack. A turn that waited for
+    // the model would give up after the wait below, however fast the machine is.
+    let acked = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
+        let acked = Arc::clone(&acked);
         MockHttpServer::start(move |_| {
             let call = llm_calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
+                let (open, bell) = &*acked;
+                drop(bell.wait_timeout_while(
+                    open.lock().expect("ack lock"),
+                    Duration::from_secs(5),
+                    |open| !*open,
+                ));
                 (
                     200,
                     openai_response_tool(&[(
@@ -7697,10 +7712,12 @@ async fn offloaded_numbered_multi_item_turn_keeps_interactive_permissions() {
     let response = engine
         .handle_turn(turn_request(directive, test_config(&llm.url("/v1"))))
         .await;
+    let took = started.elapsed();
+    *acked.0.lock().expect("ack lock") = true;
+    acked.1.notify_all();
     assert!(
-        started.elapsed() < Duration::from_millis(50),
-        "offload ack must stay instant (<50ms), took {:?}",
-        started.elapsed()
+        took < Duration::from_secs(5),
+        "the ack must not wait for the model, took {took:?}"
     );
     assert!(response.ok, "offload response: {response:?}");
     assert!(response.detached);
@@ -9439,7 +9456,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 80);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 81);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -9472,7 +9489,7 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "80-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "81-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
     assert_eq!(base.len(), 23, "routine base is exactly 23 tools");
@@ -9796,7 +9813,7 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
     // The current user request is deliberately large so the checkpoint is
     // guaranteed to exceed the 48k Unicode budget, while still leaving at
     // least one history row of headroom as the mandatory system core grows.
-    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(23_000));
+    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(22_500));
     let context = BrokerContext::default();
     let assembly = engine.assemble_checkpoint_prompt(
         &context,
@@ -12239,7 +12256,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_57_core_by_default_and_80_when_extended() {
+async fn foreground_and_background_turns_advertise_58_core_by_default_and_81_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -12255,7 +12272,7 @@ async fn foreground_and_background_turns_advertise_57_core_by_default_and_80_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 57_usize), (true, 80_usize)] {
+    for (extended, expected_count) in [(false, 58_usize), (true, 81_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
