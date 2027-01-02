@@ -1576,9 +1576,14 @@ impl HubBotLlmClient {
     }
 
     /// Set the normalized reasoning effort level carried into provider
-    /// requests. `Auto` (the default) sends no reasoning field at all.
+    /// requests, those of the fallbacks already in the chain included. `Auto`
+    /// (the default) sends no reasoning field at all.
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning = effort;
+        self.fallbacks = std::mem::take(&mut self.fallbacks)
+            .into_iter()
+            .map(|fallback| fallback.with_reasoning_effort(effort))
+            .collect();
         self
     }
 
@@ -5803,6 +5808,30 @@ mod tests {
                 "{effort} must map onto the {expected} wire word"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_reaches_the_fallbacks_too() {
+        let failing = MockHttpServer::start(|_| (500, json!({"error": {"message": "down"}}))).await;
+        let standby = MockHttpServer::start(|_| (200, openai_reasoning_ok())).await;
+        let client = openai_client(failing.url("/v1"), Duration::from_secs(5))
+            .with_fallbacks(vec![openai_client(
+                standby.url("/v1"),
+                Duration::from_secs(5),
+            )])
+            .with_reasoning_effort(ReasoningEffort::Low);
+        client
+            .complete(
+                &[LlmMessage::user("추론 수준으로 답해줘")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("fallback completion");
+        let recorded = standby.requests();
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(body["reasoning_effort"], "low", "{body}");
     }
 
     #[tokio::test]

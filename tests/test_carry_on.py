@@ -39,12 +39,12 @@ class CarryOnCase(OrgReviewCase):
         self.sqlite_exec("UPDATE tasks SET auto_created = ?, due_at = ? WHERE id = ?", (int(auto), due, task_id))
         return task_id
 
-    def slot(self, task_id: int, status: str, when: str, changed: str, by: str = "hubbot", skip: str | None = None) -> int:
+    def slot(self, task_id: int, status: str, when: str, changed: str, by: str = "hubbot", skip: str | None = None, moved_from: str | None = None) -> int:
         code, payload = self.request("POST", "/api/schedules", {
             "bot_id": self.worker, "theme": "t", "title": "실행", "why": "확인", "task_id": task_id, "scheduled_at": when, "status": status, "created_by": "hubbot"})
         self.assertEqual(code, 201, payload)
         slot_id = int(self.sqlite_all("SELECT MAX(id) FROM bot_schedules")[0][0])
-        self.sqlite_exec("UPDATE bot_schedules SET updated_at = ?, updated_by = ?, last_wakeup_skip_reason = ? WHERE id = ?", (changed, by, skip, slot_id))
+        self.sqlite_exec("UPDATE bot_schedules SET updated_at = ?, updated_by = ?, last_wakeup_skip_reason = ?, deferred_from = ? WHERE id = ?", (changed, by, skip, moved_from, slot_id))
         self.sqlite_exec("UPDATE tasks SET status = 'in_progress', created_at = ?, updates_json = '[]' WHERE id = ?", (ago(hours=40), task_id))
         return slot_id
 
@@ -184,6 +184,30 @@ class AnswerTests(CarryOnCase):
         self.after_rounds()
         self.assertEqual(len(self.told()), 1, "it just answered")
 
+    def test_an_answer_about_one_task_is_none_about_the_others(self) -> None:
+        first, second = self.task("첫 일"), self.task("둘째 일")
+        self.begin()
+        row = self.wait_ask(second)
+        self.answer(row["message_id"], f"#{first}: 지금 이어서 합니다.")
+        _wait_for(lambda: self.ask(first)["answered"], description="the answer")
+        self.after_rounds()
+        self.assertEqual(self.ask(second)["answered"], 0)
+        # Naming none of them is a word about all of them, and no news for any log.
+        self.answer(row["message_id"], "확인하겠습니다")
+        _wait_for(lambda: self.ask(second)["answered"], description="the general answer")
+        self.assertEqual(self.log(second), [])
+
+    def test_while_alerts_are_off_no_incident_is_noted(self) -> None:
+        task_id = self.task()
+        self.sqlite_exec("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('hubbot_notify_mode', 'off')")
+        self.begin()
+        for tries in (1, 2, 3):
+            self.wait_ask(task_id, tries)
+            self.hours_pass()
+        row = _wait_for(lambda: (lambda one: one if one and one["passed_at"] else None)(self.ask(task_id)), description="passed on")
+        self.assertEqual(row["incident"], "")
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM hub_open_incidents"), [(0,)])
+
     def test_work_that_still_has_no_next_step_is_asked_again_and_then_passed_on(self) -> None:
         task_id = self.task()
         self.begin()
@@ -252,11 +276,23 @@ class PutOffSlotTests(CarryOnCase):
         return self.sqlite_all("SELECT status, wakeup_count FROM bot_schedules WHERE id = ?", (slot_id,))[0]
 
     def test_a_slot_put_off_to_a_later_time_comes_up_then(self) -> None:
-        due = self.slot(self.task("때가 됨"), "deferred", ago(minutes=5), ago(hours=20))
-        later = self.slot(self.task("아직"), "deferred", ahead(hours=5), ago(hours=20))
-        no_time = self.slot(self.task("새 시각 없이 미룸"), "deferred", ago(hours=3), ago(hours=1))
+        was = ago(hours=30)
+        later = self.slot(self.task("아직"), "deferred", ahead(hours=5), ago(hours=20), moved_from=was)
+        # Put aside before its time came, with the time left as it was.
+        no_time = self.slot(self.task("새 시각 없이 미룸"), "deferred", ago(minutes=9), ago(hours=20))
+        finished = self.task("끝난 업무")
+        kept = self.slot(finished, "deferred", ago(minutes=9), ago(hours=20), moved_from=was)
+        self.sqlite_exec("UPDATE tasks SET status = 'done' WHERE id = ?", (finished,))
+        due = self.slot(self.task("때가 됨"), "deferred", ago(minutes=5), ago(hours=20), moved_from=was)
         _wait_for(lambda: self.state(due) == ("pending", 1), description="the wake-up")
-        self.assertEqual((self.state(later)[0], self.state(no_time)[0]), ("deferred", "deferred"))
+        self.assertEqual([self.state(slot)[0] for slot in (later, no_time, kept)], ["deferred"] * 3)
+        self.assertEqual(self.sqlite_all("SELECT status FROM tasks WHERE id = ?", (finished,)), [("done",)])
+
+    def test_a_bot_that_sets_a_new_time_is_woken_then(self) -> None:
+        slot = self.slot(self.task("옮긴 일"), "deferred", ago(hours=30), ago(hours=40))
+        code, payload = self.request("PATCH", f"/api/schedules/{slot}", {"status": "deferred", "scheduled_at": ahead(seconds=1), "updated_by": self.worker})
+        self.assertEqual(code, 200, payload)
+        _wait_for(lambda: self.state(slot) == ("pending", 1), description="the wake-up at the new time")
 
 
 if __name__ == "__main__":

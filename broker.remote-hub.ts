@@ -17480,10 +17480,16 @@ function rearmOfflineHeldSchedulesForBot(botId: string): number {
 /**
  * "Deferred" with a later time means "then, not now". Once that time comes the
  * slot is due like any other: nothing else would ever call its bot again.
+ * `deferred_from` tells that the time was moved. A slot put off without a new
+ * time stays as it is, and so does one of a finished task: an open slot would
+ * open that task again.
  */
 function bringBackDeferredSchedules(nowIso: string, sinceIso: string): void {
   const rows = db.query(
-    "SELECT * FROM bot_schedules WHERE status = 'deferred' AND scheduled_at <= ? AND scheduled_at >= ? AND scheduled_at > updated_at ORDER BY id",
+    `SELECT * FROM bot_schedules
+      WHERE status = 'deferred' AND scheduled_at <= ? AND scheduled_at >= ? AND scheduled_at > updated_at AND deferred_from IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = bot_schedules.task_id AND tasks.status = 'done')
+      ORDER BY id`,
   ).all(nowIso, sinceIso) as BotScheduleRow[];
   const back: number[] = [];
   for (const row of rows) {
@@ -29895,7 +29901,10 @@ const carryOn = createCarryOnModule({
   },
   passOn: orgReview.lookSoon,
   setIncident: (target, detail, open) => {
+    // A post that cannot ring is not recorded as open, so there is nothing to clear later either.
+    if (getHubBotNotifyMode() === "off") return false;
     postHubBotInternalMessage({ text: `[${open ? "장애" : "장애해소"}] ${target}\n${detail}`, proactive: true });
+    return true;
   },
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {

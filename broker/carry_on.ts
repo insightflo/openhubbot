@@ -69,8 +69,8 @@ export interface CarryOnDeps {
   checkFinished: (taskId: number) => void;
   /** The organization review reads the task next, and not hours from now. */
   passOn: (taskId: number) => void;
-  /** Posts or clears one incident line. For a bot that says nothing at all. */
-  setIncident: (target: string, detail: string, open: boolean) => void;
+  /** Posts or clears one incident line. For a bot that says nothing at all. False when alerts are off. */
+  setIncident: (target: string, detail: string, open: boolean) => boolean;
   queueBriefing: (item: { taskId: number; botId: string; title: string; summary: string; key: string }) => void;
   hubBotId: string;
   settings: { tickMs: number; gapMs: number; idleMs: number; againMs: number };
@@ -296,8 +296,10 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       for (const row of rows) {
         const quoted = row.reply_to_id === ask.message_id;
         if (!quoted && !mentions(row.text ?? "", ask.task_id)) continue;
-        answered = 1;
+        // An answer about one of several tasks says nothing about the others. One
+        // that names none of them ("on it") is about all, and no news about any.
         const about = partAbout(row.text ?? "", ask.task_id, others);
+        if (about.trim() || !others.some((other) => mentions(row.text ?? "", other))) answered = 1;
         if (!about.trim()) continue;
         deps.noteAnswer(ask.task_id, ask.bot_id, text(about, LOG_MAX), row.sent_at);
         if (saysNothingLeft(about)) deps.checkFinished(ask.task_id);
@@ -315,12 +317,9 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       const target = `업무 #${task.id} 멈춤`;
       // The wake-up may have rung for the same silence already.
       const rung = db.query(
-        `SELECT 1 FROM hub_open_incidents WHERE state = 'open' AND (title LIKE ? OR title IN (SELECT '일정 #' || id || ' 멈춤' FROM bot_schedules WHERE task_id = ? AND status != 'done'))`,
-      ).get(`%업무 #${task.id}`, task.id);
-      if (!incident && !rung) {
-        deps.setIncident(target, `${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 답이 없습니다: ${text(task.title, 80)}`, true);
-        incident = target;
-      }
+        `SELECT 1 FROM hub_open_incidents WHERE state = 'open' AND (title = ? OR title IN (SELECT '일정 #' || id || ' 멈춤' FROM bot_schedules WHERE task_id = ? AND status != 'done'))`,
+      ).get(target, task.id);
+      if (!incident && !rung && deps.setIncident(target, `${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 답이 없습니다: ${text(task.title, 80)}`, true)) incident = target;
     } else {
       const said = (parseList(task.updates_json) as Array<{ by?: string; text?: string }>).filter((entry) => entry.by === bot.id && entry.text).at(-1)?.text;
       deps.queueBriefing({
@@ -340,7 +339,9 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       const expired = ask.passed_at !== "" && Date.parse(ask.passed_at) <= nowMs - PASSED_MS;
       if (!over && !expired) continue;
       if (over && ask.incident) {
-        deps.setIncident(ask.incident, standing === "person" ? "대표님께 여쭙는 일로 넘어갔습니다." : standing === "held" ? "보류로 정리됐습니다." : "업무가 다시 움직입니다.", false);
+        const how = standing === "person" ? "대표님께 여쭙는 일로 넘어갔습니다." : standing === "held" ? "보류로 정리됐습니다." : "업무가 다시 움직입니다.";
+        // While alerts are off the line stays open, and is cleared once they are back.
+        if (!deps.setIncident(ask.incident, how, false)) continue;
       }
       if (over || !ask.incident) db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [ask.task_id]);
       // The incident still stands. Only the count starts again.

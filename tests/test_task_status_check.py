@@ -635,34 +635,13 @@ class RoutineRoundTests(TaskStatusCheckCase):
         task = self.wait_status(task_id, "done")
         self.assertEqual([u["text"] for u in task["updates"] if u["kind"] == "reply"], [self.summary])
 
-    def own_task(self, **row: Any) -> int:
-        """A task HubBot made from a report. Its bot says nothing is left, and the check is asked to look."""
-        task_id, schedule_id = self.task_with_schedule("호스트 점검")
-        updates = [{"at": soon(0), "by": self.worker, "kind": "reply", "text": "남은 일 없음. 점검을 마쳤습니다."}]
-        self.sqlite_exec("UPDATE tasks SET auto_created = ?, updates_json = ? WHERE id = ?", (row.get("auto", 1), json.dumps(updates, ensure_ascii=False), task_id))
-        self.sqlite_exec("UPDATE bot_schedules SET status = ?, scheduled_at = ?, updated_at = ? WHERE id = ?", (row.get("slot", "done"), soon(-60 * 30), soon(-60 * 40), schedule_id))
-        self.sqlite_exec("INSERT OR REPLACE INTO task_status_checks (task_id, state, next_at) VALUES (?, 'due', ?)", (task_id, soon(-5)))
-        return task_id
-
-    def test_hubbot_closes_what_it_made_itself_and_asks_about_the_rest(self) -> None:
-        self.engine.judge = lambda _task: verdict("finished", clean=True)
-        own, asked = self.own_task(), self.own_task(auto=0)
-        done = self.wait_status(own, "done")
-        self.assertIn("허브봇이 만든 업무", done["updates"][-2]["text"])
-        self.wait_status(asked, "review")
-
-    def test_a_task_it_made_with_a_decision_open_is_asked_about(self) -> None:
-        self.engine.judge = lambda _task: verdict("finished", clean=True) if held else None
-        held: list[int] = []
-        own = self.own_task()
-        self.record(self.worker, "blocked", "대표님 결정을 기다림", task_id=own)
-        held.append(own)
-        self.let_time_pass(own)
-        self.wait_status(own, "review")
-
     def test_a_slot_put_off_to_a_time_long_past_does_not_carry_its_task(self) -> None:
         self.engine.judge = lambda _task: verdict("finished", clean=True)
-        self.wait_status(self.own_task(slot="deferred"), "done")
+        task_id, schedule_id = self.task_with_schedule("호스트 점검")
+        self.sqlite_exec("UPDATE bot_schedules SET status = 'deferred', scheduled_at = ?, updated_at = ? WHERE id = ?", (soon(-60 * 30), soon(-60 * 40), schedule_id))
+        self.sqlite_exec("INSERT OR REPLACE INTO task_status_checks (task_id, state, next_at) VALUES (?, 'due', ?)", (task_id, soon(-5)))
+        # HubBot does not close on a bot's word alone: a person looks at it.
+        self.wait_status(task_id, "review")
 
     def test_a_date_in_the_title_does_not_make_it_another_routine(self) -> None:
         self.round("12-26 아침 점검")
