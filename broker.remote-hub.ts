@@ -5366,6 +5366,10 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
 /** Cards whose act HubBot is running right now. */
 const actsByRule = new Set<number>();
 
+function parseRuleActExecutionStatus(raw: unknown): Exclude<RuleExecutionStatus, "pending"> | null {
+  return raw === "confirmed" || raw === "not_run" || raw === "unheard" ? raw : null;
+}
+
 /**
  * A rule answered HubBot's card: have HubBot run what the card holds. Never sent
  * as a turn. A HubBot that is older, or was rolled back after it read the rule,
@@ -5375,9 +5379,22 @@ const actsByRule = new Set<number>();
 async function actByRule(input: { senderId: string; text: string; messageId: number; roomId: string; decision: HubBotApprovalDecision; rule: number }): Promise<void> {
   const done = beginHubBotWork("규칙에 따라 승인된 일을 하고 있어요…");
   actsByRule.add(input.decision.id);
+  const act = { id: input.decision.id, rule: input.rule, note: input.messageId, room: input.roomId };
+  const postSettledOutcome = (status: Exclude<RuleExecutionStatus, "pending">, text: string, trace: unknown): void => {
+    const replyId = db.transaction(() => {
+      if (!approvalRules.markExecutionStatus(input.decision.id, status)) return null;
+      return insertMessageRow(HUBBOT_ID, input.senderId, text, HUBBOT_NAME, "peer", [], input.roomId, input.messageId, null, null,
+        optionalTraceRecord(trace) ?? undefined,
+        { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) });
+    })();
+    if (replyId === null) return;
+    broadcastDashboardMessage(replyId);
+    broadcastSnapshot();
+    if (input.roomId === HUBBOT_ROOM_ID) void telegramModule.mirrorHubBotOutbound(text).catch(() => {});
+  };
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
-    const result = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown }>("POST", "/internal/act-by-rule", {
+    const result = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown; rule_execution_status?: unknown }>("POST", "/internal/act-by-rule", {
       sender_id: input.senderId,
       text: input.text,
       message_id: input.messageId,
@@ -5386,23 +5403,37 @@ async function actByRule(input: { senderId: string; text: string; messageId: num
       scope_room_id: input.roomId,
       approval_decision: input.decision,
     }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
-    const answer = result.ok && result.status >= 200 && result.status < 300 && result.data?.ok === true ? result.data : null;
-    const text = typeof answer?.text === "string" ? answer.text.trim() : "";
-    if (!text) {
+    if (!result.ok || result.status < 200 || result.status >= 300) {
       const notRun = isHubBotRuntimeRefusal(result) || (result.status >= 400 && result.status < 500);
-      tellUnheardAct({ id: input.decision.id, rule: input.rule, note: input.messageId, room: input.roomId }, notRun);
+      tellUnheardAct(act, notRun);
       return;
     }
-    const replyId = db.transaction(() => {
-      const insertedId = insertMessageRow(HUBBOT_ID, input.senderId, text, HUBBOT_NAME, "peer", [], input.roomId, input.messageId, null, null,
-        optionalTraceRecord(answer?.trace) ?? undefined,
-        { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) });
-      approvalRules.markExecutionStatus(input.decision.id, "confirmed");
-      return insertedId;
-    })();
-    broadcastDashboardMessage(replyId);
-    broadcastSnapshot();
-    if (input.roomId === HUBBOT_ROOM_ID) void telegramModule.mirrorHubBotOutbound(text).catch(() => {});
+    const answer = result.data;
+    const status = parseRuleActExecutionStatus(answer?.rule_execution_status);
+    const text = typeof answer?.text === "string" ? answer.text.trim() : "";
+    const ok = answer?.ok === true;
+    // Fail-closed: NEVER infer `"confirmed"` from prose. Only an explicit
+    // structured `rule_execution_status === "confirmed"` with `ok === true`
+    // and non-empty text may record `"confirmed"`.
+    if (ok && status === "confirmed" && text) {
+      postSettledOutcome("confirmed", text, answer?.trace);
+      return;
+    }
+    if (status === "not_run") {
+      if (text) {
+        postSettledOutcome("not_run", text, answer?.trace);
+      } else {
+        tellUnheardAct(act, true);
+      }
+      return;
+    }
+    if (status === "unheard" && text) {
+      postSettledOutcome("unheard", text, answer?.trace);
+      return;
+    }
+    // Missing/unknown `rule_execution_status`, `ok !== true`, or empty text on
+    // HTTP 200 fails closed to `"unheard"` (never `"confirmed"`).
+    tellUnheardAct(act, false);
   } catch (error) {
     console.warn(`[approval-rules] #${input.decision.id}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
     actsByRule.delete(input.decision.id);
