@@ -581,6 +581,19 @@ pub struct TurnTrace {
 impl TurnTrace {
     /// Current wire shape version.
     pub const VERSION: u8 = 1;
+
+    /// Leave what was done and how long it took, and none of the words. For a
+    /// turn that read from a connected service.
+    pub(crate) fn drop_words(&mut self) {
+        for span in &mut self.spans {
+            span.summary.clear();
+            span.detail = None;
+            span.purpose = None;
+            span.reason = None;
+            span.subtask_title = None;
+        }
+        self.split_reason = None;
+    }
 }
 
 /// Char-safe clip that never slices a UTF-8 multi-byte sequence.

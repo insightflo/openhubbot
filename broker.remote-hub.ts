@@ -120,6 +120,7 @@ import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
 import { createConnectors, type TurnReads } from "./broker/connectors";
+import { createOutsideWords, IN_ITS_PLACE, LEFT_OUT, type OutsideWords } from "./broker/outside_words";
 import { ConnectorError, createSend, mayOpen } from "./broker/mcp_client";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
 import { type ApprovalRules, type RuleExecutionStatus, createApprovalRules, ensureApprovalRulesSchema, normalizeRuleExecutionStatus, ruleOf } from "./broker/approval_rules";
@@ -2055,8 +2056,11 @@ function quotedHubBotText(replyToId: number | null, roomId: string): string | nu
   if (!replyToId) return null;
   const row = db.query("SELECT from_id, text FROM messages WHERE id = ? AND room_id = ?").get(replyToId, roomId) as
     { from_id: string; text: string | null } | null;
-  return row?.from_id === HUBBOT_ID ? row.text ?? null : null;
+  return row?.from_id === HUBBOT_ID ? cardWords(replyToId, row.text) : null;
 }
+
+/** A message in full, to find the card whose button was pressed. No model gets it. */
+const cardWords = (messageId: number, text: string | null) => outsideWords.of(messageId)?.text ?? text;
 
 /**
  * The newest line above a message when HubBot wrote it, else "". Read from the
@@ -2064,9 +2068,9 @@ function quotedHubBotText(replyToId: number | null, roomId: string): string | nu
  * a "네" under one of those is not about the card above it.
  */
 function hubBotLineAbove(messageId: number, roomId: string): string {
-  const row = db.query("SELECT from_id, text FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT 1").get(roomId, messageId) as
-    { from_id: string; text: string | null } | null;
-  return row?.from_id === HUBBOT_ID ? row.text ?? "" : "";
+  const row = db.query("SELECT id, from_id, text FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT 1").get(roomId, messageId) as
+    { id: number; from_id: string; text: string | null } | null;
+  return row?.from_id === HUBBOT_ID ? cardWords(row.id, row.text) ?? "" : "";
 }
 
 /**
@@ -2082,7 +2086,8 @@ function hubBotWordsAnswered(messageId: number, replyToId: number | null, roomId
     ? db.query("SELECT id, from_id, text, reply_to_id FROM messages WHERE id = ? AND room_id = ?").get(replyToId, roomId)
     : db.query("SELECT id, from_id, text, reply_to_id FROM messages WHERE id < ? AND room_id = ? ORDER BY id DESC LIMIT 1").get(messageId, roomId)
   ) as { id: number; from_id: string; text: string | null; reply_to_id: number | null } | null;
-  if (line?.from_id !== HUBBOT_ID) return null;
+  // A yes to words out of a mail gives no leave.
+  if (line?.from_id !== HUBBOT_ID || outsideWords.of(line.id)) return null;
   const asked = line.reply_to_id === null ? null
     : db.query("SELECT from_id FROM messages WHERE id = ? AND room_id = ?").get(line.reply_to_id, roomId) as { from_id: string } | null;
   const own = (asked !== null && isHumanPeerId(asked.from_id))
@@ -2876,7 +2881,11 @@ function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
 }
 
-function recentHubBotHistory(limit = 24, roomId: string = HUBBOT_ROOM_ID): Array<{ id: number; role: "assistant" | "user"; content: string; sent_at: string }> {
+/**
+ * What was said in the room before. Answers that hold what HubBot read in a
+ * connected service are left out, except those a turn goes on from (`open`).
+ */
+function recentHubBotHistory(limit = 24, roomId: string = HUBBOT_ROOM_ID, open: ReadonlyMap<number, OutsideWords> = new Map()): Array<{ id: number; role: "assistant" | "user"; content: string; sent_at: string }> {
   const safeLimit = Math.max(1, Math.min(64, Math.floor(limit)));
   // Wider raw window straight from `messages` (loadHistory itself stays
   // unchanged); automated work-session reports and transient detach/progress
@@ -2889,7 +2898,7 @@ function recentHubBotHistory(limit = 24, roomId: string = HUBBOT_ROOM_ID): Array
   ).all(scopeRoom, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string; attachments: string | null }>;
   const clean = rawRows
     .filter((row) => {
-      const text = row.text ?? "";
+      const text = outsideWords.of(row.id)?.text ?? row.text ?? "";
       if (!text.trim()) return parseAttachments(row.attachments).length > 0;
       return !isHubBotHistoryNoise(row.from_id, text) && !isHubBotTransientFillerText(text);
     })
@@ -2898,7 +2907,7 @@ function recentHubBotHistory(limit = 24, roomId: string = HUBBOT_ROOM_ID): Array
   return clean.map((row) => ({
     id: row.id,
     role: row.from_id === HUBBOT_ID ? "assistant" as const : "user" as const,
-    content: [(row.text ?? "").slice(0, 2000), fileNote(row.id, parseAttachments(row.attachments))].filter(Boolean).join("\n"),
+    content: [(open.get(row.id)?.text ?? (outsideWords.of(row.id) ? LEFT_OUT : row.text ?? "")).slice(0, 2000), fileNote(row.id, parseAttachments(row.attachments))].filter(Boolean).join("\n"),
     sent_at: row.sent_at,
   }));
 }
@@ -4469,6 +4478,7 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace, {
     delivered: bornSettled,
     silentRoutineVerified: isSilentRoutinePost,
+    readFrom: body.read_outside === true ? [SOME_CONNECTION] : null,
   });
   if (questionsNote) personQuestions.noteWasShown();
   broadcastDashboardMessage(id);
@@ -5523,13 +5533,16 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   const roomId = hubBotTopicScopeRoomId(input.scopeRoomId) ?? HUBBOT_ROOM_ID;
   const turn = beginHubBotTurn(roomId);
   const done = beginHubBotWork("요청을 분석하고 있어요…");
-  const leave = connectionGrant(input.asker, input.text, input.userMessageId, roomId);
+  // What an earlier answer holds out of a connected service comes along only
+  // where this one goes on from it, and the turn starts as one that has read.
+  const open = outsideWordsGoneOnFrom(input, roomId);
+  const leave = connectionGrant(input.asker, input.text, input.userMessageId, roomId, open);
   let goesOn = false;
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
     {
-      const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown; trace?: unknown }>("POST", "/internal/turn", {
+      const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown; read_outside?: unknown; trace?: unknown }>("POST", "/internal/turn", {
         sender_id: input.senderId,
         text: input.text,
         message_id: input.userMessageId,
@@ -5539,7 +5552,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         // Issue #224: the current user message is already stored and is sent
         // as `text`; keeping its row in history makes the LLM see the same
         // user turn twice (merged by provider adapters, e.g. "1" -> "11").
-        history: recentHubBotHistory(25, roomId).filter(
+        history: recentHubBotHistory(25, roomId, open).filter(
           (row) => !(typeof input.userMessageId === "number" && input.userMessageId > 0 && row.id === input.userMessageId),
         ).slice(-24),
         scope_room_id: roomId,
@@ -5547,7 +5560,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         answered_text: input.answeredText ?? null,
         line_above: input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null,
         approval_decision: input.approvalDecision ?? null,
-        ...leave,
+        connection_grant: leave.grant,
+        agrees_after_reading: open.size > 0,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       goesOn = rustResult.data?.detached === true;
       if (turn.superseded()) return;
@@ -5583,7 +5597,10 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             null,
             null,
             replyTrace,
-            { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) },
+            {
+              delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId),
+              readFrom: data?.read_outside === true || open.size || leave.read.size ? [...leave.read] : null,
+            },
           );
           broadcastDashboardMessage(replyId);
           // Telegram outbound mirror: fire-and-forget, never blocks the HubBot
@@ -5679,7 +5696,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
     // Work that goes on behind this answer keeps its leave until that runs out.
-    if (leave.connection_grant && !goesOn) connectionGrants.delete(grantKey(leave.connection_grant));
+    if (leave.grant && !goesOn) connectionGrants.delete(grantKey(leave.grant));
     turn.release();
     // Before `done`, so the sign does not go off between a turn and its job.
     // A slow engine must not hold up the room, though.
@@ -8004,6 +8021,8 @@ function ensureMessagesFtsSchema(): void {
   }
 }
 ensureMessagesFtsSchema();
+// What HubBot read in the owner's services and said (broker/outside_words.ts).
+const outsideWords = createOutsideWords(db);
 
 for (const [column, definition] of [
   ["kind", "TEXT NOT NULL DEFAULT 'peer'"],
@@ -20069,12 +20088,15 @@ type MessageRow = Message & {
   reply_to_alias?: string | null;
   reply_to_text?: string | null;
   trace_json?: string | null;
+  /** See `broker/outside_words.ts`. Only `toPersonsMessage` puts them in. */
+  outside_text?: string | null;
+  reply_to_outside_text?: string | null;
 };
 
 // Every message payload the broker hands out carries `attachments` as a parsed array.
 // `trace_json` never leaks raw: it is destructured out in toMessage and exposed only
 // as a parsed `trace` object when non-empty (key omitted otherwise).
-type MessageWithAttachments = Omit<MessageRow, "attachments" | "room_name" | "task_id" | "task_title" | "trace_json"> & {
+type MessageWithAttachments = Omit<MessageRow, "attachments" | "room_name" | "task_id" | "task_title" | "trace_json" | "outside_text" | "reply_to_outside_text"> & {
   attachments: AttachmentRef[];
   room_name?: string;
   task_id?: number;
@@ -20139,7 +20161,7 @@ function optionalTraceRecord(raw: unknown): Record<string, unknown> | undefined 
 
 function toMessage(row: MessageRow): MessageWithAttachments {
   // `trace_json` MUST be destructured out before `...rest` so `SELECT m.*` rows never leak it.
-  const { attachments, room_name, task_id, task_title, trace_json, ...rest } = row;
+  const { attachments, room_name, task_id, task_title, trace_json, outside_text: _outside, reply_to_outside_text: _replyToOutside, ...rest } = row;
   const text = settledCards.view(row) ?? row.text;
   const out: MessageWithAttachments = {
     ...rest,
@@ -20159,6 +20181,16 @@ function toMessage(row: MessageRow): MessageWithAttachments {
   const trace = parseStoredTrace(trace_json);
   if (trace) out.trace = trace;
   return out;
+}
+
+/** The same for the person's own screens, with what HubBot read in their services. */
+function toPersonsMessage(row: MessageRow): MessageWithAttachments {
+  return toMessage({ ...row, text: row.outside_text ?? row.text, reply_to_text: row.reply_to_outside_text ?? row.reply_to_text });
+}
+
+/** HubBot itself and every other bot read the messages without it. */
+function messageViewFor(req: Request): (row: MessageRow) => MessageWithAttachments {
+  return req.headers.has("X-HubBot-Runtime") || isBotPeerTokenCaller(req) ? toMessage : toPersonsMessage;
 }
 
 const ALERT_TEXT_MAX_CODE_POINTS = 400;
@@ -20188,9 +20220,14 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
   provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null; person_waits?: boolean } | null = null,
   trace?: Record<string, unknown> | null,
-  opts?: { delivered?: boolean; deliveryState?: string; silentRoutineVerified?: boolean; ephemeralNotice?: boolean }): number {
+  opts?: {
+    delivered?: boolean; deliveryState?: string; silentRoutineVerified?: boolean; ephemeralNotice?: boolean;
+    /** HubBot read what this says in these connections of the owner's (`broker/outside_words.ts`). */
+    readFrom?: string[] | null;
+  }): number {
   ensureLazyTaskRoomForMessage(roomId);
-  const normalizedText = normalizeLiteralNewlines(text);
+  const words = opts?.readFrom ? { text: normalizeLiteralNewlines(text), from: opts.readFrom } : null;
+  const normalizedText = words ? IN_ITS_PLACE : normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   const initialDelivered = opts?.delivered === true ? 1 : 0;
   // Trusted-producer server-only delivery_state marker (NEVER wired from untrusted
@@ -20215,6 +20252,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
     const inserted = insertMessage.run(fromId, toId, normalizedText, now, initialDelivered, initialDeliveryState, fromAlias, fromKind,
       attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt, traceJson);
     const insertedMessageId = Number(inserted.lastInsertRowid);
+    if (words) outsideWords.keep(insertedMessageId, words);
     if (provenance) {
       db.run(
         `UPDATE messages SET
@@ -24158,11 +24196,14 @@ const messageProjection = `SELECT m.id, m.from_id, m.from_alias, m.from_kind,
   m.to_id, p.alias AS to_alias, m.text, m.sent_at, m.delivered, m.replied_at, m.unanswered_cleared_at, m.trace_json, m.attachments, m.room_id,
   m.reply_to_id, r.from_id AS reply_to_from_id, COALESCE(rp.alias, r.from_alias) AS reply_to_alias,
   SUBSTR(r.text, 1, 200) AS reply_to_text,
+  mw.text AS outside_text, SUBSTR(rw.text, 1, 200) AS reply_to_outside_text,
   ${messageRoomMetaCols}
   FROM messages m
   LEFT JOIN peers p ON p.id = m.to_id
   LEFT JOIN messages r ON r.id = m.reply_to_id
   LEFT JOIN peers rp ON rp.id = r.from_id
+  LEFT JOIN hubbot_outside_words mw ON mw.message_id = m.id
+  LEFT JOIN hubbot_outside_words rw ON rw.message_id = r.id
   ${messageRoomMetaJoins}`;
 
 const selectRecentMessages = db.prepare(`${messageProjection} ORDER BY m.id DESC LIMIT ?`);
@@ -24262,7 +24303,7 @@ function dispatchAndRecordAlertMessage(params: {
   if (alertSubscribers.size) {
     const row = selectMessageById.get(params.messageId) as MessageRow | null;
     if (row) {
-      const alertMsg = event("message", toAlertMessage(toMessage(row)));
+      const alertMsg = event("message", toAlertMessage(toPersonsMessage(row)));
       pushAlertMessageToSubscribers(params.messageId, alertMsg);
     }
   }
@@ -24441,7 +24482,8 @@ function queryRoomMessagesResponse(
   ).all(...params) as MessageRow[];
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
-  const messages = page.map(toMessage);
+  // `ackOpts` comes only from the bots' own tool.
+  const messages = page.map(ackOpts ? toMessage : messageViewFor(req));
   if (ackOpts?.markDelivered === true && ackOpts.peek !== true) {
     autoAckBotReadMessages(req, ackOpts, messages);
   }
@@ -24469,7 +24511,7 @@ function queryRoomMessagesForwardResponse(
   ).all(...params) as MessageRow[];
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
-  const messages = page.map(toMessage);
+  const messages = page.map(messageViewFor(req));
   const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
   return jsonResponse(req, { messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
 }
@@ -24647,8 +24689,8 @@ function resolveHubBotRoomTarget(roomOrPeer: string): string {
   return raw;
 }
 
-function recentMessages(limit: number): MessageWithAttachments[] {
-  return (selectRecentMessages.all(limit) as MessageRow[]).map(toMessage);
+function recentMessages(limit: number, view = toPersonsMessage): MessageWithAttachments[] {
+  return (selectRecentMessages.all(limit) as MessageRow[]).map(view);
 }
 
 const streamEpoch = randomBytes(8).toString("hex");
@@ -25768,7 +25810,7 @@ function notifyMessage(peerId: string, messageId: number) {
     }
   }
   const row = selectMessageById.get(messageId) as MessageRow | null;
-  const message = row ? toMessage(row) : null;
+  const message = row ? toPersonsMessage(row) : null;
   emitDelta("message", message);
   if (dashboardSubscribers.size) {
     for (const controller of dashboardSubscribers) push(controller, event("message", message));
@@ -25788,7 +25830,7 @@ function broadcastDashboardMessage(messageId: number): void {
     return;
   }
   const row = selectMessageById.get(messageId) as MessageRow | null;
-  const message = row ? toMessage(row) : null;
+  const message = row ? toPersonsMessage(row) : null;
   emitDelta("message", message);
   if (!dashboardSubscribers.size) return;
   for (const controller of dashboardSubscribers) push(controller, event("message", message));
@@ -25801,7 +25843,7 @@ function broadcastDashboardMessage(messageId: number): void {
 function broadcastCardMessage(messageId: number | null): void {
   const row = messageId === null ? null : selectMessageById.get(messageId) as MessageRow | null;
   if (!row) return;
-  const message = { ...toMessage(row), updated: true };
+  const message = { ...toPersonsMessage(row), updated: true };
   emitDelta("message", message);
   for (const controller of dashboardSubscribers) push(controller, event("message", message));
 }
@@ -26023,7 +26065,7 @@ function openAlertStream(req: Request): Response {
         for (const row of rows.reverse()) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
-          if (!push(controller, event("message", toAlertMessage(toMessage(row))))) break;
+          if (!push(controller, event("message", toAlertMessage(toPersonsMessage(row))))) break;
         }
       } catch (error) {
         console.warn("[alerts-stream] failed to replay missed alerts:", error);
@@ -29139,39 +29181,53 @@ async function askerOf(req: Request): Promise<Asker> {
  * a bot that writes in the owner's name gets at the owner's mail.
  */
 type ConnectionGrant = TurnReads & { until: number; asker: Asker };
-const MAX_CARRIED = 3;
+/** Read by a turn that no longer knows where: it stands for any connection. */
+const SOME_CONNECTION = "?";
 const CONNECTION_GRANT_MS = 30 * 60_000;
 const MAX_CONNECTION_GRANTS = 50;
 const connectionGrants = new Map<string, ConnectionGrant>();
-let lastConnectionGrant: ConnectionGrant | null = null;
 const grantKey = (grant: string) => createHash("sha256").update(grant).digest("hex");
 
-/**
- * "응", "그래 그렇게 보내 줘", "알파한테": an answer that leaves the words to what
- * HubBot said before. Those may come from a mail it read, so a turn like this
- * goes on under the limits of the turn it answers.
- */
+/** The owner, or an app on the hub's token where the owner let those in. */
+const mayUseConnections = (asker: Asker) => asker === "owner" || hubBotSettingStore.getSetting(CONNECTIONS_FOR_HUB_TOKEN) === "on";
+
+/** "응", "두 번째 거 자세히", "그대로 보내 줘": words that lean on what HubBot said right before. */
 function leansOnHubBotsWords(said: string): boolean {
   const text = said.trim();
-  return text.length <= 20 || (text.length <= 40 && /^(응|어|네|넵|넹|예|그래|좋아|오케이|알겠|ㅇㅇ|ㅇㅋ|ok|yes|yep|sure|맞|✅|👍)|그렇게|그대로|이대로|대로 |그걸|그거|번 안|진행/i.test(text));
+  return text.length <= 20 || (text.length <= 60
+    && /^(응|어|네|넵|넹|예|그래|좋아|오케이|알겠|ㅇㅇ|ㅇㅋ|ok|yes|yep|sure|맞|✅|👍)|그렇게|그대로|이대로|대로 |그걸|그거|그 |이 중|아까|방금|위에|번째|번 안|진행/i.test(text));
 }
 
-function connectionGrant(asker: Asker | undefined, said: string, messageId: number, roomId: string): { connection_grant: string | null; agrees_after_reading: boolean } {
-  if (!asker || roomId !== HUBBOT_ROOM_ID || !(messageId > 0)) return { connection_grant: null, agrees_after_reading: false };
+/**
+ * HubBot's answers out of a connected service that this turn goes on from: the
+ * one the person quotes, and those right before words that lean on them. What
+ * this guesses only decides what HubBot still has before its eyes. An answer it
+ * misses stays out of the turn, and one it takes in puts the turn under the
+ * limits of one that has read.
+ */
+function outsideWordsGoneOnFrom(turn: { asker?: Asker; text: string; userMessageId: number }, roomId: string): Map<number, OutsideWords> {
+  const open = new Map<number, OutsideWords>();
+  if (!turn.asker || !mayUseConnections(turn.asker) || roomId !== HUBBOT_ROOM_ID || !(turn.userMessageId > 0)) return open;
+  const quoted = (db.query("SELECT reply_to_id FROM messages WHERE id = ?").get(turn.userMessageId) as { reply_to_id: number | null } | null)?.reply_to_id ?? null;
+  const last = leansOnHubBotsWords(turn.text)
+    ? (db.query("SELECT id FROM messages WHERE room_id = ? AND from_id = ? AND id < ? ORDER BY id DESC LIMIT 3").all(roomId, HUBBOT_ID, turn.userMessageId) as { id: number }[]).map(({ id }) => id)
+    : [];
+  for (const id of quoted === null ? last : [quoted, ...last]) {
+    const words = outsideWords.of(id);
+    if (words) open.set(id, words);
+  }
+  return open;
+}
+
+/** What `read` holds grows while the turn goes on. */
+function connectionGrant(asker: Asker | undefined, said: string, messageId: number, roomId: string, open: ReadonlyMap<number, OutsideWords>): { grant: string | null; read: Set<string> } {
+  const read = new Set([...open.values()].flatMap(({ from }) => (from.length ? from : [SOME_CONNECTION])));
+  if (!asker || roomId !== HUBBOT_ROOM_ID || !(messageId > 0)) return { grant: null, read };
   for (const [key, one] of connectionGrants) if (one.until <= Date.now()) connectionGrants.delete(key);
   while (connectionGrants.size >= MAX_CONNECTION_GRANTS) connectionGrants.delete(connectionGrants.keys().next().value!);
   const grant = randomBytes(24).toString("base64url");
-  const before = lastConnectionGrant;
-  const agrees = Boolean(before?.read.size) && before!.carried < MAX_CARRIED && leansOnHubBotsWords(said);
-  lastConnectionGrant = {
-    until: Date.now() + CONNECTION_GRANT_MS,
-    asker,
-    carried: agrees ? before!.carried + 1 : 0,
-    read: new Set(agrees ? before!.read : []),
-    words: said,
-  };
-  connectionGrants.set(grantKey(grant), lastConnectionGrant);
-  return { connection_grant: grant, agrees_after_reading: agrees };
+  connectionGrants.set(grantKey(grant), { until: Date.now() + CONNECTION_GRANT_MS, asker, read, words: said });
+  return { grant, read };
 }
 
 /** HubBot's side. A refusal is an answer HubBot can work with, so it comes back as 200 with `ok: false`. */
@@ -29182,7 +29238,7 @@ async function handleHubBotConnections(req: Request, url: URL, call: boolean): P
   if (!turn || turn.until <= Date.now()) {
     return Response.json({ ok: false, error: "no_person", message: "연결된 서비스는 대표가 허브봇 대화에서 직접 부탁한 일에만 쓸 수 있습니다." }, { headers });
   }
-  if (turn.asker !== "owner" && hubBotSettingStore.getSetting(CONNECTIONS_FOR_HUB_TOKEN) !== "on") {
+  if (!mayUseConnections(turn.asker)) {
     return Response.json({
       ok: false,
       error: "sign_in_to_ask",
@@ -29191,7 +29247,11 @@ async function handleHubBotConnections(req: Request, url: URL, call: boolean): P
   }
   try {
     const answer = call
-      ? await connectors.call(await readJsonObject(req), turn)
+      ? await connectors.call(await readJsonObject(req), turn, () => {
+        if (connectionGrants.get(grantKey(grant)) !== turn || turn.until <= Date.now() || !mayUseConnections(turn.asker)) {
+          throw new ConnectorError(409, "no_person", "그사이 이 부탁의 허락이 끝나 보내지 않았습니다.");
+        }
+      })
       : await connectors.forHubBot({ connection: url.searchParams.get("connection") || undefined, tool: url.searchParams.get("tool") || undefined }, turn);
     return Response.json({ ok: true, ...answer }, { headers });
   } catch (error) {
@@ -31024,7 +31084,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         }
         case "/api/snapshot":
           cleanStalePeersIfDue();
-          return jsonResponse(req, snapshot());
+          return jsonResponse(req, { ...snapshot(), ...(messageViewFor(req) === toMessage ? { recent_messages: recentMessages(100, toMessage) } : {}) });
         case "/api/stream": {
           cleanStalePeersIfDue();
           const streamMode = (url.searchParams.get("mode") ?? "").trim().toLowerCase();
@@ -31066,14 +31126,14 @@ async function route(req: Request, url: URL): Promise<Response> {
           const forwardPageResult = (rows: MessageRow[]) => {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
-            const messages = page.map(toMessage);
+            const messages = page.map(messageViewFor(req));
             const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
             return jsonResponse(req, { messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestMessageId });
           };
           const pageResult = (rows: MessageRow[]) => {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
-            const messages = page.map(toMessage);
+            const messages = page.map(messageViewFor(req));
             const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
             return jsonResponse(req, { messages, has_more: hasMore, next_before_id: nextBeforeId });
           };

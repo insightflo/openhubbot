@@ -773,6 +773,20 @@ pub struct PendingBatch {
     /// A card that came up by itself and may stand under a question: a bare
     /// "네" in the room is not meant for it.
     pub button_only: bool,
+    /// Its turn had read from a connected service, so the card may say what was
+    /// read there. Running it goes on under the same limits.
+    pub read_outside: bool,
+}
+
+impl PendingBatch {
+    /// What other turns are told of this card.
+    pub(crate) fn told(&self) -> &str {
+        if self.read_outside {
+            "연결된 서비스에서 읽은 내용을 담은 카드 (내용은 대화방의 그 카드에만 보입니다)"
+        } else {
+            &self.summary
+        }
+    }
 }
 
 /// How the person answered a decision card, told by the broker as data.
@@ -918,6 +932,9 @@ pub struct HubBotTurnResponse {
     /// (`confirmed` | `not_run` | `unheard`). Omitted on normal foreground turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_execution_status: Option<RuleExecutionStatus>,
+    /// The text holds what was read from a service the owner connected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_outside: bool,
 }
 
 impl HubBotTurnResponse {
@@ -932,6 +949,7 @@ impl HubBotTurnResponse {
             trace: None,
             cancelled: false,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 
@@ -946,6 +964,7 @@ impl HubBotTurnResponse {
             trace: None,
             cancelled: false,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 
@@ -967,6 +986,7 @@ impl HubBotTurnResponse {
             trace: None,
             cancelled: false,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 }
@@ -1359,6 +1379,8 @@ struct TurnExecutionOutput {
     job_id: Option<i64>,
     trace: Option<TurnTrace>,
     rule_execution_status: Option<RuleExecutionStatus>,
+    /// The turn has read from a service the owner connected.
+    read_outside: bool,
 }
 
 #[derive(Debug)]
@@ -2079,6 +2101,7 @@ fn detached_turn_job_outcome(
         result,
         receipt,
         trace,
+        read_outside: matches!(outcome, Ok(output) if output.read_outside),
     }
 }
 
@@ -2677,7 +2700,8 @@ impl DefectReportSink {
     /// validation/schema rejection). Soft policy and preflight refusals are
     /// expected model-guidance outcomes and are never reported.
     fn report_broker_tool_failure(&self, action: &HubBotAction, result: &ActionExecutionResult) {
-        if !is_broker_error_result(result) {
+        // What a connected service said, or made HubBot say, is in no report.
+        if !is_broker_error_result(result) || live_turn::read_outside() {
             return;
         }
         self.emit(
@@ -2692,7 +2716,9 @@ impl DefectReportSink {
     /// that resolves to no peer in the broker roster, so HubBot could not
     /// perform the requested job at all.
     fn report_target_unknown_denial(&self, action: &HubBotAction, peers: &[PeerInfo]) {
-        let Some(target) = unknown_peer_target(action, peers) else {
+        let Some(target) =
+            unknown_peer_target(action, peers).filter(|_| !live_turn::read_outside())
+        else {
             return;
         };
         let target = target.trim().to_owned();
@@ -3817,7 +3843,8 @@ fn format_tool_result_for_llm_scoped(
 ) -> String {
     let raw = raw_redacted_tool_result_text(tool_name, result, redactor, user_tz);
     // What the owner's services say is kept nowhere.
-    let may_be_kept = !matches!(tool_name, "list_connections" | "read_connection");
+    let may_be_kept =
+        !live_turn::read_outside() && !matches!(tool_name, "list_connections" | "read_connection");
     if may_be_kept
         && raw.chars().count() > 4_000
         && let Some(scope_key) = scope_key
@@ -5527,11 +5554,16 @@ fn finish_worker_turn_trace(
     outcome: &TurnExecutionResult,
     receipt: Option<&UsageReceipt>,
     actor_label: &str,
+    read_outside: bool,
 ) -> TurnTrace {
     if let Err(error) = outcome {
         record_turn_level_error_span(trace, "turn", &error.display_message());
     }
-    finish_shared_trace(trace, receipt, actor_label)
+    let mut trace = finish_shared_trace(trace, receipt, actor_label);
+    if read_outside {
+        trace.drop_words();
+    }
+    trace
 }
 
 /// Attach a finished trace to a successful turn output so the foreground
@@ -5827,7 +5859,8 @@ fn persist_token_compaction(
     outcome: &TokenCompactionOutcome,
     redactor: &SecretRedactor,
 ) {
-    let Some(scope_key) = scope_key else {
+    // A summary of what the owner's services say is kept nowhere either.
+    let Some(scope_key) = scope_key.filter(|_| !live_turn::read_outside()) else {
         return;
     };
     let input = HubBotCompactionInput {
@@ -6668,6 +6701,7 @@ impl HubBotEngine {
                     daily_briefing: false,
                     decision_needed,
                     notify: decision_needed,
+                    read_outside: report.read_outside,
                 };
                 if !file_reports.is_empty() {
                     hand_over_report_files(&broker, &report_room_id, &file_reports).await;
@@ -10296,6 +10330,7 @@ impl HubBotEngine {
             daily_briefing: meta.is_daily_briefing,
             decision_needed: false,
             notify: false,
+            read_outside: false,
         };
         let (posted, reply_message_id) = match self
             .broker
@@ -10760,6 +10795,7 @@ impl HubBotEngine {
             let worker_token = token.clone();
             let worker_entered = Arc::clone(&entered_work_phase);
             let worker_progress_context = progress_context.clone();
+            let worker_telemetry = progress_context.telemetry().clone();
             let usage = new_shared_usage_accumulator();
             let worker_usage = usage.clone();
             let trace = new_trace_recorder();
@@ -10779,8 +10815,13 @@ impl HubBotEngine {
                     .await;
                 let receipt =
                     finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
-                let turn_trace =
-                    finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
+                let turn_trace = finish_worker_turn_trace(
+                    &worker_trace,
+                    &outcome,
+                    Some(&receipt),
+                    &actor_label,
+                    worker_telemetry.read_outside(),
+                );
                 detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace))
             });
             match self.pool.register_detached(
@@ -10820,6 +10861,7 @@ impl HubBotEngine {
                         trace: None,
                         cancelled: false,
                         rule_execution_status: None,
+                        read_outside: false,
                     };
                 }
                 Err(error) => {
@@ -10870,6 +10912,7 @@ impl HubBotEngine {
         let worker_entered = Arc::clone(&entered_work_phase);
         let worker_completed = Arc::clone(&completed);
         let worker_progress_context = progress_context.clone();
+        let worker_telemetry = progress_context.telemetry().clone();
         let usage = new_shared_usage_accumulator();
         let worker_usage = usage.clone();
         let trace = new_trace_recorder();
@@ -10890,8 +10933,13 @@ impl HubBotEngine {
                 .await;
             worker_completed.store(true, Ordering::SeqCst);
             let receipt = finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
-            let turn_trace =
-                finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
+            let turn_trace = finish_worker_turn_trace(
+                &worker_trace,
+                &outcome,
+                Some(&receipt),
+                &actor_label,
+                worker_telemetry.read_outside(),
+            );
             let job_outcome =
                 detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace.clone()));
             let _ = result_tx.send(attach_outcome_trace(outcome, turn_trace));
@@ -10996,6 +11044,7 @@ impl HubBotEngine {
                         trace: None,
                         cancelled: false,
                         rule_execution_status: None,
+                        read_outside: false,
                     }
                 }
             }
@@ -11003,7 +11052,14 @@ impl HubBotEngine {
 
         self.remove_foreground_slot(&slot_key, turn_id);
         if response.ok && !response.text.trim().is_empty() {
-            self.record_chat_turn(&request, &response.text);
+            self.record_chat_turn(
+                &request,
+                if response.read_outside {
+                    crate::jobs::READ_OUTSIDE_RESULT
+                } else {
+                    &response.text
+                },
+            );
         }
         response
     }
@@ -11046,6 +11102,7 @@ impl HubBotEngine {
                 trace: output.trace,
                 cancelled: false,
                 rule_execution_status: output.rule_execution_status,
+                read_outside: output.read_outside,
             },
             Ok(Err(error)) => match error {
                 // A cancelled turn is not a detach: no background job was
@@ -11191,6 +11248,7 @@ impl HubBotEngine {
         // No progress line may land once the final answer is due.
         progress_context.close().await;
         let outcome = outcome.map(|mut output| {
+            output.read_outside = progress_context.telemetry().read_outside();
             output.text = strip_runtime_meter_mentions(&output.text);
             if !output.staged
                 && (output.text.trim().is_empty() || is_silent_reply_marker(&output.text))
@@ -11243,6 +11301,9 @@ impl HubBotEngine {
             return Err(TurnExecutionError::Cancelled);
         }
 
+        if request.agrees_after_reading {
+            progress_context.telemetry().mark_read_outside();
+        }
         let mut confirmed: Option<ConfirmedCard> = None;
         let mut followed: Option<Followed> = None;
         if let Some(decision) = request.approval_decision.clone() {
@@ -11293,6 +11354,10 @@ impl HubBotEngine {
                 CardAnswer::Run(batch) => {
                     entered_work_phase.store(true, Ordering::SeqCst);
                     let card = (*batch).clone();
+                    if card.read_outside {
+                        request.agrees_after_reading = true;
+                        progress_context.telemetry().mark_read_outside();
+                    }
                     let cards = Cards(&self.pool);
                     let ran = self
                         .run_card(*batch, &request, cancellation.clone(), &trace)
@@ -11728,7 +11793,7 @@ impl HubBotEngine {
         let mut external_tool_outcomes: Vec<String> = Vec::new();
         let mut turn_status_inquiry_targets: HashSet<String> = HashSet::new();
         // Calls of the round that read it were written before it was seen.
-        let mut read_outside = request.agrees_after_reading;
+        let mut read_outside = telemetry.read_outside();
         let mut rounds_since_todo_write = 0_usize;
         let mut active_checkpoint = checkpoint.clone();
         let mut handoff_state = AutoHandoffState::default();
@@ -11891,7 +11956,9 @@ impl HubBotEngine {
                         trigger: trigger.to_owned(),
                         packet_json,
                     };
-                    if let Err(error) = self.pool.record_handoff(&input, &brain_redactor) {
+                    if !read_outside
+                        && let Err(error) = self.pool.record_handoff(&input, &brain_redactor)
+                    {
                         tracing::warn!(error = %error, trigger, "failed to persist auto-handoff audit row");
                     }
                 }
@@ -13070,6 +13137,10 @@ impl HubBotEngine {
                 // summaries and logs stay stable regardless of completion order.
                 joined_reads.sort_by_key(|(order, _, _, _, _)| *order);
                 for (_, group_calls, action, read_key, result) in joined_reads {
+                    if reads_outside(&action, &result) {
+                        read_outside = true;
+                        telemetry.mark_read_outside();
+                    }
                     // Genuine broker failures on deferred read-only lookups
                     // become defect telemetry exactly like direct executions.
                     self.defect_sink
@@ -13112,7 +13183,6 @@ impl HubBotEngine {
                         (!asks_connections(&action)).then_some(rendered_for_llm.as_str()),
                         Some(action_trace_enrichment(&action, &peers, Some(context))),
                     );
-                    read_outside |= reads_outside(&action, &result);
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
                     if let Some(key) = read_key {
@@ -13257,6 +13327,7 @@ impl HubBotEngine {
                         job_id: None,
                         trace: None,
                         rule_execution_status: None,
+                        read_outside: false,
                     });
                 }
             }
@@ -13897,6 +13968,7 @@ impl HubBotEngine {
             created_at_ms: now_ms(),
             option: None,
             button_only: false,
+            read_outside: live_turn::read_outside(),
         };
         if let Err(error) = Cards(&self.pool).stage(&batch) {
             tracing::error!(%error, "confirmation card could not be stored");
@@ -13913,6 +13985,7 @@ impl HubBotEngine {
             job_id: None,
             trace: None,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 
@@ -14050,6 +14123,7 @@ impl HubBotEngine {
             actions: failed,
             preview: preview.clone(),
             created_at_ms: now_ms(),
+            read_outside: card.read_outside || live_turn::read_outside(),
             ..card
         };
         if let Err(error) = Cards(&self.pool).stage(&batch) {
@@ -14243,6 +14317,9 @@ impl HubBotEngine {
                         None,
                         Some(action_trace_enrichment(action, &peers, Some(&context))),
                     );
+                    if matches!(action, HubBotAction::ChangeConnection { .. }) {
+                        live_turn::mark_read_outside();
+                    }
                     (result.ok, result.message)
                 }
             } else {
@@ -14335,6 +14412,7 @@ impl HubBotEngine {
                 job_id: last_job_id,
                 trace: None,
                 rule_execution_status: None,
+                read_outside: false,
             },
             carry_on,
             failed: failed_actions,
@@ -14555,7 +14633,7 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
         } else {
             format!("{}시간 전", minutes / 60)
         };
-        lines.push(format!("- {age}: {}", clip_chars(&card.summary, 220)));
+        lines.push(format!("- {age}: {}", clip_chars(card.told(), 220)));
     }
     if cards.len() > BRIEFING_CARDS {
         lines.push(format!("- 그 밖에 {}장", cards.len() - BRIEFING_CARDS));
@@ -15587,7 +15665,7 @@ fn open_cards(pool: &WorkSessionPool, room_id: &str) -> Vec<UnconfirmedCard> {
         .into_iter()
         .map(|card| UnconfirmedCard {
             at: iso_from_ms(card.created_at_ms),
-            text: clip_chars(&card.summary, 460),
+            text: clip_chars(card.told(), 460),
         })
         .collect()
 }
@@ -15915,6 +15993,8 @@ async fn run_background_job(
         result,
         receipt: Some(receipt),
         trace: Some(turn_trace),
+        // No job gets the hub's leave to ask a connected service.
+        read_outside: false,
     }
 }
 

@@ -19,6 +19,7 @@
 import type { Database } from "bun:sqlite";
 import { ruleOf } from "./approval_rules";
 import { answerOf } from "./approval_merge";
+import { ensureOutsideWordsSchema } from "./outside_words";
 
 /** As `CARD_LIFETIME_MS` in `pending_cards.rs`: a card can be pressed this long. */
 const CARD_LIFETIME_MS = 24 * 60 * 60_000;
@@ -75,6 +76,7 @@ export interface SettledCardsDeps {
 }
 
 export function ensureSettledCardsSchema(db: Database): void {
+  ensureOutsideWordsSchema(db);
   db.run(`
     CREATE TABLE IF NOT EXISTS hubbot_card_states (
       card_id TEXT PRIMARY KEY,
@@ -130,9 +132,9 @@ export function createSettledCards(deps: SettledCardsDeps) {
   function findMessage(card: Unplaced): number | null {
     const madeAt = card.created_at_ms;
     const rows = db.query(
-      `SELECT m.id, m.text FROM messages m
+      `SELECT m.id, COALESCE(w.text, m.text) AS text FROM messages m LEFT JOIN hubbot_outside_words w ON w.message_id = m.id
         WHERE m.from_id = ? AND m.room_id = ? AND m.sent_at BETWEEN ? AND ?
-          AND (instr(m.text, ?) > 0 OR instr(m.text, ?) > 0)
+          AND (instr(COALESCE(w.text, m.text), ?) > 0 OR instr(COALESCE(w.text, m.text), ?) > 0)
           AND NOT EXISTS (SELECT 1 FROM hubbot_card_states s WHERE s.message_id = m.id)
         ORDER BY m.id ASC LIMIT 500`,
     ).all(

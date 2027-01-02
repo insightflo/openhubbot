@@ -12714,6 +12714,7 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
         job_id: None,
         trace: None,
         rule_execution_status: None,
+        read_outside: false,
     };
     let outcome = detached_turn_job_outcome(&Ok(output), None, None);
     let result = outcome.result.expect("visual detached turn must complete");
@@ -12729,6 +12730,7 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
         job_id: None,
         trace: None,
         rule_execution_status: None,
+        read_outside: false,
     };
     let prose_outcome = detached_turn_job_outcome(&Ok(prose_output), None, None);
     assert_eq!(prose_outcome.result.expect("prose turn"), report);

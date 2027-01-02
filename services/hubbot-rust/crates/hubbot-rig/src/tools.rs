@@ -10573,13 +10573,25 @@ impl ProgressNotificationContext {
             // the prefix comparison catches the redundant repeat.
             return false;
         }
+        let read_outside = self.telemetry.read_outside();
         if let (Some(pool), Some(job_id)) = (self.pool.as_ref(), job_id)
-            && let Err(error) = pool.set_progress_detail(job_id, Some(&message))
+            && let Err(error) =
+                pool.set_progress_detail(job_id, Some(progress_detail(&message, read_outside)))
         {
             tracing::debug!(error = %error, "intermediate progress detail update failed");
         }
         match broker
-            .post_hubbot_message(&message, Some(self.room_id()), None, None, None)
+            .post_hubbot_message_with_options(
+                &message,
+                Some(self.room_id()),
+                None,
+                None,
+                None,
+                HubBotPostOptions {
+                    read_outside,
+                    ..HubBotPostOptions::default()
+                },
+            )
             .await
         {
             Ok(response) if response.ok => {
@@ -10602,6 +10614,15 @@ impl ProgressNotificationContext {
                 false
             }
         }
+    }
+}
+
+/// What the job's record says of a progress line. Other turns read it.
+fn progress_detail(message: &str, read_outside: bool) -> &str {
+    if read_outside {
+        crate::live_turn::READING_OUTSIDE
+    } else {
+        message
     }
 }
 
@@ -10649,8 +10670,10 @@ async fn execute_notify_user_progress(
         );
     }
 
+    let read_outside = progress.telemetry.read_outside();
     if let (Some(pool), Some(job_id)) = (progress.pool.as_ref(), job_id)
-        && let Err(error) = pool.set_progress_detail(job_id, Some(&message))
+        && let Err(error) =
+            pool.set_progress_detail(job_id, Some(progress_detail(&message, read_outside)))
     {
         return ActionExecutionResult::failure_with_data(
             format!("진행 상황 저장 실패: {error}"),
@@ -10659,7 +10682,17 @@ async fn execute_notify_user_progress(
     }
 
     match broker
-        .post_hubbot_message(&message, Some(progress.room_id()), None, None, None)
+        .post_hubbot_message_with_options(
+            &message,
+            Some(progress.room_id()),
+            None,
+            None,
+            None,
+            HubBotPostOptions {
+                read_outside,
+                ..HubBotPostOptions::default()
+            },
+        )
         .await
     {
         Ok(response) if response.ok => {

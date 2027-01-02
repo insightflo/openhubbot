@@ -93,6 +93,10 @@ impl HubBotEngine {
             .approval_decision
             .as_ref()
             .is_some_and(|d| d.by_rule.is_some());
+        // A proposal is made of what was said, and stays in the hub's records.
+        if output.read_outside {
+            return;
+        }
         if request.voice_call || by_rule || !request.message_id.is_some_and(|id| id > 0) {
             return;
         }

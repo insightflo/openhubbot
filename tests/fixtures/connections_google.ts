@@ -24,6 +24,7 @@ const TOOLS: Record<string, unknown[]> = {
 let wanted = "";
 
 const send: Send = async (url, ask = {}) => {
+  ask.before?.();
   asked.push({ url, body: ask.body ?? "", auth: ask.headers?.Authorization ?? "" });
   const server = /^https:\/\/(gmail|calendar|drive|tasks)mcp\.googleapis\.com(\/.*)$/.exec(url);
   if (server && server[2]!.startsWith("/.well-known/oauth-protected-resource")) {

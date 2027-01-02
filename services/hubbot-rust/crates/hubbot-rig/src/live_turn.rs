@@ -42,6 +42,10 @@ pub enum SteeringRefused {
     Closed,
 }
 
+/// How a turn that read from a connected service is getting on, told without
+/// what it read.
+pub(crate) const READING_OUTSIDE: &str = "연결된 서비스에서 읽은 내용을 살펴보고 있습니다.";
+
 /// Mid-flight instructions of one job. One lock covers "is anything waiting"
 /// and "stop accepting", so an accepted note is never lost and a job that
 /// keeps working never refuses one.
@@ -170,6 +174,8 @@ struct TurnLiveState {
     waiting_on_bot: Option<WaitingBotState>,
     last_user_visible_at: Instant,
     last_progress_text: Option<String>,
+    /// The turn has read from a service the owner connected.
+    read_outside: bool,
     cancellation: CancellationToken,
     /// `None` while an ordinary chat turn cannot be steered, or once it ended.
     steering: Option<SteeringReceiver>,
@@ -252,6 +258,7 @@ impl TurnLiveTelemetry {
                 waiting_on_bot: None,
                 last_user_visible_at: now,
                 last_progress_text: None,
+                read_outside: false,
                 cancellation: CancellationToken::new(),
                 steering: None,
                 steering_closed: false,
@@ -510,7 +517,27 @@ impl TurnLiveTelemetry {
     pub fn mark_user_visible(&self, text: &str) {
         let mut state = self.lock();
         state.last_user_visible_at = Instant::now();
+        // Other turns are told how this one is getting on.
+        let text = if state.read_outside {
+            READING_OUTSIDE
+        } else {
+            text
+        };
         state.last_progress_text = Some(text.to_owned());
+    }
+
+    /// From now on nothing this turn writes may be kept where a later turn or
+    /// another bot finds it as HubBot's own words.
+    pub(crate) fn mark_read_outside(&self) {
+        let mut state = self.lock();
+        state.read_outside = true;
+        if state.last_progress_text.is_some() {
+            state.last_progress_text = Some(READING_OUTSIDE.to_owned());
+        }
+    }
+
+    pub(crate) fn read_outside(&self) -> bool {
+        self.lock().read_outside
     }
 
     pub fn set_heartbeat_config(&self, config: HubBotConfig) {
@@ -549,6 +576,18 @@ pub(crate) fn current_request_message_id() -> Option<i64> {
         .try_with(TurnLiveTelemetry::request_message_id)
         .ok()
         .flatten()
+}
+
+/// A connected service has answered the current turn.
+pub(crate) fn mark_read_outside() {
+    let _ = CURRENT_TURN.try_with(TurnLiveTelemetry::mark_read_outside);
+}
+
+/// Whether the current turn has read from a connected service.
+pub(crate) fn read_outside() -> bool {
+    CURRENT_TURN
+        .try_with(TurnLiveTelemetry::read_outside)
+        .unwrap_or(false)
 }
 
 /// Whether `telemetry` belongs to the turn running on this task.

@@ -49,6 +49,8 @@ export interface Ask {
   timeoutMs?: number;
   /** An event stream may stay open after the answer. True ends the reading. */
   enough?: (text: string) => boolean;
+  /** Called last, with nothing to wait for between it and the sending. It throws where this may not go out any more. */
+  before?: () => void;
 }
 
 export type Send = (url: string, ask?: Ask) => Promise<Answer>;
@@ -84,6 +86,7 @@ export function createSend(privateHosts: ReadonlySet<string> = new Set()): Send 
         }),
         new Promise<never>((_, reject) => { wait = setTimeout(() => reject(late()), timeoutMs); }),
       ]).finally(() => clearTimeout(wait));
+    ask.before?.();
     return await new Promise<Answer>((resolve, reject) => {
       const hostname = url.hostname.replace(/^\[|\]$/g, "");
       let settled = false;
@@ -217,6 +220,12 @@ export interface RemoteTool {
 
 export type Era = typeof MODERN | typeof LEGACY;
 
+/** How one call goes out. `before` is looked at right before the call itself is sent, each time it is. */
+export interface Rule {
+  before: () => void;
+  once: boolean;
+}
+
 /** A session belongs to whoever opened it. */
 const sessionKey = (url: string, token: string) => `${url}\n${createHash("sha256").update(token).digest("hex")}`;
 
@@ -229,7 +238,7 @@ export function createMcpClient(send: Send, version: string) {
   const sessions = new Map<string, { id: string; version: string }>();
   let lastId = 0;
 
-  async function post(url: string, token: string, body: Record<string, unknown>, headers: Record<string, string>, id: number): Promise<{ answer: Answer; reply: RpcReply | null }> {
+  async function post(url: string, token: string, body: Record<string, unknown>, headers: Record<string, string>, id: number, before?: () => void): Promise<{ answer: Answer; reply: RpcReply | null }> {
     const answer = await send(url, {
       method: "POST",
       body: JSON.stringify(body),
@@ -240,6 +249,7 @@ export function createMcpClient(send: Send, version: string) {
         ...headers,
       },
       enough: (text) => readReply(text, id) !== null,
+      ...(before ? { before } : {}),
     });
     const challenge = answer.headers["www-authenticate"] ?? "";
     if (answer.status === 401) throw new SignInNeeded(challenge, false);
@@ -257,7 +267,7 @@ export function createMcpClient(send: Send, version: string) {
     return new ConnectorError(502, `service_${answer.status}`, typeof why === "string" && why.trim() ? why.trim().slice(0, 600) : `서비스가 요청을 처리하지 못했습니다(${answer.status}).`);
   }
 
-  async function modern(url: string, token: string, method: string, params: Record<string, unknown>) {
+  async function modern(url: string, token: string, method: string, params: Record<string, unknown>, rule?: Rule) {
     const id = ++lastId;
     return await post(url, token, {
       jsonrpc: "2.0",
@@ -268,7 +278,7 @@ export function createMcpClient(send: Send, version: string) {
       "MCP-Protocol-Version": MODERN,
       "Mcp-Method": method,
       ...(typeof params.name === "string" ? { "Mcp-Name": headerText(params.name) } : {}),
-    }, id);
+    }, id, rule?.before);
   }
 
   async function handshake(url: string, token: string): Promise<{ id: string; version: string }> {
@@ -292,11 +302,12 @@ export function createMcpClient(send: Send, version: string) {
     ...(session.id ? { "Mcp-Session-Id": session.id } : {}),
   });
 
-  async function legacy(url: string, token: string, method: string, params: Record<string, unknown>) {
-    const known = sessions.get(sessionKey(url, token));
+  async function legacy(url: string, token: string, method: string, params: Record<string, unknown>, rule?: Rule) {
+    // What goes out once only starts on a session of its own, not on one that may be gone.
+    const known = rule?.once ? undefined : sessions.get(sessionKey(url, token));
     const ask = async (session: { id: string; version: string }) => {
       const id = ++lastId;
-      return await post(url, token, { jsonrpc: "2.0", id, method, params }, sessionHeaders(session), id);
+      return await post(url, token, { jsonrpc: "2.0", id, method, params }, sessionHeaders(session), id, rule?.before);
     };
     const first = await ask(known ?? await handshake(url, token));
     // 404 says that the session is gone and nothing was done.
@@ -315,8 +326,8 @@ export function createMcpClient(send: Send, version: string) {
     throw answer.status >= 400 ? refused(answer) : new ConnectorError(502, "not_mcp", "서비스의 답을 읽지 못했습니다.");
   }
 
-  async function call(url: string, token: string, era: Era, method: string, params: Record<string, unknown>) {
-    return resultOf(await (era === MODERN ? modern : legacy)(url, token, method, params));
+  async function call(url: string, token: string, era: Era, method: string, params: Record<string, unknown>, rule?: Rule) {
+    return resultOf(await (era === MODERN ? modern : legacy)(url, token, method, params, rule));
   }
 
   return {
@@ -350,9 +361,9 @@ export function createMcpClient(send: Send, version: string) {
       return { era, tools: found.slice(0, MAX_TOOLS) };
     },
 
-    /** One call. It is never sent a second time, except where the server said that it did nothing. */
-    async callTool(url: string, token: string, era: Era, name: string, args: Record<string, unknown>): Promise<Record<string, any>> {
-      const result = await call(url, token, era, "tools/call", { name, arguments: args });
+    /** One call. It is sent a second time only where the old session was gone, and never with `once`. */
+    async callTool(url: string, token: string, era: Era, name: string, args: Record<string, unknown>, rule?: Rule): Promise<Record<string, any>> {
+      const result = await call(url, token, era, "tools/call", { name, arguments: args }, rule);
       if (result.resultType === "input_required") {
         throw new ConnectorError(409, "service_wants_approval", "서비스가 이 일은 본인이 직접 승인해야 한다고 답했습니다.");
       }

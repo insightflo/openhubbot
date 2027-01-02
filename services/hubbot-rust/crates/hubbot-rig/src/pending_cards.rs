@@ -291,6 +291,8 @@ impl Cards<'_> {
             .into_iter()
             .filter(|card| card.row.approval_id.is_some() || card.row.sender_id == sender)
             .filter(|card| card.row.outcome.as_deref() != Some(BY_RULE))
+            // A rule is proposed in the words of earlier cards.
+            .filter(|card| !card.batch.read_outside)
             .filter_map(
                 |card| match (card.row.state.as_str(), card.row.approval_id) {
                     (DONE, _) => Some((card.batch, true)),

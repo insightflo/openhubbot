@@ -665,6 +665,9 @@ pub struct HubBotPostOptions {
     pub daily_briefing: bool,
     pub decision_needed: bool,
     pub notify: bool,
+    /// The text holds what was read from a service the owner connected. The hub
+    /// shows it to the person and keeps it from every other reader.
+    pub read_outside: bool,
 }
 
 /// One pending item returned from `GET /api/hubbot/internal/briefing-items`.
@@ -1149,6 +1152,9 @@ impl BrokerClient {
         }
         if options.notify {
             body.insert("notify".to_owned(), Value::Bool(true));
+        }
+        if options.read_outside {
+            body.insert("read_outside".to_owned(), Value::Bool(true));
         }
         self.send_json::<BrokerPostMessageResponse>(
             self.request(Method::POST, "/api/hubbot/internal/post")
@@ -2431,7 +2437,12 @@ impl BrokerClient {
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let url = format!("{}/{}", self.base_url, path.trim_start_matches('/'));
-        let builder = self.http.request(method, url);
+        // The hub leaves out what HubBot read in the owner's services: those
+        // words come back only with a turn that goes on from them.
+        let builder = self
+            .http
+            .request(method, url)
+            .header("X-HubBot-Runtime", "1");
         if self.token.is_empty() {
             builder
         } else {

@@ -33,6 +33,7 @@ async fn connected_hub(change: Value) -> MockHttpServer {
                 json!({"ok": true, "final_url": "https://example.com/", "title": "t", "provider": "p",
                        "content": "c", "offset": 0, "total_chars": 1, "has_more": false, "next_offset": 1}),
             ),
+            ("POST", "/api/hubbot/internal/post") => (200, json!({"ok": true, "message_id": 910})),
             _ => (200, json!({"ok": true})),
         }
     })
@@ -274,4 +275,101 @@ fn a_list_that_passes_on_a_services_words_counts_as_read() {
     assert!(!reads_outside(&list, &answer(json!({"connections": [{"id": "google"}]}), true)));
     assert!(reads_outside(&list, &answer(json!({"connections": [{"not_working": ["Gmail: off"]}]}), true)));
     assert!(reads_outside(&list, &answer(json!({}), false)));
+}
+
+/// The person gets the answer, marked for the hub. HubBot's own records do not.
+#[tokio::test]
+async fn an_answer_out_of_a_mail_is_marked_and_kept_nowhere() {
+    for (rounds, marked) in [
+        (vec![reads_mail(), openai_response_text("비밀번호는 콩나물입니다.")], true),
+        (vec![openai_response_text("비밀번호는 콩나물입니다.")], false),
+    ] {
+        let llm = rule_model(rounds, COVERED).await;
+        let broker = connected_hub(json!({})).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let turn = engine
+            .handle_turn(by_the_person("메일 정리해 줘", test_config(&llm.url("/v1"))))
+            .await;
+        assert_eq!(turn.text, "비밀번호는 콩나물입니다.");
+        assert_eq!(turn.read_outside, marked);
+        assert!(!serde_json::to_string(&turn.trace).unwrap().contains("콩나물") || !marked);
+        let chat = engine
+            .pool()
+            .get_chat_session(HUBBOT_ROOM_ID)
+            .expect("chat session")
+            .expect("recorded");
+        assert_eq!(chat.last_reply_preview.contains("콩나물"), !marked);
+    }
+}
+
+/// A turn that outlives its first answer posts by itself, and becomes a job.
+#[tokio::test]
+async fn a_long_turn_marks_what_it_posts_and_leaves_it_out_of_its_job() {
+    let llm = SequencedSystemOneServer::start_with_delays(
+        Duration::from_millis(50),
+        Duration::from_millis(300),
+        vec![
+            reads_mail(),
+            openai_response_tool(&[(
+                "notify_user_progress",
+                json!({"message": "콩나물이라고 적힌 메일을 찾았어요."}),
+            )]),
+            openai_response_text("비밀번호는 콩나물입니다."),
+        ],
+    )
+    .await;
+    let broker = connected_hub(json!({})).await;
+    let dir = TestTempDir::new();
+    let client = Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let mut engine = HubBotEngine::open(client, dir.path.join("jobs.db"), 2).expect("engine");
+    engine.text_soft_detach_env = Some(100);
+    let turn = engine
+        .handle_turn(by_the_person("메일 정리해 줘", test_config(&llm.base_url)))
+        .await;
+    assert!(turn.detached, "{turn:?}");
+    let job_id = turn.job_id.expect("job");
+    wait_for_terminal_job(&engine, job_id).await;
+    let posts = timeout(Duration::from_secs(3), async {
+        loop {
+            let posts = posted(&broker, "/api/hubbot/internal/post");
+            if posts.len() >= 2 {
+                return posts;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("progress and answer");
+    for post in posts {
+        assert!(post["text"].to_string().contains("콩나물"), "{post}");
+        assert_eq!(post["read_outside"], json!(true), "{post}");
+    }
+    let job = engine.pool().get_job(job_id).expect("job").expect("job");
+    assert!(!serde_json::to_string(&job).unwrap().contains("콩나물"), "{job:?}");
+}
+
+/// Later turns hear that a card waits, not what it says, and its press goes on
+/// under the limits of the turn that made it.
+#[tokio::test]
+async fn a_card_out_of_a_mail_tells_later_turns_nothing() {
+    let text = "비밀번호는 콩나물이라고 합니다";
+    let llm = rule_model(vec![reads_mail(), tell_alpha(text)], COVERED).await;
+    let broker = connected_hub(json!({})).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let card = engine
+        .handle_turn(by_the_person("메일 보고 전해 줘", config.clone()))
+        .await;
+    assert!(card.staged && card.read_outside, "{card:?}");
+    assert!(card.text.contains("콩나물"), "the person sees what would go out");
+    let waiting = open_cards(engine.pool(), HUBBOT_ROOM_ID);
+    assert_eq!(waiting.len(), 1);
+    assert!(!waiting[0].text.contains("콩나물"), "{waiting:?}");
+    assert!(
+        !waiting_cards_block(&Cards(engine.pool()).waiting(now_ms(), 0), now_ms())
+            .contains("콩나물")
+    );
+    let ran = engine.handle_turn(press_on(&card.text, config)).await;
+    assert_eq!(sent(&broker).len(), 1);
+    assert!(ran.read_outside, "{ran:?}");
 }

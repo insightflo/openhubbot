@@ -17,7 +17,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { type SignIn, type Tokens, createSignIns } from "./connector_oauth";
 import { type Service, type ServicePart, SERVICES, serviceById } from "./connector_services";
 import { ConnectorError, type Era, type RemoteTool, type Send, SignInNeeded, createMcpClient } from "./mcp_client";
@@ -65,6 +65,8 @@ interface Row {
   created_at: string;
   updated_at: string;
   used_at: string | null;
+  /** New with every sign-in and every switch the owner turns. */
+  revision: string;
 }
 
 interface Started {
@@ -101,12 +103,8 @@ export interface ConnectorsDeps {
 }
 
 /** What a turn of HubBot has read from so far, and the words its person wrote. */
-export type TurnReads = { read: Set<string>; words: string; /** Short answers in a row since something was read. */ carried: number };
-const NO_READS = (): TurnReads => ({ read: new Set(), words: "", carried: 0 });
-const hasRead = (turn: TurnReads, id: string) => {
-  turn.read.add(id);
-  turn.carried = 0;
-};
+export type TurnReads = { read: Set<string>; words: string };
+const NO_READS = (): TurnReads => ({ read: new Set(), words: "" });
 
 export type Connectors = ReturnType<typeof createConnectors>;
 
@@ -134,6 +132,7 @@ export function ensureConnectorsSchema(db: Database): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       used_at TEXT,
+      revision TEXT NOT NULL,
       PRIMARY KEY (hub_id, id)
     )
   `);
@@ -231,6 +230,9 @@ export function createConnectors(deps: ConnectorsDeps) {
 
   const rows = () => db.query("SELECT * FROM hubbot_connections WHERE hub_id = ? ORDER BY created_at, id").all(hubId) as Row[];
   const row = (id: string) => db.query("SELECT * FROM hubbot_connections WHERE hub_id = ? AND id = ?").get(hubId, id) as Row | null;
+  /** Whether the owner left the connection as it was when `one` was read. */
+  const isSame = (one: Row) => row(one.id)?.revision === one.revision;
+  const changedMeanwhile = () => new ConnectorError(409, "connection_changed", "그사이 연결이 바뀌어 보내지 않았습니다. 다시 시도해 주세요.");
   const partsOf = (one: Row) => JSON.parse(one.parts_json) as Part[];
   const signInOf = (one: Row) => JSON.parse(one.sign_in_json) as SignIn;
 
@@ -294,14 +296,13 @@ export function createConnectors(deps: ConnectorsDeps) {
       const refresh = deps.vault.use(secretName(one.id, "refresh"), "hubbot-connection");
       try {
         const tokens = await signIns.renew(signIn, clientSecret(one), refresh, now());
-        const current = row(one.id);
         // Disconnected or signed in anew while the service was answering.
-        if (!current || current.sign_in_json !== one.sign_in_json) throw new ConnectorError(409, "connection_changed", "그사이 연결이 바뀌었습니다. 다시 시도해 주세요.");
+        if (!isSame(one)) throw changedMeanwhile();
         if (tokens.refresh !== refresh) keep(one.id, one.name, tokens);
         access.set(one.id, tokens);
         return tokens.access;
       } catch (error) {
-        if (error instanceof SignInNeeded && row(one.id)?.sign_in_json === one.sign_in_json) {
+        if (error instanceof SignInNeeded && isSame(one)) {
           access.delete(one.id);
           patch(one.id, { needs_sign_in: 1 });
         }
@@ -327,17 +328,23 @@ export function createConnectors(deps: ConnectorsDeps) {
     return deps.vault.use(secretName(one.id, "refresh"), "hubbot-connection");
   }
 
-  /** The service answers 401 before it does anything, so that one case is tried again with a new token. */
-  async function withToken<T>(one: Row, use: (token: string) => Promise<T>): Promise<T> {
+  /**
+   * The service answers 401 before it does anything, so that one case is tried
+   * again with a new token, unless `once` says that it went out and may not
+   * go out twice.
+   */
+  async function withToken<T>(one: Row, use: (token: string) => Promise<T>, once: () => boolean = () => false): Promise<T> {
     try {
       return await use(await token(one));
     } catch (error) {
       if (!(error instanceof SignInNeeded) || error.moreScope || one.auth !== "oauth" || row(one.id)?.needs_sign_in === 1) throw error;
     }
     try {
-      return await use(await token(one, true));
+      const renewed = await token(one, true);
+      if (once()) throw new ConnectorError(409, "sign_in_renewed", "서비스가 로그인이 끝났다고 답해 하지 않았습니다. 허브가 로그인을 이었으니 다시 시키시면 됩니다.");
+      return await use(renewed);
     } catch (error) {
-      if (error instanceof SignInNeeded && !error.moreScope && row(one.id)?.sign_in_json === one.sign_in_json) patch(one.id, { needs_sign_in: 1 });
+      if (error instanceof SignInNeeded && !error.moreScope && isSame(one)) patch(one.id, { needs_sign_in: 1 });
       throw error;
     }
   }
@@ -374,7 +381,7 @@ export function createConnectors(deps: ConnectorsDeps) {
       const seen = await look(part, bearer, part.problem ? servicePart(one, part.key)?.check : undefined);
       return seen.problem && part.tools.length ? { ...part, listed_at: now() } : seen;
     })));
-    if (row(one.id)?.parts_json === one.parts_json) patch(one.id, { parts_json: JSON.stringify(next) });
+    if (isSame(one) && row(one.id)?.parts_json === one.parts_json) patch(one.id, { parts_json: JSON.stringify(next) });
   }
 
   // --- The owner's side ---------------------------------------------------------
@@ -415,11 +422,11 @@ export function createConnectors(deps: ConnectorsDeps) {
   function add(one: { id: string; service: string; name: string; auth: Row["auth"]; signIn?: SignIn; parts: Part[]; account?: string; changes: boolean }): void {
     const at = new Date(now()).toISOString();
     db.run(
-      `INSERT INTO hubbot_connections (hub_id, id, service, name, auth, sign_in_json, parts_json, account, changes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO hubbot_connections (hub_id, id, service, name, auth, sign_in_json, parts_json, account, changes, created_at, updated_at, revision)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(hub_id, id) DO UPDATE SET auth = excluded.auth, sign_in_json = excluded.sign_in_json, parts_json = excluded.parts_json, account = excluded.account,
-         changes = excluded.changes, needs_sign_in = 0, updated_at = excluded.updated_at`,
-      [hubId, one.id, one.service, one.name, one.auth, JSON.stringify(one.signIn ?? {}), JSON.stringify(one.parts), one.account ?? "", one.changes ? 1 : 0, at, at],
+         changes = excluded.changes, needs_sign_in = 0, updated_at = excluded.updated_at, revision = excluded.revision`,
+      [hubId, one.id, one.service, one.name, one.auth, JSON.stringify(one.signIn ?? {}), JSON.stringify(one.parts), one.account ?? "", one.changes ? 1 : 0, at, at, randomUUID()],
     );
     forget(one.id);
   }
@@ -605,7 +612,7 @@ export function createConnectors(deps: ConnectorsDeps) {
       }
       if (typeof body.trusted === "boolean") change.trusted = body.trusted ? 1 : 0;
       if (!Object.keys(change).length) throw new ConnectorError(400, "nothing_to_change", "바꿀 내용이 없습니다.");
-      patch(id, change);
+      patch(id, { ...change, revision: randomUUID() });
       forget(id);
       return shown(row(id)!);
     },
@@ -637,7 +644,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         const all = rows();
         const one = query.connection ? mustHave(query.connection) : all.length === 1 ? all[0]! : mustHave(undefined);
         const { part, tool } = pick(one, query.tool);
-        hasRead(turn, one.id);
+        turn.read.add(one.id);
         return {
           connection: one.id,
           tool: fullName(partsOf(one), part, tool.name),
@@ -657,7 +664,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         if (!one) return [];
         const parts = partsOf(one);
         // Why a part does not work is the service's own text.
-        if (parts.some((part) => part.problem)) hasRead(turn, id);
+        if (parts.some((part) => part.problem)) turn.read.add(id);
         const names = (read: boolean) => parts.flatMap((part) => usable(one, part).filter((tool) => isRead(one, tool) === read).map((tool) => ({ ...tool, name: fullName(parts, part, tool.name) })));
         return [{
           id,
@@ -681,9 +688,9 @@ export function createConnectors(deps: ConnectorsDeps) {
 
     /**
      * One call for HubBot. `change` says that the owner said yes to exactly this
-     * on a card.
+     * on a card. `stillAsked` throws once the turn may not call any more.
      */
-    async call(body: Record<string, unknown>, turn = NO_READS()): Promise<Record<string, unknown>> {
+    async call(body: Record<string, unknown>, turn = NO_READS(), stillAsked: () => void = () => {}): Promise<Record<string, unknown>> {
       const one = mustHave(body.connection);
       const { part, tool } = pick(one, body.tool);
       const args = body.arguments ?? {};
@@ -701,18 +708,34 @@ export function createConnectors(deps: ConnectorsDeps) {
         throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 뒤라, ${one.name}에는 대표가 이번에 직접 쓴 말 그대로만 물을 수 있습니다(글자 인자만, 3개까지). 안 되면 ${one.name}에서 무엇을 찾을지 직접 적어 달라고 부탁하세요.`);
       }
       // What a refusal says is the service's text as well, so this comes first.
-      if (read) hasRead(turn, one.id);
+      if (read) turn.read.add(one.id);
       const offset = Number.isInteger(body.offset) && Number(body.offset) > 0 ? Number(body.offset) : 0;
       const key = `${one.id}\n${part.key}\n${tool.name}\n${written}`;
       for (const [old, { at }] of kept) if (now() - at > ANSWER_KEPT_MS) kept.delete(old);
       let text = read && offset ? kept.get(key)?.text : undefined;
       if (text === undefined) {
-        const result = await withToken(one, async (bearer) => await mcp.callTool(part.url, bearer, part.era, tool.name, args as Record<string, unknown>));
+        // A new token, a handshake or a slow DNS answer may take a while. What the
+        // owner switched off, disconnected or signed in anew by then stops the
+        // call, and a change that went out never goes out again.
+        let sent = false;
+        const before = () => {
+          stillAsked();
+          const current = row(one.id);
+          if (!current || current.revision !== one.revision) throw changedMeanwhile();
+          const again = pick(current, fullName(partsOf(current), part, tool.name));
+          if (again.part.url !== part.url || isRead(current, again.tool) !== read || (sent && !read)) throw changedMeanwhile();
+          sent = true;
+        };
+        const result = await withToken(
+          one,
+          async (bearer) => await mcp.callTool(part.url, bearer, part.era, tool.name, args as Record<string, unknown>, { before, once: !read }),
+          () => sent && !read,
+        );
         patch(one.id, { used_at: new Date(now()).toISOString() });
         if (!read) forget(one.id);
         text = resultText(result).slice(0, MAX_KEPT_CHARS).toWellFormed();
         if (result.isError === true) throw new ConnectorError(422, "service_refused", cut(flat(text), 600) || "서비스가 거절했습니다.");
-        if (read && text.length > PAGE_CHARS) {
+        if (read && text.length > PAGE_CHARS && isSame(one)) {
           while (kept.size >= MAX_KEPT) kept.delete(kept.keys().next().value!);
           kept.set(key, { text, at: now() });
         }
