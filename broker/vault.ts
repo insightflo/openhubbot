@@ -1620,6 +1620,16 @@ export function createVaultModule(deps: VaultModuleDeps) {
       const row = getEntryByName(name);
       if (row) deleteEntry(row.id);
     },
+    /** New whenever the admin key is, and tells nothing about it. Blank where the vault is not set up. */
+    adminMark(): string {
+      try {
+        const { key } = resolveMasterKey();
+        return createHmac("sha256", key).update(`peers-vault-admin-v1\n${adminKey() || getAdminKeyState().dbRecord?.hash_b64}`).digest("hex");
+      } catch (error) {
+        if (error instanceof VaultHttpError) return "";
+        throw error;
+      }
+    },
   };
 
   // --- Auth ------------------------------------------------------------------

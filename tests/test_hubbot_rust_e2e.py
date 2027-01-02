@@ -1017,13 +1017,18 @@ class HubBotRustE2ETestCase(unittest.TestCase):
 
     def _at_the_page(self, method: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
         """What the owner does in the web settings."""
-        def send(where: str, how: str, headers: dict[str, str], data: dict[str, Any]) -> Any:
-            return urllib.request.urlopen(urllib.request.Request(
-                self.base + where, method=how, headers={"Content-Type": "application/json", **headers}, data=json.dumps(data).encode()), timeout=20)
-        with send("/api/auth/session", "POST", {"Authorization": f"Bearer {TOKEN}"}, {}) as reply:
-            cookie = str(reply.headers["Set-Cookie"]).split(";")[0]
-        with send(path, method, {"Cookie": cookie, "Origin": self.base}, body) as reply:
-            return json.loads(reply.read())
+        def send(where: str, how: str, headers: dict[str, str], data: dict[str, Any]) -> tuple[Any, str]:
+            request = urllib.request.Request(
+                self.base + where, method=how, headers={"Content-Type": "application/json", **headers}, data=json.dumps(data).encode())
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                return json.loads(reply.read()), str(reply.headers["Set-Cookie"]).split(";")[0]
+        if not getattr(self, "owner_cookie", ""):
+            hub = {"Authorization": f"Bearer {TOKEN}"}
+            session = send("/api/auth/session", "POST", hub, {})[1]
+            # The vault's admin key is what tells the owner from whoever else holds the hub token.
+            token = send("/api/vault/unlock", "POST", hub, {"admin_key": "vault-admin-key-for-tests"})[0]["token"]
+            self.owner_cookie = f"{session}; {send('/api/connections/owner', 'POST', {**hub, 'X-Vault-Admin-Token': token}, {})[1]}"
+        return send(path, method, {"Cookie": self.owner_cookie, "Origin": self.base}, body)[0]
 
     def test_a_connected_service_is_read_on_request_and_changed_on_a_press(self) -> None:
         from tests.test_hubbot_connections import Service

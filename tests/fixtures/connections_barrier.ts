@@ -86,9 +86,11 @@ async function connected() {
 }
 
 type Kit = Awaited<ReturnType<typeof connected>>;
-const call = async ({ connectors }: Kit, change: boolean, stillAsked?: () => void) => {
+/** What a card for the change would be about right now. */
+const onCard = async ({ connectors }: Kit) => (await connectors.forHubBot({ connection: "notes", tool: "add" })).identity;
+const call = async (kit: Kit, change: boolean, stillAsked?: () => void, identity?: unknown) => {
   try {
-    return (await connectors.call({ connection: "notes", tool: change ? "add" : "find", arguments: { text: "x" }, change }, undefined, stillAsked)).text;
+    return (await kit.connectors.call({ connection: "notes", tool: change ? "add" : "find", arguments: { text: "x" }, change, ...(change ? { identity: identity ?? await onCard(kit) } : {}) }, undefined, stillAsked)).text;
   } catch (error) {
     assert(error instanceof ConnectorError, String(error));
     return error.code;
@@ -169,6 +171,87 @@ for (const change of [true, false]) {
   assert.notEqual(await answer, "done");
   assert.deepEqual(calls, []);
   tools = [READ, CHANGE];
+}
+
+// A card waits for the press while the connection behind its name changes.
+{
+  const again = async (kit: Kit, url: string) => {
+    await kit.connectors.remove("notes");
+    await kit.signIn({ url, name: "notes", changes: true });
+    kit.connectors.change("notes", { trusted: true });
+  };
+  const meanwhile: [string, (kit: Kit) => unknown][] = [
+    ["another address under the same name", (kit) => again(kit, `${base}/mcp?team=2`)],
+    ["the same address, connected anew", (kit) => again(kit, `${base}/mcp`)],
+    ["the same account, signed in again", (kit) => kit.signIn({ connection: "notes" })],
+    ["the same account with another client", (kit) => kit.signIn({ connection: "notes", client_id: "client-2" })],
+    ["changes off and on", ({ connectors }) => { connectors.change("notes", { changes: false }); connectors.change("notes", { changes: true }); }],
+    ["a tool that takes something else", async ({ connectors }) => {
+      tools = [READ, { ...CHANGE, inputSchema: { type: "object", properties: { text: { type: "string" }, everyone: { type: "boolean" } } } }];
+      clock += 25 * 3600_000;
+      await connectors.forHubBot({});
+    }],
+  ];
+  for (const [what, act] of meanwhile) {
+    const kit = await connected();
+    const card = await onCard(kit);
+    await act(kit);
+    calls.length = 0;
+    assert.equal(await call(kit, true, undefined, card), "connection_changed", what);
+    assert.equal(await call(kit, true, undefined, ""), "connection_changed", "no mark at all");
+    assert.deepEqual(calls, [], what);
+    // A new card is about what is there now.
+    assert.equal(await call(kit, true), "done", what);
+    tools = [READ, CHANGE];
+  }
+}
+
+// Two sign-ins at once, and one that comes back to a connection that is gone or
+// not the same any more: the late one puts nothing in its place.
+{
+  const out = async ({ connectors }: Kit) => {
+    const answer = await connectors.start({ connection: "notes" }, BACK);
+    assert("open" in answer);
+    return new URLSearchParams({ code: "code", state: new URL(answer.open).searchParams.get("state")!, iss: base });
+  };
+  const back = async ({ connectors }: Kit, query: URLSearchParams) => {
+    try {
+      await connectors.returned(query);
+      return "signed in";
+    } catch (error) {
+      if (error instanceof ConnectorError) return error.code;
+      throw error;
+    }
+  };
+  const atTheToken = (gate: ReturnType<typeof barrier>) => { hold = { at: (path) => path === "/token", reached: gate.reached, go: gate.released }; };
+  const now = async (kit: Kit) => [kit.connectors.list(), await onCard(kit).catch(() => null), kit.connectors.secrets()];
+
+  const kit = await connected();
+  const [first, second] = [await out(kit), await out(kit)];
+  assert.equal(await back(kit, second), "signed in");
+  let kept = await now(kit);
+  assert.equal(await back(kit, first), "connection_changed");
+  assert.deepEqual(await now(kit), kept);
+
+  // The same while the service is still trading the code.
+  for (const act of [
+    async () => assert.equal(await back(kit, await out(kit)), "signed in"),
+    async () => { kit.connectors.change("notes", { changes: false }); },
+    async () => { await kit.connectors.remove("notes"); },
+    async () => { await kit.connectors.remove("notes"); await kit.signIn({ url: `${base}/mcp?team=2`, name: "notes" }); },
+  ]) {
+    if (!kit.connectors.list().length) await kit.signIn({ url: `${base}/mcp`, name: "notes", changes: true });
+    const gate = barrier();
+    const query = await out(kit);
+    atTheToken(gate);
+    const late = back(kit, query);
+    await gate.there;
+    await act();
+    kept = await now(kit);
+    gate.go();
+    assert.equal(await late, "connection_changed");
+    assert.deepEqual(await now(kit), kept);
+  }
 }
 
 // The turn is over, or the owner shut its kind of app out.

@@ -1372,7 +1372,7 @@ impl BrokerClient {
         tool: &str,
         arguments: &Value,
         offset: usize,
-        change: bool,
+        card: Option<&str>,
     ) -> Result<Value, BrokerError> {
         self.connection_answer(
             self.request(Method::POST, "/api/hubbot/internal/connections/call")
@@ -1381,7 +1381,8 @@ impl BrokerClient {
                     "tool": tool,
                     "arguments": arguments,
                     "offset": offset,
-                    "change": change,
+                    "change": card.is_some(),
+                    "identity": card,
                 })),
             grant,
         )

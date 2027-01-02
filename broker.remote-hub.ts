@@ -120,6 +120,7 @@ import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
 import { createConnectors, type TurnReads } from "./broker/connectors";
+import { createOwnerSessions } from "./broker/owner_sessions";
 import { createOutsideWords, IN_ITS_PLACE, LEFT_OUT, type OutsideWords } from "./broker/outside_words";
 import { ConnectorError, createSend, mayOpen } from "./broker/mcp_client";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
@@ -501,6 +502,8 @@ const connectors = createConnectors({
   vault: vault.own,
 });
 setVaultTraceSecretProvider(() => [...vault.collectSecretsForRedaction(), ...connectors.secrets()]);
+// Who the owner is where no Cloudflare sign-in says so (broker/owner_sessions.ts).
+const ownerSessions = createOwnerSessions({ db, adminMark: vault.own.adminMark });
 // Per-peer API tokens (broker/peer_tokens.ts). Accepted like the hub token for
 // ordinary traffic, but they identify the calling peer so human-only actions
 // can refuse bots regardless of what the request body or headers claim.
@@ -20088,15 +20091,12 @@ type MessageRow = Message & {
   reply_to_alias?: string | null;
   reply_to_text?: string | null;
   trace_json?: string | null;
-  /** See `broker/outside_words.ts`. Only `toPersonsMessage` puts them in. */
-  outside_text?: string | null;
-  reply_to_outside_text?: string | null;
 };
 
 // Every message payload the broker hands out carries `attachments` as a parsed array.
 // `trace_json` never leaks raw: it is destructured out in toMessage and exposed only
 // as a parsed `trace` object when non-empty (key omitted otherwise).
-type MessageWithAttachments = Omit<MessageRow, "attachments" | "room_name" | "task_id" | "task_title" | "trace_json" | "outside_text" | "reply_to_outside_text"> & {
+type MessageWithAttachments = Omit<MessageRow, "attachments" | "room_name" | "task_id" | "task_title" | "trace_json"> & {
   attachments: AttachmentRef[];
   room_name?: string;
   task_id?: number;
@@ -20161,7 +20161,7 @@ function optionalTraceRecord(raw: unknown): Record<string, unknown> | undefined 
 
 function toMessage(row: MessageRow): MessageWithAttachments {
   // `trace_json` MUST be destructured out before `...rest` so `SELECT m.*` rows never leak it.
-  const { attachments, room_name, task_id, task_title, trace_json, outside_text: _outside, reply_to_outside_text: _replyToOutside, ...rest } = row;
+  const { attachments, room_name, task_id, task_title, trace_json, ...rest } = row;
   const text = settledCards.view(row) ?? row.text;
   const out: MessageWithAttachments = {
     ...rest,
@@ -20183,14 +20183,44 @@ function toMessage(row: MessageRow): MessageWithAttachments {
   return out;
 }
 
-/** The same for the person's own screens, with what HubBot read in their services. */
-function toPersonsMessage(row: MessageRow): MessageWithAttachments {
-  return toMessage({ ...row, text: row.outside_text ?? row.text, reply_to_text: row.reply_to_outside_text ?? row.reply_to_text });
+/**
+ * The same for the owner's own screens, with what HubBot read in their
+ * services (`broker/outside_words.ts`). Bots and scripts hold the hub's token
+ * too, so a request on that alone gets the line that stands in its place.
+ */
+function withOutsideWords<T extends object>(message: T): T {
+  const { id, reply_to_id: replyTo } = message as { id?: unknown; reply_to_id?: unknown };
+  const own = typeof id === "number" ? outsideWords.of(id) : null;
+  const answered = typeof replyTo === "number" ? outsideWords.of(replyTo) : null;
+  if (!own && !answered) return message;
+  return { ...message, ...(own ? { text: own.text } : {}), ...(answered ? { reply_to_text: Array.from(answered.text).slice(0, 200).join("") } : {}) };
 }
 
-/** HubBot itself and every other bot read the messages without it. */
+/** Set for the requests whose answer may hold them, so that one that is not set gets none. */
+const requestAskers = new WeakMap<Request, Asker>();
+const streamAskers = new WeakMap<Controller, Asker>();
+const showsOutsideWords = (asker: Asker | undefined) => asker !== undefined && mayUseConnections(asker);
+
 function messageViewFor(req: Request): (row: MessageRow) => MessageWithAttachments {
-  return req.headers.has("X-HubBot-Runtime") || isBotPeerTokenCaller(req) ? toMessage : toPersonsMessage;
+  return showsOutsideWords(requestAskers.get(req)) ? (row) => withOutsideWords(toMessage(row)) : toMessage;
+}
+
+/** An event as the owner's own screen gets it. */
+function ownersEvent(name: string, data: unknown): unknown {
+  if (!data || typeof data !== "object") return data;
+  if (name === "message") return withOutsideWords(data);
+  const recent = name === "snapshot" ? (data as { recent_messages?: unknown }).recent_messages : null;
+  return Array.isArray(recent) ? { ...data, recent_messages: recent.map(withOutsideWords) } : data;
+}
+
+/** Sends an event to every stream, in the words each may see. */
+function pushEvent(streams: Iterable<Controller>, name: string, data: unknown, frame: (name: string, data: unknown) => string = event): void {
+  let [plain, owners]: (string | undefined)[] = [];
+  for (const stream of streams) {
+    push(stream, showsOutsideWords(streamAskers.get(stream))
+      ? owners ??= frame(name, ownersEvent(name, data))
+      : plain ??= frame(name, data));
+  }
 }
 
 const ALERT_TEXT_MAX_CODE_POINTS = 400;
@@ -24196,14 +24226,11 @@ const messageProjection = `SELECT m.id, m.from_id, m.from_alias, m.from_kind,
   m.to_id, p.alias AS to_alias, m.text, m.sent_at, m.delivered, m.replied_at, m.unanswered_cleared_at, m.trace_json, m.attachments, m.room_id,
   m.reply_to_id, r.from_id AS reply_to_from_id, COALESCE(rp.alias, r.from_alias) AS reply_to_alias,
   SUBSTR(r.text, 1, 200) AS reply_to_text,
-  mw.text AS outside_text, SUBSTR(rw.text, 1, 200) AS reply_to_outside_text,
   ${messageRoomMetaCols}
   FROM messages m
   LEFT JOIN peers p ON p.id = m.to_id
   LEFT JOIN messages r ON r.id = m.reply_to_id
   LEFT JOIN peers rp ON rp.id = r.from_id
-  LEFT JOIN hubbot_outside_words mw ON mw.message_id = m.id
-  LEFT JOIN hubbot_outside_words rw ON rw.message_id = r.id
   ${messageRoomMetaJoins}`;
 
 const selectRecentMessages = db.prepare(`${messageProjection} ORDER BY m.id DESC LIMIT ?`);
@@ -24267,8 +24294,10 @@ function emitForegroundAlertEvent(messageId: number, roomId: string | null): voi
   for (const controller of deltaDashboardSubscribers) push(controller, frame);
 }
 
-function pushAlertMessageToSubscribers(messageId: number, alertMsg: string): void {
-  if (!alertSubscribers.size) return;
+const alertFor = (stream: Controller, message: MessageWithAttachments) =>
+  toAlertMessage(showsOutsideWords(streamAskers.get(stream)) ? withOutsideWords(message) : message);
+
+function pushAlertMessageToSubscribers(messageId: number, message: MessageWithAttachments): void {
   for (const controller of alertSubscribers) {
     const seen = alertStreamSeenMessageIds.get(controller);
     if (seen) {
@@ -24279,7 +24308,7 @@ function pushAlertMessageToSubscribers(messageId: number, alertMsg: string): voi
         if (oldest !== undefined) seen.delete(oldest);
       }
     }
-    push(controller, alertMsg);
+    push(controller, event("message", alertFor(controller, message)));
   }
 }
 
@@ -24303,8 +24332,7 @@ function dispatchAndRecordAlertMessage(params: {
   if (alertSubscribers.size) {
     const row = selectMessageById.get(params.messageId) as MessageRow | null;
     if (row) {
-      const alertMsg = event("message", toAlertMessage(toPersonsMessage(row)));
-      pushAlertMessageToSubscribers(params.messageId, alertMsg);
+      pushAlertMessageToSubscribers(params.messageId, toMessage(row));
     }
   }
   const ref = { message_id: params.messageId, room_id: params.roomId ?? null };
@@ -24689,8 +24717,8 @@ function resolveHubBotRoomTarget(roomOrPeer: string): string {
   return raw;
 }
 
-function recentMessages(limit: number, view = toPersonsMessage): MessageWithAttachments[] {
-  return (selectRecentMessages.all(limit) as MessageRow[]).map(view);
+function recentMessages(limit: number): MessageWithAttachments[] {
+  return (selectRecentMessages.all(limit) as MessageRow[]).map(toMessage);
 }
 
 const streamEpoch = randomBytes(8).toString("hex");
@@ -24792,7 +24820,7 @@ function deltaEventFrame(seq: number, name: string, data: unknown): string {
   return `id: ${seq}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function appendDeltaRecord(name: string, data: unknown): { record: DeltaReplayRecord; frame: string } {
+function appendDeltaRecord(name: string, data: unknown): DeltaReplayRecord {
   eventSeq += 1;
   const seq = eventSeq;
   let payload: unknown;
@@ -24806,8 +24834,7 @@ function appendDeltaRecord(name: string, data: unknown): { record: DeltaReplayRe
     (payload as Record<string, unknown>).stream_epoch = streamEpoch;
   }
   const frozen = deepFreezeDeltaValue(payload);
-  const frame = deltaEventFrame(seq, name, frozen);
-  const record: DeltaReplayRecord = { seq, event: name, data: frozen, bytes: encoder.encode(frame).byteLength };
+  const record: DeltaReplayRecord = { seq, event: name, data: frozen, bytes: encoder.encode(deltaEventFrame(seq, name, frozen)).byteLength };
   deltaReplayRing.push(record);
   deltaReplayRingBytes += record.bytes;
   while (deltaReplayRing.length > DELTA_REPLAY_RING_MAX || deltaReplayRingBytes > MAX_DELTA_RING_BYTES) {
@@ -24815,12 +24842,12 @@ function appendDeltaRecord(name: string, data: unknown): { record: DeltaReplayRe
     if (!evicted) break;
     deltaReplayRingBytes -= evicted.bytes;
   }
-  return { record, frame };
+  return record;
 }
 
 function emitDelta(name: string, data: unknown): DeltaReplayRecord {
-  const { record, frame } = appendDeltaRecord(name, data);
-  for (const controller of deltaDashboardSubscribers) push(controller, frame);
+  const record = appendDeltaRecord(name, data);
+  pushEvent(deltaDashboardSubscribers, name, record.data, (event, shown) => deltaEventFrame(record.seq, event, shown));
   return record;
 }
 
@@ -24881,19 +24908,13 @@ function flushSnapshotBroadcast(): void {
   pendingDeltaResetBarrier = false;
   let barrierSeq = eventSeq;
   if (publishResetBarrier) {
-    barrierSeq = appendDeltaRecord("reset", { kind: "reset" }).record.seq;
+    barrierSeq = appendDeltaRecord("reset", { kind: "reset" }).seq;
   }
   lastSnapshotBroadcastAt = Date.now();
   if (!dashboardSubscribers.size && !deltaDashboardSubscribers.size) return;
   const payload = deltaSnapshotPayload(barrierSeq);
-  if (dashboardSubscribers.size) {
-    const legacyFrame = event("snapshot", payload);
-    for (const controller of dashboardSubscribers) push(controller, legacyFrame);
-  }
-  if (deltaDashboardSubscribers.size) {
-    const deltaFrame = deltaEventFrame(barrierSeq, "snapshot", payload);
-    for (const controller of deltaDashboardSubscribers) push(controller, deltaFrame);
-  }
+  pushEvent(dashboardSubscribers, "snapshot", payload);
+  pushEvent(deltaDashboardSubscribers, "snapshot", payload, (name, data) => deltaEventFrame(barrierSeq, name, data));
 }
 
 function broadcastSnapshot() {
@@ -25810,11 +25831,9 @@ function notifyMessage(peerId: string, messageId: number) {
     }
   }
   const row = selectMessageById.get(messageId) as MessageRow | null;
-  const message = row ? toPersonsMessage(row) : null;
+  const message = row ? toMessage(row) : null;
   emitDelta("message", message);
-  if (dashboardSubscribers.size) {
-    for (const controller of dashboardSubscribers) push(controller, event("message", message));
-  }
+  pushEvent(dashboardSubscribers, "message", message);
   broadcastSnapshot();
   if (!muted && target?.kind === "service") {
     enqueueServiceDispatch(peerId, messageId);
@@ -25830,10 +25849,9 @@ function broadcastDashboardMessage(messageId: number): void {
     return;
   }
   const row = selectMessageById.get(messageId) as MessageRow | null;
-  const message = row ? toPersonsMessage(row) : null;
+  const message = row ? toMessage(row) : null;
   emitDelta("message", message);
-  if (!dashboardSubscribers.size) return;
-  for (const controller of dashboardSubscribers) push(controller, event("message", message));
+  pushEvent(dashboardSubscribers, "message", message);
 }
 
 /**
@@ -25843,9 +25861,9 @@ function broadcastDashboardMessage(messageId: number): void {
 function broadcastCardMessage(messageId: number | null): void {
   const row = messageId === null ? null : selectMessageById.get(messageId) as MessageRow | null;
   if (!row) return;
-  const message = { ...toPersonsMessage(row), updated: true };
+  const message = { ...toMessage(row), updated: true };
   emitDelta("message", message);
-  for (const controller of dashboardSubscribers) push(controller, event("message", message));
+  pushEvent(dashboardSubscribers, "message", message);
 }
 
 type DeliveredTransitionRow = { id: number; room_id: string | null; to_id: string };
@@ -25981,6 +25999,8 @@ function openStream(req: Request, subscribers: Set<Controller>, initial: () => s
   let opened = false;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
+      const asker = requestAskers.get(req);
+      if (asker) streamAskers.set(controller, asker);
       subscribers.add(controller);
       const gzip = useGzip ? createGzip() : null;
       if (gzip) {
@@ -26065,7 +26085,7 @@ function openAlertStream(req: Request): Response {
         for (const row of rows.reverse()) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
-          if (!push(controller, event("message", toAlertMessage(toPersonsMessage(row))))) break;
+          if (!push(controller, event("message", alertFor(controller, toMessage(row))))) break;
         }
       } catch (error) {
         console.warn("[alerts-stream] failed to replay missed alerts:", error);
@@ -26100,6 +26120,8 @@ function openDeltaStream(req: Request, url: URL): Response {
   const rawCursor = headerCursorRaw !== null ? headerCursorRaw : queryCursorRaw;
   const cursor = parseDeltaCursorValue(rawCursor);
   const requestedEpoch = (url.searchParams.get("epoch") ?? "").trim();
+  const owners = showsOutsideWords(requestAskers.get(req));
+  const frame = (seq: number, name: string, data: unknown) => deltaEventFrame(seq, name, owners ? ownersEvent(name, data) : data);
   const initial = (): string => {
     const high = eventSeq;
     const hasCursor = rawCursor !== null && rawCursor.trim() !== "";
@@ -26108,15 +26130,15 @@ function openDeltaStream(req: Request, url: URL): Response {
     const oldest = deltaReplayRing.length ? deltaReplayRing[0].seq : high + 1;
     const retained = cursorValid && cursor <= high && cursor >= oldest - 1;
     if (!hasCursor || !epochMatches || !cursorValid || !retained) {
-      return deltaEventFrame(high, "snapshot", deltaSnapshotPayload(high));
+      return frame(high, "snapshot", deltaSnapshotPayload(high));
     }
     if (cursor === high) return ": delta-caught-up\n\n";
     const replaySlice = deltaReplayRing.filter((record) => record.seq > cursor && record.seq <= high);
     if (replaySlice.some((record) => record.event === "reset")) {
-      return deltaEventFrame(high, "snapshot", deltaSnapshotPayload(high));
+      return frame(high, "snapshot", deltaSnapshotPayload(high));
     }
     return replaySlice
-      .map((record) => deltaEventFrame(record.seq, record.event, replayedDeltaPayload(record.data)))
+      .map((record) => frame(record.seq, record.event, replayedDeltaPayload(record.data)))
       .join("");
   };
   return openStream(req, deltaDashboardSubscribers, initial, 20_000, undefined, undefined, true);
@@ -29099,8 +29121,13 @@ async function handleConnectionsRoute(req: Request, url: URL, path: string, meth
   const headers = { "Cache-Control": "no-store" };
   try {
     const body = method === "POST" || method === "PATCH" ? await readJsonObject(req, { allowEmpty: true }) : {};
-    if (!(await isOwnerAtThePage(req, body))) {
-      return Response.json({ ok: false, error: "human_only", message: "Only the owner at the web page handles HubBot's connections" }, { status: 403, headers });
+    if (method === "POST" && path === "/api/connections/owner" && !signsInAtCloudflare) return proveOwner(req, url);
+    if (await askerOf(req) !== "owner") {
+      return Response.json({
+        ok: false,
+        error: signsInAtCloudflare ? "human_only" : "owner_proof_needed",
+        message: "Only the owner at the web page handles HubBot's connections",
+      }, { status: 403, headers });
     }
     if (method === "GET" && path === "/api/connections") {
       let vaultProblem = "";
@@ -29116,8 +29143,7 @@ async function handleConnectionsRoute(req: Request, url: URL, path: string, meth
         services: connectors.services(),
         return_address: connectionReturnAddress(req, url),
         vault_problem: vaultProblem,
-        // Without a hub token nobody can be told apart, so there is nothing to choose.
-        for_hub_token: HUB_TOKEN ? hubBotSettingStore.getSetting(CONNECTIONS_FOR_HUB_TOKEN) === "on" : null,
+        for_hub_token: hubBotSettingStore.getSetting(CONNECTIONS_FOR_HUB_TOKEN) === "on",
       }, { headers });
     }
     if (method === "PATCH" && path === "/api/connections") {
@@ -29162,17 +29188,23 @@ async function handleConnectionReturn(url: URL): Promise<Response> {
  */
 type Asker = "owner" | "hub_token";
 const CONNECTIONS_FOR_HUB_TOKEN = "connections_for_hub_token";
+const signsInAtCloudflare = Boolean(CF_ACCESS_TEAM_DOMAIN && CF_ACCESS_AUD);
 
 async function askerOf(req: Request): Promise<Asker> {
-  if (!HUB_TOKEN) return "owner";
-  // Cloudflare's sign-in names a person, which a service token does not. Where
-  // there is one, only that counts: the hub token by itself buys a web session,
-  // and a token in a person's name.
-  if (CF_ACCESS_TEAM_DOMAIN && CF_ACCESS_AUD) {
+  // Neither a web session nor a token in a person's name proves anything here:
+  // the hub token, which bots and scripts hold, buys both.
+  if (signsInAtCloudflare) {
+    // That names a person by e-mail. A service token has none.
     return extractCfJwt(req) && (await verifyCloudflareAccess(req))?.includes("@") ? "owner" : "hub_token";
   }
-  const caller = requestCaller(req);
-  return requestAuthSources.get(req) === "cookie" || (caller?.kind === "peer" && caller.role === "human") ? "owner" : "hub_token";
+  return ownerSessions.holds(req.headers.get("Cookie")) ? "owner" : "hub_token";
+}
+
+/** The owner gives the vault's admin key once in a browser, which is the owner's from then on. */
+function proveOwner(req: Request, url: URL): Response {
+  const denied = vault.requireHumanAuth(req);
+  if (denied) return denied;
+  return Response.json({ ok: true }, { headers: { "Set-Cookie": ownerSessions.issue(requestIsHttps(req, url)), "Cache-Control": "no-store" } });
 }
 
 /**
@@ -29242,7 +29274,7 @@ async function handleHubBotConnections(req: Request, url: URL, call: boolean): P
     return Response.json({
       ok: false,
       error: "sign_in_to_ask",
-      message: "이 앱은 허브 토큰으로 접속해 있어서 대표 본인의 부탁인지 알 수 없습니다. 허브 웹에 로그인해 다시 부탁하시거나, 웹의 허브봇 설정 > 운영 동작 > 연결된 서비스에서 '허브 토큰으로 접속한 앱에서도 쓰기'를 켜 주세요.",
+      message: `이 화면은 허브 토큰으로 접속해 있어서 대표 본인의 부탁인지 알 수 없습니다. 허브 웹에 ${signsInAtCloudflare ? "로그인해" : "들어가 허브봇 설정 > 운영 동작 > 연결된 서비스에서 본인 확인을 한 번 하고"} 다시 부탁하시거나, 웹의 허브봇 설정 > 운영 동작 > 연결된 서비스에서 '허브 토큰으로 접속한 앱에서도 쓰기'를 켜 주세요.`,
     }, { headers });
   }
   try {
@@ -30407,13 +30439,18 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (path === "/api/github-reviewer" || path.startsWith("/api/github-reviewer/")) {
       return await handleGitHubReviewerRoute(req, url, path, method);
     }
+    // Neither HubBot itself nor a bot with its own token ever gets these words.
+    if (method === "GET" && /^\/api\/(messages|snapshot|stream|rooms\/.+)$/.test(path) && !req.headers.has("X-HubBot-Runtime") && !isBotPeerTokenCaller(req)) {
+      requestAskers.set(req, await askerOf(req));
+    }
     if (path === "/api/connections" || path.startsWith("/api/connections/")) {
       return await handleConnectionsRoute(req, url, path, method);
     }
     if (authSessionClear) {
-      return Response.json({ ok: true }, {
-        headers: { "Set-Cookie": sseCookie.clearCookieHeader(requestIsHttps(req, url)), "Cache-Control": "no-store" },
-      });
+      const secure = requestIsHttps(req, url), headers = new Headers({ "Cache-Control": "no-store" });
+      headers.append("Set-Cookie", sseCookie.clearCookieHeader(secure));
+      headers.append("Set-Cookie", ownerSessions.end(req.headers.get("Cookie"), secure));
+      return Response.json({ ok: true }, { headers });
     }
     if (authSessionProbe) return await authSessionProbeResponse(req, url);
     // --- Operator-only OAuth session listing & revocation (G2 PR-A) ---------
@@ -31084,7 +31121,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         }
         case "/api/snapshot":
           cleanStalePeersIfDue();
-          return jsonResponse(req, { ...snapshot(), ...(messageViewFor(req) === toMessage ? { recent_messages: recentMessages(100, toMessage) } : {}) });
+          return jsonResponse(req, showsOutsideWords(requestAskers.get(req)) ? ownersEvent("snapshot", snapshot()) : snapshot());
         case "/api/stream": {
           cleanStalePeersIfDue();
           const streamMode = (url.searchParams.get("mode") ?? "").trim().toLowerCase();
@@ -31094,7 +31131,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (streamMode === "delta") {
             return openDeltaStream(req, url);
           }
-          return openStream(req, dashboardSubscribers, () => event("snapshot", snapshot()), 20_000,
+          return openStream(req, dashboardSubscribers, () => event("snapshot", showsOutsideWords(requestAskers.get(req)) ? ownersEvent("snapshot", snapshot()) : snapshot()), 20_000,
             undefined, undefined, true);
         }
         case "/api/messages": {

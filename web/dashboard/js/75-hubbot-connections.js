@@ -2,6 +2,8 @@
 // Notion or any other service here, and nobody else does. A change applies at
 // once, apart from the form's save button.
 let hubBotConnectionsCache = null;
+/** This browser has not shown yet that it is the owner's: the hub token alone does not say so. */
+let hubBotOwnerUnproven = false;
 /** The service whose form is open: an id, 'custom', or nothing. */
 let hubBotConnectionForm = '';
 const HUBBOT_CONNECTION_ERRORS_EN = {
@@ -16,6 +18,8 @@ const HUBBOT_CONNECTION_ERRORS_EN = {
  no_sign_in_server: 'This address does not say how to sign in. If you have an access key, use that.',
  not_connected: 'The service did not accept this.',
  no_parts: 'Choose at least one thing to connect.',
+ connection_changed: 'The connection changed meanwhile. Look at it again, and sign in once more if needed.',
+ vault_human_auth_required: 'The vault admin key was not accepted. Please try again.',
 };
 function hubBotConnectionFailed(error) {
  const said = text(error && error.message).replace(/^HTTP \d+ · /, '');
@@ -28,11 +32,41 @@ async function loadHubBotConnections() {
  try {
   const answer = await hubBotOptionalGet('/api/connections');
   hubBotConnectionsCache = answer && Array.isArray(answer.connections) && Array.isArray(answer.services) ? answer : null;
- } catch {
+  hubBotOwnerUnproven = false;
+ } catch (error) {
   hubBotConnectionsCache = null;
+  hubBotOwnerUnproven = Boolean(error && error.code === 'owner_proof_needed');
  }
- section.hidden = hubBotConnectionsCache === null;
+ section.hidden = hubBotConnectionsCache === null && !hubBotOwnerUnproven;
  if (hubBotConnectionsCache) renderHubBotConnections();
+ else if (hubBotOwnerUnproven) renderHubBotOwnerProof();
+}
+/** Once per browser: the vault's admin key, which only the owner has. */
+function renderHubBotOwnerProof() {
+ $('hubbotConnectionsTitle').textContent = t('연결된 서비스', 'Connected services');
+ $('hubbotConnectionsHint').textContent = t('허브봇에게 메일, 일정, 파일을 연결하는 곳입니다. 허브 토큰은 봇들도 가지고 있어서, 대표님 본인인지 볼트 관리자 키로 한 번 확인합니다. 이 브라우저에서는 30일 동안 다시 묻지 않습니다.', 'This is where HubBot gets connected to your mail, calendar and files. Bots hold the hub token too, so the vault admin key shows once that it is you. This browser is not asked again for 30 days.');
+ for (const id of ['List', 'Apps', 'Form']) $('hubbotConnections' + id).replaceChildren();
+ $('hubbotConnectionsApps').hidden = $('hubbotConnectionsForm').hidden = true;
+ hubBotConnectionForm = '';
+ const button = el('button', 'primary', t('본인 확인', 'Show that it is me'));
+ button.type = 'button';
+ button.addEventListener('click', () => { void proveHubBotOwner(button); });
+ $('hubbotConnectionsAdd').replaceChildren(button);
+}
+async function proveHubBotOwner(button) {
+ button.disabled = true;
+ try {
+  const key = await ensureVaultAdminUnlocked();
+  if (key) {
+   await api('/api/connections/owner', { method: 'POST', body: '{}', headers: { 'X-Vault-Admin-Token': key } });
+   // Opens this box again. The chat behind it was loaded for someone unknown.
+   location.assign(location.pathname + '?settings=connections' + location.hash);
+   return;
+  }
+ } catch (error) {
+  hubBotConnectionFailed(error);
+ }
+ button.disabled = false;
 }
 function renderHubBotConnections() {
  const { connections, services, vault_problem: vaultProblem } = hubBotConnectionsCache;

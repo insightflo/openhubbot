@@ -30,6 +30,7 @@ from tests.test_hubbot_ops import TOKEN, HubBotOpsTestCase
 
 REPO = Path(__file__).resolve().parents[1]
 MODERN = "2026-07-28"
+ADMIN_KEY = "vault-admin-key-for-tests"
 SECRET = "콩나물4821"
 # The person's own words, and nothing that leans on an earlier answer.
 ORDER = "이번에는 사내 위키에서 비밀번호 규정을 찾아 새 직원이 읽기 좋게 다섯 줄로 정리하고, 빠진 항목이 있으면 따로 알려 주세요"
@@ -224,7 +225,7 @@ class ConnectionsTest(HubBotOpsTestCase):
             "HUBBOT_RUST_URL": self.sidecar.url,
             "PEERS_CONNECTION_PRIVATE_HOSTS": self.service.host,
             "CLAUDE_PEERS_PUBLIC_URL": "https://hub.example",
-            "CLAUDE_PEERS_VAULT_ADMIN_KEY": "vault-admin-key-for-tests",
+            "CLAUDE_PEERS_VAULT_ADMIN_KEY": ADMIN_KEY,
             **getattr(self, "more_env", {}),
         }
         super().setUp()
@@ -241,10 +242,23 @@ class ConnectionsTest(HubBotOpsTestCase):
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read() or b"{}"), ""
 
+    def session(self) -> str:
+        """A web session, which the hub token buys. It proves nobody."""
+        return self.send("POST", "/api/auth/session", {"Authorization": f"Bearer {TOKEN}"}, {})[2].split(";")[0]
+
+    def prove(self, cookie: str, key: str = ADMIN_KEY) -> tuple[int, Any, str]:
+        """The owner gives the vault's admin key at the page."""
+        web = {"Cookie": cookie, "Origin": self.base}
+        status, answer, _ = self.send("POST", "/api/vault/unlock", web, {"admin_key": key})
+        return self.send("POST", "/api/connections/owner", {**web, "X-Vault-Admin-Token": answer["token"] if status == 200 else key}, {})
+
     def web(self, method: str, path: str = "", body: Any = None) -> tuple[int, Any]:
-        """From the signed-in web page."""
+        """From the web page, where the owner proved once who it is."""
         if not getattr(self, "cookie", ""):
-            self.cookie = self.send("POST", "/api/auth/session", {"Authorization": f"Bearer {TOKEN}"}, {})[2].split(";")[0]
+            cookie = self.session()
+            status, answer, proof = self.prove(cookie)
+            self.assertEqual(status, 200, answer)
+            self.cookie = f"{cookie}; {proof.split(';')[0]}"
         return self.send(method, f"/api/connections{path}", {"Cookie": self.cookie, "Origin": self.base}, body)[:2]
 
     def come_back(self, **query: str) -> tuple[int, str]:
@@ -292,6 +306,9 @@ class ConnectionsTest(HubBotOpsTestCase):
     def hubbot(self, tool: str, arguments: Any = None, grant: str | None = None, **more: Any) -> Any:
         headers = {"Authorization": f"Bearer {TOKEN}", "X-Connection-Grant": self.grant() if grant is None else grant}
         body = {"connection": "notes", "tool": tool, "arguments": arguments or {}, **more}
+        if body.get("change"):
+            # What the card was about.
+            body["identity"] = self.send("GET", f"/api/hubbot/internal/connections?connection={body['connection']}&tool={tool}", headers, None)[1].get("identity")
         status, answer, _ = self.send("POST", "/api/hubbot/internal/connections/call", headers, body)
         self.assertEqual(status, 200, answer)
         return answer
@@ -367,8 +384,41 @@ class ConnectionsTest(HubBotOpsTestCase):
         self.connect()
         for method, path, body in (("GET", "", None), ("POST", "/start", {"service": "notion"}), ("PATCH", "/notes", {"trusted": True}), ("DELETE", "/notes", None)):
             status, answer = self.request(method, f"/api/connections{path}", body)
-            self.assertEqual((status, answer["error"]), (403, "human_only"), path)
+            self.assertEqual((status, answer["error"]), (403, "owner_proof_needed"), path)
         self.assertEqual(len(self.web("GET")[1]["connections"]), 1)
+
+    def test_the_hub_token_buys_a_web_session_but_not_the_owners_place(self) -> None:
+        """A hub with no sign-in in front of it, and a bot that holds the hub token."""
+        self.connect()
+        self.web("PATCH", "/notes", {"trusted": True})
+        session = self.session()
+        bot = {"Cookie": session, "Origin": self.base}
+        # The session itself is good for everything else.
+        self.assertEqual(self.send("GET", "/api/snapshot", bot, None)[0], 200)
+        for method, path, body in (("GET", "", None), ("POST", "/start", {"url": f"{self.service.url}/open/mcp"}), ("PATCH", "", {"for_hub_token": True}),
+                                   ("PATCH", "/notes", {"changes": True}), ("DELETE", "/notes", None)):
+            status, answer, _ = self.send(method, f"/api/connections{path}", bot, body)
+            self.assertEqual((status, answer["error"]), (403, "owner_proof_needed"), (method, path))
+        self.assertEqual(self.hubbot("find_notes", {"query": "x"}, grant=self.grant(bot))["error"], "sign_in_to_ask")
+        # Nothing it can think up proves more.
+        for proof in (self.send("POST", "/api/connections/owner", bot, {}), self.prove(session, TOKEN), self.prove(session, "a-wrong-admin-key")):
+            self.assertEqual((proof[0], proof[2]), (403, ""), proof)
+        for forged in ("x" * 43, session.split("=", 1)[1], ""):
+            self.assertEqual(self.send("GET", "/api/connections", {**bot, "Cookie": f"{session}; ohb_owner={forged}"}, None)[0], 403)
+        # The owner's browser keeps its place over a restart, and loses it on signing out.
+        self._stop_broker()
+        self._start_broker()
+        self.assertEqual(self.web("GET")[0], 200)
+        self.assertTrue(self.hubbot("find_notes", {"query": "x"})["ok"])
+        self.assertEqual(self.send("DELETE", "/api/auth/session", {"Cookie": self.cookie, "Origin": self.base}, None)[0], 200)
+        self.assertEqual(self.web("GET")[1]["error"], "owner_proof_needed")
+        # Another admin key ends every browser's place.
+        self.cookie = ""
+        self.assertEqual(self.web("GET")[0], 200)
+        self._stop_broker()
+        self.env["CLAUDE_PEERS_VAULT_ADMIN_KEY"] = "another-admin-key-for-tests"
+        self._start_broker()
+        self.assertEqual(self.web("GET")[1]["error"], "owner_proof_needed")
 
     def test_disconnecting_forgets_everything_and_tells_the_service(self) -> None:
         self.connect()
@@ -441,7 +491,8 @@ class ConnectionsTest(HubBotOpsTestCase):
         self.assertNotIn("tools/call", [body["method"] for body in self.service.to("/mcp")])
         status, token = self.request("POST", f"/api/peers/{self.person}/tokens", {"label": "phone"})
         self.assertIn(status, (200, 201), token)
-        self.assertTrue(self.hubbot("find_notes", {"query": "x"}, grant=self.grant({"Authorization": f"Bearer {token['token']}"}))["ok"])
+        # The hub token made that one too, in the owner's name.
+        self.assertEqual(self.hubbot("find_notes", {"query": "x"}, grant=self.grant({"Authorization": f"Bearer {token['token']}"}))["error"], "sign_in_to_ask")
         # The owner may let such apps in.
         self.assertIs(self.web("GET")[1]["for_hub_token"], False)
         self.assertEqual(self.send("PATCH", "/api/connections", hub, {"for_hub_token": True})[0], 403)
@@ -482,15 +533,19 @@ class ConnectionsTest(HubBotOpsTestCase):
         hub, bot = {"Authorization": f"Bearer {TOKEN}"}, self.create_peer("Bot")
         token = self.request("POST", f"/api/peers/{bot}/tokens", {"label": "bot"})[1]["token"]
         itself, other = {**hub, "X-HubBot-Runtime": "1"}, {"Authorization": f"Bearer {token}"}
+        session = {"Cookie": self.session(), "Origin": self.base}
         for who, method, where, body in (
+            (hub, "GET", "/api/messages?limit=50", None), (hub, "GET", "/api/rooms/direct:hubbot/messages", None), (hub, "GET", "/api/snapshot", None),
+            (session, "GET", "/api/messages?limit=50", None), (session, "GET", "/api/snapshot", None),
             (itself, "GET", "/api/messages?limit=50", None), (itself, "GET", "/api/rooms/direct:hubbot/messages", None), (itself, "GET", "/api/rooms/direct:hubbot/messages?since_id=0", None),
             (itself, "GET", "/api/snapshot", None), (itself, "GET", f"/api/hubbot/rooms/search?q={urllib.parse.quote("정리하면")}", None),
             (itself, "GET", "/api/hubbot/internal/request-thread?room_id=direct:hubbot", None), (itself, "GET", "/api/hubbot/internal/context", None),
             (hub, "POST", "/list-room-messages", {"room_id": "direct:hubbot"}), (other, "GET", "/api/rooms/direct:hubbot/messages", None), (other, "GET", "/api/messages?limit=50", None)):
             status, said, _ = self.send(method, where, who, body)
             self.assertNotIn(SECRET, json.dumps(said, ensure_ascii=False), where)
-            if who is itself or who is hub:
+            if who is not other:
                 self.assertEqual(status, 200, (where, said))
+        self.assertIn(SECRET, json.dumps(self.send("GET", "/api/snapshot", {"Cookie": self.cookie}, None)[1], ensure_ascii=False))
         # Nor does any other table: a reader written later finds nothing either.
         with closing(sqlite3.connect(self.db_path)) as db:
             held = [name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%fts%'")
@@ -500,6 +555,33 @@ class ConnectionsTest(HubBotOpsTestCase):
             # It goes when the message goes.
             db.execute("DELETE FROM messages WHERE id = ?", (answer,))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM hubbot_outside_words").fetchone(), (0,))
+
+    def test_only_the_persons_streams_carry_what_hubbot_read(self) -> None:
+        self.web("GET")
+        hub = {"Authorization": f"Bearer {TOKEN}"}
+        heard: dict[tuple[str, bool], list[bytes]] = {}
+        for mode in ("", "delta", "alerts"):
+            for owner in (True, False):
+                said = heard[mode, owner] = []
+                stream = urllib.request.urlopen(urllib.request.Request(f"{self.base}/api/stream?mode={mode}", headers={"Cookie": self.cookie} if owner else hub), timeout=20)
+                self.addCleanup(stream.close)
+
+                def listen(stream: Any = stream, said: list[bytes] = said) -> None:
+                    try:
+                        while line := stream.readline():
+                            said.append(line)
+                    except (OSError, ValueError, AttributeError):
+                        pass
+
+                threading.Thread(target=listen, daemon=True).start()
+        self.read_and_tell()
+        last = self.turn("고마워요, 이제 됐습니다. 다음에 또 부탁할게요")["text"]
+        for (mode, owner), lines in heard.items():
+            text = lambda lines=lines: b"".join(lines).decode()
+            if mode != "alerts":
+                self.wait(lambda text=text: last in text())
+            # Only some of HubBot's messages ring.
+            self.assertEqual(SECRET in text(), owner and mode != "alerts", (mode, owner))
 
     def test_no_later_turn_takes_what_was_read_for_hubbots_own_words(self) -> None:
         answer = self.read_and_tell()

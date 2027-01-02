@@ -64,6 +64,7 @@ pub(super) fn parse(name: &str, args: &Value) -> Result<HubBotAction, String> {
         tool,
         arguments,
         account: None,
+        identity: None,
         hard_to_undo: false,
     })
 }
@@ -153,8 +154,10 @@ pub(super) fn preview(action: &HubBotAction) -> Vec<String> {
 }
 
 /// Checks a change against the live connection and writes on the action whose
-/// account it is, so that the card names it. The run after the person's yes
-/// comes through here too: an account that changed meanwhile stops it.
+/// account it is, so that the card names it, and which connection and tool the
+/// hub means by that. The run after the person's yes comes through here too:
+/// what was signed in anew, switched or replaced meanwhile stops it, and the
+/// hub looks once more right before it sends.
 pub(super) async fn preflight(
     action: &mut HubBotAction,
     ctx: &BrokerContext,
@@ -165,6 +168,7 @@ pub(super) async fn preflight(
         tool,
         arguments,
         account,
+        identity,
         hard_to_undo,
     } = action
     else {
@@ -214,12 +218,17 @@ pub(super) async fn preflight(
     if !text("account").is_empty() {
         whose = format!("{whose} ({})", text("account"));
     }
-    if account.as_ref().is_some_and(|named| *named != whose) {
+    let meant = text("identity");
+    if meant.is_empty()
+        || account.is_some() && identity.as_deref() != Some(meant)
+        || account.as_ref().is_some_and(|named| *named != whose)
+    {
         return Some(
-            "⛔ 카드를 올린 뒤에 연결된 계정이 바뀌어 실행하지 않았습니다. 다시 부탁해 주세요."
+            "⛔ 카드를 올린 뒤에 연결이나 그 도구가 바뀌어 실행하지 않았습니다. 다시 부탁해 주세요."
                 .to_owned(),
         );
     }
+    *identity = Some(meant.to_owned());
     *account = Some(whose);
     *hard_to_undo = found.get("hard_to_undo").and_then(Value::as_bool) == Some(true);
     *connection = text("connection").to_owned();
@@ -313,8 +322,11 @@ pub(super) async fn execute(
             {
                 Ok(mut answer) if ok(&answer) => {
                     // What a tool says of itself is the service's text as well.
-                    if tool.is_some() {
-                        answer["notice"] = json!(OUTSIDE);
+                    if let Some(map) = answer.as_object_mut()
+                        && tool.is_some()
+                    {
+                        map.remove("identity");
+                        map.insert("notice".to_owned(), json!(OUTSIDE));
                     }
                     ActionExecutionResult::success("연결된 서비스를 확인했습니다.", answer)
                 }
@@ -333,7 +345,7 @@ pub(super) async fn execute(
             }
             let offset = offset.unwrap_or_default();
             match broker
-                .call_connection(grant, connection, tool, arguments, offset, false)
+                .call_connection(grant, connection, tool, arguments, offset, None)
                 .await
             {
                 Ok(answer) if ok(&answer) => page(&answer, offset),
@@ -345,9 +357,17 @@ pub(super) async fn execute(
             connection,
             tool,
             arguments,
+            identity,
             ..
         } => match broker
-            .call_connection(grant, connection, tool, arguments, 0, true)
+            .call_connection(
+                grant,
+                connection,
+                tool,
+                arguments,
+                0,
+                Some(identity.as_deref().unwrap_or_default()),
+            )
             .await
         {
             Ok(answer) if ok(&answer) => {

@@ -8,8 +8,8 @@
 use crate::bot_identity;
 use crate::broker_client::{
     BrokerClient, BrokerContext, BrokerError, CreateDecisionCardRequest, CustomSkillWriteOutcome,
-    DecideApprovalRequest, LedgerSearchQuery, ManualNoteWriteOutcome, OutreachOrigin,
-    WebFetchOutcome, WebFetchResult, ledger_ids_param,
+    DecideApprovalRequest, HubBotPostOptions, LedgerSearchQuery, ManualNoteWriteOutcome,
+    OutreachOrigin, WebFetchOutcome, WebFetchResult, ledger_ids_param,
 };
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::live_turn::TurnLiveTelemetry;
@@ -421,6 +421,10 @@ pub enum HubBotAction {
         /// Whose account it is, as the hub said before the card went up.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<String>,
+        /// Which connection and tool the card is about, in the hub's own mark.
+        /// A call for anything else is refused, whatever the names say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         hard_to_undo: bool,
     },

@@ -80,8 +80,8 @@ interface Started {
   parts: { key: string; label: string; url: string }[];
   name: string;
   changes: boolean;
-  /** The connection this sign-in renews. */
-  id: string;
+  /** The connection this sign-in renews, as it was when the owner set out. */
+  renews: Row | null;
 }
 
 export interface ConnectorsDeps {
@@ -259,6 +259,14 @@ export function createConnectors(deps: ConnectorsDeps) {
   const servicePart = (one: Row, key: string): ServicePart | null => find(one.service)?.parts.find((part) => part.key === key) ?? null;
   const isRead = (one: Row, tool: RemoteTool) => tool.read_only && (find(one.service) !== null || one.trusted === 1);
 
+  /**
+   * The very thing a card shows: this connection since its last sign-in, this
+   * address, and this tool with what it takes. The id alone could be another
+   * connection's by the time the owner says yes.
+   */
+  const identity = (one: Row, part: Part, tool: RemoteTool) =>
+    sha256(JSON.stringify([one.id, one.revision, part.key, part.url, tool.name, tool.schema, tool.read_only, tool.destructive]));
+
   const offered = (one: Row, part: Part) => part.tools.filter((tool) => !servicePart(one, part.key)?.without?.includes(tool.name));
   const usable = (one: Row, part: Part) => offered(one, part).filter((tool) => one.changes === 1 || isRead(one, tool));
 
@@ -318,6 +326,8 @@ export function createConnectors(deps: ConnectorsDeps) {
   }
 
   async function token(one: Row, fresh = false): Promise<string> {
+    // What the vault holds under this name may be a newer connection's by now.
+    if (!isSame(one)) throw changedMeanwhile();
     if (one.auth === "none") return "";
     if (one.auth === "key") return deps.vault.use(secretName(one.id, "key"), "hubbot-connection");
     if (one.needs_sign_in === 1) throw new SignInNeeded("", false);
@@ -492,6 +502,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         if (!KEY.test(key)) throw new ConnectorError(400, "invalid_key", "접근 키의 형식이 올바르지 않습니다.");
         const seen = await look(parts[0]!, key, undefined);
         if (seen.problem) throw new ConnectorError(422, "not_connected", seen.problem);
+        if (old && !isSame(old)) throw changedMeanwhile();
         const id = old?.id ?? freeId(name);
         db.transaction(() => {
           deps.vault.store(secretName(id, "key"), `${name} 접근 키 (허브봇 연결)`, key);
@@ -552,7 +563,7 @@ export function createConnectors(deps: ConnectorsDeps) {
       for (const [hash, one] of started) if (one.until < now()) started.delete(hash);
       while (started.size >= MAX_STARTED) started.delete(started.keys().next().value!);
       const hash = sha256(state);
-      started.set(hash, { hash, until: now() + START_MS, verifier, secret: client.secret, redirect, signIn, service, parts, name, changes, id: old?.id ?? "" });
+      started.set(hash, { hash, until: now() + START_MS, verifier, secret: client.secret, redirect, signIn, service, parts, name, changes, renews: old });
       return { open: address };
     },
 
@@ -574,6 +585,12 @@ export function createConnectors(deps: ConnectorsDeps) {
       }
       const code = query.get("code") ?? "";
       if (!code || code.length > 4_096) throw expired;
+      // Another sign-in came first, or the connection is gone, maybe with a new
+      // one under its name. A late answer puts nothing in its place.
+      const stillThere = () => {
+        if (one.renews && !isSame(one.renews)) throw new ConnectorError(409, "connection_changed", "그사이 연결이 바뀌거나 지워졌습니다. 필요하시면 다시 로그인해 주세요.");
+      };
+      stillThere();
       const tokens = await signIns.trade(one.signIn, one.secret, code, one.verifier, one.redirect, now());
       const granted = new Set(tokens.scope.split(/\s+/));
       const parts = await Promise.all(one.parts.map(async (part): Promise<Part> => {
@@ -583,12 +600,11 @@ export function createConnectors(deps: ConnectorsDeps) {
         return await look(part, tokens.access, one.service?.parts.find((other) => other.key === part.key)?.check);
       }));
       if (parts.every((part) => part.problem)) throw new ConnectorError(502, "not_connected", parts[0]!.problem);
-      if (one.id && !row(one.id)) throw new ConnectorError(409, "connection_changed", "그사이 연결이 지워졌습니다. 다시 연결해 주세요.");
-      const before = one.id ? row(one.id) : null;
-      if (before && before.account && tokens.account && before.account !== tokens.account) {
-        throw new ConnectorError(409, "other_account", `이 연결은 ${before.account} 계정의 것입니다. 다른 계정은 새로 연결해 주세요.`);
+      stillThere();
+      if (one.renews?.account && tokens.account && one.renews.account !== tokens.account) {
+        throw new ConnectorError(409, "other_account", `이 연결은 ${one.renews.account} 계정의 것입니다. 다른 계정은 새로 연결해 주세요.`);
       }
-      const id = one.id || freeId(one.service?.id ?? one.name);
+      const id = one.renews?.id ?? freeId(one.service?.id ?? one.name);
       db.transaction(() => {
         if (one.secret) deps.vault.store(secretName(id, "client"), `${one.name} 클라이언트 보안 비밀 (허브봇 연결)`, one.secret);
         else deps.vault.remove(secretName(id, "client"));
@@ -652,6 +668,8 @@ export function createConnectors(deps: ConnectorsDeps) {
           name: one.name,
           part: part.label,
           account: one.account,
+          // For a change: the card keeps it, and the call has to bring it along.
+          identity: identity(one, part, tool),
           hard_to_undo: tool.destructive,
           does: tool.description,
           arguments: tool.schema,
@@ -688,7 +706,7 @@ export function createConnectors(deps: ConnectorsDeps) {
 
     /**
      * One call for HubBot. `change` says that the owner said yes to exactly this
-     * on a card. `stillAsked` throws once the turn may not call any more.
+     * on a card, and `identity` what the card was about. `stillAsked` throws once the turn may not call any more.
      */
     async call(body: Record<string, unknown>, turn = NO_READS(), stillAsked: () => void = () => {}): Promise<Record<string, unknown>> {
       const one = mustHave(body.connection);
@@ -701,6 +719,10 @@ export function createConnectors(deps: ConnectorsDeps) {
       const asChange = body.change === true;
       if (read === asChange) {
         throw new ConnectorError(409, read ? "is_a_read" : "is_a_change", read ? "읽기만 하는 도구입니다. read_connection으로 부르세요." : "무언가를 바꾸는 도구입니다. change_connection으로 부르면 확인 카드가 올라갑니다.");
+      }
+      const shownOnCard = identity(one, part, tool);
+      if (!read && body.identity !== shownOnCard) {
+        throw new ConnectorError(409, "connection_changed", "카드를 올린 뒤에 연결이나 그 도구가 바뀌어 실행하지 않았습니다. 다시 부탁해 주세요.");
       }
       // The arguments of a read go out as well. Text in a mail must not get them
       // to a server that the owner added by its address.
@@ -723,7 +745,8 @@ export function createConnectors(deps: ConnectorsDeps) {
           const current = row(one.id);
           if (!current || current.revision !== one.revision) throw changedMeanwhile();
           const again = pick(current, fullName(partsOf(current), part, tool.name));
-          if (again.part.url !== part.url || isRead(current, again.tool) !== read || (sent && !read)) throw changedMeanwhile();
+          if (again.part.url !== part.url || isRead(current, again.tool) !== read) throw changedMeanwhile();
+          if (!read && (sent || identity(current, again.part, again.tool) !== shownOnCard)) throw changedMeanwhile();
           sent = true;
         };
         const result = await withToken(

@@ -43,8 +43,9 @@ const google = { id: 'google', name: 'Google', about: { ko: '메일', en: '' }, 
 const notion = { id: 'notion', name: 'Notion', about: { ko: '페이지', en: '' }, own_client: null, parts: [{ key: 'notion', label: { ko: 'Notion', en: 'Notion' } }] };
 let hub = { connections: [], services: [google, notion], return_address: 'https://hub.example/connections/callback', vault_problem: '' };
 let answer = () => ({});
-const hubBotOptionalGet = async () => hub;
-async function api(path, options) { calls.push([options.method, path, options.body ? JSON.parse(options.body) : null]); return answer(path, options); }
+const hubBotOptionalGet = async () => { if (unproven) refuse('owner_proof_needed', 'Only the owner'); return hub; };
+let unproven = false, adminKey = null; const ensureVaultAdminUnlocked = async () => adminKey;
+async function api(path, options) { calls.push([options.method, path, options.body ? JSON.parse(options.body) : null, ...(options.headers ? [options.headers] : [])]); return answer(path, options); }
 const refuse = (code, message) => { throw Object.assign(new Error('HTTP 409 · ' + message), { code }); };
 const button = (host, words) => page['hubbotConnections' + host].all(kid => kid.tag === 'button' && kid.textContent === words)[0];
 const inputs = host => page['hubbotConnections' + host].all(kid => kid.tag === 'input');
@@ -138,6 +139,24 @@ out.calls = calls; out.went = went; out.said = said;""")
         self.assertEqual(out["went"], ["https://accounts.google.com/more"])
         # Said plainly when the service could not be told.
         self.assertIn("그 서비스의 설정에서도", out["said"])
+
+    def test_the_owner_shows_once_who_it_is(self) -> None:
+        out = run("""
+await loadHubBotConnections(); button('Add', 'Google').fire('click');
+unproven = true; await loadHubBotConnections();
+out.shown = [page.hubbotConnectionsSection.hidden, page.hubbotConnectionsForm.hidden, page.hubbotConnectionsAdd.kids.map(kid => kid.textContent)];
+out.hint = page.hubbotConnectionsHint.textContent;
+button('Add', '본인 확인').fire('click'); await wait(); out.closed = [calls.length, button('Add', '본인 확인').disabled];
+adminKey = 'session'; answer = () => refuse('vault_human_auth_required', '아닙니다');
+button('Add', '본인 확인').fire('click'); await wait(); out.refused = [said, went.length];
+answer = () => ({ ok: true }); button('Add', '본인 확인').fire('click'); await wait();
+out.calls = calls; out.went = went;""")
+        self.assertEqual(out["shown"], [False, True, ["본인 확인"]])
+        self.assertIn("볼트 관리자 키", out["hint"])
+        self.assertEqual((out["closed"], out["refused"]), ([0, False], ["아닙니다", 0]))
+        self.assertEqual(out["calls"], [["POST", "/api/connections/owner", {}, {"X-Vault-Admin-Token": "session"}]] * 2)
+        # The page opens anew on this box: the chat was loaded for someone unknown.
+        self.assertEqual(out["went"], ["/?settings=connections"])
 
     def test_nothing_can_be_added_without_the_vault_and_an_old_hub_shows_nothing(self) -> None:
         out = run("""
