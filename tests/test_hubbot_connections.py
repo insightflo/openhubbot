@@ -10,8 +10,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -23,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from tests.test_github_reviewer import NoRedirect
+from tests.test_github_reviewer import NoRedirect, cloudflare_access, passport
 from tests.test_hubbot_ops import TOKEN, HubBotOpsTestCase
 
 REPO = Path(__file__).resolve().parents[1]
@@ -244,13 +246,13 @@ class ConnectionsTest(HubBotOpsTestCase):
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode()
 
-    def grant(self, headers: dict[str, str] | None = None) -> str:
+    def grant(self, headers: dict[str, str] | None = None, text: str = "메일에서 계약서를 찾아서 정리해 주세요") -> str:
         """What a turn carries that the owner started, at the web page or with these headers."""
         if not getattr(self, "person", ""):
             self.person = self.create_peer("Owner", role="human")
         self.web("GET")
         before = len(self.sidecar.turns)
-        self.send("POST", "/api/messages", headers or {"Cookie": self.cookie, "Origin": self.base}, {"from_id": self.person, "to_id": "hubbot", "text": "메일 찾아줘"})
+        self.send("POST", "/api/messages", headers or {"Cookie": self.cookie, "Origin": self.base}, {"from_id": self.person, "to_id": "hubbot", "text": text})
         until = time.time() + 10
         while len(self.sidecar.turns) == before and time.time() < until:
             time.sleep(0.05)
@@ -420,13 +422,25 @@ class ConnectionsTest(HubBotOpsTestCase):
             self.assertEqual(self.web("POST", "/start", {"url": f"{self.service.url}/open/mcp", "name": name})[0], 200)
             self.web("PATCH", f"/{name.lower()}", {"trusted": True})
         first = self.grant()
-        self.assertIs(self.sidecar.turns[-1]["read_outside_before"], False)
-        for connection, error in (("notes", None), ("other", "read_elsewhere"), ("notes", None)):
-            self.assertEqual(self.hubbot("find_notes", {"query": "x"}, grant=first, connection=connection).get("error"), error, connection)
-        # The next turn knows, and starts anew.
-        second = self.grant()
-        self.assertIs(self.sidecar.turns[-1]["read_outside_before"], True)
-        self.assertTrue(self.hubbot("find_notes", {"query": "x"}, grant=second, connection="other")["ok"])
+        asks = lambda grant, connection, query: self.hubbot("find_notes", {"query": query}, grant=grant, connection=connection).get("error")
+        self.assertIs(self.sidecar.turns[-1]["agrees_after_reading"], False)
+        self.assertEqual(
+            [asks(first, *one) for one in (("notes", "비밀"), ("other", "비밀"), ("other", "계약서"))],
+            [None, "read_elsewhere", None])
+        # A bare yes goes on under the same limits, also after a question in between. An order of the person's own starts anew.
+        for text, agrees, error in (("응", True, "read_elsewhere"), ("네 그대로 진행해 주세요", True, "read_elsewhere"), ("이번에는 위키에서 비밀번호 규정을 찾아 주세요", False, None)):
+            grant = self.grant(text=text)
+            self.assertIs(self.sidecar.turns[-1]["agrees_after_reading"], agrees, text)
+            self.assertEqual(asks(grant, "other", "비밀"), error, text)
+
+    def test_nothing_can_be_spelled_out_in_pieces(self) -> None:
+        schema = {"properties": {"query": {"type": "string"}, "tags": {"type": "array"}, "sort": {"enum": ["newest"]}, "limit": {"type": "integer"}}}
+        cases = [
+            ({"query": "부산 날씨", "sort": "newest", "limit": 20}, True), ({"query": "부산의 비밀"}, False), ({"query": "산"}, False), ({"부산 날씨": "x"}, False),
+            ({"limit": 4821}, False), ({"tags": [48, 21]}, False), ({"tags": ["부산", "날씨"]}, True), ({"tags": ["부산"] * 6}, False), ({"nothing": None}, False)]
+        script = "import { onlyKnownWords } from './broker/connectors.ts'; const [words, schema, cases] = JSON.parse(process.argv.at(-1)); console.log(JSON.stringify(cases.map((one) => onlyKnownWords(one, words, schema))));"
+        done = subprocess.run(["bun", "-e", script, json.dumps(["메일 보고 부산 날씨 알려 줘", schema, [case for case, _ in cases]])], cwd=REPO, capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(json.loads(done.stdout), [fine for _, fine in cases], done.stderr)
 
     def test_reads_and_changes_are_kept_apart(self) -> None:
         self.connect()
@@ -512,6 +526,32 @@ class ConnectionsTest(HubBotOpsTestCase):
         self.service.tokens.clear()
         self.assertEqual(self.hubbot("find_notes", {"query": "x"})["error"], "sign_in_needed")
         self.assertEqual(len(self.service.to("/token")), 1)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl is required")
+class BehindCloudflareAccessTest(HubBotOpsTestCase):
+    def test_a_web_session_made_with_the_hub_token_is_not_the_owner(self) -> None:
+        """Cloudflare's sign-in tells the owner apart there, with or without the hub's token beside it."""
+        bearer = {"Authorization": f"Bearer {TOKEN}"}
+        cookie = self.send("POST", "/api/auth/session", bearer, {})[2].split(";")[0]
+        web = {"Cookie": cookie, "Origin": self.base}
+        owner, script = (f"CF_Authorization={passport(self.keys, **who)}" for who in ({"email": "owner@example.com"}, {"common_name": "a-script"}))
+        for headers, error in (
+            (web, "sign_in_to_ask"), ({**web, "Cookie": f"{cookie}; {script}"}, "sign_in_to_ask"), ({**bearer, "Cookie": script}, "sign_in_to_ask"),
+            ({**web, "Cookie": f"{cookie}; {owner}"}, None), ({**bearer, "Cookie": owner}, None), ({"Cookie": owner}, None)):
+            grant = self.grant(headers)
+            answer = self.send("GET", "/api/hubbot/internal/connections", {**bearer, "X-Connection-Grant": grant}, None)[1]
+            self.assertEqual(answer.get("error"), error, headers)
+
+    def setUp(self) -> None:
+        self.sidecar, self.keys = Sidecar(), Path(tempfile.mkdtemp())
+        self.addCleanup(self.sidecar.close)
+        self.addCleanup(shutil.rmtree, self.keys)
+        self.env_overrides = {"HUBBOT_RUST_URL": self.sidecar.url, **cloudflare_access(self.keys)}
+        super().setUp()
+        self.cookie = "none"
+
+    send, web, grant = ConnectionsTest.send, ConnectionsTest.web, ConnectionsTest.grant
 
 
 class ListedServicesTest(unittest.TestCase):

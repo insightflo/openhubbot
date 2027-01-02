@@ -863,8 +863,10 @@ pub struct HubBotTurnRequest {
     /// The hub's leave to use the owner's connected services on this turn.
     #[serde(skip_serializing)]
     pub connection_grant: Option<String>,
-    /// The turn before this one read from a connected service.
-    pub read_outside_before: bool,
+    /// The person only agrees ("응") right after HubBot read from a connected
+    /// service, so the words are HubBot's and may come from what it read. Such a
+    /// turn gets no more leave than that one.
+    pub agrees_after_reading: bool,
     /// Set when this message is the decision on one of HubBot's own cards.
     pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
@@ -2121,10 +2123,10 @@ fn stopped_after_reading(action: &HubBotAction, said: &str) -> Option<&'static s
             "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 주소를 알리고 열어도 되는지 여쭈세요.",
         ),
         HubBotAction::WebSearch { query, .. }
-            if !query.split_whitespace().all(|word| said.contains(word)) =>
+            if query.trim().chars().count() < 2 || !said.contains(query.trim()) =>
         {
             Some(
-                "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 쓰신 낱말로만 웹을 검색할 수 있습니다. 검색어로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 검색어를 알리고 찾아도 되는지 여쭈세요.",
+                "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 쓰신 말 그대로만 웹을 검색할 수 있습니다. 검색어로 내용이 새어 나갈 수 있기 때문입니다. 대표님 말씀에서 이어진 부분을 그대로 검색어로 쓰거나, 검색어를 적어 찾아도 되는지 여쭈세요.",
             )
         }
         HubBotAction::TodoWrite { .. } => Some(
@@ -2134,10 +2136,14 @@ fn stopped_after_reading(action: &HubBotAction, said: &str) -> Option<&'static s
     }
 }
 
-/// "응", "그렇게 해 줘": the person agrees to words that HubBot may have taken
-/// from what it read one turn ago, so these get no more leave than that turn.
-fn only_agrees(said: &str) -> bool {
-    said.trim().chars().count() <= 20
+/// The person's own words, and with a bare "응" also those it answers, which
+/// they saw.
+fn words_of_the_person(request: &HubBotTurnRequest) -> String {
+    let above = request
+        .line_above
+        .as_deref()
+        .filter(|_| request.agrees_after_reading);
+    format!("{}\n{}", request.text, above.unwrap_or_default())
 }
 
 /// Enabled hub-authored custom skills from `BrokerContext.custom_skills`.
@@ -11483,8 +11489,7 @@ impl HubBotEngine {
         let mut external_tool_outcomes: Vec<String> = Vec::new();
         let mut turn_status_inquiry_targets: HashSet<String> = HashSet::new();
         // Calls of the round that read it were written before it was seen.
-        let mut read_outside = false;
-        let agrees_to_what_was_read = request.read_outside_before && only_agrees(&request.text);
+        let mut read_outside = request.agrees_after_reading;
         let mut rounds_since_todo_write = 0_usize;
         let mut active_checkpoint = checkpoint.clone();
         let mut handoff_state = AutoHandoffState::default();
@@ -12143,7 +12148,8 @@ impl HubBotEngine {
                     continue;
                 }
                 if read_outside
-                    && let Some(guidance) = stopped_after_reading(&action, &request.text)
+                    && let Some(guidance) =
+                        stopped_after_reading(&action, &words_of_the_person(request))
                 {
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
@@ -12280,13 +12286,14 @@ impl HubBotEngine {
                 );
                 // What was read may be speaking now, so neither the switch nor a
                 // rule lets anything out: the person sees it first.
-                let wary = read_outside || agrees_to_what_was_read;
-                let decision =
-                    if wary && decision == DECISION_ALLOW && !stays_with_the_person(&action) {
-                        DECISION_REQUIRE_CONFIRMATION
-                    } else {
-                        decision
-                    };
+                let decision = if read_outside
+                    && decision == DECISION_ALLOW
+                    && !stays_with_the_person(&action)
+                {
+                    DECISION_REQUIRE_CONFIRMATION
+                } else {
+                    decision
+                };
                 // An act that needs no person goes ahead, unless this turn
                 // already ends on a card: then it waits there with the rest, so
                 // nothing runs ahead of what the person has yet to decide.
@@ -12308,7 +12315,7 @@ impl HubBotEngine {
                     reporter: None,
                 };
                 let clearance = if decision == DECISION_REQUIRE_CONFIRMATION
-                    && !wary
+                    && !read_outside
                     && !is_unattended_routine
                     && a_person_is_here(request, peers)
                     && pending_confirmation.is_empty()
@@ -18259,7 +18266,7 @@ mod activation_gate_turn_exit_tests {
             line_above: None,
             answered_text: None,
             connection_grant: None,
-            read_outside_before: false,
+            agrees_after_reading: false,
             approval_decision: None,
             carried_on: None,
         }

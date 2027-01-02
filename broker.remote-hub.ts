@@ -119,7 +119,7 @@ import {
 import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
-import { createConnectors } from "./broker/connectors";
+import { createConnectors, type TurnReads } from "./broker/connectors";
 import { ConnectorError, createSend, mayOpen } from "./broker/mcp_client";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
 import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
@@ -5379,7 +5379,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   const roomId = hubBotTopicScopeRoomId(input.scopeRoomId) ?? HUBBOT_ROOM_ID;
   const turn = beginHubBotTurn(roomId);
   const done = beginHubBotWork("요청을 분석하고 있어요…");
-  const leave = connectionGrant(input.asker, input.userMessageId, roomId);
+  const leave = connectionGrant(input.asker, input.text, input.userMessageId, roomId);
   let goesOn = false;
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
@@ -28968,11 +28968,13 @@ const CONNECTIONS_FOR_HUB_TOKEN = "connections_for_hub_token";
 
 async function askerOf(req: Request): Promise<Asker> {
   const caller = requestCaller(req);
-  const source = requestAuthSources.get(req);
-  if (!HUB_TOKEN || source === "cookie" || (caller?.kind === "peer" && caller.role === "human")) return "owner";
-  // The phone app may send the hub token along with its own Cloudflare sign-in. A service token names no person.
-  const user = source === "cf_access" || extractCfJwt(req) ? await verifyCloudflareAccess(req) : null;
-  return user?.includes("@") ? "owner" : "hub_token";
+  if (!HUB_TOKEN || (caller?.kind === "peer" && caller.role === "human")) return "owner";
+  // Cloudflare's sign-in names a person, which a service token does not. Where
+  // there is one, it is the proof: the hub token buys a web session by itself.
+  if (CF_ACCESS_TEAM_DOMAIN && CF_ACCESS_AUD) {
+    return extractCfJwt(req) && (await verifyCloudflareAccess(req))?.includes("@") ? "owner" : "hub_token";
+  }
+  return requestAuthSources.get(req) === "cookie" ? "owner" : "hub_token";
 }
 
 /**
@@ -28980,22 +28982,38 @@ async function askerOf(req: Request): Promise<Asker> {
  * hub make a call to a connected service. So neither a routine, nor a job, nor
  * a bot that writes in the owner's name gets at the owner's mail.
  */
-type ConnectionGrant = { until: number; asker: Asker; /** Connections this turn has read from. */ read: Set<string> };
+type ConnectionGrant = TurnReads & { until: number; asker: Asker };
 const CONNECTION_GRANT_MS = 30 * 60_000;
 const MAX_CONNECTION_GRANTS = 50;
 const connectionGrants = new Map<string, ConnectionGrant>();
 let lastConnectionGrant: ConnectionGrant | null = null;
 const grantKey = (grant: string) => createHash("sha256").update(grant).digest("hex");
 
-function connectionGrant(asker: Asker | undefined, messageId: number, roomId: string): { connection_grant: string | null; read_outside_before: boolean } {
-  if (!asker || roomId !== HUBBOT_ROOM_ID || !(messageId > 0)) return { connection_grant: null, read_outside_before: false };
+/**
+ * "응", "그래 그렇게 보내 줘", "알파한테": an answer that leaves the words to what
+ * HubBot said before. Those may come from a mail it read, so a turn like this
+ * goes on under the limits of the turn it answers.
+ */
+function leansOnHubBotsWords(said: string): boolean {
+  const text = said.trim();
+  return text.length <= 12 || (text.length <= 40 && /^(응|어|네|넵|넹|예|그래|좋아|오케이|ㅇㅇ|ㅇㅋ|ok|yes|yep|sure|맞|그렇게|그대로|그걸|그거|이대로|진행|계속|✅|👍)/i.test(text));
+}
+
+function connectionGrant(asker: Asker | undefined, said: string, messageId: number, roomId: string): { connection_grant: string | null; agrees_after_reading: boolean } {
+  if (!asker || roomId !== HUBBOT_ROOM_ID || !(messageId > 0)) return { connection_grant: null, agrees_after_reading: false };
   for (const [key, one] of connectionGrants) if (one.until <= Date.now()) connectionGrants.delete(key);
   while (connectionGrants.size >= MAX_CONNECTION_GRANTS) connectionGrants.delete(connectionGrants.keys().next().value!);
   const grant = randomBytes(24).toString("base64url");
-  const before = lastConnectionGrant;
-  lastConnectionGrant = { until: Date.now() + CONNECTION_GRANT_MS, asker, read: new Set() };
+  const before = lastConnectionGrant?.read;
+  const agrees = Boolean(before?.size) && leansOnHubBotsWords(said);
+  lastConnectionGrant = {
+    until: Date.now() + CONNECTION_GRANT_MS,
+    asker,
+    read: new Set(agrees ? before : []),
+    words: agrees ? `${said}\n${hubBotLineAbove(messageId, roomId) ?? ""}` : said,
+  };
   connectionGrants.set(grantKey(grant), lastConnectionGrant);
-  return { connection_grant: grant, read_outside_before: Boolean(before?.read.size) };
+  return { connection_grant: grant, agrees_after_reading: agrees };
 }
 
 /** HubBot's side. A refusal is an answer HubBot can work with, so it comes back as 200 with `ok: false`. */
@@ -29015,8 +29033,8 @@ async function handleHubBotConnections(req: Request, url: URL, call: boolean): P
   }
   try {
     const answer = call
-      ? await connectors.call(await readJsonObject(req), turn.read)
-      : await connectors.forHubBot({ connection: url.searchParams.get("connection") || undefined, tool: url.searchParams.get("tool") || undefined }, turn.read);
+      ? await connectors.call(await readJsonObject(req), turn)
+      : await connectors.forHubBot({ connection: url.searchParams.get("connection") || undefined, tool: url.searchParams.get("tool") || undefined }, turn);
     return Response.json({ ok: true, ...answer }, { headers });
   } catch (error) {
     if (error instanceof ConnectorError || error instanceof VaultHttpError) {

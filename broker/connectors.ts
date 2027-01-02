@@ -100,6 +100,10 @@ export interface ConnectorsDeps {
   now?: () => number;
 }
 
+/** What a turn of HubBot has read from so far, and the words its person wrote, or saw and said yes to. */
+export type TurnReads = { read: Set<string>; words: string };
+const NO_READS = (): TurnReads => ({ read: new Set(), words: "" });
+
 export type Connectors = ReturnType<typeof createConnectors>;
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -189,6 +193,25 @@ export function shortSchema(schema: Record<string, any>): unknown {
     break;
   }
   return short;
+}
+
+/**
+ * Whether these arguments carry nothing but words the person wrote or saw, what
+ * the tool's own schema names, switches, and plain small numbers. Few and whole,
+ * so that nothing can be spelled out in pieces.
+ */
+export function onlyKnownWords(args: Record<string, unknown>, words: string, schema: unknown): boolean {
+  const named = JSON.stringify(schema) ?? "";
+  let taken = 0;
+  const known = (text: string) => named.includes(JSON.stringify(text)) || (text.trim().length >= 2 && words.includes(text.trim()) && ++taken <= 5);
+  const fine = (value: unknown, top: boolean): boolean => {
+    if (value === null || typeof value === "boolean") return true;
+    if (typeof value === "number") return (top && Number.isInteger(value) && value >= 0 && value <= 100) || known(String(value));
+    if (typeof value === "string") return known(value);
+    if (Array.isArray(value)) return value.length <= 5 && value.every((one) => fine(one, false));
+    return Object.entries(value as Record<string, unknown>).every(([key, one]) => known(key) && fine(one, false));
+  };
+  return Object.entries(args).every(([key, value]) => known(key) && fine(value, true));
 }
 
 export function createConnectors(deps: ConnectorsDeps) {
@@ -612,12 +635,12 @@ export function createConnectors(deps: ConnectorsDeps) {
     // --- HubBot's side ----------------------------------------------------------
 
     /** What HubBot can use, or the details of one tool. */
-    async forHubBot(query: { connection?: string; tool?: string }, seen = new Set<string>()): Promise<Record<string, unknown>> {
+    async forHubBot(query: { connection?: string; tool?: string }, turn = NO_READS()): Promise<Record<string, unknown>> {
       if (query.tool) {
         const all = rows();
         const one = query.connection ? mustHave(query.connection) : all.length === 1 ? all[0]! : mustHave(undefined);
         const { part, tool } = pick(one, query.tool);
-        seen.add(one.id);
+        turn.read.add(one.id);
         return {
           connection: one.id,
           tool: fullName(partsOf(one), part, tool.name),
@@ -659,9 +682,9 @@ export function createConnectors(deps: ConnectorsDeps) {
 
     /**
      * One call for HubBot. `change` says that the owner said yes to exactly this
-     * on a card. `seen` holds what the same turn has read from already.
+     * on a card.
      */
-    async call(body: Record<string, unknown>, seen = new Set<string>()): Promise<Record<string, unknown>> {
+    async call(body: Record<string, unknown>, turn = NO_READS()): Promise<Record<string, unknown>> {
       const one = mustHave(body.connection);
       const { part, tool } = pick(one, body.tool);
       const args = body.arguments ?? {};
@@ -675,11 +698,11 @@ export function createConnectors(deps: ConnectorsDeps) {
       }
       // The arguments of a read go out as well. Text in a mail must not get them
       // to a server that the owner added by its address.
-      if (read && !find(one.service) && [...seen].some((id) => id !== one.id)) {
-        throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 대화 차례에는 ${one.name}에 물을 수 없습니다. 무엇을 찾을지 대표에게 말하고, 대표가 답하면 그때 물으세요.`);
+      if (read && !find(one.service) && [...turn.read].some((id) => id !== one.id) && !onlyKnownWords(args as Record<string, unknown>, turn.words, tool.schema)) {
+        throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 뒤라, ${one.name}에는 대표가 직접 쓴 말로만 물을 수 있습니다. 물어볼 말을 그대로 적어 대표에게 여쭈고, 좋다고 하면 그 말 그대로 물으세요.`);
       }
       // What a refusal says is the service's text as well, so this comes first.
-      if (read) seen.add(one.id);
+      if (read) turn.read.add(one.id);
       const offset = Number.isInteger(body.offset) && Number(body.offset) > 0 ? Number(body.offset) : 0;
       const key = `${one.id}\n${part.key}\n${tool.name}\n${written}`;
       for (const [old, { at }] of kept) if (now() - at > ANSWER_KEPT_MS) kept.delete(old);

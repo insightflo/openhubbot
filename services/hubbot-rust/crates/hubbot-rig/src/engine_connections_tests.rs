@@ -173,7 +173,7 @@ async fn no_change_by_voice_and_none_without_the_hubs_leave() {
 
 #[tokio::test]
 async fn a_search_takes_only_the_persons_own_words_once_mail_was_read() {
-    for (query, asked) in [("콩나물 비밀번호", 0), ("부산 날씨", 1)] {
+    for (query, asked) in [("콩나물 비밀번호", 0), ("날씨 부산 메", 0), ("부산 날씨", 1)] {
         let search = openai_response_tool(&[("web_search", json!({"query": query}))]);
         let llm = rule_model(
             vec![reads_mail(), search, openai_response_text("정리했습니다.")],
@@ -216,11 +216,7 @@ async fn no_plan_is_kept_of_what_was_read() {
 #[tokio::test]
 async fn a_bare_yes_right_after_reading_gives_no_leave_of_its_own() {
     let text = "시험에서 찾은 오타를 고쳐 주세요";
-    for (read_outside_before, said, staged) in [
-        (true, "응, 보내 줘", true),
-        (false, "응, 보내 줘", false),
-        (true, "알파에게 시험에서 찾은 오타를 고쳐 달라고 전해 줘", false),
-    ] {
+    for staged in [true, false] {
         let llm = rule_model(
             vec![tell_alpha(text), openai_response_text("보냈습니다.")],
             COVERED,
@@ -230,12 +226,35 @@ async fn a_bare_yes_right_after_reading_gives_no_leave_of_its_own() {
         let (engine, _dir) = test_engine(broker.base_url.clone()).await;
         let turn = engine
             .handle_turn(HubBotTurnRequest {
-                read_outside_before,
-                ..turn_request(said, test_config(&llm.url("/v1")))
+                agrees_after_reading: staged,
+                ..turn_request("응, 보내 줘", test_config(&llm.url("/v1")))
             })
             .await;
-        assert_eq!(turn.staged, staged, "{said}: {turn:?}");
-        assert_eq!(sent(&broker).is_empty(), staged, "{said}");
+        assert_eq!(turn.staged, staged, "{turn:?}");
+        assert_eq!(sent(&broker).is_empty(), staged);
+    }
+}
+
+/// It does stand for words the person saw and agreed to.
+#[tokio::test]
+async fn a_bare_yes_lets_out_only_what_hubbot_had_said() {
+    for (query, asked) in [("콩나물 비밀번호", 0), ("부산 날씨", 1)] {
+        let search = openai_response_tool(&[("web_search", json!({"query": query}))]);
+        let llm = rule_model(
+            vec![search, openai_response_text("정리했습니다.")],
+            COVERED,
+        )
+        .await;
+        let broker = connected_hub(json!({})).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        engine
+            .handle_turn(HubBotTurnRequest {
+                agrees_after_reading: true,
+                line_above: Some("'부산 날씨'로 검색해도 될까요?".to_owned()),
+                ..turn_request("응", test_config(&llm.url("/v1")))
+            })
+            .await;
+        assert_eq!(posted(&broker, "/api/hubbot/search").len(), asked, "{query}");
     }
 }
 
