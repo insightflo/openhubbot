@@ -40,7 +40,7 @@ TOOLS = [
 class Service:
     """`/mcp` signs in, `/old/mcp` takes a key and speaks the old way, `/open/mcp` asks nothing."""
 
-    def __init__(self) -> None:
+    def __init__(self, port: int = 0) -> None:
         self.asked: list[tuple[str, str, Any, dict[str, str]]] = []
         self.tokens: set[str] = set()
         self.count = 0
@@ -81,7 +81,7 @@ class Service:
 
             do_GET = do_POST = handle_any
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.host = f"127.0.0.1:{self.httpd.server_port}"
