@@ -208,13 +208,27 @@ class UnifiedPR542Tests(unittest.TestCase):
                 )
                 return int(cur.lastrowid)
 
-            # 1) Completed task #320 notice -> resolved_or_informational
-            m_done_task = add_msg(human_id, bot_online, "업무 #320 철회 및 후속 안내", 180, room_id="task:320")
-            # 2) Completed schedule #386 with 3 repeated past wakes -> ALL 3 resolved_or_informational
-            m_sched_wakes = [
-                add_msg("hubbot", bot_online, f"⏰ [예약 일정 깨우기 · 일정 #386] 시도 {i}", 150 - i * 10, room_id=f"direct:{bot_online}", trace={"schedule_id": 386})
-                for i in (1, 2, 3)
-            ]
+            # 1) Completed task #320 notice (authoritative task:320 room) -> resolved_or_informational
+            m_done_task = add_msg(human_id, bot_online, "업무 #320 철회 및 후속 안내", 360, room_id="task:320")
+            # 2) Completed schedule #386 with 3 repeated past wakes backed by authoritative
+            #    bot_schedule_wake_attempts (matching schedule_id, bot_id, room_id, message_id)
+            m_sched_wakes = []
+            for i in (1, 2, 3):
+                w_mins = 150 - i * 10
+                mid = add_msg(
+                    "hubbot",
+                    bot_online,
+                    f"⏰ [예약 일정 깨우기 · 일정 #386] 시도 {i}",
+                    w_mins,
+                    room_id=f"direct:{bot_online}",
+                    trace={"schedule_id": 386},
+                )
+                con.execute(
+                    """INSERT INTO bot_schedule_wake_attempts (schedule_id, bot_id, room_id, message_id, woken_at)
+                       VALUES (386, ?, ?, ?, ?)""",
+                    (bot_online, f"direct:{bot_online}", mid, _iso(now - timedelta(minutes=w_mins))),
+                )
+                m_sched_wakes.append(mid)
             # 3) Pure informational already-merged PR notice -> resolved_or_informational
             m_info_pr = add_msg("hubbot", bot_online, "[PR 머지 완료] #535 머지가 완료되었습니다.", 90, room_id=f"direct:{bot_online}")
             # 4) Offline bots important security/decision/test & routine -> ALL offline_waiting (preserved!)
@@ -290,6 +304,158 @@ class UnifiedPR542Tests(unittest.TestCase):
                 self.assertEqual(int(r["delivered"]), 0, f"Message #{r['id']} was forged to delivered=1!")
         finally:
             con.close()
+
+    def test_01b_provenance_negative_fixtures_zero_misclassification(self) -> None:
+        """Issue #544 P0: Raw text/untrusted metadata/open task+closed schedule/other-bot schedule/multi-ref MUST NEVER misclassify as resolved."""
+        now = datetime.now(timezone.utc)
+        now_s = _iso(now)
+        human_id = "ceo-prov"
+        bot_a = "bot-alpha"
+        bot_other = "bot-other"
+
+        con = self.broker.sql()
+        try:
+            _seed_peer(con, human_id, "대표님", "human", "online", now_s)
+            _seed_peer(con, bot_a, "알파", "worker", "online", now_s)
+            _seed_peer(con, bot_other, "오더봇", "worker", "online", now_s)
+
+            # Done task #320, open task #321
+            con.execute(
+                """INSERT INTO tasks (id, title, description, status, assignees_json, created_by, priority, created_at, updated_at, completed_at)
+                   VALUES (320, '과거 완료 업무', '', 'done', ?, ?, 'normal', ?, ?, ?)""",
+                (json.dumps([bot_a]), human_id, _iso(now - timedelta(hours=20)), _iso(now - timedelta(hours=10)), _iso(now - timedelta(hours=10))),
+            )
+            con.execute(
+                """INSERT INTO tasks (id, title, description, status, assignees_json, created_by, priority, created_at, updated_at)
+                   VALUES (321, '열린 핵심 업무', '', 'in_progress', ?, ?, 'high', ?, ?)""",
+                (json.dumps([bot_a]), human_id, _iso(now - timedelta(hours=6)), _iso(now - timedelta(hours=2))),
+            )
+            # Closed schedule #386 for bot_a with NO linked open task (positive control ONLY with wake_attempt)
+            con.execute(
+                """INSERT INTO bot_schedules (id, bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, created_at, updated_at)
+                   VALUES (386, ?, '운영', '종료 일정 #386', '', '', ?, 30, 'done', NULL, ?, ?)""",
+                (bot_a, _iso(now - timedelta(hours=8)), _iso(now - timedelta(hours=9)), _iso(now - timedelta(hours=6))),
+            )
+            # Closed schedule #387 for bot_a linked to OPEN task #321!
+            con.execute(
+                """INSERT INTO bot_schedules (id, bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, created_at, updated_at)
+                   VALUES (387, ?, '운영', '종료 일정 + 열린 업무 #321', '', '', ?, 30, 'done', 321, ?, ?)""",
+                (bot_a, _iso(now - timedelta(hours=7)), _iso(now - timedelta(hours=8)), _iso(now - timedelta(hours=5))),
+            )
+            # Closed schedule #388 owned by ANOTHER bot (bot_other)!
+            con.execute(
+                """INSERT INTO bot_schedules (id, bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, created_at, updated_at)
+                   VALUES (388, ?, '운영', '타 봇 종료 일정 #388', '', '', ?, 30, 'done', NULL, ?, ?)""",
+                (bot_other, _iso(now - timedelta(hours=7)), _iso(now - timedelta(hours=8)), _iso(now - timedelta(hours=5))),
+            )
+
+            def add_msg(text: str, mins_ago: float, *, room_id: str, trace: dict | None = None) -> int:
+                cur = con.execute(
+                    """INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, room_id, trace_json)
+                       VALUES (?, ?, ?, ?, 0, ?, 'peer', ?, ?)""",
+                    (
+                        human_id, bot_a, text, _iso(now - timedelta(minutes=mins_ago)),
+                        human_id, room_id, json.dumps(trace) if trace else None,
+                    ),
+                )
+                return int(cur.lastrowid)
+
+            # Negative Fixture 1a: New critical instruction citing past done task #320 in raw text (+ untrusted trace_json)
+            m_cite_done_critical = add_msg(
+                "[확인 필요] 지난 완료 업무 #320 참고해서 이번 배포 보안 점검 즉시 진행하세요",
+                90,
+                room_id=f"direct:{bot_a}",
+                trace={"task_id": 320, "informational": True},
+            )
+            # Negative Fixture 1b: Plain new instruction citing past done task #320 in direct DM (NO authoritative room/link)
+            m_cite_done_plain = add_msg(
+                "지난 업무 #320 결과를 기반으로 신규 보고서 초안 작성해 주세요",
+                85,
+                room_id=f"direct:{bot_a}",
+            )
+            # Negative Fixture 1c: Untrusted trace_json schedule_id without bot_schedule_wake_attempts provenance
+            m_untrusted_sched_trace = add_msg(
+                "일정 #386 참고해서 후속 배포 준비해 주세요",
+                82,
+                room_id=f"direct:{bot_a}",
+                trace={"schedule_id": 386},
+            )
+            # Negative Fixture 2: Active open task #321 + closed schedule #387 (even WITH real wake_attempt!)
+            m_open_task_closed_sched = add_msg(
+                "⏰ [예약 일정 깨우기 · 일정 #387] 업무 #321 점검",
+                80,
+                room_id=f"direct:{bot_a}",
+            )
+            con.execute(
+                """INSERT INTO bot_schedule_wake_attempts (schedule_id, bot_id, room_id, message_id, woken_at)
+                   VALUES (387, ?, ?, ?, ?)""",
+                (bot_a, f"direct:{bot_a}", m_open_task_closed_sched, _iso(now - timedelta(minutes=80))),
+            )
+            # Negative Fixture 3a: Another bot's closed schedule #388 in schedule:388 room sent to bot_a
+            m_other_bot_sched_room = add_msg(
+                "일정 #388 깨우기 전달",
+                75,
+                room_id="schedule:388",
+            )
+            # Negative Fixture 3b: Mismatched bot_schedule_wake_attempts (schedule #388 owned by bot_other)
+            m_other_bot_wake = add_msg(
+                "⏰ [예약 일정 깨우기 · 일정 #388]",
+                72,
+                room_id=f"direct:{bot_a}",
+            )
+            con.execute(
+                """INSERT INTO bot_schedule_wake_attempts (schedule_id, bot_id, room_id, message_id, woken_at)
+                   VALUES (388, ?, ?, ?, ?)""",
+                (bot_a, f"direct:{bot_a}", m_other_bot_wake, _iso(now - timedelta(minutes=72))),
+            )
+            # Negative Fixture 4a: Multi-ref inside authoritative task:320 room also referencing OPEN task #321
+            m_multi_ref_open = add_msg(
+                "업무 #320 마무리 및 후속 업무 #321 인계 내용입니다",
+                70,
+                room_id="task:320",
+            )
+            # Negative Fixture 4b: Multi-ref inside authoritative task:320 room also referencing UNKNOWN task #99999
+            m_multi_ref_unknown = add_msg(
+                "업무 #320 관련해서 미확인 업무 #99999 대조",
+                68,
+                room_id="task:320",
+            )
+            # Negative Fixture 4c: Post-completion follow-up ask inside task:320 sent AFTER completed_at (10h ago)
+            m_post_done_followup = add_msg(
+                "업무 #320 완료 후 회귀가 보이는데 다시 확인해 주세요",
+                65,
+                room_id="task:320",
+            )
+            # Positive control: exact tasks.source_message_id binding to closed task #320 (sent before completed_at)
+            m_auth_source_link = add_msg(
+                "업무 #320 초기 배정 안내",
+                700,
+                room_id=f"direct:{bot_a}",
+            )
+            con.execute("UPDATE tasks SET source_message_id = ? WHERE id = 320", (m_auth_source_link,))
+
+            con.commit()
+        finally:
+            con.close()
+
+        must_stay_actionable = sorted([
+            m_cite_done_critical,
+            m_cite_done_plain,
+            m_untrusted_sched_trace,
+            m_open_task_closed_sched,
+            m_other_bot_sched_room,
+            m_other_bot_wake,
+            m_multi_ref_open,
+            m_multi_ref_unknown,
+            m_post_done_followup,
+        ])
+
+        st, q = self.broker.req("GET", "/api/queues/bot-delivery?limit=200")
+        self.assertEqual(st, 200, q)
+        self.assertEqual(sorted(q["breakdown"]["actionable_pending"]["message_ids"]), must_stay_actionable, q["items"])
+        self.assertEqual(sorted(q["breakdown"]["resolved_or_informational"]["message_ids"]), [m_auth_source_link], q["items"])
+        self.assertEqual(q["counts"]["actionable_pending"], len(must_stay_actionable))
+        self.assertEqual(q["counts"]["resolved_or_informational"], 1)
 
     def test_02_oldest_wait_deterministic_tie_breaker_ignores_resolved(self) -> None:
         """Issue #545: Deterministic tie-breaker & resolved-item exclusion in oldest_wait."""
@@ -686,8 +852,13 @@ class UnifiedPR542Tests(unittest.TestCase):
             # Bot undelivered across all 4 classes
             m_bot_act = ins_msg(human_id, bot_a, "실제 조치 필요: 업무 #276 즉시 확인", 95, room="task:276")
             m_bot_off = ins_msg(human_id, bot_off, "[보안 확인] 오프라인 뮤즈0 중요 확인", 150, room=f"direct:{bot_off}")
-            m_bot_done = ins_msg(human_id, bot_a, "업무 #320 완료 안내", 240, room="task:320")
+            m_bot_done = ins_msg(human_id, bot_a, "업무 #320 완료 안내", 1500, room="task:320")
             m_bot_sched = ins_msg("hubbot", bot_a, "⏰ [예약 일정 깨우기 · 일정 #386]", 200, room=f"direct:{bot_a}")
+            con.execute(
+                """INSERT INTO bot_schedule_wake_attempts (schedule_id, bot_id, room_id, message_id, woken_at)
+                   VALUES (386, ?, ?, ?, ?)""",
+                (bot_a, f"direct:{bot_a}", m_bot_sched, _iso(now - timedelta(minutes=200))),
+            )
             m_bot_replied = ins_msg(human_id, bot_a, "답장했지만 ACK 미기록", 50, room=f"direct:{bot_a}")
             ins_msg(bot_a, human_id, "답장 완료!", 48, room=f"direct:{bot_a}", delivered=1, reply_to=m_bot_replied)
 
@@ -830,6 +1001,35 @@ ws.addEventListener('open', async () => {{
         '닫기 -> 경영 홈 복귀'
       );
 
+      // --- 3b. Item 6 (#546): Org '진행 N=3' (해커톤팀) -> org_detail in_progress filter applied & task list focused + Back ---
+      document.querySelector('button[data-exec-key="org-inprog:{org_two}"]').click();
+      await waitFor(() => !document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope="org"]')?.dataset.execTasksLoaded === 'true', 5000, 'org_two in_progress N=3 loaded');
+      const orgTwoIds = [...document.querySelectorAll('#execDetailSpace tr[data-exec-task-id]')].map(r => Number(r.dataset.execTaskId)).sort((a,b) => a-b);
+      const orgTwoTasksFocused = !!document.querySelector('#execDetailSpace [data-exec-section="tasks"].is-focused');
+      document.getElementById('execDetailBackBtn').click();
+      await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from org_two inprog');
+      rec(
+        '해커톤팀 진행 3 (#546: N>1)',
+        'in_progress 필터 [#183,#212,#265] + 업무 목록 포커스',
+        'rows=' + JSON.stringify(orgTwoIds) + ', tasksFocused=' + orgTwoTasksFocused,
+        JSON.stringify(orgTwoIds) === '[183,212,265]' && orgTwoTasksFocused,
+        '← 경영 홈 복귀'
+      );
+
+      // --- 3c. Item 6 (#546): Org '막힘 1' (해커톤팀 degraded bot-beta) -> direct queues filtered to bot-beta + Back ---
+      document.querySelector('button[data-exec-key="org-status:{org_two}"]').click();
+      await waitFor(() => !document.getElementById('execDetailSpace').hidden && window.execDetailState?.routeType === 'queues' && window.execDrawersState?.bot?.botId === 'bot-beta', 5000, 'org_two blocked 1 opens bot-beta');
+      const blockedBotParam = window.execDrawersState?.bot?.botId || '';
+      document.getElementById('execDetailBackBtn').click();
+      await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from org_two blocked');
+      rec(
+        '해커톤팀 막힘 1 (#546)',
+        'bot-beta 전달 큐 직행 필터',
+        'routeType=queues, botId=' + blockedBotParam,
+        blockedBotParam === 'bot-beta',
+        '← 경영 홈 복귀'
+      );
+
       // --- 4. Item 1 (#543): Executive Home Overdue (4건) -> click #183, #212, #265, #276 in-snapshot -> visible inspector + close restores overdue drilldown! ---
       document.querySelector('button[data-exec-key="v4c-donut:overdue"]').click();
       await waitFor(() => !document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope="kpi_tasks"]')?.dataset.execTasksLoaded === 'true', 5000, 'overdue drilldown loaded');
@@ -876,12 +1076,43 @@ ws.addEventListener('open', async () => {{
         '닫기 + ← 경영 홈 복귀'
       );
 
-      // --- 6. Item 6 (#546): Business bullet & Ops 1-item direct opens (24h 지연 1건, 운영 이슈 1건) ---
+      // --- 6. Item 6 (#546): Business bullet, Business steps N=2, Ops 24h delayed 1, Ops issue 1 ---
       document.querySelector('button[data-exec-key="biz-result:{biz_linked}"]').click();
       await waitFor(() => !document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section="measures"].is-focused'), 4000, 'biz-result measures');
       document.getElementById('execDetailBackBtn').click();
       await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from biz');
       rec('유튜브 사업 실적 (#546)', 'measures 섹션 포커스', 'business_detail?section=measures', true, '← 경영 홈 복귀');
+
+      document.querySelector('button[data-exec-key="biz-steps:{biz_linked}"]').click();
+      await waitFor(() => !document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope="business"]')?.dataset.execTasksLoaded === 'true', 5000, 'biz-steps N=2 loaded');
+      const bizStepIds = [...document.querySelectorAll('#execDetailSpace tr[data-exec-task-id]')].map(r => Number(r.dataset.execTaskId)).sort((a,b) => a-b);
+      const bizTasksFocused = !!document.querySelector('#execDetailSpace [data-exec-section="steps"].is-focused');
+      document.getElementById('execDetailBackBtn').click();
+      await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from biz steps');
+      rec(
+        '유튜브 사업 진행 업무 2 (#546: N>1)',
+        '연결 업무 [#183,#276] + steps 섹션 포커스',
+        'rows=' + JSON.stringify(bizStepIds) + ', stepsFocused=' + bizTasksFocused,
+        JSON.stringify(bizStepIds) === '[183,276]' && bizTasksFocused,
+        '← 경영 홈 복귀'
+      );
+
+      document.querySelector('button[data-exec-key="execOpsDelayed24h"]').click();
+      await waitFor(() => (!document.getElementById('scheduleInspectorDrawer')?.hidden) || (!document.getElementById('execDetailSpace').hidden && (document.getElementById('execDetailSpace').textContent || '').includes('지연된 야간 점검')), 5000, 'ops delayed 24h #385');
+      const openedSchedDrawer = !document.getElementById('scheduleInspectorDrawer')?.hidden;
+      const schedTitleText = document.getElementById('schedInspTitle')?.textContent?.trim() || '';
+      const hasSched385 = openedSchedDrawer
+        ? schedTitleText.includes('지연된 야간 점검')
+        : (document.getElementById('execDetailSpace').textContent || '').includes('지연된 야간 점검');
+      if (openedSchedDrawer) {{
+        document.getElementById('schedInspCloseBtn')?.click();
+        document.getElementById('homeViewOverviewBtn')?.click();
+        await waitFor(() => document.getElementById('scheduleInspectorDrawer').hidden && !document.body.classList.contains('schedule-mode'), 4000, 'back from schedule drawer (hidden=' + document.getElementById('scheduleInspectorDrawer')?.hidden + ', schedMode=' + document.body.classList.contains('schedule-mode') + ')');
+      }} else {{
+        document.getElementById('execDetailBackBtn').click();
+        await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from ops delayed 24h');
+      }}
+      rec('24h 지연 일정 1 (#546)', '지연 일정 #385 직행 표시', (openedSchedDrawer ? 'scheduleInspector="' + schedTitleText + '"' : 'ops_failures=#385') + ', ok=' + hasSched385, hasSched385, '← 경영 홈 복귀');
 
       document.querySelector('button[data-exec-key="execKpiOpsIssues"]').click();
       await waitFor(() => !document.getElementById('execDetailSpace').hidden && window.execDecisionState?.selectedId === 'incident:adapter:bot-beta', 5000, 'ops issue 1 direct');
@@ -889,9 +1120,21 @@ ws.addEventListener('open', async () => {{
       await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from ops issue');
       rec('운영 이슈 1 (#546)', 'incident:adapter:bot-beta 상세 직행', 'selectedId=incident:adapter:bot-beta', true, '← 경영 홈 복귀');
 
-      // --- 7. Item 4 (#544): Honest Bot Delivery Queue 4-class breakdown & 1:1 ID parity in Chrome ---
+      // --- 7. Item 4 (#544): Honest Bot Delivery Queue 4-class breakdown & 1:1 ID parity in Chrome (both ops card & home strip pill) ---
       const botPillCount = document.getElementById('homeStripBotStuck')?.dataset?.botActionableCount || '';
       const opsBotAct = document.getElementById('execOpsBotDelivery')?.dataset?.botActionableCount || '';
+      document.getElementById('homeStripBotStuck').click();
+      await waitFor(() => !document.getElementById('execDetailSpace').hidden && document.querySelectorAll('#execDetailSpace tr[data-exec-bot-msg-id]').length === 1, 5000, 'homeStripBotStuck opens actionable 1 row');
+      const stripActIds = [...document.querySelectorAll('#execDetailSpace tr[data-exec-bot-msg-id]')].map(r => Number(r.dataset.execBotMsgId));
+      document.getElementById('execDetailBackBtn').click();
+      await waitFor(() => document.getElementById('execDetailSpace').hidden, 4000, 'back from homeStripBotStuck');
+      rec(
+        '홈 스트립 봇 조치 대기 1 (#544)',
+        'actionable_pending #{m_bot_act} 직행',
+        'stripActIds=' + JSON.stringify(stripActIds),
+        stripActIds.length === 1 && stripActIds[0] === {m_bot_act},
+        '← 경영 홈 복귀'
+      );
       document.getElementById('execOpsBotDelivery').click();
       await waitFor(() => !document.getElementById('execDetailSpace').hidden && document.querySelectorAll('#execDetailSpace tr[data-exec-bot-msg-id]').length === 1, 5000, 'actionable_pending 1 row');
       const actDomIds = [...document.querySelectorAll('#execDetailSpace tr[data-exec-bot-msg-id]')].map(r => Number(r.dataset.execBotMsgId));
