@@ -118,6 +118,8 @@ import {
 import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
+import { createConnectors } from "./broker/connectors";
+import { ConnectorError, createSend, mayOpen } from "./broker/mcp_client";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
 import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
@@ -485,7 +487,17 @@ const vault: VaultModule = createVaultModule({
   },
   createLeaseApprovalCard: (input) => createVaultLeaseApprovalCard(input),
 });
-setVaultTraceSecretProvider(() => vault.collectSecretsForRedaction());
+// Services HubBot itself is connected to (broker/connectors.ts). The one way to
+// an address on the operator's own network is to name it: "host:port, host:port".
+const connectionHosts = new Set((process.env.PEERS_CONNECTION_PRIVATE_HOSTS ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
+const connectors = createConnectors({
+  db,
+  version: HUB_VERSION,
+  send: createSend(connectionHosts),
+  mayOpen: (address) => mayOpen(address, connectionHosts),
+  vault: vault.own,
+});
+setVaultTraceSecretProvider(() => [...vault.collectSecretsForRedaction(), ...connectors.secrets()]);
 // Per-peer API tokens (broker/peer_tokens.ts). Accepted like the hub token for
 // ordinary traffic, but they identify the calling peer so human-only actions
 // can refuse bots regardless of what the request body or headers claim.
@@ -5381,6 +5393,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         answered_text: input.answeredText ?? null,
         line_above: input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null,
         approval_decision: input.approvalDecision ?? null,
+        connection_grant: connectionGrant(input.senderId, input.userMessageId, roomId),
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;
       let failureReason = "";
@@ -5907,6 +5920,8 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     });
     return Response.json(result, { headers: { "Cache-Control": "no-store" } });
   }
+  if (method === "GET" && sub === "/internal/connections") return await handleHubBotConnections(req, url, false);
+  if (method === "POST" && sub === "/internal/connections/call") return await handleHubBotConnections(req, url, true);
   if (method === "POST" && sub === "/internal/post") {
     const body = await readJsonObject(req, { allowEmpty: true });
     return Response.json(postHubBotInternalMessage(body));
@@ -28823,6 +28838,110 @@ async function handleGitHubReviewerReturn(url: URL, path: string): Promise<Respo
   }
 }
 
+function connectorError(error: unknown): Response {
+  if (error instanceof ConnectorError || error instanceof VaultHttpError) {
+    return Response.json({ ok: false, error: error.code, message: error.message }, { status: error.status, headers: { "Cache-Control": "no-store" } });
+  }
+  throw error;
+}
+
+/** Where a service sends the owner's browser back to. The owner enters this very address at Google. */
+function connectionReturnAddress(req: Request, url: URL): string {
+  const configured = (process.env.CLAUDE_PEERS_PUBLIC_URL ?? process.env.PEERS_PUBLIC_URL ?? "").trim();
+  return `${/^https?:\/\//i.test(configured) ? new URL(configured).origin : inferPublicOrigin(req, url)}/connections/callback`;
+}
+
+/** The owner's side of HubBot's connections. Nobody else sees or touches them. */
+async function handleConnectionsRoute(req: Request, url: URL, path: string, method: string): Promise<Response> {
+  const headers = { "Cache-Control": "no-store" };
+  try {
+    const body = method === "POST" || method === "PATCH" ? await readJsonObject(req, { allowEmpty: true }) : {};
+    if (!(await isOwnerAtThePage(req, body))) {
+      return Response.json({ ok: false, error: "human_only", message: "Only the owner at the web page handles HubBot's connections" }, { status: 403, headers });
+    }
+    if (method === "GET" && path === "/api/connections") {
+      let vaultProblem = "";
+      try {
+        vault.own.ready();
+      } catch (error) {
+        if (!(error instanceof VaultHttpError)) throw error;
+        vaultProblem = error.code;
+      }
+      return Response.json({
+        ok: true,
+        connections: connectors.list(),
+        services: connectors.services(),
+        return_address: connectionReturnAddress(req, url),
+        vault_problem: vaultProblem,
+      }, { headers });
+    }
+    if (method === "POST" && path === "/api/connections/start") {
+      return Response.json({ ok: true, ...(await connectors.start(body, connectionReturnAddress(req, url))) }, { headers });
+    }
+    const id = /^\/api\/connections\/([a-z0-9-]{1,40})$/.exec(path)?.[1];
+    if (id && method === "PATCH") return Response.json({ ok: true, connection: connectors.change(id, body) }, { headers });
+    if (id && method === "DELETE") return Response.json({ ok: true, ...(await connectors.remove(id)) }, { headers });
+    return Response.json({ error: "not_found" }, { status: 404 });
+  } catch (error) {
+    return connectorError(error);
+  }
+}
+
+/** A service sends the owner's browser back here. The one-time secret in the address is the proof, since a cookie may not come along. */
+async function handleConnectionReturn(url: URL): Promise<Response> {
+  const page = (status: number, ko: string, en: string) => new Response(
+    `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Openhubbot</title>` +
+    `<style>:root{color-scheme:light dark}body{font:17px/1.6 system-ui,sans-serif;max-width:32rem;margin:18vh auto;padding:0 1.25rem}</style></head>` +
+    `<body><p>${Bun.escapeHTML(ko)}</p><p lang="en">${Bun.escapeHTML(en)}</p><p><a href="/?settings=connections">연결된 서비스로 돌아가기 / Back to the connections</a></p></body></html>`,
+    { status, headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+  );
+  try {
+    const made = await connectors.returned(url.searchParams);
+    return page(200, `${made.name} 연결을 마쳤어요. 이제 허브봇에게 물어보시면 돼요.`, `${made.name} is connected. You can ask HubBot now.`);
+  } catch (error) {
+    if (!(error instanceof ConnectorError || error instanceof VaultHttpError)) throw error;
+    console.error("[connections]", error.code);
+    return page(400, `연결하지 못했어요. ${error.message}`, "This did not work. Please start again from the hub's settings.");
+  }
+}
+
+/**
+ * A turn that a person started carries one of these, and only with it does the
+ * hub make a call to a connected service. So neither a routine, nor a job, nor
+ * a bot that holds the hub's token gets at the owner's mail.
+ */
+const CONNECTION_GRANT_MS = 30 * 60_000;
+const connectionGrants = new Map<string, number>();
+
+function connectionGrant(senderId: string, messageId: number, roomId: string): string | null {
+  if (roomId !== HUBBOT_ROOM_ID || !(messageId > 0) || !(senderId === "dashboard" || isHumanPeerId(senderId))) return null;
+  for (const [hash, until] of connectionGrants) if (until <= Date.now()) connectionGrants.delete(hash);
+  const grant = randomBytes(24).toString("base64url");
+  connectionGrants.set(createHash("sha256").update(grant).digest("hex"), Date.now() + CONNECTION_GRANT_MS);
+  return grant;
+}
+
+/** HubBot's side. A refusal is an answer HubBot can work with, so it comes back as 200 with `ok: false`. */
+async function handleHubBotConnections(req: Request, url: URL, call: boolean): Promise<Response> {
+  const headers = { "Cache-Control": "no-store" };
+  const grant = (req.headers.get("X-Connection-Grant") ?? "").trim();
+  const until = connectionGrants.get(createHash("sha256").update(grant).digest("hex")) ?? 0;
+  if (until <= Date.now()) {
+    return Response.json({ ok: false, error: "no_person", message: "연결된 서비스는 대표가 허브봇 대화에서 직접 부탁한 일에만 쓸 수 있습니다." }, { headers });
+  }
+  try {
+    const answer = call
+      ? await connectors.call(await readJsonObject(req))
+      : await connectors.forHubBot({ connection: url.searchParams.get("connection") || undefined, tool: url.searchParams.get("tool") || undefined });
+    return Response.json({ ok: true, ...answer }, { headers });
+  } catch (error) {
+    if (error instanceof ConnectorError || error instanceof VaultHttpError) {
+      return Response.json({ ok: false, error: error.code, message: error.message }, { headers });
+    }
+    throw error;
+  }
+}
+
 const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
   db,
   isOn: () => {
@@ -29648,6 +29767,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
+    (method === "GET" && path === "/hubbot/internal/connections") ||
+    (method === "POST" && path === "/hubbot/internal/connections/call") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/share-files") ||
     (method === "POST" && path === "/hubbot/internal/confirm-cards") ||
@@ -29793,6 +29914,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   if (method === "GET" && (rawPath === "/github-reviewer/created" || rawPath === "/github-reviewer/installed")) {
     return await handleGitHubReviewerReturn(url, rawPath);
   }
+  if (method === "GET" && rawPath === "/connections/callback") return await handleConnectionReturn(url);
   // Clearing the stream cookie needs no credential: it only expires `ohb_sse`,
   // and the dashboard calls it after its token has already been forgotten.
   // It still goes through the same-origin check below.
@@ -29939,6 +30061,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (path === "/api/github-reviewer" || path.startsWith("/api/github-reviewer/")) {
       return await handleGitHubReviewerRoute(req, url, path, method);
+    }
+    if (path === "/api/connections" || path.startsWith("/api/connections/")) {
+      return await handleConnectionsRoute(req, url, path, method);
     }
     if (authSessionClear) {
       return Response.json({ ok: true }, {
