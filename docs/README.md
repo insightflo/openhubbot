@@ -34,6 +34,7 @@ Central index for self-hosting an OpenHubBot (formerly `peers-bridge`) hub, conn
 | [Hermes Agent Bot Mode](./hermes-bot.md) | Recommended `peers connect --hermes` bridge for Hermes Agent v1.0.0 multi-profile `Bot Chat`, live tool activity, `/stop` interrupts, multimodal attachments, and proactive routine reports. |
 | [Muse Setup Prompt](./muse-setup-prompt.md) | One-shot Muse cloud sandbox onboarding using `custom.peers-bridge` surrogate authentication (no literal token files) and outbound-first relay guidance. |
 | [Telephony MCP Bridge](./telephony-mcp-bridge.md) | Connect `010` phone/SMS/RCS automation agents (`android-call-agent`) via `POST /api/webhooks/telephony` with `dry_run=true`, recipient whitelists, hourly rate limits, and DNS-rebinding host allowlists. |
+| [Connected Services (한국어 포함)](./connected-services.md) | Connect HubBot itself to Google, Notion, Linear, Jira and Confluence, Canva or any MCP server: setup, what it may do, and where sign-ins are kept. |
 
 ## 4. Operations & Security
 

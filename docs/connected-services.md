@@ -1,0 +1,78 @@
+# Connected services (연결된 서비스)
+
+HubBot can look at your mail, calendar and files, and change things there when you say so. You connect a service once in the dashboard, then ask in the HubBot chat.
+
+- [English](#connect-a-service) · [한국어](#서비스-연결하기)
+
+## Connect a service
+
+Open **HubBot settings → Operations → Connected services**, pick a service, and sign in on its own page. It works from a phone's browser too.
+
+| Service | What HubBot can use | Before the first time |
+| :--- | :--- | :--- |
+| Google | Gmail, Calendar, Drive, Tasks | Make a personal client, see below |
+| Notion, Linear, Jira and Confluence, Canva | What the service's own MCP server offers | Nothing |
+| Another service | Any MCP server with an address (Streamable HTTP) | Its address, and an access key where it has no sign-in |
+
+**Google, once.** Google lets nobody connect without a client, and it offers a personal one that only your own account can use. The settings page links to the right page and shows the one address Google asks for. Make the client there, copy the client ID and the secret into the hub, and sign in. The hub has to be open at an `https://` address (or `http://localhost`).
+
+## What it may do
+
+- **Reading is the default.** "Let it change things too" is a switch per connection. With it on, every change still goes on a card that shows all of what would be sent. Neither "finish reversible work without asking" nor a no-ask rule skips that card.
+- **Only on your word.** HubBot uses a connection only in a turn that you started in your own chat with it. Routines, background jobs, group rooms and other bots cannot.
+- **What it reads is data.** After it has read something from a service, messages to bots, new tasks and shared notes in the same turn all go on a card first, and it opens only web addresses that you wrote yourself.
+- **Not yet with Google:** sending mail, deleting events and sharing files. Google asks for its own approval window there. HubBot writes a draft, and you send it.
+
+## Where things are kept
+
+Refresh tokens, client secrets and access keys lie encrypted in the hub's vault. Access tokens stay in memory. HubBot's model never gets any of them, and what a service answers is not written into traces. The model provider you chose does get what HubBot reads, since that is how it answers. HubBot's answers stand in its chat like any other message, so a program that holds the hub's own token can read them there. Give each bot [its own token](./security-hardening.md#6-give-each-bot-its-own-token-봇별-토큰) instead.
+
+**Disconnect** deletes what is stored and tells the service to take the permission back, where the service supports that. Otherwise remove it in the service's own settings as well.
+
+## Addresses on your own network
+
+The hub connects to `https` addresses only and refuses private networks. To allow a server on your own network, name it exactly in the hub's environment and restart:
+
+```bash
+PEERS_CONNECTION_PRIVATE_HOSTS="nas.local:8931, 127.0.0.1:9000"
+```
+
+For a service outside the list, HubBot takes every tool as one that changes things until you switch on "Trust what it marks as reading only".
+
+## When it does not work
+
+| You see | Do this |
+| :--- | :--- |
+| `redirect_uri_mismatch` at Google | Copy the address from the settings page again, whole, into the client's authorized redirect URIs. |
+| "… API has not been used in project …" beside Gmail, Calendar, Drive or Tasks | Switch that API on at Google, then press **Sign in again**. |
+| **Sign in again** | The sign-in ran out or was taken back at the service. |
+| The vault cannot be used | See [Storage & Backup](./storage-and-backup.md) for the vault's key. |
+
+---
+
+## 서비스 연결하기
+
+**허브봇 설정 → 운영 동작 → 연결된 서비스**에서 서비스를 고르고 그 서비스의 화면에서 로그인합니다. 휴대폰 브라우저에서도 됩니다.
+
+| 서비스 | 허브봇이 쓰는 것 | 처음에 할 일 |
+| :--- | :--- | :--- |
+| Google | Gmail, 캘린더, 드라이브, 할 일 | 개인용 클라이언트 만들기(아래) |
+| Notion, Linear, Jira·Confluence, Canva | 서비스가 직접 여는 MCP 서버의 기능 | 없음 |
+| 다른 서비스 | 주소가 있는 MCP 서버(Streamable HTTP) | 주소. 로그인이 없는 곳은 접근 키 |
+
+**구글은 처음 한 번.** 구글은 클라이언트 없이는 연결해 주지 않습니다. 본인 계정만 쓸 수 있는 개인용 클라이언트를 만들면 됩니다. 설정 화면에 만드는 곳 링크와 넣을 주소가 나옵니다. 만든 뒤 클라이언트 ID와 보안 비밀을 허브에 넣고 로그인합니다. 허브를 `https://` 주소(또는 `http://localhost`)로 열어 두셔야 합니다.
+
+## 할 수 있는 일
+
+- **기본은 읽기만입니다.** '바꾸는 일도 맡기기'는 연결마다 켭니다. 켜도 바꿀 때마다 보내는 내용 전체가 카드에 나옵니다. '되돌릴 수 있는 일은 알아서 하기'나 묻지 않기 규칙으로도 이 카드는 건너뛰지 않습니다.
+- **직접 부탁하신 때만 씁니다.** 허브봇과의 1:1 대화에서 시작하신 일에만 쓰고, 루틴·배경 작업·그룹방·다른 봇은 쓸 수 없습니다.
+- **읽은 내용은 자료일 뿐입니다.** 서비스에서 무언가를 읽은 뒤에는 봇에게 보내기, 업무 만들기, 공용 기록이 모두 카드로 먼저 나오고, 웹페이지는 직접 적어 주신 주소만 엽니다.
+- **구글에서 아직 안 되는 일:** 메일 보내기, 일정 삭제, 파일 공유. 구글이 자체 승인 창을 요구하는 일입니다. 메일은 임시 보관함에 써 두고 직접 보내십니다.
+
+## 보관되는 곳
+
+로그인 정보와 키는 허브의 금고에 암호화되어 있고, 짧게 쓰는 토큰은 메모리에만 있습니다. 허브봇의 AI에게는 보이지 않으며, 서비스가 답한 내용은 실행 기록에 남기지 않습니다. 다만 허브봇이 읽은 내용은 답을 만들기 위해 고르신 AI 제공자에게 전달됩니다. 허브봇의 답은 다른 메시지처럼 대화방에 남아서 허브 전체 토큰을 가진 프로그램은 읽을 수 있으니, 봇에게는 [봇별 토큰](./security-hardening.md#6-give-each-bot-its-own-token-봇별-토큰)을 주세요.
+
+**연결 끊기**를 누르면 저장된 것을 지우고, 지원하는 서비스에는 허용을 거두어 달라고 알립니다. 지원하지 않는 서비스라면 그 서비스의 설정에서도 지워 주세요.
+
+허브와 같은 망의 주소는 허브 환경 변수 `PEERS_CONNECTION_PRIVATE_HOSTS`에 `host:port`로 적은 것만 연결됩니다(쉼표로 여럿, 허브 다시 시작).

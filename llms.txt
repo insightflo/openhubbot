@@ -68,6 +68,7 @@ Usage: `peers [global flags] <command> [args] [flags]`
 - [Hermes Agent Bot Mode](./docs/hermes-bot.md): `peers connect --hermes`, profiles, `/stop`, and routine alerts.
 - [Muse Setup Prompt](./docs/muse-setup-prompt.md): Surrogate-connector setup and outbound-first usage for Muse.
 - [Telephony MCP Bridge](./docs/telephony-mcp-bridge.md): Outbound safety guardrails, `dry_run`, whitelists, and `PEERS_MCP_ALLOWED_HOSTS`.
+- [Connected Services](./docs/connected-services.md): HubBot as a client of Google, Notion, Linear, Atlassian, Canva and other MCP servers.
 - [Storage & Backup](./docs/storage-and-backup.md): SQLite persistence, attachments, backup, and restore.
 - [Security Hardening](./docs/security-hardening.md): Auth hygiene, `#fragment` pairing, link-safety, and host allowlists.
 - [Troubleshooting](./docs/troubleshooting.md): Diagnostics for common host, auth, VNC, and bridge issues.
