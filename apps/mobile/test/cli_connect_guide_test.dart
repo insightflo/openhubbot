@@ -1177,6 +1177,21 @@ void main() {
 
       expect(harness.fake.lastCreateBody?['role'], 'cli');
       expect(
+        find.byKey(const ValueKey('reissue-onetime-command-btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('connect-cli-bot-command')),
+        findsNothing,
+      );
+      final legacyTile = find.byKey(
+        const ValueKey('connect-pc-legacy-host-tile'),
+      );
+      await tester.ensureVisible(legacyTile);
+      await tester.pumpAndSettle();
+      await tester.tap(legacyTile);
+      await tester.pumpAndSettle();
+      expect(
         find.byKey(const ValueKey('connect-cli-bot-command')),
         findsOneWidget,
       );
@@ -1672,7 +1687,11 @@ Future<({HubController controller, _FakeCliGuideHub fake})> _pumpPeersTab(
   return (controller: controller, fake: fake);
 }
 
-Future<void> _openConnectSheet(WidgetTester tester, String peerId) async {
+Future<void> _openConnectSheet(
+  WidgetTester tester,
+  String peerId, {
+  bool expandLegacyHost = true,
+}) async {
   final card = find.byKey(ValueKey('peer-card-$peerId'));
   await tester.ensureVisible(card);
   await tester.pumpAndSettle();
@@ -1683,6 +1702,23 @@ Future<void> _openConnectSheet(WidgetTester tester, String peerId) async {
   await tester.pumpAndSettle();
   await tester.tap(action);
   await tester.pumpAndSettle();
+  if (expandLegacyHost) {
+    final legacyTile = find.byKey(const ValueKey('connect-pc-legacy-host-tile'));
+    if (legacyTile.evaluate().isNotEmpty) {
+      expect(
+        find.byKey(const ValueKey('reissue-onetime-command-btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('connect-cli-bot-command')),
+        findsNothing,
+      );
+      await tester.ensureVisible(legacyTile);
+      await tester.pumpAndSettle();
+      await tester.tap(legacyTile);
+      await tester.pumpAndSettle();
+    }
+  }
 }
 
 String _cliLauncherText(WidgetTester tester) {

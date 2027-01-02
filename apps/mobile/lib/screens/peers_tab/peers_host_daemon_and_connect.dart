@@ -986,3 +986,378 @@ class _ConnectPcCommandSectionState extends State<_ConnectPcCommandSection> {
     );
   }
 }
+
+const Map<String, String> _kConnectCliOptions = <String, String>{
+  'openbot': 'OpenBot',
+  'hermes': 'Hermes',
+  'herdr': 'Herdr (실시간 터미널)',
+  'auto': 'Auto',
+  'claude': 'Claude',
+  'codex': 'Codex',
+  'gemini': 'Gemini',
+  'agy': 'agy',
+  'pi': 'Pi',
+  'opencode': 'OpenCode',
+  'grok': 'Grok (Headless)',
+};
+
+const String _kHermesPrereqCommands =
+    'hermes config set API_SERVER_ENABLED true\n'
+    'hermes config set API_SERVER_KEY "\$(openssl rand -hex 32)"\n'
+    'hermes gateway restart';
+
+bool _isHostKindPeer(PeerInfo peer) {
+  final kind = (peer.kind ?? '').trim().toLowerCase();
+  return peer.isHost || kind == 'openbot-host' || kind == 'hermes-host';
+}
+
+/// Wraps PC/CLI connection steps in `_showMcpConfigSheet`.
+///
+/// For non-host single peers on a token-protected hub, renders the scoped
+/// 1-time pairing reissue section as the primary default and hides the legacy
+/// `buildPcLauncherCommand` (which can include `HUB_TOKEN`) inside a collapsed
+/// host/advanced tile with an explicit own-computer warning.
+class _PcConnectModeBody extends StatelessWidget {
+  const _PcConnectModeBody({
+    required this.s,
+    required this.controller,
+    required this.peer,
+    required this.hasToken,
+    required this.legacyContent,
+  });
+
+  final AppStrings s;
+  final HubController controller;
+  final PeerInfo peer;
+  final bool hasToken;
+  final Widget legacyContent;
+
+  @override
+  Widget build(BuildContext context) {
+    final isHost = _isHostKindPeer(peer);
+    if (!hasToken || isHost) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (hasToken && isHost) ...[
+            const SizedBox(height: 8),
+            _OwnComputerTokenNotice(s: s),
+          ],
+          legacyContent,
+        ],
+      );
+    }
+
+    final theme = Theme.of(context);
+    final warningColor = AppColors.amberTextFor(theme.brightness);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 8),
+        _OneTimePeerReconnectSection(
+          s: s,
+          controller: controller,
+          peer: peer,
+        ),
+        const SizedBox(height: 10),
+        ExpansionTile(
+          key: const ValueKey('connect-pc-legacy-host-tile'),
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: const EdgeInsets.only(bottom: 8),
+          initiallyExpanded: false,
+          title: Text(
+            s.t(
+              '고급 · 호스트/직접 실행 명령 (OpenBot · Hermes)',
+              'Advanced · Host / Direct Launcher (OpenBot · Hermes)',
+            ),
+            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+          ),
+          subtitle: Text(
+            s.t(
+              '본인만 쓰는 컴퓨터에서만 사용하세요. 허브 전체 토큰이 포함될 수 있습니다.',
+              'Use only on a computer that is yours alone. May include the hub token.',
+            ),
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.35,
+              color: warningColor,
+            ),
+          ),
+          children: [
+            _OwnComputerTokenNotice(s: s),
+            const SizedBox(height: 4),
+            legacyContent,
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _OwnComputerTokenNotice extends StatelessWidget {
+  const _OwnComputerTokenNotice({required this.s});
+
+  final AppStrings s;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Semantics(
+      liveRegion: true,
+      child: Text(
+        s.t(
+          '본인만 쓰는 컴퓨터에서만 실행하세요. 호스트 실행 명령에는 허브 전체 토큰이 포함될 수 있습니다.',
+          'Run only on a computer that is yours alone. Host launcher commands may include the hub token.',
+        ),
+        key: const ValueKey('connect-pc-own-computer-notice'),
+        style: TextStyle(
+          fontSize: 12,
+          height: 1.4,
+          fontWeight: FontWeight.w600,
+          color: AppColors.amberTextFor(theme.brightness),
+        ),
+      ),
+    );
+  }
+}
+
+/// Primary 1-time scoped pairing command issuer/reissuer for an existing
+/// single CLI peer (`POST /api/peers/:id/pairing` with `reconnect: true`).
+class _OneTimePeerReconnectSection extends StatefulWidget {
+  const _OneTimePeerReconnectSection({
+    required this.s,
+    required this.controller,
+    required this.peer,
+  });
+
+  final AppStrings s;
+  final HubController controller;
+  final PeerInfo peer;
+
+  @override
+  State<_OneTimePeerReconnectSection> createState() =>
+      _OneTimePeerReconnectSectionState();
+}
+
+class _OneTimePeerReconnectSectionState
+    extends State<_OneTimePeerReconnectSection> {
+  ({String command, int minutes})? _once;
+  bool _busy = false;
+  bool _copied = false;
+  String? _error;
+
+  Future<void> _reissue() async {
+    if (_busy) return;
+    final s = widget.s;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _copied = false;
+    });
+    try {
+      final result = await widget.controller.createConnectCommand(
+        widget.peer.id,
+        adapterKind: 'cli_sse',
+        lang: s.languageCode,
+        reconnect: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _once = result;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = s.t(
+          '1회용 연결 명령을 발급하지 못했어요: $e',
+          'Could not issue a one-time command: $e',
+        );
+      });
+    }
+  }
+
+  Future<void> _copyCommand() async {
+    final command = _once?.command;
+    if (command == null || command.isEmpty) return;
+    final s = widget.s;
+    await Clipboard.setData(ClipboardData(text: command));
+    if (!mounted) return;
+    setState(() => _copied = true);
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(s.t('복사했어요', 'Copied')),
+        ),
+      );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.s;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final monoAccent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final mutedFg = theme.colorScheme.onSurface.withValues(alpha: 0.72);
+    final errorColor = isDark
+        ? const Color(0xFFFDA4AF)
+        : AppColors.roseLightText;
+    final cardBg = isDark ? AppColors.darkPanel : const Color(0xFFF0FDFA);
+    final cardBorder = isDark
+        ? AppColors.primaryBorder
+        : const Color(0xFF0F766E).withValues(alpha: 0.45);
+    final once = _once;
+
+    return Container(
+      key: const ValueKey('connect-pc-onetime-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        border: Border.all(color: cardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            header: true,
+            child: Text(
+              s.t(
+                '1회용 연결 명령 (30분 유효 · 허브 토큰 미포함)',
+                'One-time connect command (30 min · no hub token)',
+              ),
+              style: const TextStyle(
+                fontSize: 13.5,
+                height: 1.35,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            s.t(
+              '기존 봇(${widget.peer.label}) ID를 그대로 재연결합니다. 허브 전체 토큰은 넣지 않아요.',
+              'Reconnects the existing bot (${widget.peer.label}) using its own ID. Never includes the hub token.',
+            ),
+            style: TextStyle(fontSize: 12, height: 1.4, color: mutedFg),
+          ),
+          const SizedBox(height: 10),
+          if (once == null) ...[
+            FilledButton.icon(
+              key: const ValueKey('reissue-onetime-command-btn'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _busy ? null : _reissue,
+              icon: _busy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.vpn_key_outlined, size: 17),
+              label: Text(
+                s.t(
+                  '1회용 연결 명령 발급 · 재발급',
+                  'Issue / Reissue one-time command',
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ] else ...[
+            Container(
+              width: double.infinity,
+              constraints: const BoxConstraints(maxHeight: 112),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: isDark ? AppColors.darkBg : AppColors.lightBg,
+                borderRadius: BorderRadius.circular(AppRadius.xs),
+                border: Border.all(
+                  color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+                ),
+              ),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  once.command,
+                  key: const ValueKey('onetime-command-text'),
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10.5,
+                    height: 1.35,
+                    color: monoAccent,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              s.t(
+                '${once.minutes}분 안에 컴퓨터 한 대에서만 쓸 수 있어요. 허브 토큰은 포함되지 않습니다.',
+                'Works once on one computer within ${once.minutes} minutes. Hub token is never included.',
+              ),
+              style: TextStyle(fontSize: 11.5, height: 1.35, color: mutedFg),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              key: const ValueKey('copy-onetime-command-btn'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _busy ? null : _copyCommand,
+              icon: Icon(
+                _copied ? Icons.check_rounded : Icons.copy_rounded,
+                size: 17,
+              ),
+              label: Text(
+                _copied
+                    ? s.t('복사했어요', 'Copied')
+                    : s.t('1회용 연결 명령 복사', 'Copy one-time command'),
+                textAlign: TextAlign.center,
+              ),
+            ),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              key: const ValueKey('reissue-onetime-command-btn'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _busy ? null : _reissue,
+              icon: _busy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 17),
+              label: Text(
+                s.t('새 1회용 명령 다시 발급', 'Reissue new one-time command'),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ],
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                _error!,
+                key: const ValueKey('onetime-command-error'),
+                style: TextStyle(fontSize: 12, color: errorColor),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

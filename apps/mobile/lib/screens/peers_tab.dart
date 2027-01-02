@@ -483,19 +483,7 @@ class _PeersTabState extends State<PeersTab> {
       'pc': ['💻 내 PC·서버 봇', '💻 PC · Server Bot'],
       'desktop': ['💬 AI 앱 (Claude · Cursor)', '💬 AI App (Claude · Cursor)'],
     };
-    const cliOptions = <String, String>{
-      'openbot': 'OpenBot',
-      'hermes': 'Hermes',
-      'herdr': 'Herdr (실시간 터미널)',
-      'auto': 'Auto',
-      'claude': 'Claude',
-      'codex': 'Codex',
-      'gemini': 'Gemini',
-      'agy': 'agy',
-      'pi': 'Pi',
-      'opencode': 'OpenCode',
-      'grok': 'Grok (Headless)',
-    };
+    const cliOptions = _kConnectCliOptions;
 
     String inferConnectMode() {
       final role = (peer.role ?? '').trim().toLowerCase();
@@ -626,10 +614,7 @@ class _PeersTabState extends State<PeersTab> {
       return command.toString();
     }
 
-    const hermesPrereqCommands =
-        'hermes config set API_SERVER_ENABLED true\n'
-        'hermes config set API_SERVER_KEY "\$(openssl rand -hex 32)"\n'
-        'hermes gateway restart';
+    const hermesPrereqCommands = _kHermesPrereqCommands;
     final peersDoctorCommand = controller.buildPeersDoctorCommand();
 
     void copy(String label, String text) {
@@ -999,9 +984,14 @@ class _PeersTabState extends State<PeersTab> {
             );
           }
 
-          Widget pcSteps() => Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+          Widget pcSteps() => _PcConnectModeBody(
+            s: s,
+            controller: controller,
+            peer: peer,
+            hasToken: snippetToken != null,
+            legacyContent: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
               const SizedBox(height: 6),
               Container(
                 key: const ValueKey('connect-pc-host-explainer'),
@@ -1335,6 +1325,7 @@ class _PeersTabState extends State<PeersTab> {
                 ],
               ),
             ],
+            ),
           );
 
           Widget desktopSteps() {
