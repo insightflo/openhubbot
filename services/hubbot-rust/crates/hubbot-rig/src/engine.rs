@@ -95,10 +95,9 @@ use crate::tools::{
     classify_peer_info, denial_message, evaluate_action, execute_broker_action_with_jobs,
     execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
     hubbot_tool_definitions, is_ambiguous_broker_error_result, is_broker_error_result,
-    is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, report_answer, resolve_internal_agent_peer, resolve_peer,
-    resolve_peer_id, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, report_answer,
+    resolve_internal_agent_peer, resolve_peer, resolve_peer_id, resolve_requester_display_label,
+    resolve_room_display_label, routine_base_tool_names, routine_outreach_opt_in_tool_names,
     routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
 use crate::verified_deploy::{self, VerifiedDeployResponse};
