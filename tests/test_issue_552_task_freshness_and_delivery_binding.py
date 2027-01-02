@@ -247,6 +247,123 @@ class Issue552TaskFreshnessAndDeliveryBindingTests(HubBotOpsTestCase):
         self._deliver(wrong_slot_mid)
         self.assertEqual(self._task_row(tid6)["status"], "queued")
 
+        # Case E: EVEN inside task:<id> room AND matching source_message_id, a msgId recorded ONLY under bot_a's
+        # dispatch slot MUST fail closed when delivered to bot_b (contradictory slot vs recipient)!
+        t7 = self._create_task("방+source 동시일치 슬롯모순", [self.bot_a, self.bot_b], status="queued")
+        tid7 = int(t7["id"])
+        slot_conflict_mid = self._seed_undelivered_message(self.human, self.bot_b, f"task:{tid7}", "슬롯 모순 메시지")
+        con = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            con.execute(
+                "UPDATE tasks SET source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ? WHERE id = ?",
+                (slot_conflict_mid, slot_conflict_mid, json.dumps({self.bot_a: [slot_conflict_mid]}), tid7),
+            )
+            con.commit()
+        finally:
+            con.close()
+        self._deliver(slot_conflict_mid)
+        self.assertEqual(self._task_row(tid7)["status"], "queued")
+
+        # Case F: Real task:<id> room ACL — deleted room or chat_rooms.members_json excluding recipient fails closed
+        t8 = self._create_task("방 ACL 제외 업무", [self.bot_a, self.bot_b], status="queued")
+        tid8 = int(t8["id"])
+        acl_mid = self._seed_undelivered_message(self.human, self.bot_b, f"task:{tid8}", "ACL 제외 봇 메시지")
+        con = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at) "
+                "VALUES (?, 'ACL 제한방', ?, 0, 0, datetime('now'), datetime('now'))",
+                (f"task:{tid8}", json.dumps([self.human, self.bot_a])),
+            )
+            con.commit()
+        finally:
+            con.close()
+        self._deliver(acl_mid)
+        self.assertEqual(self._task_row(tid8)["status"], "queued")
+
+        # Deleted task room also fails closed even for a listed member/assignee
+        del_mid = self._seed_undelivered_message(self.human, self.bot_a, f"task:{tid8}", "삭제된 방 메시지")
+        con = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            con.execute("UPDATE chat_rooms SET deleted = 1 WHERE id = ?", (f"task:{tid8}",))
+            con.commit()
+        finally:
+            con.close()
+        self._deliver(del_mid)
+        self.assertEqual(self._task_row(tid8)["status"], "queued")
+
+        # Case G: Abnormal empty room_id on source_message_id anchor fails closed
+        t9 = self._create_task("빈 방 비정상 메시지", [self.bot_a], status="queued", room_id="grp:valid")
+        tid9 = int(t9["id"])
+        empty_room_mid = self._seed_undelivered_message(self.human, self.bot_a, "", "빈 방 메시지")
+        con = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            con.execute("UPDATE tasks SET source_message_id = ?, latest_message_id = ? WHERE id = ?", (empty_room_mid, empty_room_mid, tid9))
+            con.commit()
+        finally:
+            con.close()
+        self._deliver(empty_room_mid)
+        self.assertEqual(self._task_row(tid9)["status"], "queued")
+
+    def test_05_real_api_paths_positive_and_negative_without_raw_sqlite_seeding(self) -> None:
+        """Pure HTTP API E2E (zero raw SQLite writes): real /api/tasks, /api/messages, /send-message, /poll-messages, /activity."""
+        # 1) Negative: queued task exists, human sends unrelated DM via real POST /api/messages,
+        #    bot_a polls via real POST /poll-messages (marks delivered=1), plus posts /activity -> task stays queued & untouched!
+        t_hold = self._create_task("API 경로 대기 업무", [self.bot_a], status="queued", dispatch=False)
+        tid_hold = int(t_hold["id"])
+        before_hold = self._task_row(tid_hold)
+
+        st_dm, body_dm = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": self.human, "to_id": self.bot_a, "room_id": f"direct:{self.bot_a}", "text": "일반 안부 인사입니다"},
+        )
+        self.assertEqual(st_dm, 201, body_dm)
+        st_poll, body_poll = self.request("POST", "/poll-messages", {"id": self.bot_a})
+        self.assertEqual(st_poll, 200, body_poll)
+        self.assertGreaterEqual(len(body_poll["messages"]), 1)
+
+        st_act, _ = self.request("POST", "/activity", {"id": self.bot_a, "activity": "working", "activity_detail": "다른 작업"})
+        self.assertEqual(st_act, 200)
+        after_hold = self._task_row(tid_hold)
+        for field in ("status", "updated_at", "version", "revision"):
+            self.assertEqual(after_hold[field], before_hold[field], f"Real API unrelated DM/activity mutated {field}")
+
+        # 2) Positive A: real POST /api/tasks with dispatch=true -> bot_b polls via real POST /poll-messages -> in_progress
+        t_disp = self._create_task("API 디스패치 착수 업무", [self.bot_a, self.bot_b], status="queued", dispatch=True)
+        tid_disp = int(t_disp["id"])
+        self.assertEqual(self._task_row(tid_disp)["status"], "queued")
+        st_pb, body_pb = self.request("POST", "/poll-messages", {"id": self.bot_b})
+        self.assertEqual(st_pb, 200, body_pb)
+        self.assertEqual(self._task_row(tid_disp)["status"], "in_progress")
+
+        # 3) Positive B: real POST /api/messages with explicit '/일' trigger in group room -> bot_a polls -> in_progress
+        st_trig, body_trig = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": self.human, "to_ids": [self.bot_a, self.bot_b], "room_id": "grp:real-api", "text": "/일 실API 그룹방 착수 확인"},
+        )
+        self.assertEqual(st_trig, 201, body_trig)
+        st_list, body_list = self.request("GET", "/api/tasks")
+        self.assertEqual(st_list, 200, body_list)
+        trig_task = next(t for t in body_list["tasks"] if "실API 그룹방 착수 확인" in t["title"])
+        self.assertEqual(trig_task["status"], "queued")
+        st_pa, _ = self.request("POST", "/poll-messages", {"id": self.bot_a})
+        self.assertEqual(st_pa, 200)
+        self.assertEqual(self._task_row(int(trig_task["id"]))["status"], "in_progress")
+
+        # 4) Negative: unrelated bot_a /send-message in grp:other while t_hold is STILL queued -> t_hold stays queued
+        st_b2b, _ = self.request(
+            "POST",
+            "/send-message",
+            {"from_id": self.bot_b, "to_id": self.bot_a, "room_id": "grp:other-chat", "text": "잡담 핑"},
+        )
+        self.assertEqual(st_b2b, 200)
+        st_pa2, _ = self.request("POST", "/poll-messages", {"id": self.bot_a})
+        self.assertEqual(st_pa2, 200)
+        self.assertEqual(self._task_row(tid_hold)["status"], "queued")
+        self.assertEqual(self._task_row(tid_hold)["version"], before_hold["version"])
+
 
 if __name__ == "__main__":
     unittest.main()

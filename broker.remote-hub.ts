@@ -18826,24 +18826,47 @@ function markTaskInProgressOnDelivery(taskId: number, msgId: number, actorId: st
   })();
 }
 
+const DELIVERY_BINDING_TASK_COLS =
+  "id, status, assignees_json, room_id, parent_room_id, source_room_id, source_message_id, latest_message_id, dispatch_message_ids_json";
+
+type DeliveryBindingTaskRow = Pick<
+  TaskRow,
+  | "id"
+  | "status"
+  | "assignees_json"
+  | "room_id"
+  | "parent_room_id"
+  | "source_room_id"
+  | "source_message_id"
+  | "latest_message_id"
+  | "dispatch_message_ids_json"
+>;
+
 function advanceTasksOnMessageDelivered(msgId: number): void {
+  // Fast O(1) index probe via idx_tasks_status_updated: if zero queued tasks exist,
+  // delivery can never transition any task (keeps ACK hot path negligible on 2-core A1).
+  if (!db.query("SELECT 1 FROM tasks WHERE status = 'queued' LIMIT 1").get()) return;
+
   const msg = db.query("SELECT id, to_id, room_id FROM messages WHERE id = ?").get(msgId) as { id: number; to_id: string; room_id: string | null } | null;
   if (!msg || !msg.to_id) return;
   if (parseObjectThreadRoomId(msg.room_id)) return;
   const now = new Date().toISOString();
-  const topicTaskId = parseTaskRoomId(msg.room_id);
+  const msgRoom = (msg.room_id ?? "").trim();
+  const topicTaskId = parseTaskRoomId(msgRoom || null);
 
   // Collect ALL server-recorded task anchors for this exact message ID (all statuses)
-  // so conflicting multi-task references fail closed instead of mutating an unrelated task.
-  const anchoredById = new Map<number, TaskRow>();
+  // using narrow columns + SQLite LIKE pre-filter before exact integer verification,
+  // so conflicting multi-task references fail closed without full SELECT * overhead.
+  const anchoredById = new Map<number, DeliveryBindingTaskRow>();
   const directRows = db.query(
-    "SELECT * FROM tasks WHERE source_message_id = ? OR latest_message_id = ?",
-  ).all(msgId, msgId) as TaskRow[];
+    `SELECT ${DELIVERY_BINDING_TASK_COLS} FROM tasks WHERE source_message_id = ? OR latest_message_id = ?`,
+  ).all(msgId, msgId) as DeliveryBindingTaskRow[];
   for (const row of directRows) anchoredById.set(row.id, row);
 
+  const dispatchLike = `%${msgId}%`;
   const dispatchRows = db.query(
-    "SELECT * FROM tasks WHERE dispatch_message_ids_json IS NOT NULL AND dispatch_message_ids_json NOT IN ('', '{}', '[]')",
-  ).all() as TaskRow[];
+    `SELECT ${DELIVERY_BINDING_TASK_COLS} FROM tasks WHERE dispatch_message_ids_json IS NOT NULL AND dispatch_message_ids_json LIKE ?`,
+  ).all(dispatchLike) as DeliveryBindingTaskRow[];
   for (const row of dispatchRows) {
     if (!anchoredById.has(row.id) && flattenTaskDispatchMessageIds(row.dispatch_message_ids_json).includes(msgId)) {
       anchoredById.set(row.id, row);
@@ -18854,9 +18877,9 @@ function advanceTasksOnMessageDelivered(msgId: number): void {
   if (anchoredById.size > 1) return;
   if (topicTaskId !== null && anchoredById.size === 1 && !anchoredById.has(topicTaskId)) return;
 
-  let targetTask: TaskRow | null = null;
+  let targetTask: DeliveryBindingTaskRow | null = null;
   if (topicTaskId !== null) {
-    targetTask = getTaskById(topicTaskId);
+    targetTask = db.query(`SELECT ${DELIVERY_BINDING_TASK_COLS} FROM tasks WHERE id = ?`).get(topicTaskId) as DeliveryBindingTaskRow | null;
   } else if (anchoredById.size === 1) {
     targetTask = anchoredById.values().next().value ?? null;
   } else {
@@ -18868,22 +18891,35 @@ function advanceTasksOnMessageDelivered(msgId: number): void {
   const assignees = parseRoomMembersJson(targetTask.assignees_json);
   if (!assignees.includes(msg.to_id)) return;
 
-  if (topicTaskId === null) {
-    const directSourceOrLatest =
-      Number(targetTask.source_message_id ?? 0) === msgId
-      || Number(targetTask.latest_message_id ?? 0) === msgId;
-    if (!directSourceOrLatest) {
-      const dispatchMap = parseTaskDispatchMessageIds(targetTask.dispatch_message_ids_json);
-      const allowedForRecipient =
-        (dispatchMap[msg.to_id] ?? []).includes(msgId)
-        || (dispatchMap._all ?? []).includes(msgId);
-      if (!allowedForRecipient) return;
+  // Unconditional dispatch-slot check: whenever msgId is recorded in dispatch_message_ids_json,
+  // recipient MUST match its own slot (or _all) regardless of task:<id> room or source/latest match.
+  const dispatchMap = parseTaskDispatchMessageIds(targetTask.dispatch_message_ids_json);
+  const allDispatchIds = flattenTaskDispatchMessageIds(targetTask.dispatch_message_ids_json);
+  if (allDispatchIds.includes(msgId)) {
+    const allowedForRecipient =
+      (dispatchMap[msg.to_id] ?? []).includes(msgId)
+      || (dispatchMap._all ?? []).includes(msgId);
+    if (!allowedForRecipient) return;
+  }
+
+  if (topicTaskId !== null) {
+    // Verify real task:<id> room ACL when a chat_rooms record exists:
+    // deleted room or explicit members_json excluding recipient must fail closed.
+    const roomRow = db.query(
+      "SELECT deleted, members_json FROM chat_rooms WHERE id = ?",
+    ).get(`task:${topicTaskId}`) as { deleted: number | null; members_json: string | null } | null;
+    if (roomRow) {
+      if (Number(roomRow.deleted ?? 0) !== 0) return;
+      const roomMembers = parseRoomMembersJson(roomRow.members_json);
+      if (roomMembers.length > 0 && !roomMembers.includes(msg.to_id)) return;
     }
-    const msgRoom = (msg.room_id ?? "").trim();
+  } else {
+    // Anchor B (non-task room): empty/abnormal room or room contradicting task's recorded rooms fails closed.
+    if (!msgRoom) return;
     const allowedRooms = [targetTask.room_id, targetTask.parent_room_id, targetTask.source_room_id]
       .map((r) => (r ?? "").trim())
       .filter(Boolean);
-    if (allowedRooms.length > 0 && msgRoom !== "" && !allowedRooms.includes(msgRoom)) {
+    if (allowedRooms.length > 0 && !allowedRooms.includes(msgRoom)) {
       return;
     }
   }
