@@ -485,7 +485,14 @@ export function createCarryOnModule(deps: CarryOnDeps) {
           );
         }
       })();
-      const messageId = deps.sendToBot(botId, messageFor(items));
+      let messageId: number | null;
+      try {
+        messageId = deps.sendToBot(botId, messageFor(items));
+      } catch (error) {
+        // It may have gone out all the same, so the note stays and `bindSent` looks. The others get theirs.
+        console.warn(`[carry-on] ${botId}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
       db.transaction(() => {
         for (const { task, ask } of items) {
           if (messageId !== null) db.run("UPDATE carry_on_asks SET message_id = ?1, seen_id = ?1 WHERE task_id = ?2", [messageId, task.id]);
