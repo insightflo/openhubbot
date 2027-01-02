@@ -54,6 +54,7 @@ SELF_AUDIT_KEYS = {
     "pending_approvals_count",
     "hideable_completed_rooms_count",
     "org_review",
+    "carry_on",
     "person_questions",
     "rust_health",
 }
