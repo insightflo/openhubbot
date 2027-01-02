@@ -233,6 +233,8 @@ export function createConnectors(deps: ConnectorsDeps) {
   /** Whether the owner left the connection as it was when `one` was read. */
   const isSame = (one: Row) => row(one.id)?.revision === one.revision;
   const changedMeanwhile = () => new ConnectorError(409, "connection_changed", "그사이 연결이 바뀌어 보내지 않았습니다. 다시 시도해 주세요.");
+  /** A change went out, and the answer does not say whether it was done. */
+  const nobodyKnows = () => new ConnectorError(502, "service_result_unknown", "서비스에 보냈지만 로그인이 끝났다는 답이 와서, 반영되었는지 알 수 없습니다. 먼저 서비스에서 반영 여부를 확인해 주세요.");
   const partsOf = (one: Row) => JSON.parse(one.parts_json) as Part[];
   const signInOf = (one: Row) => JSON.parse(one.sign_in_json) as SignIn;
 
@@ -339,9 +341,9 @@ export function createConnectors(deps: ConnectorsDeps) {
   }
 
   /**
-   * The service answers 401 before it does anything, so that one case is tried
-   * again with a new token, unless `once` says that it went out and may not
-   * go out twice.
+   * A read that is answered with 401 is asked again with a new token. Of a
+   * change that went out (`once`) nobody can tell then whether the service did
+   * it first, so it ends there. The token is renewed for what comes next.
    */
   async function withToken<T>(one: Row, use: (token: string) => Promise<T>, once: () => boolean = () => false): Promise<T> {
     try {
@@ -349,10 +351,14 @@ export function createConnectors(deps: ConnectorsDeps) {
     } catch (error) {
       if (!(error instanceof SignInNeeded) || error.moreScope || one.auth !== "oauth" || row(one.id)?.needs_sign_in === 1) throw error;
     }
+    if (once()) {
+      await token(one, true).catch((error: unknown) => {
+        if (!(error instanceof ConnectorError)) throw error;
+      });
+      throw nobodyKnows();
+    }
     try {
-      const renewed = await token(one, true);
-      if (once()) throw new ConnectorError(409, "sign_in_renewed", "서비스가 로그인이 끝났다고 답해 하지 않았습니다. 허브가 로그인을 이었으니 다시 시키시면 됩니다.");
-      return await use(renewed);
+      return await use(await token(one, true));
     } catch (error) {
       if (error instanceof SignInNeeded && !error.moreScope && isSame(one)) patch(one.id, { needs_sign_in: 1 });
       throw error;
@@ -746,7 +752,8 @@ export function createConnectors(deps: ConnectorsDeps) {
           if (!current || current.revision !== one.revision) throw changedMeanwhile();
           const again = pick(current, fullName(partsOf(current), part, tool.name));
           if (again.part.url !== part.url || isRead(current, again.tool) !== read) throw changedMeanwhile();
-          if (!read && (sent || identity(current, again.part, again.tool) !== shownOnCard)) throw changedMeanwhile();
+          if (!read && sent) throw nobodyKnows();
+          if (!read && identity(current, again.part, again.tool) !== shownOnCard) throw changedMeanwhile();
           sent = true;
         };
         const result = await withToken(

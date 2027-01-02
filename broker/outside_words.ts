@@ -26,6 +26,11 @@ export interface OutsideWords {
   text: string;
   /** The connections it was read from, as far as the hub knows. */
   from: string[];
+  /**
+   * The card of HubBot's that the message shows, by HubBot's own number for it.
+   * A mail can hold the very words of a card, so the words prove none.
+   */
+  card: string | null;
 }
 
 export function ensureOutsideWordsSchema(db: Database): void {
@@ -33,7 +38,8 @@ export function ensureOutsideWordsSchema(db: Database): void {
     CREATE TABLE IF NOT EXISTS hubbot_outside_words (
       message_id INTEGER PRIMARY KEY,
       text TEXT NOT NULL,
-      from_json TEXT NOT NULL DEFAULT '[]'
+      from_json TEXT NOT NULL DEFAULT '[]',
+      card TEXT
     )
   `);
   db.run(`CREATE TRIGGER IF NOT EXISTS hubbot_outside_words_ad AFTER DELETE ON messages BEGIN
@@ -45,12 +51,12 @@ export function createOutsideWords(db: Database) {
   ensureOutsideWordsSchema(db);
   return {
     /** In the same transaction as the message, whose own text is `IN_ITS_PLACE`. */
-    keep(messageId: number, { text, from }: OutsideWords): void {
-      db.run("INSERT INTO hubbot_outside_words (message_id, text, from_json) VALUES (?, ?, ?)", [messageId, text, JSON.stringify(from)]);
+    keep(messageId: number, { text, from, card }: OutsideWords): void {
+      db.run("INSERT INTO hubbot_outside_words (message_id, text, from_json, card) VALUES (?, ?, ?, ?)", [messageId, text, JSON.stringify(from), card]);
     },
     of(messageId: number): OutsideWords | null {
-      const row = db.query("SELECT text, from_json FROM hubbot_outside_words WHERE message_id = ?").get(messageId) as { text: string; from_json: string } | null;
-      return row && { text: row.text, from: JSON.parse(row.from_json) as string[] };
+      const row = db.query("SELECT text, from_json, card FROM hubbot_outside_words WHERE message_id = ?").get(messageId) as { text: string; from_json: string; card: string | null } | null;
+      return row && { text: row.text, from: JSON.parse(row.from_json) as string[], card: row.card };
     },
   };
 }

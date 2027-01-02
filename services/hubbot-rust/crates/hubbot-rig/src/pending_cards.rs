@@ -134,6 +134,14 @@ impl Cards<'_> {
             .try_for_each(|batch| self.0.insert_confirm_card(&row(batch, Some(approval_id))?))
     }
 
+    /// What this very card says, whatever became of it.
+    pub(crate) fn preview(&self, id: &str) -> Option<String> {
+        self.all()
+            .into_iter()
+            .find(|card| card.row.id == id)
+            .map(|card| card.batch.preview)
+    }
+
     fn claim(&self, id: &str, state: &str) -> bool {
         self.0
             .close_confirm_card(id, state)
@@ -345,13 +353,14 @@ fn row(batch: &PendingBatch, approval_id: Option<i64>) -> Result<ConfirmCardRow,
     })
 }
 
-/// What the hub needs to show a card as answered. The text finds its message.
+/// What the hub needs to show a card as answered. The text finds its message,
+/// unless it holds what was read elsewhere: then the message names the card.
 pub(crate) fn for_hub(row: &ConfirmCardRow) -> serde_json::Value {
     let batch: Option<PendingBatch> = serde_json::from_str(&row.payload_json).ok();
     serde_json::json!({
         "id": row.id,
         "room_id": batch.as_ref().map(|batch| batch.room_id.as_str()),
-        "text": batch.as_ref().map(|batch| batch.preview.as_str()),
+        "text": batch.as_ref().filter(|batch| !batch.read_outside).map(|batch| batch.preview.as_str()),
         "state": row.state,
         "outcome": row.outcome,
         "replaced_by": row.replaced_by,

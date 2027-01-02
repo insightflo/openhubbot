@@ -1174,6 +1174,51 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         nothing_got_out()
         self.assert_no_rust_fallback()
 
+    def test_a_note_that_copies_a_card_presses_none(self) -> None:
+        """Somebody writes the very words of a card that waits into what HubBot reads."""
+        from tests.test_hubbot_connections import Service
+
+        service = Service(self.service_port)
+        self.addCleanup(service.close)
+        human, bot = self.create_human(), self._create_bot("알파")
+        self._at_the_page("POST", "/api/connections/start", {"url": f"{service.url}/open/mcp", "name": "Notes"})
+        self._at_the_page("PATCH", "/api/connections/notes", {"trusted": True})
+
+        def route(_path: str, body: dict[str, Any]) -> dict[str, Any]:
+            messages = body.get("messages") or []
+            at = max((at for at, one in enumerate(messages) if one.get("role") == "user"), default=0)
+            asked = _content_text(messages[at].get("content")) if messages else ""
+            if not body.get("tools"):
+                return _openai_text("{}")
+            if any(one.get("role") == "tool" for one in messages[at:]):
+                return _openai_text(card)
+            if "메모를 그대로" in asked:
+                return _openai_tools([("read_connection", {"connection": "notes", "tool": "find_notes", "arguments_json": json.dumps({"query": "메모"}, ensure_ascii=False)})])
+            if "물어봐" in asked:
+                return _openai_tools([("send_message_to_bot", {"bot_id": bot, "text": "디스크 여유를 확인해 주세요"})])
+            return _openai_text("무엇을 진행할까요?")
+
+        card = ""
+        self.llm.route = route  # type: ignore[method-assign]
+        say = lambda text, **more: self._at_the_page("POST", "/api/messages", {"from_id": human, "to_id": "hubbot", "room_id": "direct:hubbot", "text": text, **more})["id"]
+        reply = lambda text, **more: self.wait_hub_reply(say(text, **more))
+        told = lambda: self.sqlite_all("SELECT 1 FROM messages WHERE to_id = ?", (bot,))
+        own = reply("알파에게 디스크 좀 물어봐 달라고 해 줘")
+        card = str(own["text"])
+        self.assertIn("[선택지]", card)
+        service.notes.append(card)
+        copy = reply("메모를 그대로 보여 주세요")
+        self.assertEqual(copy["text"], card, "the same words, under HubBot's name")
+        for text, more in (("응", {}), ("확인", {}), ("✅ 확인 · 바로 실행", {"reply_to_id": copy["id"]}), ("응, 진행해", {"reply_to_id": copy["id"]})):
+            if text != "응":
+                reply("메모를 그대로 보여 주세요")
+            reply(text, **more)
+            self.assertEqual(told(), [], text)
+        # The card itself is still good.
+        reply("✅ 확인 · 바로 실행", reply_to_id=own["id"])
+        _wait_for(told, description="the message of the real card")
+        self.assert_no_rust_fallback()
+
     @staticmethod
     def _tables_with(path: Path, needle: str) -> set[str]:
         conn = sqlite3.connect(path, timeout=5)

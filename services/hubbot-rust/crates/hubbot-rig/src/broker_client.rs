@@ -660,7 +660,7 @@ pub struct BrokerPostMessageResponse {
 }
 
 /// Optional notification/routing flags for `POST /api/hubbot/internal/post`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HubBotPostOptions {
     pub daily_briefing: bool,
     pub decision_needed: bool,
@@ -668,6 +668,9 @@ pub struct HubBotPostOptions {
     /// The text holds what was read from a service the owner connected. The hub
     /// shows it to the person and keeps it from every other reader.
     pub read_outside: bool,
+    /// The card that such a text shows. The hub goes by this and not by the
+    /// words, which a stranger may have written.
+    pub card: Option<String>,
 }
 
 /// One pending item returned from `GET /api/hubbot/internal/briefing-items`.
@@ -1155,6 +1158,9 @@ impl BrokerClient {
         }
         if options.read_outside {
             body.insert("read_outside".to_owned(), Value::Bool(true));
+            if let Some(card) = options.card {
+                body.insert("card".to_owned(), Value::String(card));
+            }
         }
         self.send_json::<BrokerPostMessageResponse>(
             self.request(Method::POST, "/api/hubbot/internal/post")

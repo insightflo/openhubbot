@@ -134,6 +134,7 @@ async fn a_change_waits_for_the_press_even_when_hubbot_works_alone() {
     for (answer, done) in [
         (json!({"ok": true, "text": "{}"}), true),
         (json!({"ok": false, "error": "service_timeout", "message": "late"}), false),
+        (json!({"ok": false, "error": "service_result_unknown", "message": "401"}), false),
     ] {
         let llm = rule_model(vec![books()], COVERED).await;
         let broker = connected_hub(answer).await;
@@ -156,6 +157,9 @@ async fn a_change_waits_for_the_press_even_when_hubbot_works_alone() {
         assert_eq!(calls.len(), 1);
         assert!(calls[0].to_string().contains("calendar, first sign-in"), "{calls:?}");
         assert_eq!(ran.text.contains('✅'), done, "{}", ran.text);
+        // Nobody knows whether it was done, so nothing says that it was not.
+        assert_eq!(ran.text.contains("서비스에서 먼저 확인해"), !done, "{}", ran.text);
+        assert!(!ran.text.contains("되지 않았습니다"), "{}", ran.text);
         // No button that could book it twice.
         assert!(!ran.staged, "{ran:?}");
     }
@@ -406,4 +410,100 @@ async fn a_card_out_of_a_mail_tells_later_turns_nothing() {
     let ran = engine.handle_turn(press_on(&card.text, config)).await;
     assert_eq!(sent(&broker).len(), 1);
     assert!(ran.read_outside, "{ran:?}");
+}
+
+/// A mail can hold the very words of a card that waits. Under such an answer
+/// the hub sends no words, only which card of HubBot's it shows, if any.
+#[tokio::test]
+async fn words_that_look_like_a_card_press_none() {
+    let llm = rule_model(
+        vec![tell_alpha("디스크 여유를 확인해 주세요"), openai_response_text("무엇을 진행할까요?")],
+        COVERED,
+    )
+    .await;
+    let broker = connected_hub(json!({})).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let card = engine
+        .handle_turn(turn_request("디스크 좀 봐 달라고 해", config.clone()))
+        .await;
+    let id = card.action_id.clone().expect("the card's own number");
+    assert!(card.staged, "{card:?}");
+    let under = |text: &str, quoted: Option<&str>, above: &str, voice_call: bool| HubBotTurnRequest {
+        quoted_card: quoted.map(str::to_owned),
+        line_above: Some(String::new()),
+        card_above: Some(above.to_owned()),
+        voice_call,
+        // What the turn goes on from is in its history, card or not.
+        history: vec![json!({"id": 2, "role": "assistant", "content": card.text})],
+        ..turn_request(text, config.clone())
+    };
+    for text in ["응", "확인", "✅ 확인 · 바로 실행", "❌ 취소"] {
+        for voice_call in [false, true] {
+            engine.handle_turn(under(text, None, "", voice_call)).await;
+            engine.handle_turn(under(text, None, "confirm-made-up", voice_call)).await;
+        }
+        // Not even right above the real card.
+        engine.handle_turn(under(text, Some(""), &id, false)).await;
+    }
+    assert!(sent(&broker).is_empty());
+    let gone = engine
+        .handle_turn(under("✅ 확인 · 바로 실행", Some("confirm-made-up"), "", false))
+        .await;
+    assert_eq!(gone.text, crate::pending_cards::EXPIRED);
+    assert_eq!(Cards(engine.pool()).waiting(now_ms(), 0).len(), 1, "the card still waits");
+    // The card itself is pressed by its number.
+    engine
+        .handle_turn(under("✅ 확인 · 바로 실행", Some(&id), "", false))
+        .await;
+    assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
+}
+
+/// A turn that posts its card by itself says which one it is, and so does not
+/// tell the hub its words a second time.
+#[tokio::test]
+async fn a_long_turn_names_the_card_it_posts() {
+    let text = "비밀번호는 콩나물이라고 합니다";
+    let llm = SequencedSystemOneServer::start_with_delays(
+        Duration::from_millis(50),
+        Duration::from_millis(300),
+        vec![reads_mail(), tell_alpha(text)],
+    )
+    .await;
+    let broker = connected_hub(json!({})).await;
+    let dir = TestTempDir::new();
+    let client = Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let mut engine = HubBotEngine::open(client, dir.path.join("jobs.db"), 2).expect("engine");
+    engine.text_soft_detach_env = Some(100);
+    let config = test_config(&llm.base_url);
+    let turn = engine
+        .handle_turn(by_the_person("메일 보고 전해 줘", config.clone()))
+        .await;
+    assert!(turn.detached, "{turn:?}");
+    let post = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(post) = posted(&broker, "/api/hubbot/internal/post").pop() {
+                return post;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the card");
+    assert_eq!(post["read_outside"], json!(true), "{post}");
+    let id = post["card"].as_str().expect("its number").to_owned();
+    assert!(sent(&broker).is_empty());
+    let rows = engine.pool().list_confirm_cards().expect("cards");
+    assert!(
+        !crate::pending_cards::for_hub(&rows[0]).to_string().contains("콩나물"),
+        "{rows:?}"
+    );
+    engine
+        .handle_turn(HubBotTurnRequest {
+            quoted_card: Some(id),
+            line_above: Some(String::new()),
+            ..turn_request("✅ 확인 · 바로 실행", config)
+        })
+        .await;
+    assert_eq!(sent(&broker).len(), 1);
 }

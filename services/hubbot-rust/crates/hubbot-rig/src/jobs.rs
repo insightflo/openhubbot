@@ -1113,6 +1113,8 @@ pub struct HubBotJobReport {
     pub text: String,
     /// `text` holds what was read from a connected service. `jobs` never does.
     pub read_outside: bool,
+    /// The card that `text` shows, where the turn ended in one.
+    pub card: Option<String>,
 }
 
 /// Kept in place of a result that holds what was read from a connected service.
@@ -1132,6 +1134,8 @@ pub struct JobExecutionOutcome {
     /// The result holds what was read from a connected service: the person
     /// gets it, and the job's record does not.
     pub read_outside: bool,
+    /// The card the result shows, where the turn ended in one.
+    pub card: Option<String>,
 }
 
 impl JobExecutionOutcome {
@@ -1141,6 +1145,7 @@ impl JobExecutionOutcome {
             receipt: None,
             trace: None,
             read_outside: false,
+            card: None,
         }
     }
 }
@@ -1370,6 +1375,7 @@ impl PoolInner {
             receipt,
             trace,
             read_outside,
+            card,
         } = outcome;
         let words = match &mut result {
             Ok(summary) if read_outside => {
@@ -1690,6 +1696,7 @@ impl PoolInner {
                     ..record
                 });
                 report.read_outside = true;
+                report.card = card;
             }
             self.emit_or_defer(report);
         }
@@ -1716,6 +1723,7 @@ impl PoolInner {
                 jobs: vec![record.clone()],
                 text: format_single_job_report(record),
                 read_outside: false,
+                card: None,
             }));
         };
         let jobs = {
@@ -1739,6 +1747,7 @@ impl PoolInner {
             text: format_batch_jobs_report(&batch_id, &jobs),
             jobs,
             read_outside: false,
+            card: None,
         }))
     }
 
@@ -9269,6 +9278,7 @@ mod tests {
                             receipt: Some(receipt),
                             trace: Some(trace),
                             read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -9286,6 +9296,7 @@ mod tests {
                             receipt: Some(receipt),
                             trace: Some(trace),
                             read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -9543,6 +9554,7 @@ mod tests {
                             receipt: Some(receipt),
                             trace: None,
                             read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -9564,6 +9576,7 @@ mod tests {
                             receipt: Some(receipt),
                             trace: None,
                             read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -10557,6 +10570,7 @@ mod tests {
                             }),
                             trace: None,
                             read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -10621,6 +10635,7 @@ mod tests {
                         }),
                         trace: None,
                         read_outside: false,
+                        card: None,
                     }
                 }
             },

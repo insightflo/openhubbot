@@ -13,6 +13,8 @@ const CHANGE = tool("add", false);
 let served = 0;
 let good = "none yet";
 let old = false;
+/** The server takes no refresh token any more. */
+let refuses = false;
 let tools = [READ, CHANGE];
 /** Calls that reached the server, with the token they came with. */
 const calls: string[] = [];
@@ -37,6 +39,7 @@ const server = Bun.serve({
       return Response.json({ issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`, code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"] });
     }
     if (pathname === "/register") return Response.json({ client_id: "client-1", token_endpoint_auth_method: "none" }, { status: 201 });
+    if (pathname === "/token" && refuses) return Response.json({ error: "invalid_grant" }, { status: 400 });
     if (pathname === "/token") {
       good = `access-token-${++served}`;
       return Response.json({ access_token: good, refresh_token: `refresh-token-${served}`, token_type: "Bearer", expires_in: 3600 });
@@ -272,8 +275,12 @@ for (const change of [true, false]) {
   assert.equal(calls.length, 2);
   calls.length = 0;
   good = "gone";
-  assert.equal(await call(kit, true), "sign_in_renewed");
-  assert.equal(calls.length, 1);
+  // This one even does the change before it answers 401.
+  let done = 0;
+  onCall = () => { done += 1; return null; };
+  assert.equal(await call(kit, true), "service_result_unknown");
+  onCall = null;
+  assert.deepEqual([calls.length, done], [1, 1]);
   assert.equal(await call(kit, true), "done");
   assert.equal(calls.length, 2);
   // And between the first try of a read and the second one the owner counts too.
@@ -287,6 +294,21 @@ for (const change of [true, false]) {
   gate.go();
   assert.equal(await answer, "connection_changed");
   assert.equal(calls.length, 1);
+}
+
+// The same where the sign-in is over for good: still nobody says that it was not done.
+{
+  const kit = await connected();
+  calls.length = 0;
+  good = "gone";
+  refuses = true;
+  const error = await kit.connectors.call({ connection: "notes", tool: "add", arguments: { text: "x" }, change: true, identity: await onCard(kit) }).catch((one: ConnectorError) => one);
+  assert(error instanceof ConnectorError);
+  assert.equal(error.code, "service_result_unknown");
+  assert.match(error.message, /먼저 서비스에서 반영 여부를 확인해/);
+  assert.equal(calls.length, 1);
+  assert.equal(kit.connectors.list()[0]!.needs_sign_in, true);
+  refuses = false;
 }
 
 // No clear answer to a change: not sent again, in the new way or the old.

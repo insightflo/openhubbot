@@ -888,9 +888,15 @@ pub struct HubBotTurnRequest {
     /// The HubBot message this one answers, such as the card whose button was
     /// pressed.
     pub quoted_text: Option<String>,
+    /// Set in place of it where that message holds what was read from a
+    /// connected service: the card it shows, blank for none. Its words may be a
+    /// stranger's and look like a card, so they never come along.
+    pub quoted_card: Option<String>,
     /// The newest line of the room above this message when HubBot wrote it,
     /// blank when someone else did. Missing from an older broker.
     pub line_above: Option<String>,
+    /// The same as `quoted_card`, for the line above.
+    pub card_above: Option<String>,
     /// What HubBot itself said that this message answers. Missing when that was
     /// a bot's report or card, which also stand under HubBot's name.
     pub answered_text: Option<String>,
@@ -2102,6 +2108,11 @@ fn detached_turn_job_outcome(
         receipt,
         trace,
         read_outside: matches!(outcome, Ok(output) if output.read_outside),
+        card: outcome
+            .as_ref()
+            .ok()
+            .filter(|output| output.staged)
+            .and_then(|output| output.action_id.clone()),
     }
 }
 
@@ -6702,6 +6713,7 @@ impl HubBotEngine {
                     decision_needed,
                     notify: decision_needed,
                     read_outside: report.read_outside,
+                    card: report.card.clone(),
                 };
                 if !file_reports.is_empty() {
                     hand_over_report_files(&broker, &report_room_id, &file_reports).await;
@@ -10331,6 +10343,7 @@ impl HubBotEngine {
             decision_needed: false,
             notify: false,
             read_outside: false,
+            card: None,
         };
         let (posted, reply_message_id) = match self
             .broker
@@ -14018,6 +14031,22 @@ impl HubBotEngine {
     fn press_card(&self, request: &HubBotTurnRequest) -> CardAnswer {
         let cards = Cards(&self.pool);
         let plain = is_confirm_text(&request.text);
+        if !plain && !is_cancel_text(&request.text) && !is_yes_text(&request.text) {
+            return CardAnswer::None;
+        }
+        // Under an answer out of a mail only HubBot's own number for the card
+        // counts, and what the card says is read from its own store.
+        let shown = |card: &Option<String>| card.as_deref().and_then(|id| cards.preview(id));
+        let (quoted_card, card_above) = (shown(&request.quoted_card), shown(&request.card_above));
+        if let Some(id) = request.quoted_card.as_deref()
+            && quoted_card.is_none()
+        {
+            return if id.is_empty() {
+                CardAnswer::None
+            } else {
+                CardAnswer::Say(pending_cards::EXPIRED.to_owned())
+            };
+        }
         let answer = Answer {
             sender: &request.sender_id,
             room: request.reply_room_id(),
@@ -14027,9 +14056,10 @@ impl HubBotEngine {
                 "확인바로실행" | "취소"
             ),
             retry: compact_control_text(&request.text) == "다시시도",
-            quoted: request.quoted_text.as_deref(),
+            quoted: quoted_card.as_deref().or(request.quoted_text.as_deref()),
             // A spoken card is worded differently in the room than on the card.
             above: match request.line_above.as_deref() {
+                _ if request.card_above.is_some() => Above::Line(card_above.as_deref()),
                 Some(line) if !request.voice_call => {
                     Above::Line(Some(line).filter(|line| !line.trim().is_empty()))
                 }
@@ -14045,9 +14075,6 @@ impl HubBotEngine {
                 Press::Settled(text) => CardAnswer::Say(text.to_owned()),
                 Press::None => CardAnswer::None,
             };
-        }
-        if !plain && !is_yes_text(&request.text) {
-            return CardAnswer::None;
         }
         match cards.confirm(answer) {
             Press::Run(batch) => CardAnswer::Run(batch),
@@ -15995,6 +16022,7 @@ async fn run_background_job(
         trace: Some(turn_trace),
         // No job gets the hub's leave to ask a connected service.
         read_outside: false,
+        card: None,
     }
 }
 
@@ -18703,7 +18731,9 @@ mod activation_gate_turn_exit_tests {
             history: Vec::new(),
             scope_room_id: None,
             quoted_text: None,
+            quoted_card: None,
             line_above: None,
+            card_above: None,
             answered_text: None,
             connection_grant: None,
             agrees_after_reading: false,

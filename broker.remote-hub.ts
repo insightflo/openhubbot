@@ -2031,7 +2031,7 @@ interface HubBotCoalesceBuffer {
   scopeRoomId: string;
   parts: string[];
   latestMessageId: number;
-  quotedText: string | null;
+  quoted: AnsweredLine;
   answeredText: string | null;
   asker: Asker | undefined;
   timer: ReturnType<typeof setTimeout> | null;
@@ -2054,26 +2054,34 @@ interface HubBotApprovalDecision {
   by_rule?: number;
 }
 
-/** The HubBot message a person answers: a button press quotes the card it is on. */
-function quotedHubBotText(replyToId: number | null, roomId: string): string | null {
-  if (!replyToId) return null;
-  const row = db.query("SELECT from_id, text FROM messages WHERE id = ? AND room_id = ?").get(replyToId, roomId) as
-    { from_id: string; text: string | null } | null;
-  return row?.from_id === HUBBOT_ID ? cardWords(replyToId, row.text) : null;
+/**
+ * A message of HubBot's that a person answers, to find the card whose button
+ * was pressed. `card` is set where the message holds what was read in a
+ * connected service: HubBot's number for the card it shows, blank for none. Its
+ * words are left out then. They may be a stranger's, and look like a card.
+ */
+interface AnsweredLine { text: string | null; card: string | null }
+const NO_LINE: AnsweredLine = { text: null, card: null };
+
+function answeredLine(row: { id: number; from_id: string; text: string | null } | null): AnsweredLine {
+  if (row?.from_id !== HUBBOT_ID) return NO_LINE;
+  const outside = outsideWords.of(row.id);
+  return outside ? { text: null, card: outside.card ?? "" } : { text: row.text, card: null };
 }
 
-/** A message in full, to find the card whose button was pressed. No model gets it. */
-const cardWords = (messageId: number, text: string | null) => outsideWords.of(messageId)?.text ?? text;
+/** The HubBot message a person answers: a button press quotes the card it is on. */
+function quotedHubBotLine(replyToId: number | null, roomId: string): AnsweredLine {
+  if (!replyToId) return NO_LINE;
+  return answeredLine(db.query("SELECT id, from_id, text FROM messages WHERE id = ? AND room_id = ?").get(replyToId, roomId) as Parameters<typeof answeredLine>[0]);
+}
 
 /**
  * The newest line above a message when HubBot wrote it, else "". Read from the
  * room itself: the history HubBot gets leaves alerts and progress notes out, and
  * a "네" under one of those is not about the card above it.
  */
-function hubBotLineAbove(messageId: number, roomId: string): string {
-  const row = db.query("SELECT id, from_id, text FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT 1").get(roomId, messageId) as
-    { id: number; from_id: string; text: string | null } | null;
-  return row?.from_id === HUBBOT_ID ? cardWords(row.id, row.text) ?? "" : "";
+function hubBotLineAbove(messageId: number, roomId: string): AnsweredLine {
+  return answeredLine(db.query("SELECT id, from_id, text FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT 1").get(roomId, messageId) as Parameters<typeof answeredLine>[0]);
 }
 
 /**
@@ -2114,7 +2122,7 @@ function dispatchHubBotCoalescedTurn(senderId: string): void {
     userMessageId: buffer.latestMessageId,
     voiceCall: false,
     scopeRoomId: buffer.scopeRoomId,
-    quotedText: buffer.quotedText,
+    quoted: buffer.quoted,
     answeredText: buffer.answeredText,
     asker: buffer.asker,
   });
@@ -2220,7 +2228,7 @@ function handleHubBotSendMessage(input: {
     cancelHubBotCoalesceBuffer(senderId);
     void processHubBotTurn({
       senderId, text: turnText, userMessageId: id, voiceCall, scopeRoomId,
-      quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
+      quoted: quotedHubBotLine(input.reply_to_id, scopeRoomId),
       answeredText: hubBotWordsAnswered(id, input.reply_to_id, scopeRoomId, voiceCall),
       approvalDecision: input.approval_decision,
       asker: input.asker,
@@ -2238,7 +2246,7 @@ function handleHubBotSendMessage(input: {
     existing.parts.push(turnText);
     existing.latestMessageId = id;
     // Several bubbles are a request of their own, not an answer to one card.
-    existing.quotedText = null;
+    existing.quoted = NO_LINE;
     existing.answeredText = null;
     if (existing.asker !== input.asker) existing.asker = existing.asker && input.asker && "hub_token";
     if (existing.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
@@ -2252,7 +2260,7 @@ function handleHubBotSendMessage(input: {
       scopeRoomId,
       parts: [turnText],
       latestMessageId: id,
-      quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
+      quoted: quotedHubBotLine(input.reply_to_id, scopeRoomId),
       answeredText: hubBotWordsAnswered(id, input.reply_to_id, scopeRoomId, false),
       asker: input.asker,
       timer: null,
@@ -4481,7 +4489,7 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace, {
     delivered: bornSettled,
     silentRoutineVerified: isSilentRoutinePost,
-    readFrom: body.read_outside === true ? [SOME_CONNECTION] : null,
+    outside: body.read_outside === true ? { from: [SOME_CONNECTION], card: typeof body.card === "string" && body.card ? body.card : null } : null,
   });
   if (questionsNote) personQuestions.noteWasShown();
   broadcastDashboardMessage(id);
@@ -5523,7 +5531,7 @@ function tellUnheardActs(): void {
   }
 }
 
-async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quotedText?: string | null; answeredText?: string | null; approvalDecision?: HubBotApprovalDecision; asker?: Asker }): Promise<void> {
+async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quoted?: AnsweredLine; answeredText?: string | null; approvalDecision?: HubBotApprovalDecision; asker?: Asker }): Promise<void> {
   // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
   // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
   // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
@@ -5539,6 +5547,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   // What an earlier answer holds out of a connected service comes along only
   // where this one goes on from it, and the turn starts as one that has read.
   const open = outsideWordsGoneOnFrom(input, roomId);
+  const above = input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null;
   const leave = connectionGrant(input.asker, input.text, input.userMessageId, roomId, open);
   let goesOn = false;
   try {
@@ -5559,9 +5568,11 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           (row) => !(typeof input.userMessageId === "number" && input.userMessageId > 0 && row.id === input.userMessageId),
         ).slice(-24),
         scope_room_id: roomId,
-        quoted_text: input.quotedText ?? null,
+        quoted_text: input.quoted?.text ?? null,
+        quoted_card: input.quoted?.card ?? null,
         answered_text: input.answeredText ?? null,
-        line_above: input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null,
+        line_above: above && (above.text ?? ""),
+        card_above: above?.card ?? null,
         approval_decision: input.approvalDecision ?? null,
         connection_grant: leave.grant,
         agrees_after_reading: open.size > 0,
@@ -5602,7 +5613,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             replyTrace,
             {
               delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId),
-              readFrom: data?.read_outside === true || open.size || leave.read.size ? [...leave.read] : null,
+              outside: data?.read_outside === true || open.size || leave.read.size
+                ? { from: [...leave.read], card: data?.staged === true && typeof data.action_id === "string" ? data.action_id : null }
+                : null,
             },
           );
           broadcastDashboardMessage(replyId);
@@ -20193,7 +20206,9 @@ function withOutsideWords<T extends object>(message: T): T {
   const own = typeof id === "number" ? outsideWords.of(id) : null;
   const answered = typeof replyTo === "number" ? outsideWords.of(replyTo) : null;
   if (!own && !answered) return message;
-  return { ...message, ...(own ? { text: own.text } : {}), ...(answered ? { reply_to_text: Array.from(answered.text).slice(0, 200).join("") } : {}) };
+  // A card among them loses its buttons once answered, like any other.
+  const text = own && (settledCards.view({ ...message as unknown as MessageRow, text: own.text, card: own.card }) ?? own.text);
+  return { ...message, ...(own ? { text } : {}), ...(answered ? { reply_to_text: Array.from(answered.text).slice(0, 200).join("") } : {}) };
 }
 
 /** Set for the requests whose answer may hold them, so that one that is not set gets none. */
@@ -20252,11 +20267,11 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   trace?: Record<string, unknown> | null,
   opts?: {
     delivered?: boolean; deliveryState?: string; silentRoutineVerified?: boolean; ephemeralNotice?: boolean;
-    /** HubBot read what this says in these connections of the owner's (`broker/outside_words.ts`). */
-    readFrom?: string[] | null;
+    /** HubBot read what this says in connections of the owner's (`broker/outside_words.ts`). */
+    outside?: Omit<OutsideWords, "text"> | null;
   }): number {
   ensureLazyTaskRoomForMessage(roomId);
-  const words = opts?.readFrom ? { text: normalizeLiteralNewlines(text), from: opts.readFrom } : null;
+  const words = opts?.outside ? { text: normalizeLiteralNewlines(text), ...opts.outside } : null;
   const normalizedText = words ? IN_ITS_PLACE : normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   const initialDelivered = opts?.delivered === true ? 1 : 0;
@@ -20283,6 +20298,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
       attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt, traceJson);
     const insertedMessageId = Number(inserted.lastInsertRowid);
     if (words) outsideWords.keep(insertedMessageId, words);
+    if (words?.card) settledCards.place(words.card, insertedMessageId);
     if (provenance) {
       db.run(
         `UPDATE messages SET

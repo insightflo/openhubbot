@@ -184,6 +184,8 @@ class Sidecar:
         # The turn goes on behind its first answer, so its leave lasts.
         self.goes_on = True
         self.says = "네"
+        # The number of the card that its answer shows.
+        self.card = ""
         # What it does before it answers.
         self.during: Callable[[], Any] | None = None
         outer = self
@@ -199,7 +201,7 @@ class Sidecar:
                 says = outer.says
                 if self.path == "/internal/turn" and outer.during:
                     outer.during()
-                data = json.dumps({"ok": True, "text": says, "staged": False, "detached": outer.goes_on}).encode()
+                data = json.dumps({"ok": True, "text": says, "staged": bool(outer.card), **({"action_id": outer.card} if outer.card else {}), "detached": outer.goes_on}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -604,6 +606,43 @@ class ConnectionsTest(HubBotOpsTestCase):
         self.assertEqual(self.rows("SELECT COUNT(*) FROM hubbot_outside_words"), [(2,)])
         self.sidecar.says = "네"
         self.assertEqual(told(self.turn(ORDER)), False)
+
+    def test_words_out_of_a_mail_stand_for_no_card(self) -> None:
+        """The engine hears which card a line shows, never the words of a line that holds what was read."""
+        shown = "🔎 실행 전 확인이 필요합니다\n\n• 알파에게 전달\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소"
+        tell = lambda **card: self.send("POST", "/api/hubbot/internal/confirm-cards", {"Authorization": f"Bearer {TOKEN}"}, {"cards": [{"room_id": "direct:hubbot", "text": shown, "outcome": None, "replaced_by": None, "created_at_ms": int(time.time() * 1000), "answered_at_ms": None, **card}]})[0]
+        said = lambda turn: [turn[key] for key in ("quoted_text", "quoted_card", "line_above", "card_above")]
+        at_the_page = lambda message: next(one["text"] for one in self.send("GET", "/api/messages?room_id=direct:hubbot", {"Cookie": self.cookie}, None)[1]["messages"] if one["id"] == message)
+        # A card of HubBot's own, which waits.
+        self.sidecar.says, self.sidecar.card = shown, "confirm-1"
+        self.assertEqual(tell(id="confirm-1", state="open"), 200)
+        self.turn("알파에게 전해 주세요")
+        own = int(self.rows("SELECT MAX(id) FROM messages WHERE from_id = 'hubbot'")[0][0])
+        # Then an answer in the very same words, out of a mail.
+        self.connect()
+        self.web("PATCH", "/notes", {"trusted": True})
+        read = lambda: self.hubbot("find_notes", {"query": "계약서"}, grant=self.sidecar.turns[-1]["connection_grant"])
+        self.sidecar.card, self.sidecar.during = "", read
+        self.turn("메일에서 계약서를 찾아서 정리해 주세요")
+        copy = int(self.rows("SELECT MAX(id) FROM messages WHERE from_id = 'hubbot'")[0][0])
+        self.sidecar.says, self.sidecar.during = "무엇을 진행할까요?", None
+        self.assertEqual(said(self.turn("확인")), [None, None, "", ""])
+        self.assertEqual(said(self.turn("✅ 확인 · 바로 실행", reply_to_id=copy))[:2], [None, ""])
+        self.assertEqual(said(self.turn("✅ 확인 · 바로 실행", reply_to_id=own))[:2], [shown, None])
+        # A card made in a turn that read is known by its number, and loses its buttons once answered.
+        self.sidecar.says, self.sidecar.card, self.sidecar.during = shown, "confirm-2", read
+        self.turn("메일에서 계약서를 찾아서 알파에게 전해 주세요")
+        second = int(self.rows("SELECT MAX(id) FROM messages WHERE from_id = 'hubbot'")[0][0])
+        self.sidecar.says, self.sidecar.card, self.sidecar.during = "네", "", None
+        self.assertEqual(said(self.turn("확인")), [None, None, "", "confirm-2"])
+        self.assertEqual(said(self.turn("✅ 확인 · 바로 실행", reply_to_id=second))[:2], [None, "confirm-2"])
+        self.assertIn("[선택지]", at_the_page(second))
+        self.assertEqual(tell(id="confirm-2", state="done", outcome="ok", answered_at_ms=int(time.time() * 1000), text=None), 200)
+        self.assertEqual(tell(id="confirm-1", state="cancelled", answered_at_ms=int(time.time() * 1000)), 200)
+        self.assertIn("확인하셔서 실행했어요", at_the_page(second))
+        self.assertIn("취소하셨어요", at_the_page(own))
+        self.assertEqual(at_the_page(copy), shown, "it was never a card")
+        self.assertNotIn(shown.split("\n")[2], json.dumps(self.rows("SELECT unplaced_json FROM hubbot_card_states"), ensure_ascii=False))
 
     def test_a_turn_at_the_same_time_hears_nothing_of_it(self) -> None:
         self.turn("안녕하세요")
