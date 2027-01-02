@@ -2120,13 +2120,13 @@ fn stays_with_the_person(action: &HubBotAction) -> bool {
 fn stopped_after_reading(action: &HubBotAction, said: &str) -> Option<&'static str> {
     match action {
         HubBotAction::WebFetch { url, .. } if !said.contains(url.trim()) => Some(
-            "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 주소를 알리고 열어도 되는지 여쭈세요.",
+            "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 꼭 필요하면 열 주소를 직접 보내 달라고 부탁하세요.",
         ),
         HubBotAction::WebSearch { query, .. }
             if query.trim().chars().count() < 2 || !said.contains(query.trim()) =>
         {
             Some(
-                "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 쓰신 말 그대로만 웹을 검색할 수 있습니다. 검색어로 내용이 새어 나갈 수 있기 때문입니다. 대표님 말씀에서 이어진 부분을 그대로 검색어로 쓰거나, 검색어를 적어 찾아도 되는지 여쭈세요.",
+                "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 쓰신 말 그대로만 웹을 검색할 수 있습니다. 검색어로 내용이 새어 나갈 수 있기 때문입니다. 이번 말씀에서 이어진 부분을 그대로 검색어로 쓰거나, 무엇을 찾을지 직접 적어 달라고 부탁하세요.",
             )
         }
         HubBotAction::TodoWrite { .. } => Some(
@@ -2134,16 +2134,6 @@ fn stopped_after_reading(action: &HubBotAction, said: &str) -> Option<&'static s
         ),
         _ => None,
     }
-}
-
-/// The person's own words, and with a bare "응" also those it answers, which
-/// they saw.
-fn words_of_the_person(request: &HubBotTurnRequest) -> String {
-    let above = request
-        .line_above
-        .as_deref()
-        .filter(|_| request.agrees_after_reading);
-    format!("{}\n{}", request.text, above.unwrap_or_default())
 }
 
 /// Enabled hub-authored custom skills from `BrokerContext.custom_skills`.
@@ -12148,8 +12138,7 @@ impl HubBotEngine {
                     continue;
                 }
                 if read_outside
-                    && let Some(guidance) =
-                        stopped_after_reading(&action, &words_of_the_person(request))
+                    && let Some(guidance) = stopped_after_reading(&action, &request.text)
                 {
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);

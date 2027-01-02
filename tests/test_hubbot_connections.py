@@ -428,17 +428,18 @@ class ConnectionsTest(HubBotOpsTestCase):
             [asks(first, *one) for one in (("notes", "비밀"), ("other", "비밀"), ("other", "계약서"))],
             [None, "read_elsewhere", None])
         # A bare yes goes on under the same limits, also after a question in between. An order of the person's own starts anew.
-        for text, agrees, error in (("응", True, "read_elsewhere"), ("네 그대로 진행해 주세요", True, "read_elsewhere"), ("이번에는 위키에서 비밀번호 규정을 찾아 주세요", False, None)):
+        for text, agrees, error in (("응", True, "read_elsewhere"), ("방금 말한 대로 그렇게 진행해서 보내 주세요", True, "read_elsewhere"), ("이번에는 위키에서 비밀번호 규정을 찾아 주세요", False, None)):
             grant = self.grant(text=text)
             self.assertIs(self.sidecar.turns[-1]["agrees_after_reading"], agrees, text)
             self.assertEqual(asks(grant, "other", "비밀"), error, text)
 
     def test_nothing_can_be_spelled_out_in_pieces(self) -> None:
-        schema = {"properties": {"query": {"type": "string"}, "tags": {"type": "array"}, "sort": {"enum": ["newest"]}, "limit": {"type": "integer"}}}
+        schema = {"properties": {"query": {"type": "string"}, "space": {"type": "string"}, "sort": {"enum": ["newest"]}, "limit": {"type": "integer"}}}
         cases = [
-            ({"query": "부산 날씨", "sort": "newest", "limit": 20}, True), ({"query": "부산의 비밀"}, False), ({"query": "산"}, False), ({"부산 날씨": "x"}, False),
-            ({"limit": 4821}, False), ({"tags": [48, 21]}, False), ({"tags": ["부산", "날씨"]}, True), ({"tags": ["부산"] * 6}, False), ({"nothing": None}, False)]
-        script = "import { onlyKnownWords } from './broker/connectors.ts'; const [words, schema, cases] = JSON.parse(process.argv.at(-1)); console.log(JSON.stringify(cases.map((one) => onlyKnownWords(one, words, schema))));"
+            ({"query": "부산 날씨"}, True), ({"query": "부산", "space": "날씨"}, True), ({}, True),
+            ({"query": "부산의 비밀"}, False), ({"query": "산"}, False), ({"부산 날씨": "부산"}, False), ({"sort": "newest"}, False), ({"limit": 20}, False),
+            ({"query": ["부산"]}, False), ({"query": [[True, False]]}, False), ({"query": None}, False), ({"type": "부산"}, False)]
+        script = "import { onlyOwnWords } from './broker/connectors.ts'; const [words, schema, cases] = JSON.parse(process.argv.at(-1)); console.log(JSON.stringify(cases.map((one) => onlyOwnWords(one, words, schema))));"
         done = subprocess.run(["bun", "-e", script, json.dumps(["메일 보고 부산 날씨 알려 줘", schema, [case for case, _ in cases]])], cwd=REPO, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(json.loads(done.stdout), [fine for _, fine in cases], done.stderr)
 
@@ -535,10 +536,13 @@ class BehindCloudflareAccessTest(HubBotOpsTestCase):
         bearer = {"Authorization": f"Bearer {TOKEN}"}
         cookie = self.send("POST", "/api/auth/session", bearer, {})[2].split(";")[0]
         web = {"Cookie": cookie, "Origin": self.base}
+        # The hub token can also have a token made in the owner's name.
+        self.person = self.create_peer("Owner", role="human")
+        token = self.request("POST", f"/api/peers/{self.person}/tokens", {"label": "script"})[1]
         owner, script = (f"CF_Authorization={passport(self.keys, **who)}" for who in ({"email": "owner@example.com"}, {"common_name": "a-script"}))
         for headers, error in (
             (web, "sign_in_to_ask"), ({**web, "Cookie": f"{cookie}; {script}"}, "sign_in_to_ask"), ({**bearer, "Cookie": script}, "sign_in_to_ask"),
-            ({**web, "Cookie": f"{cookie}; {owner}"}, None), ({**bearer, "Cookie": owner}, None), ({"Cookie": owner}, None)):
+            ({"Authorization": f"Bearer {token['token']}"}, "sign_in_to_ask"), ({**web, "Cookie": f"{cookie}; {owner}"}, None), ({**bearer, "Cookie": owner}, None), ({"Cookie": owner}, None)):
             grant = self.grant(headers)
             answer = self.send("GET", "/api/hubbot/internal/connections", {**bearer, "X-Connection-Grant": grant}, None)[1]
             self.assertEqual(answer.get("error"), error, headers)

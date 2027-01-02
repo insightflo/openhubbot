@@ -235,11 +235,11 @@ async fn a_bare_yes_right_after_reading_gives_no_leave_of_its_own() {
     }
 }
 
-/// It does stand for words the person saw and agreed to.
+/// Nor does it stand for an address or a search that HubBot wrote itself.
 #[tokio::test]
-async fn a_bare_yes_lets_out_only_what_hubbot_had_said() {
-    for (query, asked) in [("콩나물 비밀번호", 0), ("부산 날씨", 1)] {
-        let search = openai_response_tool(&[("web_search", json!({"query": query}))]);
+async fn a_bare_yes_lets_no_words_of_hubbots_out() {
+    for (said, asked) in [("응", 0), ("부산 날씨 찾아 줘", 1)] {
+        let search = openai_response_tool(&[("web_search", json!({"query": "부산 날씨"}))]);
         let llm = rule_model(
             vec![search, openai_response_text("정리했습니다.")],
             COVERED,
@@ -251,10 +251,10 @@ async fn a_bare_yes_lets_out_only_what_hubbot_had_said() {
             .handle_turn(HubBotTurnRequest {
                 agrees_after_reading: true,
                 line_above: Some("'부산 날씨'로 검색해도 될까요?".to_owned()),
-                ..turn_request("응", test_config(&llm.url("/v1")))
+                ..turn_request(said, test_config(&llm.url("/v1")))
             })
             .await;
-        assert_eq!(posted(&broker, "/api/hubbot/search").len(), asked, "{query}");
+        assert_eq!(posted(&broker, "/api/hubbot/search").len(), asked, "{said}");
     }
 }
 

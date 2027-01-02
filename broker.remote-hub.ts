@@ -28967,14 +28967,15 @@ type Asker = "owner" | "hub_token";
 const CONNECTIONS_FOR_HUB_TOKEN = "connections_for_hub_token";
 
 async function askerOf(req: Request): Promise<Asker> {
-  const caller = requestCaller(req);
-  if (!HUB_TOKEN || (caller?.kind === "peer" && caller.role === "human")) return "owner";
+  if (!HUB_TOKEN) return "owner";
   // Cloudflare's sign-in names a person, which a service token does not. Where
-  // there is one, it is the proof: the hub token buys a web session by itself.
+  // there is one, only that counts: the hub token by itself buys a web session,
+  // and a token in a person's name.
   if (CF_ACCESS_TEAM_DOMAIN && CF_ACCESS_AUD) {
     return extractCfJwt(req) && (await verifyCloudflareAccess(req))?.includes("@") ? "owner" : "hub_token";
   }
-  return requestAuthSources.get(req) === "cookie" ? "owner" : "hub_token";
+  const caller = requestCaller(req);
+  return requestAuthSources.get(req) === "cookie" || (caller?.kind === "peer" && caller.role === "human") ? "owner" : "hub_token";
 }
 
 /**
@@ -28982,7 +28983,8 @@ async function askerOf(req: Request): Promise<Asker> {
  * hub make a call to a connected service. So neither a routine, nor a job, nor
  * a bot that writes in the owner's name gets at the owner's mail.
  */
-type ConnectionGrant = TurnReads & { until: number; asker: Asker };
+type ConnectionGrant = TurnReads & { until: number; asker: Asker; /** Short answers in a row since something was read. */ carried: number };
+const MAX_CARRIED = 3;
 const CONNECTION_GRANT_MS = 30 * 60_000;
 const MAX_CONNECTION_GRANTS = 50;
 const connectionGrants = new Map<string, ConnectionGrant>();
@@ -28996,7 +28998,7 @@ const grantKey = (grant: string) => createHash("sha256").update(grant).digest("h
  */
 function leansOnHubBotsWords(said: string): boolean {
   const text = said.trim();
-  return text.length <= 12 || (text.length <= 40 && /^(응|어|네|넵|넹|예|그래|좋아|오케이|ㅇㅇ|ㅇㅋ|ok|yes|yep|sure|맞|그렇게|그대로|그걸|그거|이대로|진행|계속|✅|👍)/i.test(text));
+  return text.length <= 20 || (text.length <= 40 && /^(응|어|네|넵|넹|예|그래|좋아|오케이|알겠|ㅇㅇ|ㅇㅋ|ok|yes|yep|sure|맞|✅|👍)|그렇게|그대로|이대로|대로 |그걸|그거|번 안|진행/i.test(text));
 }
 
 function connectionGrant(asker: Asker | undefined, said: string, messageId: number, roomId: string): { connection_grant: string | null; agrees_after_reading: boolean } {
@@ -29004,13 +29006,14 @@ function connectionGrant(asker: Asker | undefined, said: string, messageId: numb
   for (const [key, one] of connectionGrants) if (one.until <= Date.now()) connectionGrants.delete(key);
   while (connectionGrants.size >= MAX_CONNECTION_GRANTS) connectionGrants.delete(connectionGrants.keys().next().value!);
   const grant = randomBytes(24).toString("base64url");
-  const before = lastConnectionGrant?.read;
-  const agrees = Boolean(before?.size) && leansOnHubBotsWords(said);
+  const before = lastConnectionGrant;
+  const agrees = Boolean(before?.read.size) && before!.carried < MAX_CARRIED && leansOnHubBotsWords(said);
   lastConnectionGrant = {
     until: Date.now() + CONNECTION_GRANT_MS,
     asker,
-    read: new Set(agrees ? before : []),
-    words: agrees ? `${said}\n${hubBotLineAbove(messageId, roomId) ?? ""}` : said,
+    carried: agrees ? before!.carried + 1 : 0,
+    read: new Set(agrees ? before!.read : []),
+    words: said,
   };
   connectionGrants.set(grantKey(grant), lastConnectionGrant);
   return { connection_grant: grant, agrees_after_reading: agrees };

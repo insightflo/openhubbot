@@ -100,7 +100,7 @@ export interface ConnectorsDeps {
   now?: () => number;
 }
 
-/** What a turn of HubBot has read from so far, and the words its person wrote, or saw and said yes to. */
+/** What a turn of HubBot has read from so far, and the words its person wrote. */
 export type TurnReads = { read: Set<string>; words: string };
 const NO_READS = (): TurnReads => ({ read: new Set(), words: "" });
 
@@ -196,22 +196,15 @@ export function shortSchema(schema: Record<string, any>): unknown {
 }
 
 /**
- * Whether these arguments carry nothing but words the person wrote or saw, what
- * the tool's own schema names, switches, and plain small numbers. Few and whole,
- * so that nothing can be spelled out in pieces.
+ * Whether these arguments are a few unbroken phrases of the person's own, each
+ * in an argument that the tool names. No numbers, switches or lists: those could
+ * spell out something else.
  */
-export function onlyKnownWords(args: Record<string, unknown>, words: string, schema: unknown): boolean {
-  const named = JSON.stringify(schema) ?? "";
-  let taken = 0;
-  const known = (text: string) => named.includes(JSON.stringify(text)) || (text.trim().length >= 2 && words.includes(text.trim()) && ++taken <= 5);
-  const fine = (value: unknown, top: boolean): boolean => {
-    if (value === null || typeof value === "boolean") return true;
-    if (typeof value === "number") return (top && Number.isInteger(value) && value >= 0 && value <= 100) || known(String(value));
-    if (typeof value === "string") return known(value);
-    if (Array.isArray(value)) return value.length <= 5 && value.every((one) => fine(one, false));
-    return Object.entries(value as Record<string, unknown>).every(([key, one]) => known(key) && fine(one, false));
-  };
-  return Object.entries(args).every(([key, value]) => known(key) && fine(value, true));
+export function onlyOwnWords(args: Record<string, unknown>, words: string, schema: Record<string, any>): boolean {
+  const named = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  const all = Object.entries(args);
+  return all.length <= 3 && all.every(([key, value]) =>
+    Object.hasOwn(named, key) && typeof value === "string" && value.trim().length >= 2 && words.includes(value.trim()));
 }
 
 export function createConnectors(deps: ConnectorsDeps) {
@@ -659,6 +652,8 @@ export function createConnectors(deps: ConnectorsDeps) {
         const one = row(id);
         if (!one) return [];
         const parts = partsOf(one);
+        // Why a part does not work is the service's own text.
+        if (parts.some((part) => part.problem)) turn.read.add(id);
         const names = (read: boolean) => parts.flatMap((part) => usable(one, part).filter((tool) => isRead(one, tool) === read).map((tool) => ({ ...tool, name: fullName(parts, part, tool.name) })));
         return [{
           id,
@@ -698,8 +693,8 @@ export function createConnectors(deps: ConnectorsDeps) {
       }
       // The arguments of a read go out as well. Text in a mail must not get them
       // to a server that the owner added by its address.
-      if (read && !find(one.service) && [...turn.read].some((id) => id !== one.id) && !onlyKnownWords(args as Record<string, unknown>, turn.words, tool.schema)) {
-        throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 뒤라, ${one.name}에는 대표가 직접 쓴 말로만 물을 수 있습니다. 물어볼 말을 그대로 적어 대표에게 여쭈고, 좋다고 하면 그 말 그대로 물으세요.`);
+      if (read && !find(one.service) && [...turn.read].some((id) => id !== one.id) && !onlyOwnWords(args as Record<string, unknown>, turn.words, tool.schema)) {
+        throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 뒤라, ${one.name}에는 대표가 이번에 직접 쓴 말 그대로만 물을 수 있습니다(글자 인자만, 3개까지). 안 되면 ${one.name}에서 무엇을 찾을지 직접 적어 달라고 부탁하세요.`);
       }
       // What a refusal says is the service's text as well, so this comes first.
       if (read) turn.read.add(one.id);
