@@ -1079,12 +1079,14 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         offline_sched = self.create_schedule(offline_bot, title="오프라인 일정", scheduled_at=due_iso)
         muted_sched = self.create_schedule(muted_bot, title="뮤트 봇 일정", scheduled_at=due_iso)
 
-        # Future, older-than-24h lookback, and non-pending (done/hold/deferred) must never be checked/woken.
+        # Future, older-than-24h lookback, done, hold, and deferred without a new time must never be checked/woken.
+        # (A slot deferred to a later time comes up then: tests/test_carry_on.py.)
         self.create_schedule(online_bot, title="미래 일정", scheduled_at=self._iso(base_dt + timedelta(hours=1)))
         self.create_schedule(online_bot, title="오래된 일정", scheduled_at=self._iso(base_dt - timedelta(hours=30)))
         self.create_schedule(online_bot, title="완료 일정", scheduled_at=due_iso, status="done")
         self.create_schedule(online_bot, title="보류 일정", scheduled_at=due_iso, status="hold")
         self.create_schedule(online_bot, title="이연 일정", scheduled_at=due_iso, status="deferred")
+        self.sqlite_exec("UPDATE bot_schedules SET updated_at = ? WHERE status = 'deferred'", (due_iso,))
 
         # Directly insert non-assignable legacy/corrupt schedule rows (host, human, hubbot) to verify guardrails.
         raw_non_assignable_ids: dict[str, int] = {}

@@ -9180,7 +9180,9 @@ impl HubBotEngine {
             return OrgReviewResponse::failed("nothing to review");
         }
         let llm = match self.background_llm_client(request.config).await {
-            Ok(client) => client,
+            // A first glance: what it calls a problem is looked into on its own.
+            // Left to itself a model may think past the time there is for an answer.
+            Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
             Err(error) => return OrgReviewResponse::failed(error),
         };
         let messages = vec![

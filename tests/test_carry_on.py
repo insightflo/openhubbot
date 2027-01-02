@@ -1,0 +1,263 @@
+"""Work that stands still is told to go on, twice an hour and without an LLM.
+
+A real broker talks to a mock HubBot engine. Bot names here are arbitrary: this
+must work on any hub.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from tests.test_hubbot_ops import _wait_for
+from tests.test_org_review import OrgReviewCase, ago
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def ahead(**delta: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class CarryOnCase(OrgReviewCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Only this part runs, a round every moment.
+        self.restart(PEERS_ORG_REVIEW_TICK_MS="0", PEERS_CARRY_ON_TICK_MS="40", PEERS_CARRY_ON_GAP_MS="1", PEERS_SCHEDULE_WAKEUP_INTERVAL_MS="0", PEERS_TASK_STATUS_CHECK_INTERVAL_MS="3600000")
+
+    def restart(self, **env: str) -> None:
+        self._stop_broker()
+        self.env.update(env)
+        self._start_broker()
+
+    def task(self, title: str = "성능 평가", hours: float = 5, auto: bool = False, due: str | None = None, owner: str | None = None) -> int:
+        task_id = self.stalled_task(title, owner=owner, hours=hours)
+        self.sqlite_exec("UPDATE tasks SET auto_created = ?, due_at = ? WHERE id = ?", (int(auto), due, task_id))
+        return task_id
+
+    def slot(self, task_id: int, status: str, when: str, changed: str, by: str = "hubbot", skip: str | None = None) -> int:
+        code, payload = self.request("POST", "/api/schedules", {
+            "bot_id": self.worker, "theme": "t", "title": "실행", "why": "확인", "task_id": task_id, "scheduled_at": when, "status": status, "created_by": "hubbot"})
+        self.assertEqual(code, 201, payload)
+        slot_id = int(self.sqlite_all("SELECT MAX(id) FROM bot_schedules")[0][0])
+        self.sqlite_exec("UPDATE bot_schedules SET updated_at = ?, updated_by = ?, last_wakeup_skip_reason = ? WHERE id = ?", (changed, by, skip, slot_id))
+        self.sqlite_exec("UPDATE tasks SET status = 'in_progress', created_at = ?, updates_json = '[]' WHERE id = ?", (ago(hours=40), task_id))
+        return slot_id
+
+    def told(self, bot: str | None = None) -> list[str]:
+        return [row[0] for row in self.sqlite_all(
+            "SELECT text FROM messages WHERE from_id = 'hubbot' AND to_id = ? AND text LIKE '[이어서 진행]%' ORDER BY id", (bot or self.worker,))]
+
+    def rounds(self) -> int:
+        return int(self.sqlite_all("SELECT COUNT(*) FROM carry_on_rounds")[0][0])
+
+    def after_rounds(self, more: int = 3) -> None:
+        start = self.rounds()
+        _wait_for(lambda: self.rounds() >= start + more, description="more rounds")
+
+    def left(self) -> dict[str, int]:
+        return json.loads(self.sqlite_all("SELECT left_json FROM carry_on_rounds ORDER BY id DESC LIMIT 1")[0][0])
+
+    def ask(self, task_id: int) -> dict[str, Any] | None:
+        columns = ["bot_id", "tries", "message_id", "answered", "passed_at", "incident"]
+        rows = self.sqlite_all(f"SELECT {', '.join(columns)} FROM carry_on_asks WHERE task_id = ?", (task_id,))
+        return dict(zip(columns, rows[0])) if rows else None
+
+    def wait_ask(self, task_id: int, tries: int = 1) -> dict[str, Any]:
+        def found() -> dict[str, Any] | None:
+            row = self.ask(task_id)
+            return row if row and row["tries"] == tries else None
+        return _wait_for(found, description=f"ask {tries} about #{task_id}")
+
+    def hours_pass(self, hours: float = 2) -> None:
+        """Everything said so far was said that long ago."""
+        back = f"-{int(hours * 60)} minutes"
+        stamp = "strftime('%Y-%m-%dT%H:%M:%fZ', {0}, '" + back + "')"
+        self.sqlite_exec(f"UPDATE messages SET sent_at = {stamp.format('sent_at')}")
+        self.sqlite_exec(f"UPDATE carry_on_asks SET asked_at = {stamp.format('asked_at')}")
+        for task_id, raw in self.sqlite_all("SELECT id, updates_json FROM tasks"):
+            rows = json.loads(raw or "[]")
+            for row in rows:
+                row["at"] = ago(hours=hours, seconds=1)
+            self.sqlite_exec("UPDATE tasks SET updates_json = ? WHERE id = ?", (json.dumps(rows, ensure_ascii=False), task_id))
+
+
+class StoppedWorkTests(CarryOnCase):
+    def test_a_task_without_a_next_step_is_told_to_go_on_once(self) -> None:
+        task_id = self.task(due=ahead(days=2))
+        self.begin()
+        self.wait_ask(task_id)
+        self.after_rounds()
+        [text] = self.told()
+        self.assertIn(f"업무 #{task_id} “성능 평가”", text)
+        self.assertIn("다음 일정이 없음", text)
+        self.assertIn("기한:", text)
+        self.assertIn("승인된 범위 안에서만", text)
+        self.assertEqual(self.engine.looks, [], "no LLM call was needed")
+
+    def test_steps_that_nothing_would_wake_again_are_stopped_work(self) -> None:
+        late = ago(hours=30)
+        put_off = self.task("미룬 일")
+        self.slot(put_off, "deferred", late, ago(hours=50))
+        given_up = self.task("깨우다 만 일", owner=self.worker)
+        self.slot(given_up, "pending", ago(hours=5), ago(hours=6), skip="max_wakeups_reached")
+        parked = self.task("보류한 일")
+        self.slot(parked, "hold", late, late)
+        self.begin()
+        for task_id in (put_off, given_up, parked):
+            self.wait_ask(task_id)
+        [text] = self.told()
+        for words in ("미룬 일정 “실행”", "때가 지났는데 그대로임", "보류한 일정 “실행”"):
+            self.assertIn(words, text)
+
+    def test_what_moves_or_waits_for_a_reason_is_left_alone(self) -> None:
+        self.slot(self.task("앞날 일정"), "pending", ahead(days=3), ago(hours=30))
+        self.slot(self.task("앞날로 미룸"), "deferred", ahead(days=3), ago(hours=30))
+        self.slot(self.task("막 깨운 일정"), "pending", ago(minutes=20), ago(hours=30))
+        self.slot(self.task("방금 보류"), "hold", ago(hours=30), ago(hours=3))
+        self.slot(self.task("사람이 보류"), "hold", ago(hours=90), ago(hours=90), by=self.human)
+        self.slot(self.task("봇이 끊겨 보류"), "hold", ago(hours=90), ago(hours=90), skip="bot_offline_auto_hold")
+        asked = self.task("승인 대기")
+        self.sqlite_exec(
+            "INSERT INTO human_approvals (requester_id, requester_alias, target_human_id, title, summary, status, source_room_id, created_at) VALUES (?, 'w', ?, 't', 's', 'pending', ?, ?)",
+            (self.worker, self.human, f"task:{asked}", ago(hours=30)))
+        self.task("방금 말한 일", hours=0.2)
+        gone = self.create_peer("Away")
+        self.task("끊긴 봇의 일", owner=gone)
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (gone,))
+        self.begin()
+        self.after_rounds()
+        self.assertEqual((self.told(), self.told(gone)), ([], []))
+        self.assertEqual(self.left(), {"scheduled": 3, "held": 3, "person": 1, "recent": 1, "away": 1})
+
+    def test_one_message_holds_a_few_tasks_most_pressing_first(self) -> None:
+        for index in range(4):
+            self.task(f"일 {index}", hours=5 + index)
+        urgent = self.task("급한 일", due=ahead(hours=5))
+        self.begin()
+        self.wait_ask(urgent)
+        self.after_rounds()
+        [text] = self.told()
+        self.assertIn("업무 3건", text)
+        self.assertLess(text.index("급한 일"), text.index("일 3"))
+        self.assertNotIn("일 0", text)
+
+    def test_a_bot_at_work_is_not_interrupted(self) -> None:
+        self.task()
+        self.sqlite_exec("UPDATE peers SET activity = 'working', activity_updated_at = ? WHERE id = ?", (ahead(minutes=1), self.worker))
+        self.begin()
+        self.after_rounds()
+        self.assertEqual(self.told(), [])
+        # A bot that died in the middle of a turn keeps saying "working".
+        self.sqlite_exec("UPDATE peers SET activity_updated_at = ? WHERE id = ?", (ago(hours=9), self.worker))
+        _wait_for(self.told, description="the message")
+
+    def test_without_a_brain_nobody_is_asked(self) -> None:
+        self.task()
+        self.settle()
+        self.assertEqual((self.rounds(), self.told()), (0, []))
+
+
+class AnswerTests(CarryOnCase):
+    def answer(self, message_id: int, text: str) -> None:
+        code, payload = self.request("POST", "/send-message", {"from_id": self.worker, "to_id": "hubbot", "text": text, "reply_to_id": message_id})
+        self.assertEqual(code, 200, payload)
+
+    def log(self, task_id: int) -> list[str]:
+        return [row["text"] for row in json.loads(self.sqlite_all("SELECT updates_json FROM tasks WHERE id = ?", (task_id,))[0][0]) if row["by"] == self.worker]
+
+    def test_each_task_gets_its_own_part_and_finished_work_is_judged(self) -> None:
+        first, second = self.task("첫 일"), self.task("둘째 일")
+        self.begin()
+        row = self.wait_ask(second)
+        self.answer(row["message_id"], f"#{first}: 남은 일 없음. 어제 배포까지 끝났습니다.\n#{second}: 지금 이어서 합니다. 다음 단계는 내일 10시입니다.")
+        _wait_for(lambda: self.log(first) and self.log(second), description="both logs")
+        self.assertIn("남은 일 없음", self.log(first)[0])
+        self.assertNotIn("내일 10시", self.log(first)[0])
+        self.assertIn("내일 10시", self.log(second)[0])
+        checks = _wait_for(lambda: self.sqlite_all("SELECT task_id FROM task_status_checks"), description="the check")
+        self.assertEqual(checks, [(first,)], "only the finished one is judged")
+        self.after_rounds()
+        self.assertEqual(len(self.told()), 1, "it just answered")
+
+    def test_work_that_still_has_no_next_step_is_asked_again_and_then_passed_on(self) -> None:
+        task_id = self.task()
+        self.begin()
+        for tries in (1, 2, 3):
+            row = self.wait_ask(task_id, tries)
+            self.answer(row["message_id"], "확인하겠습니다")
+            _wait_for(lambda: (self.ask(task_id) or {}).get("answered"), description="the answer")
+            self.hours_pass()
+        _wait_for(lambda: (self.ask(task_id) or {}).get("passed_at"), description="passed on")
+        self.after_rounds()
+        self.assertEqual(len(self.told()), 3)
+        [(kind, title, summary)] = self.briefing()
+        self.assertEqual((kind, title), ("digest", f"이어서 진행되지 않는 업무 #{task_id}"))
+        self.assertIn("확인하겠습니다", summary)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM hub_open_incidents"), [(0,)])
+
+    def test_silence_is_one_incident_that_closes_when_the_work_moves(self) -> None:
+        task_id = self.task()
+        self.begin()
+        for tries in (1, 2, 3):
+            self.wait_ask(task_id, tries)
+            self.hours_pass()
+        opened = lambda: self.sqlite_all("SELECT title, state FROM hub_open_incidents")
+        _wait_for(opened, description="the incident")
+        self.after_rounds()
+        self.assertEqual(opened(), [(f"업무 #{task_id} 멈춤", "open")])
+        self.assertEqual(len(self.told()), 3)
+        self.slot(task_id, "pending", ahead(days=1), ago(minutes=1))
+        _wait_for(lambda: opened()[0][1] == "resolved", description="the end of the incident")
+        self.assertIsNone(self.ask(task_id))
+
+    def test_what_was_passed_on_is_taken_up_again_a_day_later(self) -> None:
+        task_id = self.task()
+        self.begin()
+        self.wait_ask(task_id)
+        self.sqlite_exec("UPDATE carry_on_asks SET tries = 3, answered = 1, passed_at = ?", (ago(hours=25),))
+        self.hours_pass()
+        _wait_for(lambda: len(self.told()) == 2, description="a new start")
+        self.assertEqual(self.wait_ask(task_id)["passed_at"], "")
+
+
+class WordTests(unittest.TestCase):
+    def test_parts_and_nothing_left(self) -> None:
+        script = """
+          import assert from "node:assert/strict";
+          import { partAbout, saysNothingLeft } from "./broker/carry_on.ts";
+          const text = "정리했습니다\\n- #12: 끝\\n  근거 있음\\n- #123: 진행 중";
+          assert.equal(partAbout(text, 12, [123]), "- #12: 끝\\n  근거 있음");
+          assert.equal(partAbout(text, 123, [12]), "- #123: 진행 중");
+          assert.equal(partAbout(text, 7, [12]), "");
+          assert.equal(partAbout("그냥 답", 7, []), "그냥 답");
+          for (const yes of ["남은 일 없음", "**남은 일 없음**", "남은 작업이 없습니다", "남은 할 일은 없어요", "남은 일 0건"]) assert.ok(saysNothingLeft(yes), yes);
+          for (const no of ["남은 일이 있습니다", "남은 일: 배포", "확인하겠습니다", "문제 없음"]) assert.ok(!saysNothingLeft(no), no);
+          console.log("ok");
+        """
+        out = subprocess.run(["bun", "-e", script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=20, check=True)
+        self.assertEqual(out.stdout.strip(), "ok")
+
+
+class PutOffSlotTests(CarryOnCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.restart(PEERS_CARRY_ON_TICK_MS="0", PEERS_SCHEDULE_WAKEUP_INTERVAL_MS="50")
+
+    def state(self, slot_id: int) -> tuple[str, int]:
+        return self.sqlite_all("SELECT status, wakeup_count FROM bot_schedules WHERE id = ?", (slot_id,))[0]
+
+    def test_a_slot_put_off_to_a_later_time_comes_up_then(self) -> None:
+        due = self.slot(self.task("때가 됨"), "deferred", ago(minutes=5), ago(hours=20))
+        later = self.slot(self.task("아직"), "deferred", ahead(hours=5), ago(hours=20))
+        no_time = self.slot(self.task("새 시각 없이 미룸"), "deferred", ago(hours=3), ago(hours=1))
+        _wait_for(lambda: self.state(due) == ("pending", 1), description="the wake-up")
+        self.assertEqual((self.state(later)[0], self.state(no_time)[0]), ("deferred", "deferred"))
+
+
+if __name__ == "__main__":
+    unittest.main()

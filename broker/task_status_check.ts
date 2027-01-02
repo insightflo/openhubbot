@@ -319,16 +319,17 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
   /**
    * Open schedules still actively carrying the task forward. Excludes past-due
    * pending schedules that hit `max_wakeups_reached`, because the wakeup loop
-   * will never wake them again.
+   * will never wake them again, and slots put off to a time more than a day ago.
    */
   function carryingScheduleCount(taskId: number, nowIso: string): number {
     return Number((db.query(
       `SELECT (SELECT COUNT(*) FROM bot_schedules
                 WHERE task_id = ?1
                   AND status IN ('pending', 'hold', 'deferred')
-                  AND NOT (status = 'pending' AND scheduled_at <= ?2 AND COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached'))
+                  AND NOT (status = 'pending' AND scheduled_at <= ?2 AND COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached')
+                  AND NOT (status = 'deferred' AND scheduled_at <= ?3 AND updated_at <= ?3))
             + (SELECT COUNT(*) FROM bot_schedule_series WHERE task_id = ?1 AND active = 1) AS cnt`,
-    ).get(taskId, nowIso) as { cnt: number }).cnt);
+    ).get(taskId, nowIso, iso(Date.parse(nowIso) - DAY_MS)) as { cnt: number }).cnt);
   }
 
   function overdueInfo(task: TaskStatusCheckTaskRow, nowIso: string): OverdueInfo {
@@ -687,6 +688,17 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     return asked && answer ? { by: asked.bot_id, at: answer.at, kind: "reply", text: deps.redact(answer.text) } : null;
   }
 
+  /**
+   * The assignee's last word on a task HubBot made itself, or null when something
+   * linked to it is blocked or waits for a person. Like the corrections of the
+   * organization review, HubBot closes what it made. What a person made goes to `review`.
+   */
+  function ownReport(task: TaskStatusCheckTaskRow): LogLine | null {
+    if (linkedRows(task, task.created_at).some((row) => row.status === "blocked" || row.needs_ceo_decision || row.poison_flagged)) return null;
+    const reply = replies(task).at(-1);
+    return reply ? { by: reply.by, at: reply.at, kind: "reply", text: reply.text } : null;
+  }
+
   /** Puts a report on the task's log, where the app reads it, unless the bot wrote there since. */
   function withReport(task: TaskStatusCheckTaskRow, report: LogLine | null): LogLine[] {
     return !report || replies(task).some((entry) => entry.at >= (report.at ?? "")) ? [] : [report];
@@ -749,12 +761,12 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
    * a task with `auto_created = 0` (the 403 in `handlePatchTask`). A person
    * allowed it by letting HubBot act without asking (`mayFinishRoutines`).
    */
-  function toDone(task: TaskStatusCheckTaskRow, report: LogLine, reason: string): boolean {
+  function toDone(task: TaskStatusCheckTaskRow, report: LogLine, reason: string, what = "문제 없이 끝난 반복 루틴이라 완료함"): boolean {
     return writeStatus(task, "done", [
       ...withReport(task, report),
-      { by: deps.scheduleSyncActor, text: "허브봇 확인: 문제 없이 끝난 반복 루틴이라 완료함" },
+      { by: deps.scheduleSyncActor, text: `허브봇 확인: ${what}` },
       { by: deps.hubBotId, text: `근거: ${reason}` },
-    ], { verdict: "finished", summary: "반복 루틴 완료" });
+    ], { verdict: "finished", summary: "완료" });
   }
 
   function toInProgress(task: TaskStatusCheckTaskRow, reason: string): boolean {
@@ -810,8 +822,10 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     const seen = { seen_at: newest || nowIso, checked_at: nowIso, attempts: 0, asked_json: "[]" };
     if (why === "schedule_ended" || why === "overdue_open" || why === "priority_checkin") {
       if (verdict === "finished") {
-        const report = answer.clean && deps.mayFinishRoutines() ? routineReport(candidate, nowMs) : null;
-        if (report ? toDone(task, report, reason) : toReview(task, reason)) {
+        const mayFinish = answer.clean && deps.mayFinishRoutines();
+        const report = mayFinish ? routineReport(candidate, nowMs) : null;
+        const own = mayFinish && !report && task.auto_created === 1 ? ownReport(task) : null;
+        if (report ? toDone(task, report, reason) : own ? toDone(task, own, reason, "허브봇이 만든 업무를 담당이 끝내 완료함") : toReview(task, reason)) {
           saveCheck(task.id, { ...seen, state: "idle", deadline_at: null, followup_count: 0, last_followup_at: "" });
         }
         return;
