@@ -6,17 +6,19 @@ import 'package:peers_bridge_mobile/widgets/bot_avatar.dart';
 import 'package:peers_bridge_mobile/widgets/typing_dots.dart';
 
 const PeerInfo _idlePeer = PeerInfo(
-  id: 'bot-muse',
-  alias: 'Muse',
+  id: 'bot-codex',
+  alias: 'Codex',
   status: 'online',
   activity: 'idle',
+  avatarCharacter: 'codex',
 );
 
 const PeerInfo _workingPeer = PeerInfo(
-  id: 'bot-kubai',
-  alias: 'Kubai',
+  id: 'bot-spark',
+  alias: 'Spark',
   status: 'online',
   activity: 'working',
+  avatarCharacter: 'spark',
 );
 
 SlimeAvatarPainter _painterInside(WidgetTester tester, Key key) {

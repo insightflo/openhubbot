@@ -150,7 +150,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 69, "template must wire exactly 69 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 70, "template must wire exactly 70 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -163,7 +163,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertLess(js_33, js_35)
 
     def test_module_wiring_34_modules(self) -> None:
-        expected_counts = {"styles": 14, "markup": 3, "js": 52}
+        expected_counts = {"styles": 14, "markup": 3, "js": 53}
         modules: list[Path] = []
         for subdir in MODULE_DIRS:
             directory = ROOT / "web" / "dashboard" / subdir
@@ -171,9 +171,9 @@ class HybridBotUiStaticTests(unittest.TestCase):
             files = sorted(p for p in directory.iterdir() if p.is_file())
             self.assertEqual(len(files), expected_counts[subdir], f"unexpected {subdir} module count")
             modules.extend(files)
-        self.assertEqual(len(modules), 69, f"expected 69 modular sources, found {len(modules)}")
+        self.assertEqual(len(modules), 70, f"expected 70 modular sources, found {len(modules)}")
         template_includes = re.findall(r"<!-- @include ([^\s]+?) -->", self.template)
-        self.assertEqual(len(template_includes), 69, "template include count mismatch")
+        self.assertEqual(len(template_includes), 70, "template include count mismatch")
         self.assertEqual(
             sorted(template_includes),
             sorted(m.relative_to(ROOT / "web" / "dashboard").as_posix() for m in modules),

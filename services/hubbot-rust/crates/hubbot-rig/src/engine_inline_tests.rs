@@ -7629,14 +7629,24 @@ async fn scoped_topic_room_offload_replies_landing_in_scope_room() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offloaded_numbered_multi_item_turn_keeps_interactive_permissions() {
     let llm_calls = Arc::new(AtomicUsize::new(0));
+    // The model answers only once the person has the ack. A turn that waited for
+    // the model would give up after the wait below, however fast the machine is.
+    let acked = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
+        let acked = Arc::clone(&acked);
         MockHttpServer::start(move |_| {
             let call = llm_calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
+                let (open, bell) = &*acked;
+                drop(bell.wait_timeout_while(
+                    open.lock().expect("ack lock"),
+                    Duration::from_secs(5),
+                    |open| !*open,
+                ));
                 (
                     200,
                     openai_response_tool(&[(
@@ -7694,10 +7704,12 @@ async fn offloaded_numbered_multi_item_turn_keeps_interactive_permissions() {
     let response = engine
         .handle_turn(turn_request(directive, test_config(&llm.url("/v1"))))
         .await;
+    let took = started.elapsed();
+    *acked.0.lock().expect("ack lock") = true;
+    acked.1.notify_all();
     assert!(
-        started.elapsed() < Duration::from_millis(50),
-        "offload ack must stay instant (<50ms), took {:?}",
-        started.elapsed()
+        took < Duration::from_secs(5),
+        "the ack must not wait for the model, took {took:?}"
     );
     assert!(response.ok, "offload response: {response:?}");
     assert!(response.detached);

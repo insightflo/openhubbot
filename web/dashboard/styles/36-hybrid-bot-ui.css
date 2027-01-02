@@ -141,6 +141,30 @@
 .bot-avatar-img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 .bot-av--concept-a{padding:0}
 .bot-av--concept-a .bot-av-inner{padding:0}
+.bot-av-v2-frame{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:12px;background:transparent;border:none;box-sizing:border-box;overflow:visible;transition:opacity 120ms ease-out}
+.bot-av-v2-clip{position:relative;display:flex;align-items:center;justify-content:center;width:100%;height:100%;border-radius:12px;background:#202938;border:1px solid rgba(148,163,184,.28);box-sizing:border-box;overflow:hidden}
+:root[data-theme="light"] .bot-av-v2-clip{background:#F3F5F7;border-color:rgba(15,23,42,.14)}
+.bot-av--xs .bot-av-v2-clip,.bot-av--sm .bot-av-v2-clip,.kt-avatar.has-bot-av .bot-av--v2 .bot-av-v2-clip{border-radius:8px}
+.bot-av--md .bot-av-v2-clip,.bot-av--lg .bot-av-v2-clip,.bot-av--xl .bot-av-v2-clip,.ktm-room-av.has-bot-av .bot-av--v2 .bot-av-v2-clip{border-radius:12px}
+/* Explicit v2-* opt-in styled frames honor user-selected shape clip + subtle color tint rim */
+.bot-av-v2-frame--styled{color:var(--v2-rim-dark,rgba(148,163,184,.65))}
+:root[data-theme="light"] .bot-av-v2-frame--styled{color:var(--v2-rim-light,rgba(15,23,42,.42))}
+.bot-av-v2-frame--styled .bot-av-v2-clip{background:color-mix(in srgb,var(--v2-tint-dark,#202938) 38%,#202938);border:1.5px solid color-mix(in srgb,var(--v2-rim-dark,#94a3b8) 72%,transparent)}
+:root[data-theme="light"] .bot-av-v2-frame--styled .bot-av-v2-clip{background:color-mix(in srgb,var(--v2-tint-light,#F3F5F7) 48%,#F3F5F7);border-color:color-mix(in srgb,var(--v2-rim-light,#475569) 62%,transparent)}
+.bot-av-v2-shape--circle .bot-av-v2-clip{border-radius:50% !important}
+.bot-av-v2-shape--squircle .bot-av-v2-clip{border-radius:26% !important}
+.bot-av-v2-shape--hex .bot-av-v2-clip{border-radius:0 !important;border-color:transparent !important;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,8 C59,8 78,19 85,27 C91,34 91,42 91,50 C91,58 91,66 85,73 C78,81 59,92 50,92 C41,92 22,81 15,73 C9,66 9,58 9,50 C9,42 9,34 15,27 C22,19 41,8 50,8 Z' fill='%23000'/%3E%3C/svg%3E");mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,8 C59,8 78,19 85,27 C91,34 91,42 91,50 C91,58 91,66 85,73 C78,81 59,92 50,92 C41,92 22,81 15,73 C9,66 9,58 9,50 C9,42 9,34 15,27 C22,19 41,8 50,8 Z' fill='%23000'/%3E%3C/svg%3E");-webkit-mask-size:100% 100%;mask-size:100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+.bot-av-v2-shape--badge .bot-av-v2-clip{border-radius:0 !important;border-color:transparent !important;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,9 C59,9 64,15 71,16 C79,17 85,23 85,31 C85,38 91,43 91,50 C91,57 85,62 85,69 C85,77 79,83 71,84 C64,85 59,91 50,91 C41,91 36,85 29,84 C21,83 15,77 15,69 C15,62 9,57 9,50 C9,43 15,38 15,31 C15,23 21,17 29,16 C36,15 41,9 50,9 Z' fill='%23000'/%3E%3C/svg%3E");mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M50,9 C59,9 64,15 71,16 C79,17 85,23 85,31 C85,38 91,43 91,50 C91,57 85,62 85,69 C85,77 79,83 71,84 C64,85 59,91 50,91 C41,91 36,85 29,84 C21,83 15,77 15,69 C15,62 9,57 9,50 C9,43 15,38 15,31 C15,23 21,17 29,16 C36,15 41,9 50,9 Z' fill='%23000'/%3E%3C/svg%3E");-webkit-mask-size:100% 100%;mask-size:100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+.bot-av-v2-rim-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;opacity:.82}
+.bot-av-v2-img{width:100%;height:100%;object-fit:contain;border-radius:inherit;display:block;pointer-events:none}
+.bot-av-v2-frame--full .bot-av-v2-img{padding:2px;box-sizing:border-box}
+.bot-av-v2-frame--styled.bot-av-v2-shape--hex .bot-av-v2-img,.bot-av-v2-frame--styled.bot-av-v2-shape--badge .bot-av-v2-img{padding:9%;box-sizing:border-box}
+.bot-av-v2-frame--styled.bot-av-v2-shape--circle .bot-av-v2-img{padding:4%;box-sizing:border-box}
+.bot-av-v2-frame.is-offline{opacity:.58}
+.bot-av-role-badge{position:absolute;top:-3px;left:-3px;min-width:15px;height:15px;padding:0 3.5px;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;font-size:9.5px;font-weight:800;line-height:1;letter-spacing:-.02em;background:#0f172a;color:#f8fafc;border:1.5px solid #0b101a;box-sizing:border-box;pointer-events:none;z-index:2}
+:root[data-theme="light"] .bot-av-role-badge{background:#1e293b;color:#ffffff;border-color:#ffffff}
+.bot-av--xs .bot-av-role-badge,.bot-av--sm .bot-av-role-badge{display:none}
+.bot-av-char-slime .bot-av--v2{width:40px;height:40px}
 
 .ktm-title-row .ktm-hubbot-settings-btn{display:inline-flex;align-items:center;justify-content:center;min-width:24px;min-height:24px;padding:2px;line-height:1;border:1px solid transparent;border-radius:7px;background:var(--kt-head-btn-bg);color:var(--kt-head-text);flex-shrink:0}
 .ktm-title-row .ktm-hubbot-settings-btn .ktm-ico{width:15px;height:15px;flex-shrink:0;display:block;pointer-events:none}

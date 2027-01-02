@@ -774,11 +774,12 @@ void main() {
       SlimeAvatarPainter previewPainter() =>
           painterIn(find.byKey(const ValueKey('bot-avatar-live-preview')));
 
+      // Explicit legacy 'hermes' selection preserves Slime renderer with hex + ocean!
       expect(previewPainter().character, 'hermes');
       expect(previewPainter().shape, 'hex');
       expect(previewPainter().palette.id, 'ocean');
 
-      // Every character tile reflects the selected draft shape + draft color immediately.
+      // Legacy slime character tiles reflect the selected draft shape + draft color immediately.
       final openbotTile = find.byKey(const ValueKey('bot-avatar-char-openbot'));
       await tester.ensureVisible(openbotTile);
       final tilePainter = painterIn(openbotTile);
@@ -941,7 +942,7 @@ void main() {
                   for (final shapeSpec in kBotAvatarShapes)
                     BotAvatarWidget(
                       key: ValueKey('slime-shape-${shapeSpec.id}'),
-                      characterOverride: 'openbot',
+                      characterOverride: 'codex',
                       shapeOverride: shapeSpec.id,
                       colorOverride: 'coral',
                       size: 48,
@@ -958,7 +959,7 @@ void main() {
                     ),
                   const BotAvatarWidget(
                     key: ValueKey('slime-offline-explicit'),
-                    characterOverride: 'grokbot',
+                    characterOverride: 'radar',
                     shapeOverride: 'squircle',
                     colorOverride: 'slate',
                     slimeState: BotSlimeState.offline,
@@ -968,7 +969,7 @@ void main() {
                     key: ValueKey('slime-offline-peer'),
                     peer: PeerInfo(
                       id: 'sleepy-bot',
-                      alias: 'Muse',
+                      alias: 'Codex',
                       status: 'offline',
                     ),
                     size: 48,
@@ -984,7 +985,7 @@ void main() {
       for (final shapeSpec in kBotAvatarShapes) {
         final key = ValueKey('slime-shape-${shapeSpec.id}');
         final p = painterInside(key);
-        expect(p.character, 'openbot');
+        expect(p.character, 'codex');
         expect(p.shape, shapeSpec.id);
         expect(p.palette.id, 'coral');
         expect(tester.getSize(find.byKey(key)), const Size(48, 48));
@@ -1022,7 +1023,7 @@ void main() {
                 children: [
                   BotAvatarWidget(
                     key: ValueKey('slime-live-online'),
-                    characterOverride: 'openbot',
+                    characterOverride: 'codex',
                     colorOverride: 'indigo',
                     slimeState: BotSlimeState.online,
                     forceAnimateInTest: true,
@@ -1067,7 +1068,7 @@ void main() {
               body: Center(
                 child: BotAvatarWidget(
                   key: ValueKey('slime-reduced-motion'),
-                  characterOverride: 'openbot',
+                  characterOverride: 'codex',
                   colorOverride: 'mint',
                   slimeState: BotSlimeState.busy,
                   forceAnimateInTest: true,

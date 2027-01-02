@@ -1844,8 +1844,26 @@ const BOT_AVATAR_COLORS = Object.freeze([
  { id: 'slate', nameKo: '슬레이트', nameEn: 'Slate', darkBg: '#1e293b', darkFg: '#e2e8f0', darkRing: '#94a3b8', lightBg: '#e2e8f0', lightFg: '#1e293b', lightRing: '#475569', slime: SLIME_BODY_PALETTES.slate },
 ]);
 const BOT_AVATAR_CHARACTER_IDS = new Set(BOT_AVATAR_CHARACTERS.map(c => c.id));
+const BOT_AVATAR_V2_OPTIN_CHARACTERS = Object.freeze([
+ { id: 'v2-herdr', baseId: 'herdr', nameKo: 'Herdr · 3D', nameEn: 'Herdr · 3D', defaultColor: 'ocean' },
+ { id: 'v2-grokbot', baseId: 'grokbot', nameKo: 'GrokBot · 3D', nameEn: 'GrokBot · 3D', defaultColor: 'indigo' },
+ { id: 'v2-hermes', baseId: 'hermes', nameKo: '헤르메스 · 3D', nameEn: 'Hermes · 3D', defaultColor: 'ocean' },
+ { id: 'v2-muse', baseId: 'muse', nameKo: 'Muse · 3D', nameEn: 'Muse · 3D', defaultColor: 'mint' },
+ { id: 'v2-claude', baseId: 'claude', nameKo: 'Claude · 3D', nameEn: 'Claude · 3D', defaultColor: 'amber' },
+ { id: 'v2-openbot', baseId: 'openbot', nameKo: 'OpenBot · 3D', nameEn: 'OpenBot · 3D', defaultColor: 'coral' },
+ { id: 'v2-pickle', baseId: 'pickle', nameKo: '피클(Dot) · 3D', nameEn: 'Pickle (Dot) · 3D', defaultColor: 'mint' },
+]);
+const BOT_AVATAR_V2_OPTIN_IDS = new Set(BOT_AVATAR_V2_OPTIN_CHARACTERS.map(c => c.id));
 const BOT_AVATAR_SHAPE_IDS = new Set(BOT_AVATAR_SHAPES.map(s => s.id));
 const BOT_AVATAR_COLOR_IDS = new Set(BOT_AVATAR_COLORS.map(c => c.id));
+function isValidBotAvatarCharacterId(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_CHARACTER_IDS.has(key) || BOT_AVATAR_V2_OPTIN_IDS.has(key);
+}
+function stripBotAvatarV2Prefix(charId) {
+ const key = String(charId || '').trim().toLowerCase();
+ return BOT_AVATAR_V2_OPTIN_IDS.has(key) ? key.slice(3) : key;
+}
 function botAvatarHash(seed) {
  const str = String(seed == null ? '' : seed);
  let h = 2166136261;
@@ -1889,6 +1907,8 @@ function inferDefaultBotAvatar(peer) {
  const sc = p.service_config && typeof p.service_config === 'object' ? p.service_config : null;
  const primaryHay = [
   p.alias,
+  p.display_name,
+  p.agent_name,
   p.role,
   sc && sc.provider,
   p.agent_id,
@@ -1902,23 +1922,29 @@ function inferDefaultBotAvatar(peer) {
   { re: /\bops\b|시스|\bshield\b/, character: 'shield', color: 'slate' },
   { re: /\bbui\b|부이/, character: 'bui', color: 'amber' },
   { re: /\bpickle\b|피클/, character: 'pickle', color: 'mint' },
+  { re: /\bhermes\b|헤르메스/, character: 'hermes', color: 'ocean' },
+  { re: /\bnous\b|누스/, character: 'nous', color: 'amber' },
   { re: /\bmuse\b|뮤즈/, character: 'muse', color: 'mint' },
   { re: /\bgrok\b|grokbot|그록/, character: 'grokbot', color: 'indigo' },
   { re: /\bclaude\b|클로드/, character: 'claude', color: 'amber' },
   { re: /\bcodex\b|코덱스/, character: 'codex', color: 'emerald' },
   { re: /\bherdr\b|리드/, character: 'herdr', color: 'ocean' },
-  { re: /\bhermes\b|헤르메스/, character: 'hermes', color: 'ocean' },
-  { re: /\bnous\b|누스/, character: 'nous', color: 'amber' },
   { re: /\bopenbot\b|openclaw|오픈봇/, character: 'openbot', color: 'coral' },
  ];
  for (const r of rules) {
-  if (r.re.test(primaryHay)) return { character: r.character, color: r.color };
+  if (r.re.test(primaryHay)) {
+   return { character: r.character, color: r.color, matchedByFamily: true, matchSource: 'explicit_family' };
+  }
  }
- if (kindHay.includes('openbot')) return { character: 'openbot', color: 'coral' };
+ if (kindHay.includes('openbot')) {
+  return { character: 'openbot', color: 'coral', matchedByFamily: true, matchSource: 'explicit_family' };
+ }
  const h = botAvatarHash(p.id || p.alias || p.role || 'bot');
  return {
   character: BOT_AVATAR_CHARACTERS[h % BOT_AVATAR_CHARACTERS.length].id,
   color: BOT_AVATAR_COLORS[(h >>> 4) % BOT_AVATAR_COLORS.length].id,
+  matchedByFamily: false,
+  matchSource: 'hash_fallback',
  };
 }
 function resolveBotAvatar(peer) {
@@ -1929,22 +1955,31 @@ function resolveBotAvatar(peer) {
  const rawChar = String(peer.avatar_character || '').trim().toLowerCase();
  const rawShape = String(peer.avatar_shape || '').trim().toLowerCase();
  const rawColor = String(peer.avatar_color || '').trim().toLowerCase();
- const explicitCharacter = BOT_AVATAR_CHARACTER_IDS.has(rawChar) ? rawChar : '';
+ const explicitCharacter = isValidBotAvatarCharacterId(rawChar) ? rawChar : '';
  const explicitShape = BOT_AVATAR_SHAPE_IDS.has(rawShape) ? rawShape : '';
  const explicitColor = BOT_AVATAR_COLOR_IDS.has(rawColor) ? rawColor : '';
  const auto = inferDefaultBotAvatar(peer);
  const character = explicitCharacter || auto.character;
  const shape = explicitShape || 'circle';
  const color = explicitColor || auto.color;
+ const isCustom = Boolean(explicitCharacter || explicitShape || explicitColor);
+ const matchedByFamily = !explicitCharacter && Boolean(auto.matchedByFamily);
+ const matchSource = isCustom ? 'custom' : auto.matchSource;
+ const imageUrl = BOT_AVATAR_V2_OPTIN_IDS.has(character)
+  ? ('/assets/bot-avatars/v2/' + character.slice(3) + '.png')
+  : ('/assets/bot-avatars/' + character + '.png');
  return {
   character,
   shape,
   color,
-  imageUrl: '/assets/bot-avatars/' + character + '.png',
-  isCustom: Boolean(explicitCharacter || explicitShape || explicitColor),
+  imageUrl,
+  isCustom,
+  matchedByFamily,
+  matchSource,
   autoCharacter: auto.character,
   autoShape: 'circle',
   autoColor: auto.color,
+  autoMatchedByFamily: Boolean(auto.matchedByFamily),
   explicitCharacter,
   explicitShape,
   explicitColor,
@@ -1956,7 +1991,7 @@ function buildBotAvatarPayload(draft = {}) {
  const s = String(d.shape || '').trim().toLowerCase();
  const col = String(d.color || '').trim().toLowerCase();
  return {
-  character: BOT_AVATAR_CHARACTER_IDS.has(c) ? c : '',
+  character: isValidBotAvatarCharacterId(c) ? c : '',
   shape: BOT_AVATAR_SHAPE_IDS.has(s) ? s : '',
   color: BOT_AVATAR_COLOR_IDS.has(col) ? col : '',
  };

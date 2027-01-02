@@ -38,6 +38,7 @@ class HomeAxisRetiredStaticTest(unittest.TestCase):
         template = TEMPLATE_PATH.read_text(encoding="utf-8")
         self.assertIn(
             "<!-- @include js/05-pure-helpers-b.js -->\n"
+            "<!-- @include js/05c-bot-avatar-characters.js -->\n"
             "<!-- @include js/07-home-overview.js -->\n"
             "<!-- @include js/07b-review-decision-modal.js -->\n"
             "<!-- @include js/08-home-axis.js -->\n"
