@@ -1605,9 +1605,11 @@ mod tests {
 
     #[tokio::test]
     async fn router_background_job_posts_completion_report() {
-        let llm = MockHttpServer::start(|request| {
+        // Far longer than a turn takes, also on a busy machine.
+        let job_takes = Duration::from_secs(2);
+        let llm = MockHttpServer::start(move |request| {
             if request.body.contains("UNIQUE_BACKGROUND_PROMPT") {
-                MockResponse::delayed(openai_text("조사 완료 결과"), Duration::from_millis(150))
+                MockResponse::delayed(openai_text("조사 완료 결과"), job_takes)
             } else if request.body.contains("도구 실행 결과") {
                 MockResponse::json(openai_text("백그라운드에 맡겼습니다"))
             } else {
@@ -1648,7 +1650,8 @@ mod tests {
             .await
             .expect("turn response");
         assert_eq!(response.status(), 200);
-        assert!(started.elapsed() < Duration::from_millis(900));
+        // The turn does not wait for the job.
+        assert!(started.elapsed() < job_takes);
         let body: Value = response.json().await.expect("turn json");
         assert!(body["job_id"].as_i64().unwrap_or_default() > 0);
 
