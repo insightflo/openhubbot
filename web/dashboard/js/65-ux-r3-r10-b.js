@@ -2217,6 +2217,19 @@ function setSimplePendingCanonicalCount(nextCount) {
   simplePendingCanonicalState.count = Math.max(0, Math.floor(nextCount));
  }
  syncSimplePendingPill();
+ // Keep mirrored #ceoInboxBadge / #moreToolsDot / mobile menu / switcher 1:1 with canonical CEO decisions SSOT (Issue #549)
+ if (typeof simplePendingCanonicalState.count === 'number') {
+  const canon = simplePendingCanonicalState.count;
+  const badge = $('ceoInboxBadge');
+  if (badge) {
+   badge.hidden = canon === 0;
+   badge.textContent = canon > 99 ? '99+' : String(canon);
+   badge.title = canon > 0 ? t('지금 결정 필요 ' + canon + '건', canon + ' CEO decisions need attention') : '';
+  }
+  const btn = $('openCeoInboxBtn');
+  if (btn) btn.setAttribute('aria-label', canon > 0 ? t('인박스 열기 (결정 필요 ' + canon + '건)', 'Open Inbox (' + canon + ' decisions needed)') : t('인박스 열기', 'Open Inbox'));
+  if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
+ }
 }
 function getSimplePendingCount(explicitCount) {
  if (typeof explicitCount === 'number' && Number.isFinite(explicitCount)) {

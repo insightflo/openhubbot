@@ -342,21 +342,30 @@ function syncHomeLiveOpsStrip(overrideData) {
  const hasLive = Boolean(execData && !execData._fallback);
 
  const humanAction = hasLive ? ovNum(q.human_action_total) : 0;
- const botStuck = hasLive ? ovNum(q.bot_online_stuck_total) : 0;
+ const botActionable = hasLive ? ovNum(q.bot_actionable_pending_total != null ? q.bot_actionable_pending_total : q.bot_online_stuck_total) : 0;
+ const botOffline = hasLive ? ovNum(q.bot_offline_waiting_total) : 0;
  const silentCnt = hasLive ? ovNum(q.human_silent_routine_total) : 0;
  const orphanCnt = hasLive ? ovNum(q.orphan_total) : 0;
+ const oldestWait = hasLive && opSnap.oldest_wait ? opSnap.oldest_wait : null;
  const waitMin = hasLive && opSnap.oldest_pending_wait_min !== undefined ? opSnap.oldest_pending_wait_min : null;
  const waitSrc = hasLive ? String(opSnap.oldest_pending_wait_source || '') : '';
  const syncIso = (execData && execData.snapshot_at) || (snap && snap.ts) || '';
 
  const frag = document.createDocumentFragment();
- const makePill = (id, label, value, tone, ariaLabel, onClick) => {
+ const makePill = (id, label, value, tone, ariaLabel, onClick, opts) => {
+  const o = opts || {};
   const b = ovEl('button', 'home-strip-pill' + (tone ? ' ' + tone : ''));
   b.type = 'button';
   b.id = id;
+  if (o.disabled) b.disabled = true;
+  if (o.attrs) {
+   for (const [k, v] of Object.entries(o.attrs)) {
+    if (v !== undefined && v !== null && v !== '') b.setAttribute(k, String(v));
+   }
+  }
   b.setAttribute('aria-label', ariaLabel);
   b.append(ovEl('span', '', label), ovEl('strong', '', String(value)));
-  b.addEventListener('click', ev => onClick(ev.currentTarget));
+  b.addEventListener('click', ev => { if (!b.disabled) onClick(ev.currentTarget); });
   return b;
  };
 
@@ -367,17 +376,32 @@ function syncHomeLiveOpsStrip(overrideData) {
    ovT(humanAction + '건', String(humanAction)),
    humanAction > 0 ? 'is-warn' : 'is-teal',
    ovT('사람 확인 필요 ' + humanAction + '건 큐 열기', 'Open human action queue: ' + humanAction),
-   trig => { if (typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'action' }, trig); },
+   trig => { if (typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'action', autoFocusSingle: humanAction === 1 }, trig); },
+   { disabled: humanAction === 0 },
   ),
   makePill(
    'homeStripBotStuck',
-   ovT('온라인 정체', 'Online stuck'),
-   ovT(botStuck + '건', String(botStuck)),
-   botStuck > 0 ? 'is-danger' : '',
-   ovT('온라인 봇 정체 ' + botStuck + '건 큐 열기', 'Open online stuck bot delivery queue: ' + botStuck),
-   trig => { if (typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'online' }, trig); },
+   ovT('봇 조치 대기', 'Bot action'),
+   ovT(botActionable + '건', String(botActionable)),
+   botActionable > 0 ? 'is-danger' : '',
+   ovT('실제 조치 대기 봇 메시지 ' + botActionable + '건 큐 열기', 'Open actionable bot delivery queue: ' + botActionable),
+   trig => { if (typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'actionable_pending', autoFocusSingle: botActionable === 1 }, trig); },
+   { disabled: botActionable === 0, attrs: { 'data-bot-actionable-count': String(botActionable) } },
   ),
  );
+
+ if (botOffline > 0) {
+  frag.append(
+   makePill(
+    'homeStripBotOffline',
+    ovT('오프라인 대기', 'Offline wait'),
+    ovT(botOffline + '건', String(botOffline)),
+    'is-warn',
+    ovT('오프라인 봇 전달 대기 ' + botOffline + '건 보기', 'Inspect ' + botOffline + ' offline bot waiting messages'),
+    trig => { if (typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'offline_waiting', autoFocusSingle: botOffline === 1 }, trig); },
+   ),
+  );
+ }
 
  if (silentCnt > 0) {
   frag.append(
@@ -387,7 +411,7 @@ function syncHomeLiveOpsStrip(overrideData) {
     ovT(silentCnt + '건', String(silentCnt)),
     '',
     ovT('무음 루틴 로그 ' + silentCnt + '건 별도 보기', 'Inspect ' + silentCnt + ' silent routine logs'),
-    trig => { if (typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'silent' }, trig); },
+    trig => { if (typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'silent', autoFocusSingle: silentCnt === 1 }, trig); },
    ),
   );
  }
@@ -405,18 +429,34 @@ function syncHomeLiveOpsStrip(overrideData) {
   );
  }
 
- const waitLabel = formatHomeWaitAge(waitMin);
+ const waitLabel = oldestWait ? formatHomeWaitAge(waitMin) : ovT('없음', 'None');
+ const hasOldestTarget = Boolean(oldestWait || (waitSrc && waitMin != null && waitMin > 0));
  frag.append(
   makePill(
    'homeStripOldestWait',
    ovT('최장 대기', 'Oldest wait'),
    waitLabel,
-   waitMin != null && waitMin >= 30 ? 'is-warn' : '',
-   ovT('최장 미처리 대기 시간 ' + waitLabel + ' 상세 보기', 'Inspect oldest pending wait: ' + waitLabel),
+   hasOldestTarget && waitMin != null && waitMin >= 30 ? 'is-warn' : '',
+   hasOldestTarget
+    ? ovT('최장 미처리 대기 ' + waitLabel + ' 해당 항목 바로 열기', 'Open exact oldest waiting item: ' + waitLabel)
+    : ovT('현재 최장 대기 항목 없음', 'No pending wait items'),
    trig => {
-    if (waitSrc === 'bot_stuck' && typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'online' }, trig);
+    if (oldestWait && typeof execOpenOldestWaitTarget === 'function') {
+     void execOpenOldestWaitTarget(oldestWait, trig);
+     return;
+    }
+    if (waitSrc === 'bot_stuck' && typeof openExecBotDeliveryDrawer === 'function') openExecBotDeliveryDrawer({ status: 'actionable_pending' }, trig);
     else if (waitSrc === 'human_action' && typeof openExecHumanUnreadDrawer === 'function') openExecHumanUnreadDrawer({ kind: 'action' }, trig);
-    else if (typeof openExecDrilldown === 'function') openExecDrilldown('kpi_decisions', { title: ovT('대표님이 지금 결정할 일', 'CEO Decisions Needed') }, trig);
+    else if (typeof openExecDecisionList === 'function') openExecDecisionList({ lane: 'ceo', dedup: true, status: 'open' }, trig);
+   },
+   {
+    disabled: !hasOldestTarget,
+    attrs: oldestWait ? {
+     'data-oldest-wait-kind': oldestWait.source_kind || '',
+     'data-oldest-wait-id': oldestWait.source_id || '',
+     'data-oldest-wait-decision-id': oldestWait.decision_id || '',
+     'data-oldest-wait-msg-id': oldestWait.message_id != null ? String(oldestWait.message_id) : '',
+    } : undefined,
    },
   ),
  );
@@ -1002,8 +1042,10 @@ function renderQueuePopover(force) {
   const humanSilent = ovNum(sq.human_silent_routine_total);
   const humanInfo = Math.max(0, humanTotal - humanAction - humanSilent);
   const botTotal = ovNum(sq.bot_delivery_total);
-  const botStuck = ovNum(sq.bot_online_stuck_total);
-  const botOffline = Math.max(0, botTotal - botStuck);
+  const botActionable = ovNum(sq.bot_actionable_pending_total != null ? sq.bot_actionable_pending_total : sq.bot_online_stuck_total);
+  const botOffline = ovNum(sq.bot_offline_waiting_total != null ? sq.bot_offline_waiting_total : Math.max(0, botTotal - botActionable));
+  const botUnk = ovNum(sq.bot_delivery_ack_unknown_total);
+  const botRes = ovNum(sq.bot_resolved_or_informational_total);
   const orphanTotal = ovNum(sq.orphan_total);
 
   const grid = ovEl('div', 'qp-split-grid');
@@ -1055,18 +1097,21 @@ function renderQueuePopover(force) {
   grid.append(hCard);
 
   // 2) Bot delivery queue card (with per-bot rows opening actual undelivered message drawer, NEVER bot inspector!)
-  const bCard = ovEl('div', 'qp-split-card' + (botStuck > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')));
+  const bCard = ovEl('div', 'qp-split-card' + (botActionable > 0 ? ' is-danger' : (botTotal > 0 ? ' is-warn' : '')));
   const bHead = ovEl('div', 'qp-split-head');
   bHead.append(
    ovEl('span', 'qp-split-title', ovT('봇 전달 대기 큐', 'Bot Delivery Queue')),
    ovEl('span', 'qp-cnt', ovT(botTotal + '건', String(botTotal))),
   );
+  const botMetaParts = [
+   ovT('조치 필요 ' + botActionable, 'Actionable ' + botActionable),
+   ovT('오프라인 ' + botOffline, 'Offline ' + botOffline),
+  ];
+  if (botUnk > 0) botMetaParts.push(ovT('확인 불명 ' + botUnk, 'ACK Unk ' + botUnk));
+  if (botRes > 0) botMetaParts.push(ovT('종결·참고 ' + botRes, 'Resolved/Info ' + botRes));
   bCard.append(
    bHead,
-   ovEl('div', 'qp-split-meta', ovT(
-    '온라인 정체 ' + botStuck + ' · 오프라인 대기 ' + botOffline + ' (사람·고아 제외)',
-    'Online stuck ' + botStuck + ' · Offline ' + botOffline + ' (bots only)',
-   )),
+   ovEl('div', 'qp-split-meta', botMetaParts.join(' · ')),
   );
   const botQueuedRows = q.queuedBreakdown.filter(entry => entry && entry.peer && String(entry.peer.role || '').toLowerCase() !== 'human');
   if (botQueuedRows.length) {

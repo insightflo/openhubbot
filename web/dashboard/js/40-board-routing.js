@@ -376,6 +376,7 @@ function renderBoardSavedViewsBar() {
  }
 }
 function closeTaskInspector(restoreFocus = true) {
+ if (typeof openTaskInspector === 'function') openTaskInspector._fetchSeq = (openTaskInspector._fetchSeq || 0) + 1;
  const drawer = $('taskInspectorDrawer');
  const backdrop = $('taskInspectorBackdrop');
  const prevFocus = inspectorReturnFocus;
@@ -386,7 +387,9 @@ function closeTaskInspector(restoreFocus = true) {
  if (drawer) { drawer.classList.remove('open'); drawer.hidden = true; }
  if (backdrop) { backdrop.classList.remove('is-open'); backdrop.hidden = true; }
  if (restoreFocus && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
-  requestAnimationFrame(() => { try { prevFocus.focus(); } catch {} });
+  requestAnimationFrame(() => {
+   try { prevFocus.focus({ preventScroll: true }); } catch { try { prevFocus.focus(); } catch {} }
+  });
  }
 }
 function syncTaskInspectorSegPills() {
@@ -568,7 +571,10 @@ function renderTaskInspectorIfOpen() {
  syncTaskInspectorSegPills();
 
  const jumpBtn = $('taskInspectorJumpSource');
- if (jumpBtn) jumpBtn.hidden = !Boolean(tk.source_message_id || tk.room_id);
+ if (jumpBtn) {
+  const hasMsgRoom = Boolean((tk.latest_message_id && (tk.latest_message_room_id || tk.room_id)) || (tk.source_message_id && (tk.source_message_room_id || tk.room_id)) || tk.room_id);
+  jumpBtn.hidden = !hasMsgRoom;
+ }
 
  const assigneesBox = $('taskInspectorAssignees');
  const existingPicker = $('taskInspectorAssigneePicker');
@@ -615,23 +621,97 @@ function renderTaskInspectorIfOpen() {
 }
 function openTaskInspector(taskId, triggerEl = null) {
  const tid = Number(taskId);
- let tk = boardTasks().find(x => Number(x.id) === tid);
- if (tk) ceoInboxPinnedTask = tk;
- else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) tk = ceoInboxPinnedTask;
  const drawer = $('taskInspectorDrawer');
  const backdrop = $('taskInspectorBackdrop');
- if (!tk || !drawer) return;
- inspectorTaskId = tid;
- inspectorEditDraft = null;
- inspectorReturnFocus = triggerEl || document.activeElement;
- drawer.hidden = false;
- if (backdrop) backdrop.hidden = false;
- renderTaskInspectorIfOpen();
- requestAnimationFrame(() => {
-  drawer.classList.add('open');
-  if (backdrop) backdrop.classList.add('is-open');
-  if ($('taskInspectorTitle')) $('taskInspectorTitle').focus();
- });
+ const notifyErr = msg => {
+  const txt = String(msg || t('업무 상세를 불러오지 못했습니다.', 'Failed to load task details.'));
+  if (typeof status === 'function') status('globalError', txt);
+  if (typeof showToast === 'function') showToast(txt, 'error');
+ };
+ const presentTask = (taskObj, trig) => {
+  if (!taskObj || !drawer) return false;
+  inspectorTaskId = Number(taskObj.id);
+  ceoInboxPinnedTask = taskObj;
+  inspectorEditDraft = null;
+  inspectorReturnFocus = trig || document.activeElement;
+  drawer.hidden = false;
+  if (backdrop) backdrop.hidden = false;
+  renderTaskInspectorIfOpen();
+  requestAnimationFrame(() => {
+   drawer.classList.add('open');
+   if (backdrop) backdrop.classList.add('is-open');
+   if ($('taskInspectorTitle')) $('taskInspectorTitle').focus();
+  });
+  return true;
+ };
+ if (!Number.isInteger(tid) || tid <= 0) {
+  notifyErr(t('유효하지 않은 업무 번호입니다.', 'Invalid task ID.'));
+  return false;
+ }
+ if (!drawer) return false;
+ const reqSeq = (openTaskInspector._fetchSeq = (openTaskInspector._fetchSeq || 0) + 1);
+ let tk = boardTasks().find(x => Number(x.id) === tid);
+ if (tk) {
+  if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid && Array.isArray(ceoInboxPinnedTask.linked_schedules)) {
+   tk = {
+    ...tk,
+    linked_schedules: ceoInboxPinnedTask.linked_schedules,
+    latest_message_room_id: ceoInboxPinnedTask.latest_message_room_id || tk.latest_message_room_id || null,
+    latest_message_preview: ceoInboxPinnedTask.latest_message_preview || tk.latest_message_preview || null,
+    source_message_room_id: ceoInboxPinnedTask.source_message_room_id || tk.source_message_room_id || null,
+    source_message_preview: ceoInboxPinnedTask.source_message_preview || tk.source_message_preview || null,
+    assignee_statuses: ceoInboxPinnedTask.assignee_statuses || tk.assignee_statuses || null,
+   };
+  }
+  ceoInboxPinnedTask = tk;
+ } else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) tk = ceoInboxPinnedTask;
+ if (tk) {
+  const shown = presentTask(tk, triggerEl);
+  // Read-only background hydration for linked schedules & exact message room anchors (Issue #550; zero room creation)
+  if (shown && typeof api === 'function' && !Array.isArray(tk.linked_schedules)) {
+   void (async () => {
+    try {
+     const resp = await api('/api/tasks/' + encodeURIComponent(String(tid)));
+     if (reqSeq !== openTaskInspector._fetchSeq || Number(inspectorTaskId) !== tid) return;
+     if (resp && resp.task && Number(resp.task.id) === tid) {
+      ceoInboxPinnedTask = { ...(ceoInboxPinnedTask || {}), ...resp.task };
+      if (typeof renderTaskInspectorLinkage === 'function') renderTaskInspectorLinkage(ceoInboxPinnedTask);
+      const jBtn = $('taskInspectorJumpSource');
+      if (jBtn) {
+       const hasMsgRoom = Boolean((ceoInboxPinnedTask.latest_message_id && (ceoInboxPinnedTask.latest_message_room_id || ceoInboxPinnedTask.room_id)) || (ceoInboxPinnedTask.source_message_id && (ceoInboxPinnedTask.source_message_room_id || ceoInboxPinnedTask.room_id)) || ceoInboxPinnedTask.room_id);
+       jBtn.hidden = !hasMsgRoom;
+      }
+     }
+    } catch {}
+   })();
+  }
+  return shown;
+ }
+ if (typeof api !== 'function') {
+  notifyErr(t('업무 #' + tid + '을(를) 찾을 수 없습니다.', 'Task #' + tid + ' could not be found.'));
+  return false;
+ }
+ const returnTrig = triggerEl || document.activeElement;
+ return (async () => {
+  try {
+   const resp = await api('/api/tasks/' + encodeURIComponent(String(tid)));
+   if (reqSeq !== openTaskInspector._fetchSeq) return false;
+   const fetched = resp && resp.task && Number(resp.task.id) === tid ? resp.task : null;
+   if (!fetched) {
+    notifyErr(t('업무 #' + tid + '을(를) 찾을 수 없습니다.', 'Task #' + tid + ' could not be found.'));
+    return false;
+   }
+   return presentTask(fetched, returnTrig);
+  } catch (err) {
+   if (reqSeq !== openTaskInspector._fetchSeq) return false;
+   const st = err && Number(err.status);
+   const msg = st === 404
+    ? t('업무 #' + tid + '을(를) 찾을 수 없습니다 (삭제되었거나 존재하지 않습니다).', 'Task #' + tid + ' was not found (deleted or does not exist).')
+    : ((err && err.message) ? String(err.message) : t('업무 #' + tid + ' 상세를 불러오지 못했습니다.', 'Failed to load task #' + tid + ' details.'));
+   notifyErr(msg);
+   return false;
+  }
+ })();
 }
 function resolveBoardListRowState(task, linkedById, nowMs) {
  const st = String((task && task.status) || 'queued').toLowerCase();
@@ -1697,11 +1777,23 @@ for (const segWrap of [$('taskInspectorStatusPills'), $('taskInspectorPriorityPi
 }
 if ($('taskInspectorJumpSource')) {
  $('taskInspectorJumpSource').addEventListener('click', () => {
-  const tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
+  const tk = (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId) ? ceoInboxPinnedTask : null) || boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
   if (!tk) return;
-  const targetRoom = text(tk.room_id).trim() || ('task:' + tk.id);
-  const srcMsgId = tk.source_message_id || tk.latest_message_id;
-  openMessengerRoom(targetRoom, { explicitJump: Boolean(srcMsgId) });
+  const preferLatest = Boolean(tk.latest_message_id && (tk.latest_message_room_id || tk.room_id));
+  const srcMsgId = preferLatest ? tk.latest_message_id : (tk.source_message_id || tk.latest_message_id || null);
+  const targetRoom = preferLatest
+   ? text(tk.latest_message_room_id || tk.room_id).trim()
+   : text(tk.source_message_room_id || tk.latest_message_room_id || tk.room_id).trim();
+  if (!targetRoom) {
+   if (typeof showToast === 'function') showToast(t('연결된 대화방·원본 메시지가 없습니다.', 'No linked room or source message found.'), 'warn');
+   return;
+  }
+  closeTaskInspector(false);
+  if (srcMsgId && typeof execOpenRoomAtMessageSafe === 'function') {
+   execOpenRoomAtMessageSafe(targetRoom, srcMsgId);
+   return;
+  }
+  openMessengerRoom(targetRoom, { explicitJump: Boolean(srcMsgId), focusMessageId: srcMsgId || null });
   if (srcMsgId) setTimeout(() => jumpToMessageBubble(srcMsgId), 240);
  });
 }
@@ -1724,10 +1816,17 @@ if ($('taskInspectorForm')) {
     assignees,
    };
    if (!payload.title) { $('taskInspectorTitle').focus(); return; }
-   await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify(payload) });
+   const patchResp = await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify(payload) });
+   if (patchResp && patchResp.task && Number(patchResp.task.id) === tid) ceoInboxPinnedTask = patchResp.task;
    inspectorEditDraft = null;
    showToast(t('업무 #' + tid + ' 저장됨', 'Task #' + tid + ' saved'), 'success');
    await refresh();
+   if (!boardTasks().some(x => Number(x.id) === tid)) {
+    try {
+     const fresh = await api('/api/tasks/' + tid);
+     if (fresh && fresh.task && Number(fresh.task.id) === tid) ceoInboxPinnedTask = fresh.task;
+    } catch {}
+   }
    renderTaskInspectorIfOpen();
   } catch (error) {
    showToast((error && error.message) ? error.message : t('업무 저장 실패', 'Failed to save task'), 'warn');
@@ -1764,7 +1863,7 @@ if ($('taskInspectorFollowupForm')) {
  $('taskInspectorFollowupForm').addEventListener('submit', async ev => {
   ev.preventDefault();
   const tid = Number($('taskInspectorId').value);
-  const tk = boardTasks().find(x => Number(x.id) === tid);
+  const tk = boardTasks().find(x => Number(x.id) === tid) || (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid ? ceoInboxPinnedTask : null);
   const inp = $('taskInspectorFollowupInput');
   const submitBtn = $('taskInspectorFollowupSubmit');
   if (!tk || !inp) return;
@@ -1779,6 +1878,12 @@ if ($('taskInspectorFollowupForm')) {
    inp.value = '';
    showToast(t('💬 업무 #' + tid + ' 후속 지시 전송됨', '💬 Follow-up sent for Task #' + tid), 'success');
    await refresh();
+   if (!boardTasks().some(x => Number(x.id) === tid)) {
+    try {
+     const fresh = await api('/api/tasks/' + tid);
+     if (fresh && fresh.task && Number(fresh.task.id) === tid) ceoInboxPinnedTask = fresh.task;
+    } catch {}
+   }
    renderTaskInspectorIfOpen();
   } catch (error) {
    showToast((error && error.message) ? error.message : t('후속 지시 전송 실패', 'Failed to send follow-up'), 'warn');

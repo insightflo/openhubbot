@@ -76,7 +76,9 @@ import {
   INACTIVE_UNDELIVERED_STATES,
   SERVER_EPHEMERAL_DELIVERY_STATE,
   createMessageQueuesModule,
+  hasTrustedSilentRoutineMetadata,
   isSilentRoutineCompletionPayload,
+  isStrictHistoricalSilentRoutineText,
 } from "./broker/message_queues";
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createCeoDecisionsModule } from "./broker/ceo_decisions";
@@ -12390,6 +12392,11 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
     };
   });
 
+  const overdueTaskCountRow = db.query(
+    `SELECT COUNT(*) AS n FROM tasks
+     WHERE status = 'review'
+        OR (status IN ('queued', 'in_progress') AND due_at IS NOT NULL AND due_at != '' AND due_at < ?)`,
+  ).get(nowIso) as { n: number } | null;
   const overdueTaskRows = db.query(
     `SELECT * FROM tasks
      WHERE status = 'review'
@@ -12401,12 +12408,17 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
     "PEERS_SCHEDULE_WAKEUP_MAX_COUNT",
     DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT,
   );
+  const wakeupScheduleCountRow = db.query(
+    `SELECT COUNT(*) AS n FROM bot_schedules
+     WHERE status = 'pending' AND COALESCE(wakeup_count, 0) >= ?`,
+  ).get(wakeupMaxCount) as { n: number } | null;
   const wakeupScheduleRows = db.query(
     `SELECT * FROM bot_schedules
      WHERE status = 'pending' AND COALESCE(wakeup_count, 0) >= ?
      ORDER BY updated_at ASC, id ASC
      LIMIT ?`,
   ).all(wakeupMaxCount, limit) as BotScheduleRow[];
+  const unblockTotal = Number(overdueTaskCountRow?.n ?? 0) + Number(wakeupScheduleCountRow?.n ?? 0);
   const unblockTasks = overdueTaskRows.map((row) => {
     let assignees: string[] = [];
     try {
@@ -12467,18 +12479,31 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
     // system notice thread); clients must not offer a direct reply there.
     peer_registered: boolean;
   }> = [];
+  let respondTotal = 0;
   if (humanIds.length) {
     const humanPlaceholders = humanIds.map(() => "?").join(", ");
+    // Issue #549: only unread (delivered = 0), active, non-silent human-bound messages
+    // require reply attention; never count historical delivered=1 bot reports/broadcasts,
+    // and compute the TRUE uncapped server group total before applying `limit`.
     const messageRows = db.query(
-      `SELECT id, from_id, to_id, text, sent_at, COALESCE(room_id, '') AS room_id
+      `SELECT id, from_id, to_id, text, sent_at, COALESCE(room_id, '') AS room_id, trace_json
        FROM messages
        WHERE to_id IN (${humanPlaceholders})
          AND from_id != to_id
+         AND delivered = 0
+         AND COALESCE(delivery_state, '') NOT IN ('quarantined_expired', 'quarantined_overflow', 'dismissed')
          AND replied_at IS NULL
          AND unanswered_cleared_at IS NULL
-       ORDER BY sent_at ASC, id ASC
-       LIMIT 5000`,
-    ).all(...humanIds) as Array<{ id: number; from_id: string; to_id: string; text: string; sent_at: string; room_id: string }>;
+       ORDER BY sent_at ASC, id ASC`,
+    ).all(...humanIds) as Array<{
+      id: number;
+      from_id: string;
+      to_id: string;
+      text: string;
+      sent_at: string;
+      room_id: string;
+      trace_json: string | null;
+    }>;
     const groups = new Map<string, {
       key: string;
       peer_id: string;
@@ -12492,6 +12517,23 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
     }>();
     for (const row of messageRows) {
       if (pendingMessageIds.has(row.id)) continue;
+      if (isStrictHistoricalSilentRoutineText(row.text)) continue;
+      if (row.trace_json) {
+        try {
+          const parsedMeta = JSON.parse(row.trace_json) as Record<string, unknown>;
+          if (
+            parsedMeta
+            && typeof parsedMeta === "object"
+            && !Array.isArray(parsedMeta)
+            && hasTrustedSilentRoutineMetadata(db, parsedMeta, {
+              senderId: row.from_id,
+              isInternalHubBot: row.from_id === HUBBOT_ID,
+            })
+          ) {
+            continue;
+          }
+        } catch {}
+      }
       const roomId = (row.room_id ?? "").trim();
       const key = `respond:${row.from_id}:${roomId}`;
       let group = groups.get(key);
@@ -12512,7 +12554,9 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
       group.count += 1;
       group.preview = row.text.slice(0, 240);
     }
-    respond.push(...[...groups.values()].slice(0, limit));
+    const allRespondGroups = [...groups.values()];
+    respondTotal = allRespondGroups.length;
+    respond.push(...allRespondGroups.slice(0, limit));
   }
 
   const decidedApprovalRows = db.query(
@@ -12569,10 +12613,10 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
   const canonicalCeoTotal = ceoDecisions.getCanonicalSummary().canonical_ceo_total;
   const counts = {
     decide: exactPendingCount,
-    unblock: unblock.length,
-    respond: respond.length,
+    unblock: unblockTotal,
+    respond: respondTotal,
     activity: activity.length,
-    total_action: exactPendingCount + unblock.length + respond.length,
+    total_action: exactPendingCount + unblockTotal + respondTotal,
     canonical_ceo_total: canonicalCeoTotal,
   };
   return {
@@ -12580,6 +12624,13 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
     generated_at: generatedAt,
     canonical_ceo_total: canonicalCeoTotal,
     counts,
+    pagination: {
+      limit,
+      decide: { total: exactPendingCount, returned: decide.length, has_more: exactPendingCount > decide.length },
+      unblock: { total: unblockTotal, returned: unblock.length, has_more: unblockTotal > unblock.length },
+      respond: { total: respondTotal, returned: respond.length, has_more: respondTotal > respond.length },
+      activity: { total: activityEntries.length, returned: activity.length, has_more: activityEntries.length > activity.length },
+    },
     decide,
     unblock,
     respond,
@@ -29715,6 +29766,8 @@ const executiveOverview = createExecutiveOverviewModule({
       online_bot_stuck_total: d.online_bot_stuck_total,
       offline_bot_queued_total: d.offline_bot_queued_total,
       oldest_online_stuck_at: d.oldest_online_stuck_at,
+      oldest_online_stuck_item: d.oldest_online_stuck_item,
+      reconciliation: d.reconciliation,
       orphan_total: d.orphan_total,
     };
   },
@@ -31488,7 +31541,65 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (method === "GET" && taskRoute) {
       const row = getTaskById(Number(taskRoute[1]));
       if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
-      return Response.json({ ok: true, task: attachNextScheduleToTask(toTaskPublic(row)) }, { headers: { "Cache-Control": "no-store" } });
+      const pub = attachNextScheduleToTask(toTaskPublic(row));
+      // Issue #550: read-only evidence hydration for room-less & linked tasks (ZERO room creation!)
+      const linkedScheduleRows = db.query(
+        `SELECT * FROM bot_schedules WHERE task_id = ? ORDER BY scheduled_at ASC, id ASC LIMIT 100`,
+      ).all(row.id) as BotScheduleRow[];
+      const linkedSchedules = linkedScheduleRows.map((s) => botScheduleToPublic(s));
+      const resolveMsgAnchor = (msgId: number | null) => {
+        if (!msgId || !Number.isInteger(msgId) || msgId <= 0) return null;
+        const m = db.query(
+          "SELECT id, from_id, to_id, room_id, text, sent_at FROM messages WHERE id = ?",
+        ).get(msgId) as { id: number; from_id: string; to_id: string; room_id: string | null; text: string; sent_at: string } | null;
+        if (!m) return null;
+        const explicitRoom = String(m.room_id ?? "").trim();
+        let effRoom = explicitRoom;
+        if (!effRoom) {
+          const fromPeer = getPeer(m.from_id);
+          const toPeer = getPeer(m.to_id);
+          if (fromPeer && (fromPeer.role ?? "").toLowerCase() !== "human") effRoom = `direct:${fromPeer.id}`;
+          else if (toPeer && (toPeer.role ?? "").toLowerCase() !== "human") effRoom = `direct:${toPeer.id}`;
+          else if (m.from_id) effRoom = `direct:${m.from_id}`;
+        }
+        return {
+          id: Number(m.id),
+          room_id: effRoom || null,
+          preview: String(m.text ?? "").replace(/\s+/g, " ").trim().slice(0, 140),
+          sent_at: m.sent_at,
+        };
+      };
+      const latestMsgAnchor = resolveMsgAnchor(pub.latest_message_id ?? null);
+      const sourceMsgAnchor = resolveMsgAnchor(pub.source_message_id ?? null);
+      const assigneeStatuses = (Array.isArray(pub.assignees) ? pub.assignees : []).map((aid) => {
+        if (aid === HUBBOT_ID) {
+          return { id: HUBBOT_ID, label: HUBBOT_NAME, status: "online", activity: "idle", backend_status: "ok" };
+        }
+        const p = getPeer(aid);
+        return {
+          id: aid,
+          label: (p?.alias ?? "").trim() || aid,
+          status: p?.status ?? "offline",
+          activity: p?.status === "online" ? "idle" : "offline",
+          backend_status: p?.backend_status ?? null,
+        };
+      });
+      return Response.json(
+        {
+          ok: true,
+          task: {
+            ...pub,
+            linked_schedules: linkedSchedules,
+            latest_message_room_id: latestMsgAnchor?.room_id ?? null,
+            latest_message_preview: latestMsgAnchor?.preview ?? null,
+            source_message_room_id: sourceMsgAnchor?.room_id ?? null,
+            source_message_preview: sourceMsgAnchor?.preview ?? null,
+            assignee_statuses: assigneeStatuses,
+          },
+          schedules: linkedSchedules,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
     }
     if (method === "GET" && scheduleRoute) {
       const row = getBotScheduleRow(Number(scheduleRoute[1]));

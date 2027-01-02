@@ -309,8 +309,11 @@ function execDwRenderDecisionListView(host) {
   laneBar.append(lb);
  }
  kindBar.append(laneBar);
+ const laneAllCount = execDecisionState.lane === 'ceo'
+  ? ceoTotal
+  : (execDecisionState.lane === 'ops' ? opsTotal : activeAllCount);
  const kinds = [
-  ['all', execT('전체', 'All'), activeAllCount],
+  ['all', execT('전체', 'All'), laneAllCount],
   ['approval', execT('승인 대기', 'Approvals'), execNum(counts.approval)],
   ['person_question', execT('대표 확인', 'Questions'), execNum(counts.person_question)],
   ['org_case', execT('조직 이슈', 'Org Cases'), execNum(counts.org_case)],
@@ -523,6 +526,15 @@ function execDwRenderDecisionDetailView(host) {
  if (execDecisionState.detailError || !d) {
   const errCard = execEl('section', 'exec-dw-card');
   errCard.append(execEl('p', 'exec-dec-err', execDecisionState.detailError || execT('결정 항목을 찾을 수 없습니다.', 'Decision not found.')));
+  const errActs = execEl('div', 'exec-dw-row-acts');
+  errActs.append(
+   execBtn('exec-cta-btn', execT('다시 시도', 'Retry'), () => { void fetchExecDecisionDetail(execDecisionState.selectedId); }, { 'data-dec-detail-retry': '1' }),
+   execBtn('exec-mini-btn', execT('홈 현황 갱신', 'Refresh Home'), () => {
+    if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+    if (typeof closeExecDetailWorkspace === 'function') closeExecDetailWorkspace({ restoreHome: true, syncHistory: 'replace', restoreFocus: true });
+   }, { 'data-dec-detail-refresh-home': '1' }),
+  );
+  errCard.append(errActs);
   shell.append(errCard);
   host.replaceChildren(topBar, shell);
   return;

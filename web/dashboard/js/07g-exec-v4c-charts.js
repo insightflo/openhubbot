@@ -90,20 +90,34 @@ function execV4cBuildCompletionLineCard(data) {
 
  // Left numeric readout: confirmed completed_at total + optional clickable unconfirmed pill
  const left = execEl('div', 'v4c-line-summary');
+ const confirmedIds = Array.isArray(tasks.done_confirmed_task_ids)
+  ? tasks.done_confirmed_task_ids
+  : buckets.flatMap(b => (Array.isArray(b && b.task_ids) ? b.task_ids : []));
  const totalBtn = execEl('button', 'v4c-big-val-btn');
  totalBtn.type = 'button';
  totalBtn.dataset.execKey = 'v4c-done-total';
  totalBtn.dataset.v4cVerifiedTotal = String(verifiedTotal);
+ totalBtn.disabled = verifiedTotal === 0;
  totalBtn.setAttribute('aria-label', execT(winPrefix + ' 실측 완료일 기준 ' + verifiedTotal + '건 목록 보기', 'View ' + verifiedTotal + ' completed tasks'));
  totalBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val', verifiedTotal + execT('건', '')));
- totalBtn.addEventListener('click', ev => execDrill('kpi_tasks', {
-  title: execT(winPrefix + ' 완료 업무 목록', winPrefix + ' Completed Tasks'),
-  initialTaskFilter: 'done_window',
- }, ev.currentTarget));
+ totalBtn.addEventListener('click', ev => {
+  if (verifiedTotal === 0) return;
+  if (verifiedTotal === 1 && confirmedIds.length === 1 && typeof execOpenTaskSafe === 'function') {
+   execOpenTaskSafe(confirmedIds[0], ev.currentTarget);
+   return;
+  }
+  execDrill('kpi_tasks', {
+   title: execT(winPrefix + ' 완료 업무 목록', winPrefix + ' Completed Tasks'),
+   initialTaskFilter: 'done_window',
+   confirmedCompletedAt: unconfirmedCount > 0,
+   focusSection: 'tasks',
+  }, ev.currentTarget);
+ });
  left.append(totalBtn);
  left.append(execEl('div', 'v4c-line-sub', execT('실측 완료일 기준 ' + verifiedTotal + '건', 'Confirmed completed_at: ' + verifiedTotal)));
 
  if (unconfirmedCount > 0) {
+  const unconfIds = Array.isArray(series.unconfirmed_task_ids) ? series.unconfirmed_task_ids : [];
   const unconfBtn = execEl(
    'button',
    'v4c-unconfirmed-pill',
@@ -121,6 +135,8 @@ function execV4cBuildCompletionLineCard(data) {
    title: execT('전사 완료 업무 (완료일 미확정)', 'Completed Tasks (Unconfirmed completed_at)'),
    initialTaskFilter: 'done_window',
    unconfirmedCompletedAt: true,
+   focusSection: 'tasks',
+   focusTaskId: unconfIds.length === 1 ? unconfIds[0] : null,
   }, ev.currentTarget));
   left.append(unconfBtn);
  } else {
@@ -248,6 +264,7 @@ function execV4cBuildCompletionLineCard(data) {
    btn.dataset.v4cBucketCount = String(p.count);
    btn.dataset.v4cPartial = b.is_partial ? 'true' : 'false';
    btn.dataset.v4cMeasured = b.measured === false ? 'false' : 'true';
+   btn.disabled = p.count === 0;
    const lblDesc = execStr(b.short_label || b.label || b.key);
    const zeroNote = p.count === 0 ? execT(' (실측 0건, 미측정 아님)', ' (measured 0, not missing)') : '';
    btn.setAttribute('aria-label', execT(
@@ -255,7 +272,13 @@ function execV4cBuildCompletionLineCard(data) {
     lblDesc + ' KST confirmed completed_at ' + p.count + (b.is_partial ? ' · partial*' : '') + zeroNote + ' · open tasks',
    ));
    btn.title = lblDesc + ' KST · ' + execT('실측 완료일 ' + p.count + '건', 'confirmed ' + p.count) + (b.is_partial ? ' (*)' : '');
+   const bucketTaskIds = Array.isArray(b.task_ids) ? b.task_ids : [];
    btn.addEventListener('click', ev => {
+    if (p.count === 0) return;
+    if (p.count === 1 && bucketTaskIds.length === 1 && typeof execOpenTaskSafe === 'function') {
+     execOpenTaskSafe(bucketTaskIds[0], ev.currentTarget);
+     return;
+    }
     execDrill('kpi_tasks', {
      title: execT('업무 완료 (' + lblDesc + ' KST · 실측)', 'Completed Tasks (' + lblDesc + ' KST)'),
      initialTaskFilter: 'done_window',
@@ -263,7 +286,8 @@ function execV4cBuildCompletionLineCard(data) {
      bucketEnd: execStr(b.range_end_iso),
      bucketLabel: lblDesc,
      dateKst: series.granularity === 'day_kst' ? execStr(b.date_kst || b.key) : '',
-     bucketTaskIds: Array.isArray(b.task_ids) ? b.task_ids : [],
+     bucketTaskIds,
+     focusSection: 'tasks',
     }, ev.currentTarget);
    });
    ptsLayer.append(btn);
@@ -307,23 +331,34 @@ function execV4cBuildOpenDonutCard(data) {
  const cy = 37;
  const circ = 2 * Math.PI * r;
  const slices = [
-  { key: 'in_progress', label: execT('진행 중', 'In progress'), count: inProg, cls: 'is-prog' },
-  { key: 'queued', label: execT('대기', 'Queued'), count: queued, cls: 'is-queued' },
-  { key: 'review', label: execT('검토 대기', 'Review'), count: review, cls: 'is-review' },
+  { key: 'in_progress', label: execT('진행 중', 'In progress'), count: inProg, cls: 'is-prog', ids: Array.isArray(tasks.in_progress_task_ids) ? tasks.in_progress_task_ids : [] },
+  { key: 'queued', label: execT('대기', 'Queued'), count: queued, cls: 'is-queued', ids: Array.isArray(tasks.queued_task_ids) ? tasks.queued_task_ids : [] },
+  { key: 'review', label: execT('검토 대기', 'Review'), count: review, cls: 'is-review', ids: Array.isArray(tasks.review_task_ids) ? tasks.review_task_ids : [] },
  ];
+ const openIds = Array.isArray(tasks.open_task_ids) ? tasks.open_task_ids : [];
+ const overdueIds = Array.isArray(tasks.overdue_task_ids) ? tasks.overdue_task_ids : [];
 
  const donutTrigger = execEl('button', 'v4c-donut-center-btn');
  donutTrigger.type = 'button';
  donutTrigger.id = 'execKpiTasks';
  donutTrigger.dataset.execKey = 'execKpiTasks';
+ donutTrigger.disabled = openTotal === 0;
  donutTrigger.setAttribute('aria-label', execT(
   '현재 열린 업무 ' + openTotal + '건 전체 목록 열기: 진행 중 ' + inProg + '건, 대기 ' + queued + '건, 검토 대기 ' + review + '건',
   'Open all ' + openTotal + ' open tasks',
  ));
- donutTrigger.addEventListener('click', ev => execDrill('kpi_tasks', {
-  title: execT('업무 현황 상세', 'Task Breakdown'),
-  initialTaskFilter: 'open',
- }, ev.currentTarget));
+ donutTrigger.addEventListener('click', ev => {
+  if (openTotal === 0) return;
+  if (openTotal === 1 && openIds.length === 1 && typeof execOpenTaskSafe === 'function') {
+   execOpenTaskSafe(openIds[0], ev.currentTarget);
+   return;
+  }
+  execDrill('kpi_tasks', {
+   title: execT('업무 현황 상세', 'Task Breakdown'),
+   initialTaskFilter: 'open',
+   focusSection: 'tasks',
+  }, ev.currentTarget);
+ });
 
  const svg = execV4cSvg('svg', {
   class: 'v4c-donut-svg',
@@ -357,9 +392,20 @@ function execV4cBuildOpenDonutCard(data) {
    arc.dataset.v4cDonutArc = s.key;
    arc.addEventListener('click', ev => {
     ev.stopPropagation();
+    if (s.count === 1 && s.ids.length === 1) {
+     if (s.key === 'review' && typeof openExecDecisionDetail === 'function') {
+      openExecDecisionDetail('task_review:' + s.ids[0], donutTrigger);
+      return;
+     }
+     if (typeof execOpenTaskSafe === 'function') {
+      execOpenTaskSafe(s.ids[0], donutTrigger);
+      return;
+     }
+    }
     execDrill('kpi_tasks', {
      title: execT('열린 업무 · ' + s.label, 'Open Tasks · ' + s.label),
      initialTaskFilter: s.key,
+     focusSection: 'tasks',
     }, donutTrigger);
    });
    ringGroup.append(arc);
@@ -381,6 +427,7 @@ function execV4cBuildOpenDonutCard(data) {
   rowBtn.dataset.v4cDonutSlice = s.key;
   rowBtn.dataset.v4cCount = String(s.count);
   rowBtn.dataset.v4cPct = pct;
+  rowBtn.disabled = s.count === 0;
   rowBtn.setAttribute('aria-label', execT(
    s.label + ' ' + s.count + '건 (' + pct + '%) · 클릭하여 업무 목록 열기',
    s.label + ' ' + s.count + ' (' + pct + '%) · open tasks',
@@ -393,9 +440,12 @@ function execV4cBuildOpenDonutCard(data) {
   right.append(execEl('strong', '', s.count + execT('건', '')), execEl('span', 'v4c-donut-pct', pct + '%'));
   rowBtn.append(left, right);
   rowBtn.addEventListener('click', ev => {
+   if (s.count === 0) return;
    execDrill('kpi_tasks', {
     title: execT('열린 업무 · ' + s.label, 'Open Tasks · ' + s.label),
     initialTaskFilter: s.key,
+    focusSection: 'tasks',
+    focusTaskId: s.count === 1 && s.ids.length === 1 ? s.ids[0] : null,
    }, ev.currentTarget);
   });
   legend.append(rowBtn);
@@ -408,14 +458,21 @@ function execV4cBuildOpenDonutCard(data) {
  overBtn.type = 'button';
  overBtn.dataset.execKey = 'v4c-donut:overdue';
  overBtn.dataset.v4cDonutOverdue = String(overdue);
+ overBtn.disabled = overdue === 0;
  overBtn.textContent = overdue > 0
   ? execT('중첩 지연 ' + overdue + '건 별도', 'Overdue ' + overdue + ' sep')
   : execT('지연 0건', 'Overdue 0');
  overBtn.setAttribute('aria-label', execT('중첩 지연 업무 ' + overdue + '건 별도 목록 열기', 'Open ' + overdue + ' overdue tasks'));
  overBtn.addEventListener('click', ev => {
+  if (overdue === 0) return;
+  if (overdue === 1 && overdueIds.length === 1 && typeof execOpenTaskSafe === 'function') {
+   execOpenTaskSafe(overdueIds[0], ev.currentTarget);
+   return;
+  }
   execDrill('kpi_tasks', {
    title: execT('기한 초과 업무 (중첩 별도)', 'Overdue Tasks (Separate)'),
    initialTaskFilter: 'overdue',
+   focusSection: 'tasks',
   }, ev.currentTarget);
  });
  sepRow.append(overBtn);
@@ -448,11 +505,16 @@ function execV4cBuildDecisionsCard(data) {
  const head = execEl('div', 'exec-panel-head v4c-row1-head');
  const title = execEl('h2', 'exec-panel-title v4c-row1-title exec-kpi-lbl', execT('대표 결정 대기', 'CEO Decisions'));
  if (opsTotal > 0) {
+  const firstOpsId = execStr(decs.first_ops_decision_id).trim();
   const opsBtn = execEl('button', 'exec-tag exec-tag-btn', execT('운영 이슈 ' + opsTotal, 'Ops ' + opsTotal));
   opsBtn.type = 'button';
   opsBtn.dataset.execKey = 'execKpiOpsIssues';
   opsBtn.setAttribute('aria-label', execT('봇 운영 이슈 ' + opsTotal + '건 별도 목록 열기', 'Open ' + opsTotal + ' bot ops issues'));
   opsBtn.addEventListener('click', ev => {
+   if (opsTotal === 1 && firstOpsId && typeof openExecDecisionDetail === 'function') {
+    openExecDecisionDetail(firstOpsId, ev.currentTarget);
+    return;
+   }
    if (typeof openExecDecisionList === 'function') {
     openExecDecisionList({ lane: 'ops', dedup: true, status: 'open' }, ev.currentTarget);
    } else {
@@ -465,13 +527,20 @@ function execV4cBuildDecisionsCard(data) {
  }
 
  const body = execEl('div', 'v4c-stat-body');
+ const decList = Array.isArray(data && data.decisions) ? data.decisions : [];
  const decBtn = execEl('button', 'v4c-big-val-btn');
  decBtn.type = 'button';
  decBtn.id = 'execKpiDecisions';
  decBtn.dataset.execKey = 'execKpiDecisions';
+ decBtn.disabled = decTotal === 0;
  decBtn.setAttribute('aria-label', execT('대표 결정 대기 ' + decTotal + '건 상세 열기', 'Open ' + decTotal + ' pending CEO decisions'));
  decBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (decTotal > 0 ? ' is-warn' : ''), decTotal + execT('건', '')));
  decBtn.addEventListener('click', ev => {
+  if (decTotal === 0) return;
+  if (decTotal === 1 && decList.length === 1 && typeof execHandleDecisionAction === 'function') {
+   execHandleDecisionAction(decList[0], ev.currentTarget);
+   return;
+  }
   if (typeof openExecDecisionList === 'function') {
    openExecDecisionList({ lane: 'ceo', dedup: true, status: 'open' }, ev.currentTarget);
   } else {
@@ -484,16 +553,25 @@ function execV4cBuildDecisionsCard(data) {
   'Approvals ' + apprPending + ' · Items ' + otherDec,
  ));
 
+ const actByBot = Array.isArray(data && data.activity_time && data.activity_time.by_bot) ? data.activity_time.by_bot : [];
  const botBtn = execEl('button', 'v4c-inline-bot-btn');
  botBtn.type = 'button';
  botBtn.id = 'execKpiBots';
  botBtn.dataset.execKey = 'execKpiBots';
+ botBtn.disabled = botTotal === 0;
  botBtn.setAttribute('aria-label', execT('봇 실행 상태 상세 열기: 온라인 ' + botOnline + ' / 전체 ' + botTotal, 'Open bot status details'));
  botBtn.append(
   execEl('span', 'v4c-inline-bot-lbl', execT('봇 온라인', 'Bots online')),
   execEl('strong', 'exec-num' + (botOnline > 0 ? ' is-teal-txt' : ''), botOnline + ' / ' + botTotal + (botWorking > 0 ? execT(' (실행 ' + botWorking + ')', ' (' + botWorking + ' work)') : '')),
  );
- botBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 실행 상태 · 활동 시간', 'Bot Execution & Activity') }, ev.currentTarget));
+ botBtn.addEventListener('click', ev => {
+  if (botTotal === 0) return;
+  if (botTotal === 1 && actByBot.length === 1) {
+   execDrill('activity_bot', { bot: actByBot[0], peerId: actByBot[0].peer_id }, ev.currentTarget);
+   return;
+  }
+  execDrill('kpi_bots', { title: execT('봇 실행 상태 · 활동 시간', 'Bot Execution & Activity') }, ev.currentTarget);
+ });
 
  body.append(decBtn, decSub, botBtn);
  card.append(head, body);
@@ -551,9 +629,13 @@ function execV4cBuildUtilizationCard(data) {
  utilBtn.type = 'button';
  utilBtn.id = 'execKpiUtilization';
  utilBtn.dataset.execKey = 'execKpiUtilization';
+ utilBtn.disabled = zeroDenom && botCnt === 0;
  utilBtn.setAttribute('aria-label', execT('관측 가동률 ' + valStr + ' · 활동 시간 상세 열기', 'Observed utilization ' + valStr + ' · open activity detail'));
  utilBtn.append(execEl('strong', 'v4c-big-val exec-kpi-val' + (measured ? ' is-teal' : ' is-muted-val'), valStr));
- utilBtn.addEventListener('click', ev => execDrill('kpi_bots', { title: execT('봇 활동 시간 · 관측 가동률', 'Bot Activity & Utilization') }, ev.currentTarget));
+ utilBtn.addEventListener('click', ev => {
+  if (zeroDenom && botCnt === 0) return;
+  execDrill('kpi_bots', { title: execT('봇 활동 시간 · 관측 가동률', 'Bot Activity & Utilization') }, ev.currentTarget);
+ });
 
  const wallSub = execEl('div', 'v4c-stat-sub', zeroDenom
   ? execT('벽시계 수집 미측정 (' + botCnt + '봇)', 'Wall-clock unmeasured (' + botCnt + ' bots)')
@@ -644,8 +726,14 @@ function execV4cBuildOrgStackedTable(data, expanded) {
 
   const tdBots = document.createElement('td');
   tdBots.style.textAlign = 'center';
-  const botBtn = execCellBtn('exec-cell-btn exec-cell-btn--num exec-num', org.name + ' ' + execT('소속 봇 ' + execNum(org.bot_count) + '개 보기', 'open ' + execNum(org.bot_count) + ' bots'), 'org-bots:' + orgKey, 'org-bots', trig => execDrill('org_detail', { org, focusSection: 'bots' }, trig));
-  botBtn.textContent = String(execNum(org.bot_count));
+  const orgBotCnt = execNum(org.bot_count);
+  const orgBotIds = Array.isArray(org.bot_ids) ? org.bot_ids : [];
+  const botBtn = execCellBtn('exec-cell-btn exec-cell-btn--num exec-num', org.name + ' ' + execT('소속 봇 ' + orgBotCnt + '개 보기', 'open ' + orgBotCnt + ' bots'), 'org-bots:' + orgKey, 'org-bots', trig => {
+   if (orgBotCnt === 0) return;
+   execDrill('org_detail', { org, focusSection: 'bots', focusBotId: orgBotCnt === 1 && orgBotIds.length === 1 ? orgBotIds[0] : '' }, trig);
+  });
+  botBtn.disabled = orgBotCnt === 0;
+  botBtn.textContent = String(orgBotCnt);
   tdBots.append(botBtn);
 
   const tdBar = document.createElement('td');
@@ -654,6 +742,30 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   track.dataset.v4cOrgBar = orgKey;
   track.dataset.v4cDisplayTotal = String(displayTotal);
   track.dataset.v4cScalePct = scalePct.toFixed(1);
+
+  const orgTaskIdsByFilter = {
+   done_window: Array.isArray(org.window_done_task_ids) ? org.window_done_task_ids : [],
+   in_progress: Array.isArray(org.in_progress_task_ids) ? org.in_progress_task_ids : [],
+   review: Array.isArray(org.review_task_ids) ? org.review_task_ids : [],
+   queued: Array.isArray(org.queued_task_ids) ? org.queued_task_ids : [],
+   overdue: Array.isArray(org.overdue_task_ids) ? org.overdue_task_ids : [],
+  };
+
+  const openOrgTaskBucket = (filterKey, cnt, trig) => {
+   if (cnt === 0) return;
+   const ids = orgTaskIdsByFilter[filterKey] || [];
+   if (cnt === 1 && ids.length === 1) {
+    if (filterKey === 'review' && typeof openExecDecisionDetail === 'function') {
+     openExecDecisionDetail('task_review:' + ids[0], trig);
+     return;
+    }
+    if (typeof execOpenTaskSafe === 'function') {
+     execOpenTaskSafe(ids[0], trig);
+     return;
+    }
+   }
+   execDrill('org_detail', { org, initialTaskFilter: filterKey, focusSection: 'tasks' }, trig);
+  };
 
   if (displayTotal > 0) {
    const inner = execEl('div', 'v4c-stack-inner');
@@ -672,7 +784,15 @@ function execV4cBuildOrgStackedTable(data, expanded) {
     segBtn.dataset.v4cOrgSeg = segFilter;
     segBtn.setAttribute('aria-label', org.name + ' ' + segLbl + ' ' + segCnt + execT('건 상세 보기', ' tasks'));
     segBtn.title = org.name + ' · ' + segLbl + ' ' + segCnt + execT('건', '');
-    segBtn.addEventListener('click', ev => execDrill('org_detail', { org, initialTaskFilter: segFilter, focusSection: 'tasks' }, ev.currentTarget));
+    segBtn.addEventListener('click', ev => {
+     const ids = orgTaskIdsByFilter[segFilter] || [];
+     execDrill('org_detail', {
+      org,
+      initialTaskFilter: segFilter,
+      focusSection: 'tasks',
+      focusTaskId: segCnt === 1 && ids.length === 1 ? ids[0] : null,
+     }, ev.currentTarget);
+    });
     inner.append(segBtn);
    }
    track.append(inner);
@@ -681,18 +801,22 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   const countsRow = execEl('div', 'v4c-org-counts');
   countsRow.append(execEl('strong', 'v4c-org-tot', execT('총 ' + displayTotal, 'Tot ' + displayTotal)));
 
-  const doneFilter = done > 0 ? 'done_window' : 'all';
-  const doneBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT(winTag + ' 완료 ' + done + '건 보기', winTag + ' done ' + done), 'org-done:' + orgKey, 'org-done', trig => execDrill('org_detail', { org, initialTaskFilter: doneFilter, focusSection: 'tasks' }, trig));
-  doneBtn.dataset.execFilter = doneFilter;
+  // Never silently convert 0 completed into 'all'!
+  const doneBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT(winTag + ' 완료 ' + done + '건 보기', winTag + ' done ' + done), 'org-done:' + orgKey, 'org-done', trig => openOrgTaskBucket('done_window', done, trig));
+  doneBtn.dataset.execFilter = 'done_window';
+  doneBtn.disabled = done === 0;
   doneBtn.textContent = execT('완 ' + done, 'D ' + done);
 
-  const progBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT('진행 중 업무 ' + inProg + '건 보기', 'in-progress tasks (' + inProg + ')'), 'org-inprog:' + orgKey, 'org-in-progress', trig => execDrill('org_detail', { org, initialTaskFilter: 'in_progress', focusSection: 'tasks' }, trig));
+  const progBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT('진행 중 업무 ' + inProg + '건 보기', 'in-progress tasks (' + inProg + ')'), 'org-inprog:' + orgKey, 'org-in-progress', trig => openOrgTaskBucket('in_progress', inProg, trig));
+  progBtn.disabled = inProg === 0;
   progBtn.textContent = execT('진 ' + inProg, 'A ' + inProg);
 
-  const revBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT('검토 대기 업무 ' + rev + '건 보기', 'review tasks (' + rev + ')'), 'org-review:' + orgKey, 'org-review', trig => execDrill('org_detail', { org, initialTaskFilter: 'review', focusSection: 'tasks' }, trig));
+  const revBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT('검토 대기 업무 ' + rev + '건 보기', 'review tasks (' + rev + ')'), 'org-review:' + orgKey, 'org-review', trig => openOrgTaskBucket('review', rev, trig));
+  revBtn.disabled = rev === 0;
   revBtn.textContent = execT('검 ' + rev, 'R ' + rev);
 
-  const qBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT('대기 업무 ' + queued + '건 보기', 'queued tasks (' + queued + ')'), 'org-queued:' + orgKey, 'org-queued', trig => execDrill('org_detail', { org, initialTaskFilter: 'queued', focusSection: 'tasks' }, trig));
+  const qBtn = execCellBtn('v4c-cnt-btn', org.name + ' ' + execT('대기 업무 ' + queued + '건 보기', 'queued tasks (' + queued + ')'), 'org-queued:' + orgKey, 'org-queued', trig => openOrgTaskBucket('queued', queued, trig));
+  qBtn.disabled = queued === 0;
   qBtn.textContent = execT('대 ' + queued, 'Q ' + queued);
 
   countsRow.append(doneBtn, progBtn, revBtn, qBtn);
@@ -702,8 +826,40 @@ function execV4cBuildOrgStackedTable(data, expanded) {
   const tdSt = document.createElement('td');
   tdSt.style.textAlign = 'right';
   const stInfo = execOrgStatusTag(org);
-  const stFilter = org.status_badge === 'delayed' ? 'overdue' : org.status_badge === 'waiting' ? 'review' : (org.status_badge === 'blocked' && execNum(org.overdue) > 0 ? 'overdue' : 'all');
-  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), org.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' cause & action'), 'org-status:' + orgKey, 'org-status', trig => execDrill('org_detail', { org, initialTaskFilter: stFilter, focusSection: 'status' }, trig));
+  const orgBadge = execStr(org.status_badge);
+  const overdueCnt = execNum(org.overdue);
+  const blockedCnt = execNum(org.blocked);
+  const blockedBots = Array.isArray(org.blocked_bot_ids) ? org.blocked_bot_ids : [];
+  const isNormalStatus = orgBadge !== 'delayed' && orgBadge !== 'waiting' && orgBadge !== 'blocked' && orgBadge !== 'unassigned';
+  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), org.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' cause & action'), 'org-status:' + orgKey, 'org-status', trig => {
+   if (isNormalStatus) return;
+   if (orgBadge === 'delayed') {
+    if (overdueCnt === 1 && orgTaskIdsByFilter.overdue.length === 1 && typeof execOpenTaskSafe === 'function') {
+     execOpenTaskSafe(orgTaskIdsByFilter.overdue[0], trig);
+     return;
+    }
+    execDrill('org_detail', { org, initialTaskFilter: 'overdue', focusSection: 'tasks' }, trig);
+    return;
+   }
+   if (orgBadge === 'waiting') {
+    if (rev === 1 && orgTaskIdsByFilter.review.length === 1 && typeof openExecDecisionDetail === 'function') {
+     openExecDecisionDetail('task_review:' + orgTaskIdsByFilter.review[0], trig);
+     return;
+    }
+    execDrill('org_detail', { org, initialTaskFilter: 'review', focusSection: 'tasks' }, trig);
+    return;
+   }
+   if (orgBadge === 'blocked') {
+    if (blockedCnt === 1 && blockedBots.length === 1 && typeof openExecBotDeliveryDrawer === 'function') {
+     openExecBotDeliveryDrawer({ botId: blockedBots[0] }, trig);
+     return;
+    }
+    execDrill('org_detail', { org, initialTaskFilter: overdueCnt > 0 ? 'overdue' : 'all', focusSection: 'bots' }, trig);
+    return;
+   }
+   execDrill('org_detail', { org, initialTaskFilter: 'all', focusSection: 'tasks' }, trig);
+  });
+  stBtn.disabled = isNormalStatus;
   stBtn.textContent = stInfo.text;
   tdSt.append(stBtn);
 
@@ -900,21 +1056,34 @@ function execV4cBuildBusinessBullets(data, expanded) {
   // Col 3: Compact status + inline steps/due buttons (preserves all cell contracts!)
   const sideCol = execEl('div', 'v4c-biz-side');
   const stInfo = execBizStatusTag(biz);
-  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: 'status' }, trig));
+  const bizStSec = biz.status === 'warning'
+   ? ((biz.target_by || biz.review_at) ? 'schedule' : 'measures')
+   : 'status';
+  const stBtn = execCellBtn('exec-tag exec-tag-btn' + (stInfo.cls ? ' ' + stInfo.cls : ''), biz.name + ' ' + execT('상태 ' + stInfo.text + ' 원인 및 조치 보기', 'status ' + stInfo.text + ' reason & action'), 'biz-status:' + biz.id, 'biz-status', trig => execDrill('business_detail', { business: biz, focusSection: bizStSec }, trig));
   stBtn.textContent = stInfo.text;
 
   const linksRow = execEl('div', 'v4c-biz-links');
   const steps = biz.task_steps || {};
-  const stepsLinked = Boolean(steps.linked && execNum(steps.total) > 0);
+  const stepsTotal = execNum(steps.total);
+  const stepsIds = Array.isArray(steps.linked_task_ids) ? steps.linked_task_ids : [];
+  const stepsLinked = Boolean(steps.linked && stepsTotal > 0);
   const stepsBtn = execCellBtn(
    'v4c-cnt-btn',
-   biz.name + ' ' + (stepsLinked ? execT('연결 작업 단계 ' + execNum(steps.done) + '/' + execNum(steps.total) + ' 보기', 'linked steps') : execT('작업 단계 미연결 · 연결 보기', 'unlinked steps')),
+   biz.name + ' ' + (stepsLinked ? execT('연결 작업 단계 ' + execNum(steps.done) + '/' + stepsTotal + ' 보기', 'linked steps') : execT('작업 단계 미연결 (0건)', 'unlinked steps (0)')),
    'biz-steps:' + biz.id,
    'biz-steps',
-   trig => execDrill('business_detail', { business: biz, focusSection: 'steps' }, trig),
+   trig => {
+    if (!stepsLinked) return;
+    if (stepsTotal === 1 && stepsIds.length === 1 && typeof execOpenTaskSafe === 'function') {
+     execOpenTaskSafe(stepsIds[0], trig);
+     return;
+    }
+    execDrill('business_detail', { business: biz, focusSection: 'steps' }, trig);
+   },
   );
+  stepsBtn.disabled = !stepsLinked;
   stepsBtn.textContent = stepsLinked
-   ? (execNum(steps.done) + '/' + execNum(steps.total))
+   ? (execNum(steps.done) + '/' + stepsTotal)
    : execT('미연결', '0');
 
   const dueTxt = execShortDateKst(biz.target_by || biz.review_at) || '-';
@@ -923,8 +1092,12 @@ function execV4cBuildBusinessBullets(data, expanded) {
    biz.name + ' ' + execT('기한 및 평가 일정 ' + dueTxt + ' 보기', 'due ' + dueTxt),
    'biz-due:' + biz.id,
    'biz-due',
-   trig => execDrill('business_detail', { business: biz, focusSection: 'schedule' }, trig),
+   trig => {
+    if (dueTxt === '-') return;
+    execDrill('business_detail', { business: biz, focusSection: 'schedule' }, trig);
+   },
   );
+  dueBtn.disabled = dueTxt === '-';
   dueBtn.textContent = dueTxt;
   linksRow.append(stepsBtn, dueBtn);
   sideCol.append(stBtn, linksRow);
@@ -997,6 +1170,7 @@ function execV4cBuildOpsAgeHistogram(data) {
    rowBtn.dataset.v4cQueueTab = cfg.tab;
    rowBtn.dataset.v4cAgeBucket = b.key;
    rowBtn.dataset.v4cBucketCount = String(cnt);
+   rowBtn.disabled = cnt === 0;
    rowBtn.setAttribute('aria-label', execT(
     cfg.title + ' ' + lbl + ' 경과 ' + cnt + '건 · 클릭하여 큐 상세 열기',
     cfg.title + ' ' + lbl + ' age ' + cnt + ' · open queue detail',
@@ -1014,7 +1188,8 @@ function execV4cBuildOpsAgeHistogram(data) {
     execEl('span', 'v4c-hist-cnt' + (cnt === maxCnt && cnt > 0 ? ' is-peak' : ''), String(cnt)),
    );
    rowBtn.addEventListener('click', ev => {
-    const qOpts = { ageBucket: b.key, ageAsOf: asOfIso, expectedBucketCount: cnt };
+    if (cnt === 0) return;
+    const qOpts = { ageBucket: b.key, ageAsOf: asOfIso, expectedBucketCount: cnt, autoFocusSingle: cnt === 1 };
     if (cfg.tab === 'human') execOpenHumanQueue(qOpts, ev.currentTarget);
     else if (cfg.tab === 'orphan') execOpenBotQueue({ ...qOpts, focusOrphans: true }, ev.currentTarget);
     else execOpenBotQueue(qOpts, ev.currentTarget);
@@ -1023,6 +1198,17 @@ function execV4cBuildOpsAgeHistogram(data) {
   }
   return grp;
  };
+
+ const botActCnt = execNum(bot.actionable_pending_count != null ? bot.actionable_pending_count : (ops.snapshot && ops.snapshot.bot_actionable_pending_total != null ? ops.snapshot.bot_actionable_pending_total : bot.online_count));
+ const botOffCnt = execNum(bot.offline_waiting_count != null ? bot.offline_waiting_count : (ops.snapshot && ops.snapshot.bot_offline_waiting_total != null ? ops.snapshot.bot_offline_waiting_total : bot.offline_count));
+ const botUnkCnt = execNum(bot.delivery_ack_unknown_count != null ? bot.delivery_ack_unknown_count : (ops.snapshot && ops.snapshot.bot_delivery_ack_unknown_total));
+ const botResCnt = execNum(bot.resolved_or_informational_count != null ? bot.resolved_or_informational_count : (ops.snapshot && ops.snapshot.bot_resolved_or_informational_total));
+ const botHistMetaParts = [
+  execT('조치 ' + botActCnt, 'Act ' + botActCnt),
+  execT('오프 ' + botOffCnt, 'Off ' + botOffCnt),
+ ];
+ if (botUnkCnt > 0) botHistMetaParts.push(execT('확인불명 ' + botUnkCnt, 'Unk ' + botUnkCnt));
+ if (botResCnt > 0) botHistMetaParts.push(execT('종결·참고 ' + botResCnt, 'Res ' + botResCnt));
 
  wrap.append(
   renderGroup({
@@ -1038,8 +1224,8 @@ function execV4cBuildOpsAgeHistogram(data) {
    tab: 'bot',
    title: execT('봇 전달대기', 'Bot Delivery'),
    total: execNum(bot.total),
-   meta: execT('온라인 ' + execNum(bot.online_count) + ' · 오프 ' + execNum(bot.offline_count), 'On ' + execNum(bot.online_count) + ' · Off ' + execNum(bot.offline_count)),
-   metaCls: 'is-teal',
+   meta: botHistMetaParts.join(' · '),
+   metaCls: botActCnt > 0 ? 'is-teal' : '',
    barCls: 'is-bot',
    buckets: bot.buckets,
    compactZero: false,

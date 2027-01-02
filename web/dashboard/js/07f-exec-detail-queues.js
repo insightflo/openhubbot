@@ -104,11 +104,16 @@ function execDwRenderQueueDetail(host) {
  if (liveDeltaCheck) {
   const notice = execEl('div', 'exec-dw-status is-warn', execT(
    '스냅샷 기준 ' + liveDeltaCheck.expected + '건 → 현재 미전달 ' + liveDeltaCheck.actual + '건 (실제 수신·확인 반영)',
-   'Snapshot ' + liveDeltaCheck.expected + ' → live undelivered ' + liveDeltaCheck.actual + ' (live delivery/ack reflected)',
+   'Snapshot ' + liveDeltaCheck.expected + ' -> live undelivered ' + liveDeltaCheck.actual + ' (live delivery/ack reflected)',
   ));
   notice.dataset.execLiveDeltaNotice = '1';
   notice.setAttribute('role', 'status');
   shell.append(notice);
+  const driftKey = 'queue-drift:' + tab + ':' + liveDeltaCheck.expected + ':' + liveDeltaCheck.actual;
+  if (execDetailState.lastDriftRefreshKey !== driftKey) {
+   execDetailState.lastDriftRefreshKey = driftKey;
+   if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+  }
  }
 
  // Shared search + filter + sort bar
@@ -174,18 +179,25 @@ function execDwRenderQueueDetail(host) {
   }
  } else if (tab === 'bot') {
   const bData = bSt.data || {};
-  const stuckCnt = execNum(bData.online_bot_stuck_total);
-  const offCnt = execNum(bData.offline_bot_queued_total);
+  const rCounts = (bData.reconciliation && bData.reconciliation.counts) || bData.counts || {};
+  const actCnt = execNum(rCounts.actionable_pending != null ? rCounts.actionable_pending : bData.online_bot_stuck_total);
+  const offCnt = execNum(rCounts.offline_waiting != null ? rCounts.offline_waiting : bData.offline_bot_queued_total);
+  const unkCnt = execNum(rCounts.delivery_ack_unknown);
+  const resCnt = execNum(rCounts.resolved_or_informational);
+  const curBotFilter = bSt.statusFilter === 'online' ? 'actionable_pending' : (bSt.statusFilter === 'offline' ? 'offline_waiting' : (bSt.statusFilter || 'all'));
   for (const [sKey, lbl] of [
+   ['actionable_pending', execT('조치 필요 (' + actCnt + ')', 'Actionable (' + actCnt + ')')],
+   ['offline_waiting', execT('오프라인 (' + offCnt + ')', 'Offline (' + offCnt + ')')],
+   ['delivery_ack_unknown', execT('확인 불명 (' + unkCnt + ')', 'ACK Unknown (' + unkCnt + ')')],
+   ['resolved_or_informational', execT('종결·참고 (' + resCnt + ')', 'Resolved/Info (' + resCnt + ')')],
    ['all', execT('전체 (' + botServerTotal + ')', 'All (' + botServerTotal + ')')],
-   ['online', execT('온라인 정체 (' + stuckCnt + ')', 'Online Stuck (' + stuckCnt + ')')],
-   ['offline', execT('오프라인 대기 (' + offCnt + ')', 'Offline Queued (' + offCnt + ')')],
   ]) {
    chipRow.append(execBtn('exec-dw-chip', lbl, () => {
     bSt.statusFilter = sKey;
+    bSt.focusMessageId = null;
     execDwSyncHistory('replace');
     void loadExecBotDelivery({ offset: 0, orphanOffset: bSt.orphanOffset });
-   }, { 'data-bot-status': sKey, 'aria-pressed': String(bSt.statusFilter === sKey) }));
+   }, { 'data-bot-status': sKey, 'data-bot-class': sKey, 'aria-pressed': String(curBotFilter === sKey) }));
   }
   if (bSt.botId) {
    chipRow.append(execBtn('exec-dw-chip is-active', execT('봇: ' + execPeerLabelById(bSt.botId) + ' ×', 'Bot: ' + execPeerLabelById(bSt.botId) + ' ×'), () => {
@@ -290,15 +302,26 @@ function execDwRenderQueueDetail(host) {
    const grid = execEl('div', 'exec-dw-summary-grid');
    for (const bot of byBot) {
     const isOn = bot.status === 'online';
+    const actBotCnt = execNum(bot.actionable_pending_count != null ? bot.actionable_pending_count : (isOn ? bot.count : 0));
+    const offBotCnt = execNum(bot.offline_waiting_count != null ? bot.offline_waiting_count : (!isOn ? bot.count : 0));
+    const unkBotCnt = execNum(bot.delivery_ack_unknown_count);
+    const resBotCnt = execNum(bot.resolved_or_informational_count);
     const item = execEl('div', 'exec-dw-summary-item' + (bSt.botId === bot.bot_id ? ' is-selected' : ''));
     const main = execEl('div', 'exec-dw-summary-main');
     const top = execEl('div', 'exec-dw-summary-top');
+    const countTone = actBotCnt > 0 ? 'is-red' : (offBotCnt > 0 ? 'is-amber' : '');
     top.append(
      execEl('span', 'exec-dw-summary-name', execStr(bot.bot_label || bot.bot_id)),
      execEl('span', 'exec-tag ' + (isOn ? 'is-teal' : ''), isOn ? execT('온라인', 'Online') : execT('오프라인', 'Offline')),
-     execEl('span', 'exec-tag ' + (isOn ? 'is-red' : 'is-amber'), execNum(bot.count) + execT('건', '')),
+     execEl('span', 'exec-tag ' + countTone, execNum(bot.count) + execT('건', '')),
     );
-    main.append(top, execEl('div', 'exec-dw-summary-meta', execStr(bot.backend_error || bot.retry_policy_note).replace(/\u2014/g, '-')));
+    const parts = [];
+    if (actBotCnt > 0) parts.push(execT('조치 ' + actBotCnt, 'Act ' + actBotCnt));
+    if (offBotCnt > 0) parts.push(execT('오프 ' + offBotCnt, 'Off ' + offBotCnt));
+    if (unkBotCnt > 0) parts.push(execT('확인불명 ' + unkBotCnt, 'Unk ' + unkBotCnt));
+    if (resBotCnt > 0) parts.push(execT('종결·참고 ' + resBotCnt, 'Res ' + resBotCnt));
+    const policyLine = [parts.join(' · '), execStr(bot.backend_error || bot.retry_policy_note).replace(/\u2014/g, '-')].filter(Boolean).join(' · ');
+    main.append(top, execEl('div', 'exec-dw-summary-meta', policyLine));
     const acts = execEl('div', 'exec-dw-summary-acts');
     acts.append(
      execBtn('exec-mini-btn', bSt.botId === bot.bot_id ? execT('전체 보기', 'All') : execT('필터', 'Filter'), () => {
@@ -356,6 +379,12 @@ function execDwRenderQueueDetail(host) {
     const effRoom = rawRoom || ('direct:' + execStr(it.from_id));
     const tr = document.createElement('tr');
     tr.dataset.execHumanMsgId = String(mid);
+    const isFocusedHuman = (hSt.focusMessageId != null && Number(hSt.focusMessageId) === mid)
+     || (hSt.autoFocusSingle && items.length === 1);
+    if (isFocusedHuman) {
+     tr.classList.add('is-focused-target');
+     tr.dataset.execFocusedTarget = '1';
+    }
 
     const cb = document.createElement('input');
     cb.type = 'checkbox';
@@ -390,7 +419,7 @@ function execDwRenderQueueDetail(host) {
 
     const acts = execEl('div', 'exec-dw-row-acts');
     acts.append(
-     execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomSafe(effRoom), { 'data-open-room-id': effRoom }),
+     execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomAtMessageSafe(effRoom, mid), { 'data-open-room-id': effRoom }),
      execBtn('exec-cta-btn', execT('확인 완료', 'Mark Read'), ev => {
       openExecConfirmModal('human_ack', { mode: 'message_ids', messageIds: [mid], count: 1 }, ev.currentTarget);
      }, { 'data-ack-msg-id': String(mid) }),
@@ -450,32 +479,50 @@ function execDwRenderQueueDetail(host) {
     const targetRoom = origRoom || ('direct:' + execStr(msg.to_id));
     const isOn = msg.status === 'online';
     const bMeta = botInfoById.get(msg.to_id);
+    const rCls = execStr(msg.reconciliation_class || (isOn ? 'actionable_pending' : 'offline_waiting'));
+    const rTone = rCls === 'actionable_pending' ? 'is-red' : (rCls === 'offline_waiting' ? 'is-amber' : '');
+    const rLabel = execStr(msg.reconciliation_label) || (
+     rCls === 'actionable_pending' ? execT('실제 조치 대기', 'Actionable')
+     : rCls === 'offline_waiting' ? execT('오프라인 대기', 'Offline')
+     : rCls === 'delivery_ack_unknown' ? execT('전달 확인 불명', 'ACK Unknown')
+     : execT('이미 종결·참고', 'Resolved/Info')
+    );
     const tr = document.createElement('tr');
     tr.dataset.execBotMsgId = String(msg.message_id);
+    tr.dataset.reconciliationClass = rCls;
+    const isFocusedBot = (bSt.focusMessageId != null && Number(bSt.focusMessageId) === Number(msg.message_id))
+     || (bSt.autoFocusSingle && items.length === 1);
+    if (isFocusedBot) {
+     tr.classList.add('is-focused-target');
+     tr.dataset.execFocusedTarget = '1';
+    }
 
     const routeWrap = execEl('div', '');
     const rLine = execEl('div', 'exec-dw-route-line');
     rLine.append(execEl('span', '', execStr(msg.from_label || msg.from_id)), execEl('span', 'exec-dw-route-arrow', '→'), execEl('span', '', execStr(msg.to_label || msg.to_id)));
     const rMeta = execEl('div', 'exec-dw-route-meta');
-    rMeta.append(execEl('span', 'exec-tag ' + (isOn ? 'is-red' : 'is-amber'), isOn ? execT('온라인 정체', 'Online Stuck') : execT('오프라인 대기', 'Offline')));
+    rMeta.append(execEl('span', 'exec-tag ' + rTone, rLabel));
     routeWrap.append(rLine, rMeta);
 
     const bodyWrap = execEl('div', '');
     bodyWrap.append(execEl('p', 'exec-dw-body-text', execStr(msg.body || msg.preview)));
+    if (msg.reconciliation_detail) {
+     bodyWrap.append(execEl('div', 'exec-dw-route-meta', execStr(msg.reconciliation_detail)));
+    }
     if (msg.error) bodyWrap.append(execEl('div', 'exec-dw-err-note', execT('오류: ', 'Error: ') + execStr(msg.error)));
 
     const roomBtn = execEl('button', 'exec-dw-room-link');
     roomBtn.type = 'button';
     roomBtn.dataset.openRoomId = targetRoom;
     roomBtn.append(execEl('span', '', origRoom ? execStr(msg.room_name || origRoom) : execT('1:1 폴백', 'Direct fallback')), execEl('code', '', origRoom || targetRoom));
-    roomBtn.addEventListener('click', () => execOpenRoomSafe(targetRoom));
+    roomBtn.addEventListener('click', () => execOpenRoomAtMessageSafe(targetRoom, msg.message_id));
 
     const ageWrap = execEl('div', '');
     ageWrap.append(execEl('span', 'exec-dw-age-main', execFormatAgeSec(msg.age_sec)), execEl('span', 'exec-dw-age-sub', execFormatTimeShort(msg.sent_at || msg.created_at)));
 
     const acts = execEl('div', 'exec-dw-row-acts');
     acts.append(
-     execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomSafe(targetRoom), { 'data-open-room-id': targetRoom }),
+     execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomAtMessageSafe(targetRoom, msg.message_id), { 'data-open-room-id': targetRoom }),
      execBtn('exec-cta-btn', execT('재전송 시도', 'Retry'), ev => {
       openExecConfirmModal('bot_retry', {
        botId: msg.to_id,
@@ -665,7 +712,7 @@ function execDwRenderQueueDetail(host) {
     ageWrap.append(execEl('span', 'exec-dw-age-main', execFormatAgeSec(orp.age_sec)), execEl('span', 'exec-dw-age-sub', execFormatTimeShort(orp.sent_at || orp.created_at)));
 
     const acts = execEl('div', 'exec-dw-row-acts');
-    if (oRoom) acts.append(execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomSafe(oRoom), { 'data-open-room-id': oRoom }));
+    if (oRoom) acts.append(execBtn('exec-mini-btn', execT('대화방/원문 열기', 'Open Room'), () => execOpenRoomAtMessageSafe(oRoom, orp.message_id), { 'data-open-room-id': oRoom }));
     const dismissBtn = execBtn('exec-cta-btn', execT('정리', 'Dismiss'), ev => {
      openExecConfirmModal('orphan_dismiss', {
       mode: 'ids',

@@ -907,6 +907,12 @@ function collectTaskLinkedSchedules(tk, extraRows = null) {
    pool.push(...botPanelScheduleCache.rows);
   }
  } catch {}
+ if (Array.isArray(tk.linked_schedules)) {
+  pool.push(...tk.linked_schedules);
+ }
+ if (tk.next_schedule && typeof tk.next_schedule === 'object') {
+  pool.push({ ...tk.next_schedule, task_id: tid });
+ }
  if (rid && taskInspectorRoomSchedCache.byRoomId.has(rid)) {
   pool.push(...taskInspectorRoomSchedCache.byRoomId.get(rid));
  }
@@ -986,14 +992,33 @@ function resolveTaskRoomDisplayName(roomId) {
 function renderTaskInspectorLinkage(tk) {
  if (!tk || typeof tk !== 'object' || typeof $ !== 'function') return;
 
- // 1. Owning Topic Room link
+ // 1. Owning Topic Room link OR Room-less Evidence Priority Strip (Issue #550; NEVER force-create task:* room!)
  const roomRow = $('taskInspectorRoomRow');
  if (roomRow) {
   const rid = String(tk.room_id || '').trim();
+  const linkedForEv = collectTaskLinkedSchedules(tk);
+  const updatesList = Array.isArray(tk.updates) ? tk.updates : [];
+  const latestMsgId = Number(tk.latest_message_id) || 0;
+  const sourceMsgId = Number(tk.source_message_id) || 0;
+  const latestMsgRoom = String(tk.latest_message_room_id || '').trim();
+  const sourceMsgRoom = String(tk.source_message_room_id || '').trim();
+  const bestMsgId = (latestMsgId && latestMsgRoom) ? latestMsgId : ((sourceMsgId && sourceMsgRoom) ? sourceMsgId : 0);
+  const bestMsgRoom = (latestMsgId && latestMsgRoom) ? latestMsgRoom : ((sourceMsgId && sourceMsgRoom) ? sourceMsgRoom : '');
+  const bestMsgPreview = (latestMsgId && latestMsgRoom) ? String(tk.latest_message_preview || '') : String(tk.source_message_preview || '');
+  const assigneeStatuses = Array.isArray(tk.assignee_statuses) && tk.assignee_statuses.length
+   ? tk.assignee_statuses
+   : (Array.isArray(tk.assignees) ? tk.assignees : []).map(aid => {
+     const pList = typeof peers === 'function' ? peers() : [];
+     const found = pList.find(x => x && x.id === aid);
+     return {
+      id: aid,
+      label: found ? (found.alias || found.id) : (typeof displayName === 'function' ? displayName(aid) : aid),
+      status: found ? (found.status || 'offline') : 'offline',
+     };
+    });
+
   roomRow.replaceChildren();
-  if (!rid) {
-   roomRow.hidden = true;
-  } else {
+  if (rid) {
    roomRow.hidden = false;
    const roomName = resolveTaskRoomDisplayName(rid);
    const btn = el('button', 'ti-room-link');
@@ -1011,6 +1036,42 @@ function renderTaskInspectorLinkage(tk) {
    btn.append(el('span', 'ti-room-link-go', t('열기', 'Open') + ' ->'));
    btn.addEventListener('click', () => jumpFromTaskInspectorToRoom(tk));
    roomRow.append(btn);
+  } else {
+   const hasAnyEvidence = Boolean(linkedForEv.length > 0 || bestMsgId > 0 || updatesList.length > 0 || String(tk.latest_update || '').trim());
+   roomRow.hidden = false;
+   if (!hasAnyEvidence) {
+    const emptyEv = el('div', 'form-note ti-empty-evidence', t('연결된 대화방·일정·원본 메시지가 없습니다 (근거 없음)', 'No linked room, schedule, or source message (no evidence).'));
+    emptyEv.dataset.tiEmptyEvidence = '1';
+    roomRow.append(emptyEv);
+   } else {
+    const evWrap = el('div', 'ti-evidence-priority');
+    evWrap.dataset.tiRoomlessEvidence = '1';
+    if (bestMsgId > 0 && bestMsgRoom) {
+     const msgBtn = el('button', 'ti-room-link');
+     msgBtn.type = 'button';
+     msgBtn.dataset.tiJumpMsgId = String(bestMsgId);
+     msgBtn.dataset.tiJumpMsgRoom = bestMsgRoom;
+     msgBtn.append(
+      el('span', 'ti-room-link-kicker', latestMsgId && latestMsgRoom ? t('최신 메시지 #' + bestMsgId, 'Latest Msg #' + bestMsgId) : t('원본 메시지 #' + bestMsgId, 'Source Msg #' + bestMsgId)),
+      el('span', 'ti-room-link-name', bestMsgPreview || resolveTaskRoomDisplayName(bestMsgRoom)),
+      el('span', 'ti-room-link-go', t('바로가기', 'Jump') + ' ->'),
+     );
+     msgBtn.addEventListener('click', () => {
+      if (typeof closeTaskInspector === 'function') closeTaskInspector(false);
+      if (typeof execOpenRoomAtMessageSafe === 'function') execOpenRoomAtMessageSafe(bestMsgRoom, bestMsgId);
+      else if (typeof openMessengerRoom === 'function') openMessengerRoom(bestMsgRoom, { explicitJump: true, focusMessageId: bestMsgId });
+     });
+     evWrap.append(msgBtn);
+    }
+    if (assigneeStatuses.length) {
+     const botLine = el('div', 'form-note ti-assignee-status-line');
+     botLine.dataset.tiAssigneeStatuses = '1';
+     const parts = assigneeStatuses.map(a => a.label + ' (' + (a.status === 'online' ? t('온라인', 'Online') : t('오프라인', 'Offline')) + ')');
+     botLine.textContent = t('담당 봇 상태: ', 'Assignees: ') + parts.join(' · ') + (linkedForEv.length ? t(' · 연결 일정 ' + linkedForEv.length + '건 아래 확인', ' · ' + linkedForEv.length + ' linked schedules below') : '');
+     evWrap.append(botLine);
+    }
+    roomRow.append(evWrap);
+   }
   }
  }
 
