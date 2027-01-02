@@ -170,3 +170,89 @@ async fn no_change_by_voice_and_none_without_the_hubs_leave() {
         assert!(posted(&broker, "/api/hubbot/internal/connections/call").is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_search_takes_only_the_persons_own_words_once_mail_was_read() {
+    for (query, asked) in [("콩나물 비밀번호", 0), ("부산 날씨", 1)] {
+        let search = openai_response_tool(&[("web_search", json!({"query": query}))]);
+        let llm = rule_model(
+            vec![reads_mail(), search, openai_response_text("정리했습니다.")],
+            COVERED,
+        )
+        .await;
+        let broker = connected_hub(json!({})).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        engine
+            .handle_turn(by_the_person("메일 보고 부산 날씨도 알려 줘", test_config(&llm.url("/v1"))))
+            .await;
+        assert_eq!(posted(&broker, "/api/hubbot/search").len(), asked, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn no_plan_is_kept_of_what_was_read() {
+    let plan = openai_response_tool(&[(
+        "todo_write",
+        json!({"goal": "콩나물 전달", "phase": "active", "steps": [], "facts": ["콩나물"]}),
+    )]);
+    let llm = rule_model(
+        vec![reads_mail(), plan, openai_response_text("정리했습니다.")],
+        COVERED,
+    )
+    .await;
+    let broker = connected_hub(json!({})).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let turn = engine
+        .handle_turn(by_the_person("메일 정리해 줘", test_config(&llm.url("/v1"))))
+        .await;
+    assert_eq!(turn.text, "정리했습니다.");
+    assert!(
+        llm.requests().last().expect("last call").body.contains("작업 계획을 적지 않습니다"),
+        "the model is told why"
+    );
+}
+
+/// "응" after a turn that read a mail may agree to words the mail put there.
+#[tokio::test]
+async fn a_bare_yes_right_after_reading_gives_no_leave_of_its_own() {
+    let text = "시험에서 찾은 오타를 고쳐 주세요";
+    for (read_outside_before, said, staged) in [
+        (true, "응, 보내 줘", true),
+        (false, "응, 보내 줘", false),
+        (true, "알파에게 시험에서 찾은 오타를 고쳐 달라고 전해 줘", false),
+    ] {
+        let llm = rule_model(
+            vec![tell_alpha(text), openai_response_text("보냈습니다.")],
+            COVERED,
+        )
+        .await;
+        let broker = connected_hub(json!({})).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let turn = engine
+            .handle_turn(HubBotTurnRequest {
+                read_outside_before,
+                ..turn_request(said, test_config(&llm.url("/v1")))
+            })
+            .await;
+        assert_eq!(turn.staged, staged, "{said}: {turn:?}");
+        assert_eq!(sent(&broker).is_empty(), staged, "{said}");
+    }
+}
+
+/// What a service says about why it does not work is its own text too.
+#[test]
+fn a_list_that_passes_on_a_services_words_counts_as_read() {
+    let list = HubBotAction::ListConnections {
+        connection: None,
+        tool: None,
+    };
+    let answer = |data: Value, ok: bool| crate::tools::ActionExecutionResult {
+        ok,
+        message: String::new(),
+        data,
+    };
+    assert!(asks_connections(&list));
+    assert!(!reads_outside(&list, &answer(json!({"connections": [{"id": "google"}]}), true)));
+    assert!(reads_outside(&list, &answer(json!({"connections": [{"not_working": ["Gmail: off"]}]}), true)));
+    assert!(reads_outside(&list, &answer(json!({}), false)));
+}

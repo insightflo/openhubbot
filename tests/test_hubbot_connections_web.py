@@ -26,7 +26,7 @@ class Node {
  scrollIntoView() { opened.push('scrolled'); }
 }
 const calls = [], went = [], opened = [], copied = [], replaced = [];
-const page = Object.fromEntries(['Section', 'Title', 'Hint', 'List', 'Add', 'Form', 'Status'].map(id => ['hubbotConnections' + id, new Node('div')]));
+const page = Object.fromEntries(['Section', 'Title', 'Hint', 'List', 'Apps', 'Add', 'Form', 'Status'].map(id => ['hubbotConnections' + id, new Node('div')]));
 const $ = id => page[id];
 const window = { addEventListener() {} };
 const location = { search: '', pathname: '/', hash: '', assign: url => went.push(url) };
@@ -116,6 +116,9 @@ hub.connections = [one, { ...one, id: 'wiki', name: 'Wiki', listed: false, signs
 await loadHubBotConnections();
 const [first, second] = page.hubbotConnectionsList.kids;
 out.text = first.textContent; out.switches = [first, second].map(row => row.all(kid => kid.tag === 'input').length);
+out.apps = [page.hubbotConnectionsApps.hidden];
+hub.for_hub_token = false; await loadHubBotConnections();
+const app = page.hubbotConnectionsApps.querySelector('input'); out.apps.push(app.checked); app.checked = true; app.fire('change'); await wait();
 out.again = second.all(kid => kid.tag === 'button' && kid.textContent === '다시 로그인')[0].hidden;
 // Google asks once more before it lets HubBot change anything.
 answer = path => path.endsWith('/start') ? { open: 'https://accounts.google.com/more' } : refuse('sign_in_needed', '한 번 더');
@@ -126,7 +129,9 @@ out.calls = calls; out.went = went; out.said = said;""")
         self.assertIn("owner@example.com", out["text"])
         self.assertIn("<b>API off</b>", out["text"])
         self.assertEqual((out["switches"], out["again"]), ([1, 2], True))
+        self.assertEqual(out["apps"], [True, False])
         self.assertEqual(out["calls"], [
+            ["PATCH", "/api/connections", {"for_hub_token": True}],
             ["PATCH", "/api/connections/google", {"changes": True}],
             ["POST", "/api/connections/start", {"connection": "google", "changes": True}],
             ["DELETE", "/api/connections/google", None]])

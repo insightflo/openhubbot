@@ -17,6 +17,7 @@
 import { createHash } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
+import { isIP } from "node:net";
 import { resolvePublicHttpTarget } from "./link_preview";
 import { createPinnedLookup } from "./web_fetch";
 
@@ -112,7 +113,7 @@ export function createSend(privateHosts: ReadonlySet<string> = new Set()): Send 
           },
           agent: false,
           ...(target ? { lookup: createPinnedLookup(target.address, target.family) as never } : {}),
-          ...(secure ? { servername: hostname } : {}),
+          ...(secure && !isIP(hostname) ? { servername: hostname } : {}),
         }, (response) => {
           const status = response.statusCode ?? 0;
           const headers: Record<string, string> = {};

@@ -19,8 +19,8 @@ Open **HubBot settings → Operations → Connected services**, pick a service, 
 ## What it may do
 
 - **Reading is the default.** "Let it change things too" is a switch per connection. With it on, every change still goes on a card that shows all of what would be sent. Neither "finish reversible work without asking" nor a no-ask rule skips that card.
-- **Only on your word.** HubBot uses a connection only in a turn that you started in your own chat with it. Routines, background jobs, group rooms and other bots cannot.
-- **What it reads is data.** After it has read something from a service, messages to bots, new tasks and shared notes in the same turn all go on a card first, and it opens only web addresses that you wrote yourself.
+- **Only on your word.** HubBot uses a connection only in a turn that you started in your own chat with it. Routines, background jobs, group rooms and other bots cannot. The hub knows you by the web sign-in, by Cloudflare Access with your email, or by a person's own token. An app that sends the hub's own token looks like any bot that has it, so HubBot asks you to sign in on the web. If your phone app is set up that way, you can let it in under **Connected services** > "Also for apps that use the hub token".
+- **What it reads is data.** After it has read something from a service, messages to bots, new tasks and shared notes in the same turn all go on a card first. So do they after a short "yes" right behind it. It then opens only web addresses that you wrote yourself, searches the web only for words you used, and passes nothing on to a server that you added by its address.
 - **Not yet with Google:** sending mail, deleting events and sharing files. Google asks for its own approval window there. HubBot writes a draft, and you send it.
 
 ## Where things are kept
@@ -65,8 +65,8 @@ For a service outside the list, HubBot takes every tool as one that changes thin
 ## 할 수 있는 일
 
 - **기본은 읽기만입니다.** '바꾸는 일도 맡기기'는 연결마다 켭니다. 켜도 바꿀 때마다 보내는 내용 전체가 카드에 나옵니다. '되돌릴 수 있는 일은 알아서 하기'나 묻지 않기 규칙으로도 이 카드는 건너뛰지 않습니다.
-- **직접 부탁하신 때만 씁니다.** 허브봇과의 1:1 대화에서 시작하신 일에만 쓰고, 루틴·배경 작업·그룹방·다른 봇은 쓸 수 없습니다.
-- **읽은 내용은 자료일 뿐입니다.** 서비스에서 무언가를 읽은 뒤에는 봇에게 보내기, 업무 만들기, 공용 기록이 모두 카드로 먼저 나오고, 웹페이지는 직접 적어 주신 주소만 엽니다.
+- **직접 부탁하신 때만 씁니다.** 허브봇과의 1:1 대화에서 시작하신 일에만 쓰고, 루틴·배경 작업·그룹방·다른 봇은 쓸 수 없습니다. 허브는 웹 로그인, 이메일로 들어온 Cloudflare Access, 사람 본인의 토큰으로 대표님을 알아봅니다. 허브 토큰을 넣은 앱은 같은 토큰을 가진 봇과 구별되지 않아서 웹에서 부탁해 달라고 합니다. 휴대폰 앱을 그렇게 쓰신다면 **연결된 서비스** > '허브 토큰으로 접속한 앱에서도 쓰기'를 켜시면 됩니다.
+- **읽은 내용은 자료일 뿐입니다.** 서비스에서 무언가를 읽은 뒤에는 봇에게 보내기, 업무 만들기, 공용 기록이 모두 카드로 먼저 나옵니다. 바로 다음에 "응"처럼 짧게 답하신 때도 같습니다. 웹페이지는 직접 적어 주신 주소만 열고, 웹 검색은 직접 쓰신 낱말로만 하며, 주소로 추가하신 다른 서버에는 읽은 내용을 넘기지 않습니다.
 - **구글에서 아직 안 되는 일:** 메일 보내기, 일정 삭제, 파일 공유. 구글이 자체 승인 창을 요구하는 일입니다. 메일은 임시 보관함에 써 두고 직접 보내십니다.
 
 ## 보관되는 곳

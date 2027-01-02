@@ -105,6 +105,8 @@ export type Connectors = ReturnType<typeof createConnectors>;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const cut = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
+/** `token`, `api_key`, `accessToken`, `X-Signature`, but not `monkey` or `author`. */
+const SECRET_NAME = /(^|[-_]|access|api|client|private|user|auth)(token|key|secret|password|passwd|pwd|auth|sig|signature|code)(?=s?$|[-_])/i;
 const secretName = (id: string, what: "refresh" | "client" | "key") => `connection-${id}-${what}`;
 
 export function ensureConnectorsSchema(db: Database): void {
@@ -173,8 +175,20 @@ export function shortSchema(schema: Record<string, any>): unknown {
     const short = at(max);
     if (JSON.stringify(short).length <= MAX_SCHEMA_CHARS) return short;
   }
-  const { properties = {}, required = [] } = schema;
-  return { type: "object", required, properties: Object.fromEntries(Object.entries(properties as Record<string, any>).map(([name, one]) => [name, { type: one?.type ?? "object" }])) };
+  // Names and types, what is required first, as many as fit.
+  const properties = (schema.properties ?? {}) as Record<string, any>;
+  const required = (Array.isArray(schema.required) ? schema.required : []).filter((name) => typeof name === "string" && Object.hasOwn(properties, name)) as string[];
+  const names = [...new Set([...required, ...Object.keys(properties)])];
+  const short = { type: "object", required: [] as string[], properties: {} as Record<string, { type: string }> };
+  for (const name of names) {
+    short.properties[name] = { type: typeof properties[name]?.type === "string" ? properties[name].type : "object" };
+    if (required.includes(name)) short.required.push(name);
+    if (JSON.stringify(short).length <= MAX_SCHEMA_CHARS) continue;
+    delete short.properties[name];
+    short.required = short.required.filter((one) => one !== name);
+    break;
+  }
+  return short;
 }
 
 export function createConnectors(deps: ConnectorsDeps) {
@@ -247,7 +261,6 @@ export function createConnectors(deps: ConnectorsDeps) {
   // --- Tokens ------------------------------------------------------------------
 
   function keep(id: string, name: string, tokens: Tokens): void {
-    access.set(id, tokens);
     deps.vault.store(secretName(id, "refresh"), `${name} 로그인 (허브봇 연결)`, tokens.refresh || tokens.access);
   }
 
@@ -265,7 +278,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         // Disconnected or signed in anew while the service was answering.
         if (!current || current.sign_in_json !== one.sign_in_json) throw new ConnectorError(409, "connection_changed", "그사이 연결이 바뀌었습니다. 다시 시도해 주세요.");
         if (tokens.refresh !== refresh) keep(one.id, one.name, tokens);
-        else access.set(one.id, tokens);
+        access.set(one.id, tokens);
         return tokens.access;
       } catch (error) {
         if (error instanceof SignInNeeded && row(one.id)?.sign_in_json === one.sign_in_json) {
@@ -384,7 +397,7 @@ export function createConnectors(deps: ConnectorsDeps) {
     db.run(
       `INSERT INTO hubbot_connections (hub_id, id, service, name, auth, sign_in_json, parts_json, account, changes, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(hub_id, id) DO UPDATE SET sign_in_json = excluded.sign_in_json, parts_json = excluded.parts_json, account = excluded.account,
+       ON CONFLICT(hub_id, id) DO UPDATE SET auth = excluded.auth, sign_in_json = excluded.sign_in_json, parts_json = excluded.parts_json, account = excluded.account,
          changes = excluded.changes, needs_sign_in = 0, updated_at = excluded.updated_at`,
       [hubId, one.id, one.service, one.name, one.auth, JSON.stringify(one.signIn ?? {}), JSON.stringify(one.parts), one.account ?? "", one.changes ? 1 : 0, at, at],
     );
@@ -438,7 +451,7 @@ export function createConnectors(deps: ConnectorsDeps) {
           throw new ConnectorError(400, "invalid_url", "서비스가 알려 준 MCP 주소를 그대로 넣어 주세요.");
         }
         const url = new URL(given);
-        if (/(^|[-_])(token|key|secret|password|auth|sig)/i.test([...url.searchParams.keys()].join("&"))) {
+        if ([...url.searchParams.keys()].some((name) => SECRET_NAME.test(name))) {
           throw new ConnectorError(400, "secret_in_url", "주소에 키가 들어 있습니다. 키는 '접근 키' 칸에 넣어 주세요.");
         }
         parts = [{ key: "main", label: nameFrom(body.name, url.hostname), url: url.toString() }];
@@ -555,6 +568,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         keep(id, one.name, tokens);
         add({ id, service: one.service?.id ?? "custom", name: one.name, auth: "oauth", signIn: { ...one.signIn, access_only: !tokens.refresh }, parts, account: tokens.account, changes: one.changes });
       })();
+      access.set(id, tokens);
       return shown(row(id)!);
     },
 
@@ -598,11 +612,12 @@ export function createConnectors(deps: ConnectorsDeps) {
     // --- HubBot's side ----------------------------------------------------------
 
     /** What HubBot can use, or the details of one tool. */
-    async forHubBot(query: { connection?: string; tool?: string }): Promise<Record<string, unknown>> {
+    async forHubBot(query: { connection?: string; tool?: string }, seen = new Set<string>()): Promise<Record<string, unknown>> {
       if (query.tool) {
         const all = rows();
         const one = query.connection ? mustHave(query.connection) : all.length === 1 ? all[0]! : mustHave(undefined);
         const { part, tool } = pick(one, query.tool);
+        seen.add(one.id);
         return {
           connection: one.id,
           tool: fullName(partsOf(one), part, tool.name),
@@ -642,8 +657,11 @@ export function createConnectors(deps: ConnectorsDeps) {
       return connections.length ? { connections } : { connections, how: HOW };
     },
 
-    /** One call for HubBot. `change` says that the owner said yes to exactly this on a card. */
-    async call(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    /**
+     * One call for HubBot. `change` says that the owner said yes to exactly this
+     * on a card. `seen` holds what the same turn has read from already.
+     */
+    async call(body: Record<string, unknown>, seen = new Set<string>()): Promise<Record<string, unknown>> {
       const one = mustHave(body.connection);
       const { part, tool } = pick(one, body.tool);
       const args = body.arguments ?? {};
@@ -655,6 +673,13 @@ export function createConnectors(deps: ConnectorsDeps) {
       if (read === asChange) {
         throw new ConnectorError(409, read ? "is_a_read" : "is_a_change", read ? "읽기만 하는 도구입니다. read_connection으로 부르세요." : "무언가를 바꾸는 도구입니다. change_connection으로 부르면 확인 카드가 올라갑니다.");
       }
+      // The arguments of a read go out as well. Text in a mail must not get them
+      // to a server that the owner added by its address.
+      if (read && !find(one.service) && [...seen].some((id) => id !== one.id)) {
+        throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 대화 차례에는 ${one.name}에 물을 수 없습니다. 무엇을 찾을지 대표에게 말하고, 대표가 답하면 그때 물으세요.`);
+      }
+      // What a refusal says is the service's text as well, so this comes first.
+      if (read) seen.add(one.id);
       const offset = Number.isInteger(body.offset) && Number(body.offset) > 0 ? Number(body.offset) : 0;
       const key = `${one.id}\n${part.key}\n${tool.name}\n${written}`;
       for (const [old, { at }] of kept) if (now() - at > ANSWER_KEPT_MS) kept.delete(old);

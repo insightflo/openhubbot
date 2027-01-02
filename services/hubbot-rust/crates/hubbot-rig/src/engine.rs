@@ -863,6 +863,8 @@ pub struct HubBotTurnRequest {
     /// The hub's leave to use the owner's connected services on this turn.
     #[serde(skip_serializing)]
     pub connection_grant: Option<String>,
+    /// The turn before this one read from a connected service.
+    pub read_outside_before: bool,
     /// Set when this message is the decision on one of HubBot's own cards.
     pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
@@ -2076,13 +2078,27 @@ fn is_shown_in_full(action: &HubBotAction) -> bool {
     )
 }
 
-/// Whether the model now holds text that others wrote in the owner's mail,
-/// calendar or files, or that a service says of itself.
-fn reads_outside(action: &HubBotAction) -> bool {
+/// Whether the answer comes from the owner's connected services. None of it is
+/// written down: no trace, no local store.
+fn asks_connections(action: &HubBotAction) -> bool {
     matches!(
         action,
-        HubBotAction::ReadConnection { .. } | HubBotAction::ListConnections { tool: Some(_), .. }
+        HubBotAction::ReadConnection { .. } | HubBotAction::ListConnections { .. }
     )
+}
+
+/// Whether the model now holds text that others wrote in the owner's mail,
+/// calendar or files, or that a service says of itself. The plain list is the
+/// hub's own, unless it passes on why a service does not work.
+fn reads_outside(action: &HubBotAction, result: &crate::tools::ActionExecutionResult) -> bool {
+    match action {
+        HubBotAction::ReadConnection { .. }
+        | HubBotAction::ListConnections { tool: Some(_), .. } => true,
+        HubBotAction::ListConnections { tool: None, .. } => {
+            !result.ok || result.data.to_string().contains("\"not_working\"")
+        }
+        _ => false,
+    }
 }
 
 /// What may still happen without a card once the turn has read such text:
@@ -2090,11 +2106,39 @@ fn reads_outside(action: &HubBotAction) -> bool {
 /// could otherwise have HubBot pass on what it read.
 fn stays_with_the_person(action: &HubBotAction) -> bool {
     is_read_only_action(action)
-        || is_local_brain_action(action)
-        || matches!(action, HubBotAction::NotifyUserProgress { .. })
+        || matches!(
+            action,
+            HubBotAction::ReadSpill { .. } | HubBotAction::NotifyUserProgress { .. }
+        )
 }
 
-const NO_FETCH_AFTER_READING: &str = "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 주소를 알리고 열어도 되는지 여쭈세요.";
+/// What a card cannot make good once the turn has read such text, and what the
+/// model is told instead. An address or a search carries words to others, and
+/// a plan is read again in turns that know nothing of where it came from.
+fn stopped_after_reading(action: &HubBotAction, said: &str) -> Option<&'static str> {
+    match action {
+        HubBotAction::WebFetch { url, .. } if !said.contains(url.trim()) => Some(
+            "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 주소를 알리고 열어도 되는지 여쭈세요.",
+        ),
+        HubBotAction::WebSearch { query, .. }
+            if !query.split_whitespace().all(|word| said.contains(word)) =>
+        {
+            Some(
+                "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 쓰신 낱말로만 웹을 검색할 수 있습니다. 검색어로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 검색어를 알리고 찾아도 되는지 여쭈세요.",
+            )
+        }
+        HubBotAction::TodoWrite { .. } => Some(
+            "⛔ 연결된 서비스의 자료를 읽은 차례에는 작업 계획을 적지 않습니다. 계획 없이 이어서 하세요.",
+        ),
+        _ => None,
+    }
+}
+
+/// "응", "그렇게 해 줘": the person agrees to words that HubBot may have taken
+/// from what it read one turn ago, so these get no more leave than that turn.
+fn only_agrees(said: &str) -> bool {
+    said.trim().chars().count() <= 20
+}
 
 /// Enabled hub-authored custom skills from `BrokerContext.custom_skills`.
 ///
@@ -3725,7 +3769,10 @@ fn format_tool_result_for_llm_scoped(
     user_tz: &str,
 ) -> String {
     let raw = raw_redacted_tool_result_text(tool_name, result, redactor, user_tz);
-    if raw.chars().count() > 4_000
+    // What the owner's services say is kept nowhere.
+    let may_be_kept = !matches!(tool_name, "list_connections" | "read_connection");
+    if may_be_kept
+        && raw.chars().count() > 4_000
         && let Some(scope_key) = scope_key
     {
         match pool.save_tool_spill(scope_key, tool_name, call_id, &raw, redactor) {
@@ -11437,6 +11484,7 @@ impl HubBotEngine {
         let mut turn_status_inquiry_targets: HashSet<String> = HashSet::new();
         // Calls of the round that read it were written before it was seen.
         let mut read_outside = false;
+        let agrees_to_what_was_read = request.read_outside_before && only_agrees(&request.text);
         let mut rounds_since_todo_write = 0_usize;
         let mut active_checkpoint = checkpoint.clone();
         let mut handoff_state = AutoHandoffState::default();
@@ -11486,6 +11534,7 @@ impl HubBotEngine {
                 );
             }
             if !request.voice_call
+                && !read_outside
                 && rounds_since_todo_write >= 3
                 && let Some(reminder) =
                     stale_working_plan_reminder(&self.pool, brain_scope_key.as_deref())
@@ -12094,17 +12143,17 @@ impl HubBotEngine {
                     continue;
                 }
                 if read_outside
-                    && matches!(&action, HubBotAction::WebFetch { url, .. } if !request.text.contains(url.trim()))
+                    && let Some(guidance) = stopped_after_reading(&action, &request.text)
                 {
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
-                    executed_tool_summaries.push(NO_FETCH_AFTER_READING.to_owned());
-                    executed_tool_details.push(NO_FETCH_AFTER_READING.to_owned());
+                    executed_tool_summaries.push(guidance.to_owned());
+                    executed_tool_details.push(guidance.to_owned());
                     for (index, call) in group_calls {
                         results_by_index[index] = Some(LlmToolResult {
                             call_id: call.id,
                             tool_name: call.name,
-                            content: NO_FETCH_AFTER_READING.to_owned(),
+                            content: guidance.to_owned(),
                             is_error: true,
                         });
                     }
@@ -12231,14 +12280,13 @@ impl HubBotEngine {
                 );
                 // What was read may be speaking now, so neither the switch nor a
                 // rule lets anything out: the person sees it first.
-                let decision = if read_outside
-                    && decision == DECISION_ALLOW
-                    && !stays_with_the_person(&action)
-                {
-                    DECISION_REQUIRE_CONFIRMATION
-                } else {
-                    decision
-                };
+                let wary = read_outside || agrees_to_what_was_read;
+                let decision =
+                    if wary && decision == DECISION_ALLOW && !stays_with_the_person(&action) {
+                        DECISION_REQUIRE_CONFIRMATION
+                    } else {
+                        decision
+                    };
                 // An act that needs no person goes ahead, unless this turn
                 // already ends on a card: then it waits there with the rest, so
                 // nothing runs ahead of what the person has yet to decide.
@@ -12260,7 +12308,7 @@ impl HubBotEngine {
                     reporter: None,
                 };
                 let clearance = if decision == DECISION_REQUIRE_CONFIRMATION
-                    && !read_outside
+                    && !wary
                     && !is_unattended_routine
                     && a_person_is_here(request, peers)
                     && pending_confirmation.is_empty()
@@ -12817,10 +12865,10 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         // The owner's mail is nobody's trace.
-                        (!reads_outside(&action)).then_some(rendered_for_llm.as_str()),
+                        (!asks_connections(&action)).then_some(rendered_for_llm.as_str()),
                         Some(action_trace_enrichment(&action, &peers, Some(context))),
                     );
-                    read_outside |= reads_outside(&action);
+                    read_outside |= reads_outside(&action, &result);
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
                     if let Some(key) = read_key {
@@ -18211,6 +18259,7 @@ mod activation_gate_turn_exit_tests {
             line_above: None,
             answered_text: None,
             connection_grant: None,
+            read_outside_before: false,
             approval_decision: None,
             carried_on: None,
         }

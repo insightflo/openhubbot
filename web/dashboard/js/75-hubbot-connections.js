@@ -41,6 +41,13 @@ function renderHubBotConnections() {
   ? t('로그인 정보를 둘 볼트가 준비되지 않아 지금은 연결할 수 없습니다. 볼트에서 관리자 키부터 정해 주세요. (' + vaultProblem + ')', 'The vault that keeps the sign-ins is not ready, so nothing can be connected yet. Set its admin key first. (' + vaultProblem + ')')
   : t('허브봇이 대표님의 메일, 일정, 파일을 보고 답하게 합니다. 허브봇과의 1:1 대화에서 부탁하신 때만 쓰고, 다른 봇은 쓸 수 없습니다. 로그인 정보는 암호화해 두며 허브봇에게도 보이지 않습니다.', 'Lets HubBot look at your mail, calendar and files. It does so only when you ask in your own chat with it, and no other bot can. Sign-ins are kept encrypted, and HubBot never sees them.');
  $('hubbotConnectionsList').replaceChildren(...connections.map(hubBotConnectionItem));
+ // An app that sends the hub's own token looks like any program that has it.
+ const apps = $('hubbotConnectionsApps'), forHubToken = hubBotConnectionsCache.for_hub_token;
+ apps.hidden = typeof forHubToken !== 'boolean' || !connections.length;
+ apps.replaceChildren(...apps.hidden ? [] : [hubBotConnectionSwitch(
+  t('허브 토큰으로 접속한 앱에서도 쓰기', 'Also for apps that use the hub token'),
+  t('휴대폰 앱에 허브 토큰을 넣어 쓰시는데 허브봇이 본인인지 알 수 없다고 하면 켜세요. 같은 토큰을 가진 봇이나 프로그램도 허브봇에게 메일 내용을 물을 수 있게 됩니다.', 'Turn this on if HubBot tells you in the phone app that it cannot tell who you are. Any bot or program that has the same token can then ask HubBot about your mail as well.'),
+  forHubToken, on => changeHubBotConnection(null, { for_hub_token: on }))]);
  $('hubbotConnectionsAdd').replaceChildren(...[
   ...services.map(service => [service.id, service.name]),
   ['custom', t('다른 서비스', 'Another service')],
@@ -106,7 +113,7 @@ function hubBotConnectionItem(one) {
 }
 async function changeHubBotConnection(one, body) {
  try {
-  await api('/api/connections/' + encodeURIComponent(one.id), { method: 'PATCH', body: JSON.stringify(body) });
+  await api('/api/connections' + (one ? '/' + encodeURIComponent(one.id) : ''), { method: 'PATCH', body: JSON.stringify(body) });
   status('hubbotConnectionsStatus', t('바꿨습니다.', 'Changed.'), 'success');
  } catch (error) {
   // The sign-in covers reading only, so the service asks once more.
@@ -150,7 +157,7 @@ function hubBotConnectionGuide(service) {
  const link = el('a', '', t('Google의 개인용 클라이언트 만들기 화면', "Google's page for a personal client"));
  link.href = service.own_client.page;
  link.target = '_blank';
- link.rel = 'noopener';
+ link.rel = 'noopener noreferrer';
  const first = el('li');
  first.append(link, t('을 엽니다. 연결할 구글 계정으로 로그인하고, 처음이면 프로젝트를 하나 만듭니다.', ' opens in a new tab. Sign in with the account you want to connect, and make a project if you have none.'));
  const where = el('li', '', t('이름은 자유롭게 적고, 승인된 리디렉션 URI에 아래 주소를 붙여 넣습니다.', 'Name it as you like, and paste this address as the authorized redirect URI.'));
@@ -245,7 +252,7 @@ async function startHubBotConnection(body, button) {
 function openHubBotConnectionsFromLink() {
  if (new URLSearchParams(location.search).get('settings') !== 'connections') return;
  history.replaceState(null, '', location.pathname + location.hash);
- void openHubBotSettingsDialog(null, 'hubbotTabOps').then(() => $('hubbotConnectionsSection').scrollIntoView({ block: 'start' }));
+ void openHubBotSettingsDialog(null, 'hubbotTabOps').then(loadHubBotConnections).then(() => $('hubbotConnectionsSection').scrollIntoView({ block: 'start' }));
 }
 // The back button can bring this very page back from the service.
 window.addEventListener('pageshow', event => { if (event.persisted && $('hubbotConnectionsSection')) void loadHubBotConnections(); });

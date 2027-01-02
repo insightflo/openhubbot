@@ -2028,6 +2028,7 @@ interface HubBotCoalesceBuffer {
   latestMessageId: number;
   quotedText: string | null;
   answeredText: string | null;
+  asker: Asker | undefined;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -2104,6 +2105,7 @@ function dispatchHubBotCoalescedTurn(senderId: string): void {
     scopeRoomId: buffer.scopeRoomId,
     quotedText: buffer.quotedText,
     answeredText: buffer.answeredText,
+    asker: buffer.asker,
   });
 }
 
@@ -2143,6 +2145,8 @@ function handleHubBotSendMessage(input: {
   voice_call?: boolean;
   /** Set only by the approval decision path; never read from a request body. */
   approval_decision?: HubBotApprovalDecision;
+  /** Who sent it over the web or the app; never read from a request body. */
+  asker?: Asker;
 }): {
   ok: boolean;
   error?: string;
@@ -2204,6 +2208,7 @@ function handleHubBotSendMessage(input: {
       quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
       answeredText: hubBotWordsAnswered(id, input.reply_to_id, scopeRoomId, voiceCall),
       approvalDecision: input.approval_decision,
+      asker: input.asker,
     });
     return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
   }
@@ -2220,6 +2225,7 @@ function handleHubBotSendMessage(input: {
     // Several bubbles are a request of their own, not an answer to one card.
     existing.quotedText = null;
     existing.answeredText = null;
+    if (existing.asker !== input.asker) existing.asker = existing.asker && input.asker && "hub_token";
     if (existing.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
       dispatchHubBotCoalescedTurn(senderId);
     } else {
@@ -2233,6 +2239,7 @@ function handleHubBotSendMessage(input: {
       latestMessageId: id,
       quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
       answeredText: hubBotWordsAnswered(id, input.reply_to_id, scopeRoomId, false),
+      asker: input.asker,
       timer: null,
     });
     scheduleHubBotCoalesceFlush(senderId);
@@ -5359,7 +5366,7 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
   }
 }
 
-async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quotedText?: string | null; answeredText?: string | null; approvalDecision?: HubBotApprovalDecision }): Promise<void> {
+async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quotedText?: string | null; answeredText?: string | null; approvalDecision?: HubBotApprovalDecision; asker?: Asker }): Promise<void> {
   // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
   // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
   // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
@@ -5372,6 +5379,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   const roomId = hubBotTopicScopeRoomId(input.scopeRoomId) ?? HUBBOT_ROOM_ID;
   const turn = beginHubBotTurn(roomId);
   const done = beginHubBotWork("요청을 분석하고 있어요…");
+  const leave = connectionGrant(input.asker, input.userMessageId, roomId);
+  let goesOn = false;
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
@@ -5394,8 +5403,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         answered_text: input.answeredText ?? null,
         line_above: input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null,
         approval_decision: input.approvalDecision ?? null,
-        connection_grant: connectionGrant(input.senderId, input.userMessageId, roomId),
+        ...leave,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
+      goesOn = rustResult.data?.detached === true;
       if (turn.superseded()) return;
       let failureReason = "";
       if (rustResult.ok && rustResult.status >= 200 && rustResult.status < 300) {
@@ -5524,6 +5534,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
       }
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
+    // Work that goes on behind this answer keeps its leave until that runs out.
+    if (leave.connection_grant && !goesOn) connectionGrants.delete(grantKey(leave.connection_grant));
     turn.release();
     // Before `done`, so the sign does not go off between a turn and its job.
     // A slow engine must not hold up the room, though.
@@ -28907,7 +28919,14 @@ async function handleConnectionsRoute(req: Request, url: URL, path: string, meth
         services: connectors.services(),
         return_address: connectionReturnAddress(req, url),
         vault_problem: vaultProblem,
+        // Without a hub token nobody can be told apart, so there is nothing to choose.
+        for_hub_token: HUB_TOKEN ? hubBotSettingStore.getSetting(CONNECTIONS_FOR_HUB_TOKEN) === "on" : null,
       }, { headers });
+    }
+    if (method === "PATCH" && path === "/api/connections") {
+      if (typeof body.for_hub_token !== "boolean") return Response.json({ error: "nothing_to_change", message: "바꿀 내용이 없습니다." }, { status: 400, headers });
+      hubBotSettingStore.setSetting(CONNECTIONS_FOR_HUB_TOKEN, body.for_hub_token ? "on" : "off");
+      return Response.json({ ok: true, for_hub_token: body.for_hub_token }, { headers });
     }
     if (method === "POST" && path === "/api/connections/start") {
       return Response.json({ ok: true, ...(await connectors.start(body, connectionReturnAddress(req, url))) }, { headers });
@@ -28940,33 +28959,64 @@ async function handleConnectionReturn(url: URL): Promise<Response> {
 }
 
 /**
- * A turn that a person started carries one of these, and only with it does the
- * hub make a call to a connected service. So neither a routine, nor a job, nor
- * a bot that holds the hub's token gets at the owner's mail.
+ * Who asked, as far as the hub can tell: the signed-in owner, or someone with
+ * the hub's own token, which bots and scripts hold too. Nobody for the hub's
+ * own lines and for the decisions HubBot hears about.
  */
-const CONNECTION_GRANT_MS = 30 * 60_000;
-const connectionGrants = new Map<string, number>();
+type Asker = "owner" | "hub_token";
+const CONNECTIONS_FOR_HUB_TOKEN = "connections_for_hub_token";
 
-function connectionGrant(senderId: string, messageId: number, roomId: string): string | null {
-  if (roomId !== HUBBOT_ROOM_ID || !(messageId > 0) || !(senderId === "dashboard" || isHumanPeerId(senderId))) return null;
-  for (const [hash, until] of connectionGrants) if (until <= Date.now()) connectionGrants.delete(hash);
+async function askerOf(req: Request): Promise<Asker> {
+  const caller = requestCaller(req);
+  const source = requestAuthSources.get(req);
+  if (!HUB_TOKEN || source === "cookie" || (caller?.kind === "peer" && caller.role === "human")) return "owner";
+  // The phone app may send the hub token along with its own Cloudflare sign-in. A service token names no person.
+  const user = source === "cf_access" || extractCfJwt(req) ? await verifyCloudflareAccess(req) : null;
+  return user?.includes("@") ? "owner" : "hub_token";
+}
+
+/**
+ * A turn that the owner started carries one of these, and only with it does the
+ * hub make a call to a connected service. So neither a routine, nor a job, nor
+ * a bot that writes in the owner's name gets at the owner's mail.
+ */
+type ConnectionGrant = { until: number; asker: Asker; /** Connections this turn has read from. */ read: Set<string> };
+const CONNECTION_GRANT_MS = 30 * 60_000;
+const MAX_CONNECTION_GRANTS = 50;
+const connectionGrants = new Map<string, ConnectionGrant>();
+let lastConnectionGrant: ConnectionGrant | null = null;
+const grantKey = (grant: string) => createHash("sha256").update(grant).digest("hex");
+
+function connectionGrant(asker: Asker | undefined, messageId: number, roomId: string): { connection_grant: string | null; read_outside_before: boolean } {
+  if (!asker || roomId !== HUBBOT_ROOM_ID || !(messageId > 0)) return { connection_grant: null, read_outside_before: false };
+  for (const [key, one] of connectionGrants) if (one.until <= Date.now()) connectionGrants.delete(key);
+  while (connectionGrants.size >= MAX_CONNECTION_GRANTS) connectionGrants.delete(connectionGrants.keys().next().value!);
   const grant = randomBytes(24).toString("base64url");
-  connectionGrants.set(createHash("sha256").update(grant).digest("hex"), Date.now() + CONNECTION_GRANT_MS);
-  return grant;
+  const before = lastConnectionGrant;
+  lastConnectionGrant = { until: Date.now() + CONNECTION_GRANT_MS, asker, read: new Set() };
+  connectionGrants.set(grantKey(grant), lastConnectionGrant);
+  return { connection_grant: grant, read_outside_before: Boolean(before?.read.size) };
 }
 
 /** HubBot's side. A refusal is an answer HubBot can work with, so it comes back as 200 with `ok: false`. */
 async function handleHubBotConnections(req: Request, url: URL, call: boolean): Promise<Response> {
   const headers = { "Cache-Control": "no-store" };
   const grant = (req.headers.get("X-Connection-Grant") ?? "").trim();
-  const until = connectionGrants.get(createHash("sha256").update(grant).digest("hex")) ?? 0;
-  if (until <= Date.now()) {
+  const turn = connectionGrants.get(grantKey(grant));
+  if (!turn || turn.until <= Date.now()) {
     return Response.json({ ok: false, error: "no_person", message: "연결된 서비스는 대표가 허브봇 대화에서 직접 부탁한 일에만 쓸 수 있습니다." }, { headers });
+  }
+  if (turn.asker !== "owner" && hubBotSettingStore.getSetting(CONNECTIONS_FOR_HUB_TOKEN) !== "on") {
+    return Response.json({
+      ok: false,
+      error: "sign_in_to_ask",
+      message: "이 앱은 허브 토큰으로 접속해 있어서 대표 본인의 부탁인지 알 수 없습니다. 허브 웹에 로그인해 다시 부탁하시거나, 웹의 허브봇 설정 > 운영 동작 > 연결된 서비스에서 '허브 토큰으로 접속한 앱에서도 쓰기'를 켜 주세요.",
+    }, { headers });
   }
   try {
     const answer = call
-      ? await connectors.call(await readJsonObject(req))
-      : await connectors.forHubBot({ connection: url.searchParams.get("connection") || undefined, tool: url.searchParams.get("tool") || undefined });
+      ? await connectors.call(await readJsonObject(req), turn.read)
+      : await connectors.forHubBot({ connection: url.searchParams.get("connection") || undefined, tool: url.searchParams.get("tool") || undefined }, turn.read);
     return Response.json({ ok: true, ...answer }, { headers });
   } catch (error) {
     if (error instanceof ConnectorError || error instanceof VaultHttpError) {
@@ -29514,6 +29564,8 @@ async function handleTelegramInboundMessage(evt: TelegramInboundEvent): Promise<
     text: evt.text,
     attachments: [],
     reply_to_id: null,
+    // Only accounts on the owner's own list come this far.
+    asker: "owner",
   });
   if (!result.ok) throw new Error(result.error || "telegram_inbound_rejected");
 }
@@ -31542,6 +31594,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 reply_to_id: replyToId,
                 source_room_id: requestedRoomId,
                 voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
+                asker: await askerOf(req),
               });
               if (!hubBotResult.ok) {
                 const status = (hubBotResult.error ?? "").startsWith("hubbot_bot_report_rate_limited") ? 429 : 400;
@@ -31593,6 +31646,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                   reply_to_id: replyToId,
                   source_room_id: requestedRoomId,
                   voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
+                  asker: await askerOf(req),
                 });
                 if (!hubBotResult.ok) {
                   const status = (hubBotResult.error ?? "").startsWith("hubbot_bot_report_rate_limited") ? 429 : 400;
@@ -31772,6 +31826,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               reply_to_id: replyToId,
               source_room_id: requestedRoomId,
               voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
+              asker: await askerOf(req),
             });
             if (!hubBotResult.ok) {
               const status = (hubBotResult.error ?? "").startsWith("hubbot_bot_report_rate_limited") ? 429 : 400;

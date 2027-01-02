@@ -735,6 +735,7 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         line_above: None,
         answered_text: None,
         connection_grant: None,
+        read_outside_before: false,
         approval_decision: None,
         carried_on: None,
     }

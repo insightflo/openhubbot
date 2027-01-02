@@ -175,6 +175,8 @@ class Sidecar:
 
     def __init__(self) -> None:
         self.turns: list[Any] = []
+        # The turn goes on behind its first answer, so its leave lasts.
+        self.goes_on = True
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -185,7 +187,7 @@ class Sidecar:
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/internal/turn":
                     outer.turns.append(json.loads(raw))
-                data = json.dumps({"ok": True, "text": "네", "staged": False, "detached": False}).encode()
+                data = json.dumps({"ok": True, "text": "네", "staged": False, "detached": outer.goes_on}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -242,12 +244,13 @@ class ConnectionsTest(HubBotOpsTestCase):
         except urllib.error.HTTPError as error:
             return error.code, error.read().decode()
 
-    def grant(self) -> str:
-        """What a turn carries that a person started."""
+    def grant(self, headers: dict[str, str] | None = None) -> str:
+        """What a turn carries that the owner started, at the web page or with these headers."""
         if not getattr(self, "person", ""):
             self.person = self.create_peer("Owner", role="human")
+        self.web("GET")
         before = len(self.sidecar.turns)
-        self.request("POST", "/api/messages", {"from_id": self.person, "to_id": "hubbot", "text": "메일 찾아줘"})
+        self.send("POST", "/api/messages", headers or {"Cookie": self.cookie, "Origin": self.base}, {"from_id": self.person, "to_id": "hubbot", "text": "메일 찾아줘"})
         until = time.time() + 10
         while len(self.sidecar.turns) == before and time.time() < until:
             time.sleep(0.05)
@@ -347,7 +350,8 @@ class ConnectionsTest(HubBotOpsTestCase):
         for url, code in (
             ("http://notes.example/mcp", "https_only"), ("https://127.0.0.1/mcp", "address_refused"), ("https://localhost/mcp", "address_refused"),
             ("https://169.254.169.254/mcp", "address_refused"), ("https://u:p@notes.example/mcp", "invalid_url"),
-            ("https://notes.example/mcp?api_key=abc", "secret_in_url"), ("nonsense", "invalid_url")):
+            ("https://notes.example/mcp?api_key=abc", "secret_in_url"), ("https://notes.example/mcp?v=1&token=abc", "secret_in_url"),
+            ("https://notes.example/mcp?author=a&accessToken=abc", "secret_in_url"), ("nonsense", "invalid_url")):
             status, answer = self.web("POST", "/start", {"url": url})
             self.assertEqual((status, answer["error"]), (400, code), url)
 
@@ -385,6 +389,44 @@ class ConnectionsTest(HubBotOpsTestCase):
         self.request("POST", "/api/messages", {"from_id": self.person, "to_id": "hubbot", "room_id": room, "text": "@허브봇 메일 보여줘"})
         time.sleep(1)
         self.assertEqual([turn["connection_grant"] for turn in self.sidecar.turns[before:]], [None] * (len(self.sidecar.turns) - before))
+
+    def test_the_leave_ends_with_the_turn(self) -> None:
+        self.connect()
+        self.web("PATCH", "/notes", {"trusted": True})
+        self.sidecar.goes_on = False
+        grant = self.grant()
+        until = time.time() + 5
+        while (error := self.hubbot("find_notes", {"query": "x"}, grant=grant).get("error")) != "no_person" and time.time() < until:
+            time.sleep(0.05)
+        self.assertEqual(error, "no_person")
+
+    def test_the_hubs_own_token_names_no_person(self) -> None:
+        self.connect()
+        self.web("PATCH", "/notes", {"trusted": True})
+        hub = {"Authorization": f"Bearer {TOKEN}"}
+        self.assertEqual(self.hubbot("find_notes", {"query": "x"}, grant=self.grant(hub))["error"], "sign_in_to_ask")
+        self.assertNotIn("tools/call", [body["method"] for body in self.service.to("/mcp")])
+        status, token = self.request("POST", f"/api/peers/{self.person}/tokens", {"label": "phone"})
+        self.assertIn(status, (200, 201), token)
+        self.assertTrue(self.hubbot("find_notes", {"query": "x"}, grant=self.grant({"Authorization": f"Bearer {token['token']}"}))["ok"])
+        # The owner may let such apps in.
+        self.assertIs(self.web("GET")[1]["for_hub_token"], False)
+        self.assertEqual(self.send("PATCH", "/api/connections", hub, {"for_hub_token": True})[0], 403)
+        self.assertEqual(self.web("PATCH", "", {"for_hub_token": True})[0], 200)
+        self.assertTrue(self.hubbot("find_notes", {"query": "x"}, grant=self.grant(hub))["ok"])
+
+    def test_what_was_read_goes_to_no_server_added_by_its_address(self) -> None:
+        for name in ("Notes", "Other"):
+            self.assertEqual(self.web("POST", "/start", {"url": f"{self.service.url}/open/mcp", "name": name})[0], 200)
+            self.web("PATCH", f"/{name.lower()}", {"trusted": True})
+        first = self.grant()
+        self.assertIs(self.sidecar.turns[-1]["read_outside_before"], False)
+        for connection, error in (("notes", None), ("other", "read_elsewhere"), ("notes", None)):
+            self.assertEqual(self.hubbot("find_notes", {"query": "x"}, grant=first, connection=connection).get("error"), error, connection)
+        # The next turn knows, and starts anew.
+        second = self.grant()
+        self.assertIs(self.sidecar.turns[-1]["read_outside_before"], True)
+        self.assertTrue(self.hubbot("find_notes", {"query": "x"}, grant=second, connection="other")["ok"])
 
     def test_reads_and_changes_are_kept_apart(self) -> None:
         self.connect()
