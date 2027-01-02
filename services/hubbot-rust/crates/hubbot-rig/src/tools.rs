@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod bot_guide;
 mod executive_briefing;
 mod external_bot;
 mod peer_handoff;
@@ -817,6 +818,14 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hide_completed_rooms: Option<bool>,
     },
+    BotSetupGuide {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_reply: Option<String>,
+        #[serde(default)]
+        answers: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
+    },
     ListHostCapabilities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
@@ -1086,6 +1095,7 @@ impl HubBotAction {
             Self::UpsertDossier { .. } => "upsert_dossier",
             Self::SuppressFalsePositive { .. } => "suppress_false_positive",
             Self::UpdateHubSettings { .. } => "update_hub_settings",
+            Self::BotSetupGuide { .. } => "bot_setup_guide",
             Self::ListHostCapabilities { .. } => "list_host_capabilities",
             Self::RegisterHostAgent { .. } => "register_host_agent",
             Self::AddHostCliBot { .. } => "add_host_cli_bot",
@@ -1149,6 +1159,7 @@ impl HubBotAction {
             | Self::UpsertDossier { .. }
             | Self::SuppressFalsePositive { .. }
             | Self::UpdateHubSettings { .. }
+            | Self::BotSetupGuide { .. }
             | Self::ListHostCapabilities { .. }
             | Self::ListMissions
             | Self::DiagnoseStuckTask { .. }
@@ -1308,7 +1319,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (57) are advertised by default on foreground chat and
+/// `Core` tools (58) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1649,6 +1660,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         false,
     ),
     mutation("decide_approval", ToolSurface::Core, ACTION_APPROVAL, false),
+    inspection("bot_setup_guide", ToolSurface::Core, false),
     inspection("list_host_capabilities", ToolSurface::Core, false),
     mutation(
         "register_host_agent",
@@ -1775,7 +1787,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 53-tool Core surface, preserving
+/// LLM tool definitions for the default 58-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1785,7 +1797,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 53-tool Core surface when `extended_tools` is `false`, or all 76 tools
+/// the 58-tool Core surface when `extended_tools` is `false`, or all 81 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2597,6 +2609,25 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "answers_json": opt_str_schema("입력 필드 응답을 담은 JSON 객체 문자열. 예: {\"email\":\"a@example.com\"}"),
                 }),
                 &["approval_id", "decision"],
+            ),
+        ),
+        tool_def(
+            "bot_setup_guide",
+            "호스트에 속하지 않는 바깥 봇(Claude 앱, Muse, 피클, GrokBot, OpenBot, Hermes, 코딩 CLI 등)을 허브에 새로 연결하는 방법 하나를 찾습니다. 사용자가 봇을 추가·연결하고 싶다고 하면 종류를 묻지 말고 먼저 부르세요. 아는 것이 없으면 인자 없이 불러 봇에게 보낼 글을 받고, 제품 이름을 들었으면 product만, 봇의 답을 받았으면 bot_reply에 통째로 넣으세요. 읽기 전용이라 등록하지 않습니다.",
+            schema_object(
+                json!({
+                    "bot_reply": opt_str_schema("봇이 [봇 확인] 칸을 채워 보낸 답 전체"),
+                    "product": opt_str_schema("사용자가 말한 제품 이름"),
+                    "talks_in": opt_str_schema("봇에게 말을 거는 곳: mobile, web, desktop, terminal, api(대화창 없음), unknown"),
+                    "accepts_mcp_url": opt_str_schema("봇 설정에서 외부 MCP 주소를 추가할 수 있나: yes, no, unknown"),
+                    "runs_commands": opt_str_schema("컴퓨터에서 명령을 실행할 수 있나: yes, no, unknown"),
+                    "stays_on": opt_str_schema("그 컴퓨터가 대화가 끝나도 계속 켜져 있나: yes, no, unknown"),
+                    "keeps_secrets": opt_str_schema("비밀값을 대화 밖에 안전하게 보관하나: yes, no, unknown"),
+                    "runs_on_schedule": opt_str_schema("정해진 시간에 스스로 도나: yes, no, unknown"),
+                    "runs_many_bots": opt_str_schema("그 컴퓨터에서 봇 여러 개를 돌리나: yes, no, unknown"),
+                    "lang": opt_str_schema("사용자가 쓰는 언어: ko(기본) 또는 en"),
+                }),
+                &[],
             ),
         ),
         tool_def(
@@ -3508,6 +3539,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 answers_json,
             })
         }
+        "bot_setup_guide" => bot_guide::parse(args),
         "list_host_capabilities" => Ok(HubBotAction::ListHostCapabilities {
             host_id: opt_string_any(args, &["host_id", "host", "peer_id"]),
         }),
@@ -4267,7 +4299,7 @@ pub(crate) fn action_shape_valid(action: &HubBotAction) -> bool {
                     parse_json_object_text(raw, "decide_approval", "answers_json").is_ok()
                 })
         }
-        HubBotAction::ListHostCapabilities { .. } => true,
+        HubBotAction::BotSetupGuide { .. } | HubBotAction::ListHostCapabilities { .. } => true,
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
@@ -6363,6 +6395,7 @@ fn action_summary_plain(
             )
         }
         HubBotAction::UpdateHubSettings { .. } => "허브 운영 설정을 변경합니다".to_owned(),
+        HubBotAction::BotSetupGuide { .. } => "새 봇을 연결하는 방법을 찾습니다".to_owned(),
         HubBotAction::ListHostCapabilities { host_id } => match host_id {
             Some(host) => format!("호스트 '{}'의 설치 CLI와 봇 구성을 조회합니다", host.trim()),
             None => "호스트별 설치 CLI와 봇 구성을 조회합니다".to_owned(),
@@ -6805,7 +6838,7 @@ fn action_preview_lines_with_room_context(
                 if *bot_relay { "허용" } else { "차단" }
             ));
         }
-        HubBotAction::ListHostCapabilities { .. } => {}
+        HubBotAction::BotSetupGuide { .. } | HubBotAction::ListHostCapabilities { .. } => {}
         HubBotAction::AddExternalBot { .. } => lines.extend(external_bot::preview(action)),
         HubBotAction::HandoffPeer { .. } => lines.extend(peer_handoff::preview(action, peers)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
@@ -12023,6 +12056,11 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("방 생성", error),
             }
         }
+        HubBotAction::BotSetupGuide {
+            bot_reply,
+            answers,
+            lang,
+        } => bot_guide::execute(bot_reply.as_deref(), answers, lang.as_deref(), broker).await,
         HubBotAction::ListHostCapabilities { host_id } => {
             let rows = match broker.list_peers().await {
                 Ok(rows) => rows,

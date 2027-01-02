@@ -30313,7 +30313,7 @@ let bdAskedClarify = new Set();
 function botDiscoveryContainsSecret(raw) {
  const s = String(raw || '');
  if (!s) return false;
- return /(?:sk-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|ghp_[a-z0-9]{10,}|glpat-[a-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|bearer\s+\S{10,}|(?:api[_-]?key|password|secret|token|비밀번호|토큰)\s*[:=]\s*["']?(?!(?:모름|unknown|예|아니오|yes|no|true|false)(?:\s|$))[^\s"']{6,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i.test(s);
+ return /(?:sk-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|ohb_pt_[a-z0-9_-]{10,}|gh[opsur]_[a-z0-9]{10,}|github_pat_[a-z0-9_]{10,}|xox[a-z]-[a-z0-9-]{10,}|AIza[a-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|glpat-[a-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|bearer\s+\S{10,}|(?:api[_-]?key|password|secret|token|비밀번호|토큰)\s*[:=]\s*["']?(?!(?:모름|unknown|예|아니오|yes|no|true|false)(?:\s|$))[^\s"']{6,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i.test(s);
 }
 
 function bdNormBool(val) {
@@ -39594,6 +39594,7 @@ function humanizeTraceToolPurpose(name, summary) {
   suppress_false_positive: ['오탐 억제', 'Suppress false positive'],
   update_hub_settings: ['허브 설정 변경', 'Update hub settings'],
   list_host_capabilities: ['호스트 기능 확인', 'List host capabilities'],
+  bot_setup_guide: ['봇 연결 방법 찾기', 'Find how to connect a bot'],
   register_host_agent: ['호스트 에이전트 등록', 'Register host agent'],
   add_host_cli_bot: ['CLI 봇 연결', 'Add CLI bot'],
   update_room: ['대화방 설정 수정', 'Update room'],

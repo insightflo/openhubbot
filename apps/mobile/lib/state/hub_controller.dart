@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/bot_discovery.dart';
 import '../models/hub_models.dart';
 import '../models/working_state.dart';
 import '../models/hubbot_provider_logic.dart';
@@ -22,6 +23,7 @@ import 'notify_policy.dart';
 import 'ui_mode_prefs.dart';
 
 part 'hub_controller/hub_controller_alerts.dart';
+part 'hub_controller/hub_controller_bot_discovery.dart';
 part 'hub_controller/hub_controller_ceo_decisions.dart';
 part 'hub_controller/hub_controller_hubbot_and_voice.dart';
 part 'hub_controller/hub_controller_vault_admin_key.dart';

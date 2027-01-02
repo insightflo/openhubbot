@@ -246,6 +246,7 @@ function humanizeTraceToolPurpose(name, summary) {
   suppress_false_positive: ['오탐 억제', 'Suppress false positive'],
   update_hub_settings: ['허브 설정 변경', 'Update hub settings'],
   list_host_capabilities: ['호스트 기능 확인', 'List host capabilities'],
+  bot_setup_guide: ['봇 연결 방법 찾기', 'Find how to connect a bot'],
   register_host_agent: ['호스트 에이전트 등록', 'Register host agent'],
   add_host_cli_bot: ['CLI 봇 연결', 'Add CLI bot'],
   update_room: ['대화방 설정 수정', 'Update room'],
