@@ -213,8 +213,13 @@ function execHandleDecisionAction(dec, triggerEl) {
    return;
   }
  }
- if (sk === 'task_review' && dec.task_id != null) {
-  const tid = Number(dec.task_id);
+ if (sk === 'task_review' && (dec.id || dec.task_id != null)) {
+  const decId = execStr(dec.id || (dec.task_id != null ? ('task_review:' + dec.task_id) : '')).trim();
+  if (decId && typeof openExecDecisionDetail === 'function') {
+   openExecDecisionDetail(decId, trig);
+   return;
+  }
+  const tid = Number(dec.task_id != null ? dec.task_id : dec.source_id);
   const tk = execAllSnapshotTasks().find(t => t && Number(t.id) === tid) || { id: tid, title: dec.title, description: dec.detail, room_id: dec.room_id };
   if (typeof openReviewDecisionModal === 'function') {
    openReviewDecisionModal({ kind: 'review_task', taskId: tid, task: tk, title: dec.title, detail: dec.detail }, trig);

@@ -2209,10 +2209,35 @@ function getUiMode() {
  } catch {}
  return 'simple';
 }
+var simplePendingCanonicalState = { count: null };
+function setSimplePendingCanonicalCount(nextCount) {
+ if (nextCount === null || nextCount === undefined) {
+  simplePendingCanonicalState.count = null;
+ } else if (typeof nextCount === 'number' && Number.isFinite(nextCount)) {
+  simplePendingCanonicalState.count = Math.max(0, Math.floor(nextCount));
+ }
+ syncSimplePendingPill();
+}
 function getSimplePendingCount(explicitCount) {
  if (typeof explicitCount === 'number' && Number.isFinite(explicitCount)) {
   return Math.max(0, Math.floor(explicitCount));
  }
+ if (typeof simplePendingCanonicalState !== 'undefined' && simplePendingCanonicalState && typeof simplePendingCanonicalState.count === 'number' && Number.isFinite(simplePendingCanonicalState.count)) {
+  return Math.max(0, Math.floor(simplePendingCanonicalState.count));
+ }
+ // Canonical CEO decisions SSOT (Issue #541): match `대표님이 지금 결정할 일` 1:1
+ if (typeof ceoInboxState !== 'undefined' && ceoInboxState && ceoInboxState.data) {
+  const rawCanon = ceoInboxState.data.canonical_ceo_total !== undefined
+   ? ceoInboxState.data.canonical_ceo_total
+   : (ceoInboxState.data.counts && ceoInboxState.data.counts.canonical_ceo_total);
+  if (typeof rawCanon === 'number' && Number.isFinite(rawCanon)) {
+   return Math.max(0, Math.floor(rawCanon));
+  }
+ }
+ if (typeof displayed !== 'undefined' && displayed && typeof displayed.ceo_decisions_count === 'number' && Number.isFinite(displayed.ceo_decisions_count)) {
+  return Math.max(0, Math.floor(displayed.ceo_decisions_count));
+ }
+ // Backward-compatible legacy fallback ONLY when canonical_ceo_total is absent
  const c = typeof ceoInboxState !== 'undefined' && ceoInboxState && ceoInboxState.data && ceoInboxState.data.counts
   ? ceoInboxState.data.counts
   : null;
@@ -2229,12 +2254,12 @@ function syncSimplePendingPill(explicitCount) {
  pill.hidden = !show;
  const displayNum = count > 99 ? '99+' : String(count);
  const fullLbl = $('simplePendingPillLabel');
- if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
+ if (fullLbl) fullLbl.textContent = t('결정 필요 ' + displayNum + '건', displayNum + ' decisions needed');
  const shortLbl = $('simplePendingPillShort');
  if (shortLbl) shortLbl.textContent = displayNum;
  const aria = count > 0
-  ? t('지금 결정 필요 ' + count + '건 보기', 'View ' + count + ' approvals or blockers in Overview')
-  : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
+  ? t('지금 결정 필요 ' + count + '건 보기', 'View ' + count + ' decisions needed in Overview')
+  : t('지금 결정 필요 보기', 'View decisions needed in Overview');
  pill.setAttribute('aria-label', aria);
  pill.title = aria;
 }

@@ -221,6 +221,10 @@ async function fetchExecutiveOverviewV4(opts) {
     execV4State.lastFetchedAt = Date.now();
     execV4State.lastFetchWindow = win;
     execV4State.error = '';
+    const canonTotal = payload.kpis && payload.kpis.ceo_decisions ? payload.kpis.ceo_decisions.total : null;
+    if (typeof canonTotal === 'number' && Number.isFinite(canonTotal) && typeof setSimplePendingCanonicalCount === 'function') {
+     setSimplePendingCanonicalCount(canonTotal);
+    }
     renderExecDashboardV4(true, { skipFetch: true });
     if (typeof renderExecDetailWorkspace === 'function' && typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open) {
      renderExecDetailWorkspace();

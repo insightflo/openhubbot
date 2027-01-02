@@ -1918,10 +1918,10 @@ function applyStaticLang() {
     const cnt = Math.max(0, Number(pill.dataset && pill.dataset.count ? pill.dataset.count : 0) || 0);
     const displayNum = cnt > 99 ? '99+' : String(cnt);
     const fullLbl = pill.querySelector('.kub-lbl');
-    if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
+    if (fullLbl) fullLbl.textContent = t('결정 필요 ' + displayNum + '건', displayNum + ' decisions needed');
     const pillAria = cnt > 0
-     ? t('지금 결정 필요 ' + cnt + '건 보기', 'View ' + cnt + ' approvals or blockers in Overview')
-     : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
+     ? t('지금 결정 필요 ' + cnt + '건 보기', 'View ' + cnt + ' decisions needed in Overview')
+     : t('지금 결정 필요 보기', 'View decisions needed in Overview');
     pill.setAttribute('aria-label', pillAria);
     pill.title = pillAria;
    }

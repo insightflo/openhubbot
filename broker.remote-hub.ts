@@ -12566,16 +12566,19 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawF
     .slice(0, limit)
     .map(({ sort_ms: _sortMs, ...entry }) => entry);
 
+  const canonicalCeoTotal = ceoDecisions.getCanonicalSummary().canonical_ceo_total;
   const counts = {
     decide: exactPendingCount,
     unblock: unblock.length,
     respond: respond.length,
     activity: activity.length,
     total_action: exactPendingCount + unblock.length + respond.length,
+    canonical_ceo_total: canonicalCeoTotal,
   };
   return {
     ok: true,
     generated_at: generatedAt,
+    canonical_ceo_total: canonicalCeoTotal,
     counts,
     decide,
     unblock,

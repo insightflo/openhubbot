@@ -6276,7 +6276,7 @@ dialog.exec-confirm-modal::backdrop{background:var(--dialog-backdrop)}
  <div class="topline">
   <div class="brand"><svg class="brandmark" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9 16 16 26 9M6 23 16 16 26 23M16 3V29" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="16" r="4" fill="var(--bg)" stroke="currentColor"/><circle cx="6" cy="9" r="2" fill="currentColor"/><circle cx="26" cy="23" r="2" fill="currentColor"/></svg><div><b>OpenHubBot</b><small>Live Signal Hub</small></div><button type="button" id="connHealthBtn" class="conn-health-btn" aria-label="허브 연결 상태: 대기 중" title="연결 상태: 대기 중"><span class="dot off" id="sseDot" role="status" aria-label="Stream disconnected"></span><span id="connHealthTip" class="conn-health-tip" role="tooltip">연결 확인 중</span></button></div>
   <nav class="pills group home-surface-switch" id="homeSurfaceSwitch" aria-label="홈 화면 전환"><button type="button" id="homeViewOverviewBtn" data-home-view="overview" aria-pressed="true" aria-label="홈 개요 보기">홈</button><button type="button" id="homeViewTopologyBtn" data-home-view="topology" aria-pressed="false" aria-label="실시간 토폴로지 보기">토폴로지</button></nav>
-  <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="homeOverviewSpace" aria-label="지금 결정 필요 보기" title="지금 결정 필요 보기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">승인·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
+  <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="homeOverviewSpace" aria-label="지금 결정 필요 보기" title="지금 결정 필요 보기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">결정 필요 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
   <div class="group top-actions">
    <button type="button" id="openMessenger" class="chat-launch mob-primary" aria-label="대화방 열기" data-tip-ko="대화방" data-tip-en="Chat"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="kub-ico-spark"><path class="ktm-ico-duo" d="M21 12a8.5 8.5 0 0 1-12.5 7.5L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12z" fill="currentColor" fill-opacity="0.14"/><path d="M9 11.5h6M9 14.5h3.8"/></g></svg><span id="openMessengerLabel" class="btn-lbl kub-lbl">대화방</span><span id="messengerUnread" class="unread-dot" hidden>0</span></button>
    <button type="button" id="toggleBoard" class="board-launch mob-primary" aria-pressed="false" aria-label="업무 현황판 열기" title="업무 현황판 열기" data-tip-ko="업무 현황판" data-tip-en="Task Board"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="ktm-ico-check"><rect class="ktm-ico-duo" x="3.5" y="4" width="17" height="16" rx="2.5" fill="currentColor" fill-opacity="0.14"/><path d="M9 4v16M15 4v16M6.2 8.5h.1M12 8.5h.1M17.8 8.5h.1"/></g></svg><span id="toggleBoardLabel" class="btn-lbl kub-lbl">현황판</span><span id="boardReviewBadge" class="unread-dot" hidden>0</span></button>
@@ -18787,6 +18787,10 @@ async function fetchExecutiveOverviewV4(opts) {
     execV4State.lastFetchedAt = Date.now();
     execV4State.lastFetchWindow = win;
     execV4State.error = '';
+    const canonTotal = payload.kpis && payload.kpis.ceo_decisions ? payload.kpis.ceo_decisions.total : null;
+    if (typeof canonTotal === 'number' && Number.isFinite(canonTotal) && typeof setSimplePendingCanonicalCount === 'function') {
+     setSimplePendingCanonicalCount(canonTotal);
+    }
     renderExecDashboardV4(true, { skipFetch: true });
     if (typeof renderExecDetailWorkspace === 'function' && typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open) {
      renderExecDetailWorkspace();
@@ -21165,8 +21169,13 @@ function execHandleDecisionAction(dec, triggerEl) {
    return;
   }
  }
- if (sk === 'task_review' && dec.task_id != null) {
-  const tid = Number(dec.task_id);
+ if (sk === 'task_review' && (dec.id || dec.task_id != null)) {
+  const decId = execStr(dec.id || (dec.task_id != null ? ('task_review:' + dec.task_id) : '')).trim();
+  if (decId && typeof openExecDecisionDetail === 'function') {
+   openExecDecisionDetail(decId, trig);
+   return;
+  }
+  const tid = Number(dec.task_id != null ? dec.task_id : dec.source_id);
   const tk = execAllSnapshotTasks().find(t => t && Number(t.id) === tid) || { id: tid, title: dec.title, description: dec.detail, room_id: dec.room_id };
   if (typeof openReviewDecisionModal === 'function') {
    openReviewDecisionModal({ kind: 'review_task', taskId: tid, task: tk, title: dec.title, detail: dec.detail }, trig);
@@ -24124,6 +24133,9 @@ async function fetchExecDecisionList(opts) {
   execDecisionState.listData = res;
   execDecisionState.listLoading = false;
   if (res && res.decisions_revision) execDecisionState.lastSnapshotRevision = execStr(res.decisions_revision);
+  if (res && typeof res.canonical_ceo_total === 'number' && Number.isFinite(res.canonical_ceo_total) && typeof setSimplePendingCanonicalCount === 'function') {
+   setSimplePendingCanonicalCount(res.canonical_ceo_total);
+  }
  } catch (err) {
   if (seq !== execDecisionState.listSeq) return;
   execDecisionState.listLoading = false;
@@ -24176,6 +24188,9 @@ async function fetchExecDecisionDetail(decisionId, opts) {
 }
 
 function maybeRefreshExecDecisionWorkspaceOnSnapshot(snap) {
+ if (snap && typeof snap.ceo_decisions_count === 'number' && Number.isFinite(snap.ceo_decisions_count) && typeof setSimplePendingCanonicalCount === 'function') {
+  setSimplePendingCanonicalCount(snap.ceo_decisions_count);
+ }
  const rev = execStr(snap && snap.ceo_decisions_revision).trim();
  if (!rev) return;
  const prev = execDecisionState.lastSnapshotRevision;
@@ -24270,11 +24285,15 @@ async function execDecSubmitAction(decisionId, payload) {
    }
    const msg = payload.action === 'request_clarification'
     ? execT('담당 봇에게 보완 요청을 전달했습니다.', 'Clarification request sent to the bot.')
-    : payload.action === 'cancel'
-     ? execT('카드를 취소(불필요·철회) 처리하여 공식 닫았습니다.', 'Card cancelled and closed in SSOT.')
-     : payload.action === 'defer'
-      ? execT('결정을 24시간 보류했습니다 (열림 유지).', 'Decision deferred for 24 hours (stays open).')
-      : execT('결정이 공식 기록에 반영되어 카드가 닫혔습니다.', 'Decision recorded and closed in SSOT.');
+    : (payload.action === 'approve_task_review' || payload.action === 'complete_task')
+     ? execT('업무 완료를 승인했습니다.', 'Task completion approved.')
+     : (payload.action === 'reopen_task' || payload.action === 'return_to_in_progress')
+      ? execT('업무를 진행 중으로 반려했습니다.', 'Task returned to in progress.')
+      : payload.action === 'cancel'
+       ? execT('카드를 취소(불필요·철회) 처리하여 공식 닫았습니다.', 'Card cancelled and closed in SSOT.')
+       : payload.action === 'defer'
+        ? execT('결정을 24시간 보류했습니다 (열림 유지).', 'Decision deferred for 24 hours (stays open).')
+        : execT('결정이 공식 기록에 반영되어 카드가 닫혔습니다.', 'Decision recorded and closed in SSOT.');
    execDecisionState.feedback = { kind: 'ok', text: msg };
    await fetchExecDecisionDetail(submitId);
    return;
@@ -24593,6 +24612,24 @@ function execDwRenderDecisionDetailView(host) {
    execBtn('exec-mini-btn', execT('업무 상세 열기', 'Open Task'), ev => execOpenTaskSafe(lt.id, ev.currentTarget)),
   );
   sec1.append(ltBox);
+  if (Array.isArray(lt.updates) && lt.updates.length) {
+   const updBox = execEl('div', 'exec-dec-prose-box');
+   updBox.dataset.decTaskUpdates = '1';
+   updBox.append(execEl('span', 'exec-dec-sub-lbl', execT('최근 업무 보고 · 진행 기록 (' + lt.updates.length + '건)', 'Recent Task Reports (' + lt.updates.length + ')')));
+   const updUl = execEl('ul', 'exec-dec-ctx-list');
+   for (const u of lt.updates.slice(-5).reverse()) {
+    const li = execEl('li', 'exec-dec-ctx-item');
+    const head = execEl('div', 'exec-dec-ctx-head');
+    head.append(
+     execEl('strong', '', execStr(u.by_label || u.by || execT('기록', 'Note'))),
+     execEl('span', '', execStr(u.at ? (execFormatTimeShort(u.at) || u.at) : '')),
+    );
+    li.append(head, execEl('p', 'exec-dec-ctx-text', execStr(u.text || '')));
+    updUl.append(li);
+   }
+   updBox.append(updUl);
+   sec1.append(updBox);
+  }
  }
  if (what.linked_ledger) {
   const ll = what.linked_ledger;
@@ -24755,6 +24792,58 @@ function execDwRenderDecisionDetailView(host) {
    actRow.append(cancelBtn);
    sec3.append(actRow);
   }
+ } else if (d.source_kind === 'task_review' && fence.can_decide) {
+  const ta = document.createElement('textarea');
+  ta.className = 'exec-dec-textarea';
+  ta.rows = 2;
+  ta.placeholder = execT('완료 승인 메모 또는 반려 시 수정 요청 사유를 입력하세요 (선택)', 'Optional approval note or rework reason');
+  ta.value = execDecisionState.answerText;
+  ta.addEventListener('input', () => { execDecisionState.answerText = ta.value; });
+  sec3.append(ta);
+
+  const rowActs = execEl('div', 'exec-dw-row-acts');
+  const approveBtn = execBtn('exec-cta-btn', execT('완료 승인', 'Approve Completion'), () => {
+   const noteTxt = execStr(execDecisionState.answerText).trim();
+   execDecOpenConfirm({
+    title: execT('업무 완료 승인 확인', 'Confirm Task Completion'),
+    body: execT('"' + what.title + '" 업무를 완료(done) 상태로 최종 승인할까요?' + (noteTxt ? (' 메모: ' + noteTxt) : ''), 'Approve and mark "' + what.title + '" as done?' + (noteTxt ? (' Note: ' + noteTxt) : '')),
+    confirmLabel: execT('완료 승인 확정', 'Confirm Approval'),
+    decisionId: d.id,
+    payload: {
+     action: 'approve_task_review',
+     confirm: true,
+     note: noteTxt,
+     expected_state: fence.state,
+     expected_revision: fence.revision_token,
+     idempotency_key: execDecMakeIdemKey('approve-task', d.id),
+    },
+   });
+  });
+  approveBtn.dataset.decApproveTaskBtn = '1';
+  approveBtn.disabled = execDecisionState.actionBusy;
+
+  const reopenBtn = execBtn('exec-mini-btn', execT('진행 중으로 반려', 'Return to In Progress'), () => {
+   const noteTxt = execStr(execDecisionState.answerText).trim();
+   execDecOpenConfirm({
+    title: execT('진행 중으로 반려 확인', 'Confirm Return to In Progress'),
+    body: execT('"' + what.title + '" 업무를 진행 중(in_progress) 상태로 되돌리고 담당 봇에게 보완을 요청할까요?' + (noteTxt ? (' 사유: ' + noteTxt) : ''), 'Return "' + what.title + '" to in_progress and notify the assignee?' + (noteTxt ? (' Reason: ' + noteTxt) : '')),
+    confirmLabel: execT('진행 중으로 반려', 'Return to In Progress'),
+    decisionId: d.id,
+    payload: {
+     action: 'reopen_task',
+     confirm: true,
+     note: noteTxt,
+     expected_state: fence.state,
+     expected_revision: fence.revision_token,
+     idempotency_key: execDecMakeIdemKey('reopen-task', d.id),
+    },
+   });
+  });
+  reopenBtn.dataset.decReopenTaskBtn = '1';
+  reopenBtn.disabled = execDecisionState.actionBusy;
+
+  rowActs.append(approveBtn, reopenBtn);
+  sec3.append(rowActs);
  } else if ((d.source_kind === 'org_case' || d.source_kind === 'incident') && fence.can_decide) {
   const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
   const lbl = d.source_kind === 'org_case' ? execT('조직 이슈 정리 완료', 'Mark Case Resolved') : execT('장애 해소 확인', 'Mark Incident Resolved');
@@ -24814,20 +24903,26 @@ function execDwRenderDecisionDetailView(host) {
   });
   rebriefBtn.dataset.decRebriefBtn = '1';
   rebriefBtn.disabled = execDecisionState.actionBusy;
-  const clarBtn = execBtn('exec-mini-btn', execT('추가 자료·선택지 보완만 요청', 'Request Clarification Only'), () => {
+  const clarLabel = d.source_kind === 'task_review'
+   ? execT('봇에게 추가 설명 요청', 'Request Bot Clarification')
+   : execT('추가 자료·선택지 보완만 요청', 'Request Clarification Only');
+  const clarBtn = execBtn('exec-mini-btn', clarLabel, () => {
    execDecOpenConfirm({
-    title: execT('추가 자료 · 선택지 보완 요청', 'Request Clarification'),
+    title: d.source_kind === 'task_review'
+     ? execT('봇에게 추가 설명 요청', 'Request Bot Clarification')
+     : execT('추가 자료 · 선택지 보완 요청', 'Request Clarification'),
     body: execT('담당 봇(' + target + ')에게 배경·비용/조건·선택지·원본 근거 보완을 요청할까요?', 'Ask bot (' + target + ') to provide missing facts, options, and source links?'),
     confirmLabel: execT('보완 요청 전송', 'Send Request'),
     decisionId: d.id,
     payload: {
      action: 'request_clarification',
      confirm: true,
-     note: execDecisionState.clarifyNote,
+     note: execDecisionState.clarifyNote || execStr(execDecisionState.answerText).trim(),
      idempotency_key: execDecMakeIdemKey('clarify', d.id),
     },
    });
   });
+  clarBtn.dataset.decClarifyBtn = '1';
   clarBtn.disabled = execDecisionState.actionBusy;
   clarWrap.append(rebriefBtn, clarBtn);
   sec3.append(clarWrap);
@@ -25406,6 +25501,54 @@ function renderKtmDecisionBar() {
   cancelBtn.dataset.ktmDecCancel = '1';
   cancelBtn.disabled = ktmDecisionState.busy;
   ctrlRow.append(noteInput, submitBtn, cancelBtn);
+ } else if (d.source_kind === 'task_review') {
+  const noteInput = document.createElement('input');
+  noteInput.type = 'text';
+  noteInput.className = 'ktm-dec-input';
+  noteInput.placeholder = execT('승인 메모 또는 반려 사유 입력…', 'Optional approval note or rework reason…');
+  noteInput.value = ktmDecisionState.note;
+  noteInput.addEventListener('input', () => { ktmDecisionState.note = noteInput.value; });
+  const approveBtn = execBtn('exec-cta-btn', execT('완료 승인', 'Approve'), () => {
+   ktmDecisionState.pendingConfirm = {
+    label: execT('완료 승인 확정', 'Confirm Approval'),
+    text: execT('동일 업무(' + d.id + ')를 완료(done)로 승인할까요?', 'Approve and mark ' + d.id + ' as done?'),
+    cfg: {
+     payload: {
+      action: 'approve_task_review',
+      confirm: true,
+      note: execStr(ktmDecisionState.note).trim(),
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-approve-task', d.id),
+     },
+     successText: execT('업무 완료가 승인되어 완료 처리되었습니다.', 'Task completion approved.'),
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  approveBtn.dataset.ktmDecSubmit = '1';
+  approveBtn.disabled = ktmDecisionState.busy;
+  const reopenBtn = execBtn('exec-mini-btn', execT('진행 중으로 반려', 'Return'), () => {
+   ktmDecisionState.pendingConfirm = {
+    label: execT('반려 확정', 'Confirm Return'),
+    text: execT('동일 업무(' + d.id + ')를 진행 중(in_progress)으로 반려할까요?', 'Return ' + d.id + ' to in_progress?'),
+    cfg: {
+     payload: {
+      action: 'reopen_task',
+      confirm: true,
+      note: execStr(ktmDecisionState.note).trim(),
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-reopen-task', d.id),
+     },
+     successText: execT('업무를 진행 중으로 반려했습니다.', 'Task returned to in progress.'),
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  reopenBtn.dataset.ktmDecCancel = '1';
+  reopenBtn.disabled = ktmDecisionState.busy;
+  ctrlRow.append(noteInput, approveBtn, reopenBtn);
  } else if (d.source_kind === 'org_case' || d.source_kind === 'incident') {
   const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
   const resBtn = execBtn('exec-cta-btn', execT('해소 완료(닫기)', 'Resolve'), () => {
@@ -33325,10 +33468,10 @@ function applyStaticLang() {
     const cnt = Math.max(0, Number(pill.dataset && pill.dataset.count ? pill.dataset.count : 0) || 0);
     const displayNum = cnt > 99 ? '99+' : String(cnt);
     const fullLbl = pill.querySelector('.kub-lbl');
-    if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
+    if (fullLbl) fullLbl.textContent = t('결정 필요 ' + displayNum + '건', displayNum + ' decisions needed');
     const pillAria = cnt > 0
-     ? t('지금 결정 필요 ' + cnt + '건 보기', 'View ' + cnt + ' approvals or blockers in Overview')
-     : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
+     ? t('지금 결정 필요 ' + cnt + '건 보기', 'View ' + cnt + ' decisions needed in Overview')
+     : t('지금 결정 필요 보기', 'View decisions needed in Overview');
     pill.setAttribute('aria-label', pillAria);
     pill.title = pillAria;
    }
@@ -35493,7 +35636,12 @@ function updateCeoInboxBadge(counts) {
  const btn = $('openCeoInboxBtn');
  if (btn) btn.setAttribute('aria-label', total > 0 ? t('인박스 열기 (확인 필요 ' + total + '건)', 'Open Inbox (' + total + ' need attention)') : t('인박스 열기', 'Open Inbox'));
  if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
- if (typeof syncSimplePendingPill === 'function') syncSimplePendingPill(num(counts && counts.decide) + num(counts && counts.unblock));
+ if (counts && typeof counts.canonical_ceo_total === 'number' && Number.isFinite(counts.canonical_ceo_total)) {
+  if (typeof setSimplePendingCanonicalCount === 'function') setSimplePendingCanonicalCount(counts.canonical_ceo_total);
+  else if (typeof syncSimplePendingPill === 'function') syncSimplePendingPill(counts.canonical_ceo_total);
+ } else if (typeof syncSimplePendingPill === 'function') {
+  syncSimplePendingPill(num(counts && counts.decide) + num(counts && counts.unblock));
+ }
 }
 function syncCeoInboxText() {
  const title = $('ceoInboxTitle');
@@ -35534,12 +35682,18 @@ function syncCeoInboxText() {
 }
 function ceoInboxCounts() {
  const counts = ceoInboxState.data && ceoInboxState.data.counts ? ceoInboxState.data.counts : {};
+ const rawCanon = ceoInboxState.data && typeof ceoInboxState.data.canonical_ceo_total === 'number' && Number.isFinite(ceoInboxState.data.canonical_ceo_total)
+  ? Math.max(0, Math.floor(ceoInboxState.data.canonical_ceo_total))
+  : (typeof counts.canonical_ceo_total === 'number' && Number.isFinite(counts.canonical_ceo_total)
+   ? Math.max(0, Math.floor(counts.canonical_ceo_total))
+   : undefined);
  return {
   decide: num(counts.decide),
   unblock: num(counts.unblock),
   respond: num(counts.respond),
   activity: num(counts.activity),
   total_action: num(counts.total_action),
+  ...(rawCanon !== undefined ? { canonical_ceo_total: rawCanon } : {}),
  };
 }
 function renderCeoInboxTabs() {
@@ -57066,10 +57220,35 @@ function getUiMode() {
  } catch {}
  return 'simple';
 }
+var simplePendingCanonicalState = { count: null };
+function setSimplePendingCanonicalCount(nextCount) {
+ if (nextCount === null || nextCount === undefined) {
+  simplePendingCanonicalState.count = null;
+ } else if (typeof nextCount === 'number' && Number.isFinite(nextCount)) {
+  simplePendingCanonicalState.count = Math.max(0, Math.floor(nextCount));
+ }
+ syncSimplePendingPill();
+}
 function getSimplePendingCount(explicitCount) {
  if (typeof explicitCount === 'number' && Number.isFinite(explicitCount)) {
   return Math.max(0, Math.floor(explicitCount));
  }
+ if (typeof simplePendingCanonicalState !== 'undefined' && simplePendingCanonicalState && typeof simplePendingCanonicalState.count === 'number' && Number.isFinite(simplePendingCanonicalState.count)) {
+  return Math.max(0, Math.floor(simplePendingCanonicalState.count));
+ }
+ // Canonical CEO decisions SSOT (Issue #541): match `대표님이 지금 결정할 일` 1:1
+ if (typeof ceoInboxState !== 'undefined' && ceoInboxState && ceoInboxState.data) {
+  const rawCanon = ceoInboxState.data.canonical_ceo_total !== undefined
+   ? ceoInboxState.data.canonical_ceo_total
+   : (ceoInboxState.data.counts && ceoInboxState.data.counts.canonical_ceo_total);
+  if (typeof rawCanon === 'number' && Number.isFinite(rawCanon)) {
+   return Math.max(0, Math.floor(rawCanon));
+  }
+ }
+ if (typeof displayed !== 'undefined' && displayed && typeof displayed.ceo_decisions_count === 'number' && Number.isFinite(displayed.ceo_decisions_count)) {
+  return Math.max(0, Math.floor(displayed.ceo_decisions_count));
+ }
+ // Backward-compatible legacy fallback ONLY when canonical_ceo_total is absent
  const c = typeof ceoInboxState !== 'undefined' && ceoInboxState && ceoInboxState.data && ceoInboxState.data.counts
   ? ceoInboxState.data.counts
   : null;
@@ -57086,12 +57265,12 @@ function syncSimplePendingPill(explicitCount) {
  pill.hidden = !show;
  const displayNum = count > 99 ? '99+' : String(count);
  const fullLbl = $('simplePendingPillLabel');
- if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
+ if (fullLbl) fullLbl.textContent = t('결정 필요 ' + displayNum + '건', displayNum + ' decisions needed');
  const shortLbl = $('simplePendingPillShort');
  if (shortLbl) shortLbl.textContent = displayNum;
  const aria = count > 0
-  ? t('지금 결정 필요 ' + count + '건 보기', 'View ' + count + ' approvals or blockers in Overview')
-  : t('지금 결정 필요 보기', 'View approvals or blockers in Overview');
+  ? t('지금 결정 필요 ' + count + '건 보기', 'View ' + count + ' decisions needed in Overview')
+  : t('지금 결정 필요 보기', 'View decisions needed in Overview');
  pill.setAttribute('aria-label', aria);
  pill.title = aria;
 }

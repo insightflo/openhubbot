@@ -935,7 +935,12 @@ function updateCeoInboxBadge(counts) {
  const btn = $('openCeoInboxBtn');
  if (btn) btn.setAttribute('aria-label', total > 0 ? t('인박스 열기 (확인 필요 ' + total + '건)', 'Open Inbox (' + total + ' need attention)') : t('인박스 열기', 'Open Inbox'));
  if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
- if (typeof syncSimplePendingPill === 'function') syncSimplePendingPill(num(counts && counts.decide) + num(counts && counts.unblock));
+ if (counts && typeof counts.canonical_ceo_total === 'number' && Number.isFinite(counts.canonical_ceo_total)) {
+  if (typeof setSimplePendingCanonicalCount === 'function') setSimplePendingCanonicalCount(counts.canonical_ceo_total);
+  else if (typeof syncSimplePendingPill === 'function') syncSimplePendingPill(counts.canonical_ceo_total);
+ } else if (typeof syncSimplePendingPill === 'function') {
+  syncSimplePendingPill(num(counts && counts.decide) + num(counts && counts.unblock));
+ }
 }
 function syncCeoInboxText() {
  const title = $('ceoInboxTitle');
@@ -976,12 +981,18 @@ function syncCeoInboxText() {
 }
 function ceoInboxCounts() {
  const counts = ceoInboxState.data && ceoInboxState.data.counts ? ceoInboxState.data.counts : {};
+ const rawCanon = ceoInboxState.data && typeof ceoInboxState.data.canonical_ceo_total === 'number' && Number.isFinite(ceoInboxState.data.canonical_ceo_total)
+  ? Math.max(0, Math.floor(ceoInboxState.data.canonical_ceo_total))
+  : (typeof counts.canonical_ceo_total === 'number' && Number.isFinite(counts.canonical_ceo_total)
+   ? Math.max(0, Math.floor(counts.canonical_ceo_total))
+   : undefined);
  return {
   decide: num(counts.decide),
   unblock: num(counts.unblock),
   respond: num(counts.respond),
   activity: num(counts.activity),
   total_action: num(counts.total_action),
+  ...(rawCanon !== undefined ? { canonical_ceo_total: rawCanon } : {}),
  };
 }
 function renderCeoInboxTabs() {
