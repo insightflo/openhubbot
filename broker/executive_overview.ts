@@ -183,6 +183,16 @@ export interface ExecutiveOverviewDeps {
     silent_routine_count?: number;
     actionable_total?: number;
     oldest_action_at?: string | null;
+    oldest_action_item?: {
+      message_id: number;
+      room_id: string | null;
+      raw_room_id?: string | null;
+      from_id: string;
+      from_label: string;
+      to_id?: string;
+      sent_at: string;
+      preview: string;
+    } | null;
     human_peer_id: string | null;
   };
   getBotDeliverySummary: () => {
@@ -190,6 +200,33 @@ export interface ExecutiveOverviewDeps {
     online_bot_stuck_total: number;
     offline_bot_queued_total: number;
     oldest_online_stuck_at?: string | null;
+    oldest_online_stuck_item?: {
+      message_id: number;
+      room_id: string | null;
+      raw_room_id?: string | null;
+      from_id: string;
+      from_label: string;
+      to_id?: string;
+      to_label?: string;
+      sent_at: string;
+      preview: string;
+    } | null;
+    reconciliation?: {
+      read_only: true;
+      fresh_grace_sec: number;
+      counts: {
+        actionable_pending: number;
+        offline_waiting: number;
+        delivery_ack_unknown: number;
+        resolved_or_informational: number;
+      };
+      ids_by_class: {
+        actionable_pending: number[];
+        offline_waiting: number[];
+        delivery_ack_unknown: number[];
+        resolved_or_informational: number[];
+      };
+    };
     orphan_total: number;
   };
   getCanonicalDecisionsSummary?: () => CanonicalDecisionsSummary;
@@ -1270,11 +1307,13 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     let waitingNowBots = 0;
     let idleNowBots = 0;
     let offlineBots = 0;
+    const workingBotIds: string[] = [];
     for (const bot of workerPeers) {
       if (bot.status !== "online") {
         offlineBots += 1;
       } else if (bot.activity === "working") {
         workingNowBots += 1;
+        workingBotIds.push(bot.id);
       } else if (bot.activity === "waiting") {
         waitingNowBots += 1;
       } else {
@@ -1299,7 +1338,58 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     ).get(last24hIso, snapshotAtIso) as { n: number } | null;
     const delayedOrFailedCount = Number(delayedFailedSchedRow?.n ?? 0) || 0;
 
-    const adapterErrorCount = workerPeers.filter((p) => p.backend_status === "degraded").length;
+    let delayedOrFailedItems: Array<{
+      id: number;
+      title: string;
+      status: string;
+      scheduled_at: string | null;
+      bot_id: string | null;
+      bot_label: string;
+      last_wakeup_skip_reason: string | null;
+    }> = [];
+    try {
+      const schedRows = db.query(
+        `SELECT id, title, status, scheduled_at, bot_id, last_wakeup_skip_reason
+         FROM bot_schedules
+         WHERE updated_at >= ?
+           AND (
+             status IN ('hold', 'deferred')
+             OR (last_wakeup_skip_reason IS NOT NULL AND last_wakeup_skip_reason != '')
+             OR (status = 'pending' AND scheduled_at < ?)
+           )
+         ORDER BY scheduled_at ASC, id ASC
+         LIMIT 50`,
+      ).all(last24hIso, snapshotAtIso) as Array<{
+        id: number;
+        title: string | null;
+        status: string | null;
+        scheduled_at: string | null;
+        bot_id: string | null;
+        last_wakeup_skip_reason: string | null;
+      }>;
+      delayedOrFailedItems = schedRows.map((s) => ({
+        id: Number(s.id),
+        title: String(s.title ?? `일정 #${s.id}`),
+        status: String(s.status ?? "pending"),
+        scheduled_at: s.scheduled_at ?? null,
+        bot_id: s.bot_id ?? null,
+        bot_label: s.bot_id ? (peerLabelMap.get(s.bot_id) ?? s.bot_id) : "",
+        last_wakeup_skip_reason: s.last_wakeup_skip_reason ?? null,
+      }));
+    } catch {
+      delayedOrFailedItems = [];
+    }
+
+    const degradedBotList = workerPeers
+      .filter((p) => p.backend_status === "degraded")
+      .map((p) => ({
+        id: p.id,
+        label: peerLabelMap.get(p.id) ?? p.id,
+        status: p.status,
+        backend_status: p.backend_status ?? "degraded",
+        backend_error: p.backend_error ?? null,
+      }));
+    const adapterErrorCount = degradedBotList.length;
 
     const hasDeliveryStateCol = (() => {
       try {
@@ -1333,22 +1423,145 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
          AND (started_at >= ? OR (done_at != '' AND done_at >= ?))`,
     ).get(last7dIso, last7dIso) as { total: number; completed: number } | null;
 
-    const waitCandidates: Array<{ source: "approval" | "bot_stuck" | "human_action"; at: string; ms: number }> = [];
-    for (const appr of pendingApprovals) {
-      const ms = Date.parse(appr.created_at);
-      if (Number.isFinite(ms)) waitCandidates.push({ source: "approval", at: appr.created_at, ms });
+    const canonicalSummary = deps.getCanonicalDecisionsSummary?.() ?? null;
+
+    interface OldestWaitCandidate {
+      source: "approval" | "decision" | "bot_stuck" | "human_action";
+      source_kind: string;
+      source_id: string;
+      decision_id: string | null;
+      approval_id: number | null;
+      task_id: number | null;
+      room_id: string | null;
+      message_id: number | null;
+      bot_id: string | null;
+      title: string;
+      at: string;
+      ms: number;
+      wait_ms: number;
+    }
+
+    const waitCandidates: OldestWaitCandidate[] = [];
+    const seenDecisionWaitKeys = new Set<string>();
+    if (canonicalSummary && Array.isArray(canonicalSummary.ceo_items)) {
+      for (const item of canonicalSummary.ceo_items) {
+        const at = String(item.created_at ?? "").trim();
+        const ms = Date.parse(at);
+        if (!Number.isFinite(ms)) continue;
+        const sk = String(item.source_kind ?? "decision");
+        const sid = String(item.source_id ?? item.id ?? "");
+        const dedupKey = `${sk}:${sid}`;
+        if (seenDecisionWaitKeys.has(dedupKey)) continue;
+        seenDecisionWaitKeys.add(dedupKey);
+        const approvalId = sk === "approval"
+          ? Number(item.source_id) || null
+          : (item.linked_approval_id != null ? Number(item.linked_approval_id) || null : null);
+        const taskId = sk === "task_review"
+          ? Number(item.source_id) || null
+          : (item.task_id != null ? Number(item.task_id) || null : null);
+        waitCandidates.push({
+          source: sk === "approval" ? "approval" : "decision",
+          source_kind: sk,
+          source_id: sid,
+          decision_id: String(item.id || dedupKey),
+          approval_id: approvalId,
+          task_id: taskId,
+          room_id: item.room_id ?? null,
+          message_id: item.shown_message_id != null ? Number(item.shown_message_id) || null : null,
+          bot_id: item.bot_id ?? null,
+          title: String(item.title ?? ""),
+          at,
+          ms,
+          wait_ms: Math.max(0, winEndMs - ms),
+        });
+      }
+    } else {
+      for (const appr of pendingApprovals) {
+        const ms = Date.parse(appr.created_at);
+        if (Number.isFinite(ms)) {
+          waitCandidates.push({
+            source: "approval",
+            source_kind: "approval",
+            source_id: String(appr.id),
+            decision_id: `approval:${appr.id}`,
+            approval_id: Number(appr.id),
+            task_id: null,
+            room_id: appr.room_id ?? null,
+            message_id: null,
+            bot_id: appr.requester_id ?? null,
+            title: String(appr.title ?? ""),
+            at: appr.created_at,
+            ms,
+            wait_ms: Math.max(0, winEndMs - ms),
+          });
+        }
+      }
     }
     if (botQueue.online_bot_stuck_total > 0 && botQueue.oldest_online_stuck_at) {
-      const ms = Date.parse(botQueue.oldest_online_stuck_at);
-      if (Number.isFinite(ms)) waitCandidates.push({ source: "bot_stuck", at: botQueue.oldest_online_stuck_at, ms });
+      const item = botQueue.oldest_online_stuck_item ?? null;
+      const at = item?.sent_at || botQueue.oldest_online_stuck_at;
+      const ms = Date.parse(at);
+      if (Number.isFinite(ms)) {
+        waitCandidates.push({
+          source: "bot_stuck",
+          source_kind: "bot_delivery",
+          source_id: item ? String(item.message_id) : at,
+          decision_id: null,
+          approval_id: null,
+          task_id: null,
+          room_id: item?.room_id ?? (item?.to_id ? `direct:${item.to_id}` : null),
+          message_id: item ? Number(item.message_id) : null,
+          bot_id: item?.to_id ?? null,
+          title: item?.preview ?? "",
+          at,
+          ms,
+          wait_ms: Math.max(0, winEndMs - ms),
+        });
+      }
     }
     if (humanQueue.action_count > 0 && humanQueue.oldest_action_at) {
-      const ms = Date.parse(humanQueue.oldest_action_at);
-      if (Number.isFinite(ms)) waitCandidates.push({ source: "human_action", at: humanQueue.oldest_action_at, ms });
+      const item = humanQueue.oldest_action_item ?? null;
+      const at = item?.sent_at || humanQueue.oldest_action_at;
+      const ms = Date.parse(at);
+      if (Number.isFinite(ms)) {
+        waitCandidates.push({
+          source: "human_action",
+          source_kind: "human_unread",
+          source_id: item ? String(item.message_id) : at,
+          decision_id: null,
+          approval_id: null,
+          task_id: null,
+          room_id: item?.room_id ?? (item?.from_id ? `direct:${item.from_id}` : null),
+          message_id: item ? Number(item.message_id) : null,
+          bot_id: item?.from_id ?? null,
+          title: item?.preview ?? "",
+          at,
+          ms,
+          wait_ms: Math.max(0, winEndMs - ms),
+        });
+      }
     }
-    waitCandidates.sort((a, b) => a.ms - b.ms);
+    // Deterministic tie-breaker: longest wait first (earliest ms), then source_kind ASC, then source_id ASC.
+    waitCandidates.sort((a, b) =>
+      (b.wait_ms - a.wait_ms)
+      || (a.ms - b.ms)
+      || a.source_kind.localeCompare(b.source_kind)
+      || String(a.source_id).localeCompare(String(b.source_id)),
+    );
     const oldestWait = waitCandidates[0] ?? null;
     const oldestPendingWaitMin = oldestWait ? Math.max(0, Math.floor((winEndMs - oldestWait.ms) / 60_000)) : 0;
+    const botReconCounts = botQueue.reconciliation?.counts ?? {
+      actionable_pending: botQueue.online_bot_stuck_total,
+      offline_waiting: botQueue.offline_bot_queued_total,
+      delivery_ack_unknown: 0,
+      resolved_or_informational: Math.max(0, botQueue.total - botQueue.online_bot_stuck_total - botQueue.offline_bot_queued_total),
+    };
+    const botReconIds = botQueue.reconciliation?.ids_by_class ?? {
+      actionable_pending: [],
+      offline_waiting: [],
+      delivery_ack_unknown: [],
+      resolved_or_informational: [],
+    };
     const humanSilentTotal = Number(humanQueue.silent_routine_count ?? 0) || 0;
     const humanActionableTotal = humanQueue.actionable_total ?? Math.max(0, humanQueue.total - humanSilentTotal);
 
@@ -1424,6 +1637,10 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
           total: bTotal,
           online_count: bOnline,
           offline_count: bOffline,
+          actionable_pending_count: botReconCounts.actionable_pending,
+          offline_waiting_count: botReconCounts.offline_waiting,
+          delivery_ack_unknown_count: botReconCounts.delivery_ack_unknown,
+          resolved_or_informational_count: botReconCounts.resolved_or_informational,
           buckets: QUEUE_AGE_BUCKETS.map((b) => ({
             key: b.key,
             label: b.label,
@@ -1443,29 +1660,59 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
       snapshot: {
         at: snapshotAtIso,
         working_now_bots: workingNowBots,
+        working_bot_ids: workingBotIds,
         waiting_now_bots: waitingNowBots,
         idle_now_bots: idleNowBots,
         offline_bots: offlineBots,
+        degraded_bot_ids: [...degradedBotIds],
+        degraded_bots: degradedBotList,
         human_unread_total: humanQueue.total,
         human_action_total: humanQueue.action_count,
         human_silent_routine_total: humanSilentTotal,
         human_actionable_total: humanActionableTotal,
         bot_delivery_total: botQueue.total,
         bot_online_stuck_total: botQueue.online_bot_stuck_total,
+        bot_actionable_pending_total: botReconCounts.actionable_pending,
+        bot_offline_waiting_total: botReconCounts.offline_waiting,
+        bot_delivery_ack_unknown_total: botReconCounts.delivery_ack_unknown,
+        bot_resolved_or_informational_total: botReconCounts.resolved_or_informational,
+        bot_reconciliation_counts: botReconCounts,
+        bot_reconciliation_ids: botReconIds,
         orphan_total: botQueue.orphan_total,
         oldest_pending_wait_min: oldestPendingWaitMin,
         oldest_pending_wait_source: oldestWait?.source ?? null,
         oldest_pending_wait_at: oldestWait?.at ?? null,
+        oldest_wait: oldestWait ? {
+          source: oldestWait.source,
+          source_kind: oldestWait.source_kind,
+          source_id: oldestWait.source_id,
+          decision_id: oldestWait.decision_id,
+          approval_id: oldestWait.approval_id,
+          task_id: oldestWait.task_id,
+          room_id: oldestWait.room_id,
+          message_id: oldestWait.message_id,
+          bot_id: oldestWait.bot_id,
+          label: oldestWait.title,
+          title: oldestWait.title,
+          at: oldestWait.at,
+          ms: oldestWait.ms,
+          wait_min: oldestPendingWaitMin,
+        } : null,
         next_schedules_count: nextSchedulesCount,
         company_mode: compView.mode,
         missing_reviews_count: missingReviewsCount,
         missing_measures_count: missingMeasuresCount,
         open_incidents_count: openIncidents.length,
+        open_incidents: openIncidents.slice(0, 50),
       },
       last_24h: {
         window_hours: 24,
         delayed_or_failed_count: delayedOrFailedCount,
+        delayed_or_failed_items: delayedOrFailedItems,
         adapter_error_count: adapterErrorCount,
+        degraded_bot_ids: [...degradedBotIds],
+        degraded_bots: degradedBotList,
+        open_incidents: openIncidents.slice(0, 50),
         delivery_rate_pct: deliveryRatePct,
         delivery_total_24h: deliveryTotal24h,
         delivery_delivered_24h: deliveryDelivered24h,
@@ -1481,7 +1728,6 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     };
 
     // 7. Prioritized CEO Decisions (Canonical SSOT from ceo_decisions matching kpis.ceo_decisions 1:1!)
-    const canonicalSummary = deps.getCanonicalDecisionsSummary?.() ?? null;
     let decisions: Array<Omit<DecisionItem, "severity_rank"> & {
       owner_lane?: "ceo_decision" | "ops_issue";
       linked_ids?: string[];
@@ -1681,6 +1927,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const queuedTaskIds = kpiTaskBuckets.queued.map((t) => t.id);
     const overdueTaskIds = kpiTaskBuckets.overdue.map((t) => t.id);
     const doneInWindowTaskIds = kpiTaskBuckets.done_window.map((t) => t.id);
+    const doneConfirmedTaskIds = kpiTaskBuckets.done_window.filter((t) => t.hasCompletedAt).map((t) => t.id);
     const doneTotal = kpiTaskBuckets.done_all.length;
 
     const completionDenom = doneInWindowTaskIds.length + openTaskIds.length;
@@ -1721,6 +1968,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         queued_task_ids: queuedTaskIds,
         overdue_task_ids: overdueTaskIds,
         done_in_window_task_ids: doneInWindowTaskIds,
+        done_confirmed_task_ids: doneConfirmedTaskIds,
         completion_series: completionSeries,
       },
       ceo_decisions: canonicalSummary
@@ -1732,6 +1980,7 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
               d.source_kind === "org_case" || d.source_kind === "task_review" || d.source_kind === "business_review",
             ).length,
             operational_alerts: canonicalSummary.canonical_ops_total,
+            first_ops_decision_id: canonicalSummary.ops_items[0]?.id ?? null,
             raw_total: canonicalSummary.raw_total,
             duplicates_collapsed: canonicalSummary.duplicates_collapsed,
             linked_resolved_excluded: canonicalSummary.linked_resolved_excluded,
@@ -1745,6 +1994,9 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
               d.source_kind === "org_case" || d.source_kind === "task_review" || d.source_kind === "business_review",
             ).length,
             operational_alerts: openIncidents.length + openOrgCases.filter((c) => !c.decision).length,
+            first_ops_decision_id: openIncidents[0]
+              ? `incident:${openIncidents[0].target_key}`
+              : (openOrgCases.find((c) => !c.decision) ? `org_case:${openOrgCases.find((c) => !c.decision)!.key}` : null),
             raw_total: decisions.length + openIncidents.length + openOrgCases.filter((c) => !c.decision).length,
             duplicates_collapsed: 0,
             linked_resolved_excluded: 0,
@@ -1765,6 +2017,12 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
         human_actionable_total: humanActionableTotal,
         bot_delivery_total: botQueue.total,
         bot_online_stuck_total: botQueue.online_bot_stuck_total,
+        bot_actionable_pending_total: botReconCounts.actionable_pending,
+        bot_offline_waiting_total: botReconCounts.offline_waiting,
+        bot_delivery_ack_unknown_total: botReconCounts.delivery_ack_unknown,
+        bot_resolved_or_informational_total: botReconCounts.resolved_or_informational,
+        bot_reconciliation_counts: botReconCounts,
+        bot_reconciliation_ids: botReconIds,
         orphan_total: botQueue.orphan_total,
       },
     };
@@ -1840,6 +2098,8 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
     const rawDateKst = (searchParams.get("date_kst") ?? "").trim();
     const rawUnconfirmed = (searchParams.get("unconfirmed_completed_at") ?? "").trim().toLowerCase();
     const unconfirmedOnly = rawUnconfirmed === "1" || rawUnconfirmed === "true";
+    const rawConfirmed = (searchParams.get("confirmed_completed_at") ?? "").trim().toLowerCase();
+    const confirmedOnly = rawConfirmed === "1" || rawConfirmed === "true";
     let bucketStartMs: number | null = null;
     let bucketEndMs: number | null = null;
     if (rawDateKst) {
@@ -1950,6 +2210,8 @@ export function createExecutiveOverviewModule(deps: ExecutiveOverviewDeps) {
 
     if (unconfirmedOnly) {
       matchedTasks = matchedTasks.filter((t) => !t.hasCompletedAt);
+    } else if (confirmedOnly) {
+      matchedTasks = matchedTasks.filter((t) => t.hasCompletedAt);
     } else if (bucketStartMs !== null || bucketEndMs !== null) {
       const effStart = bucketStartMs !== null ? Math.max(cls.winStartMs, bucketStartMs) : cls.winStartMs;
       const effEnd = bucketEndMs !== null ? Math.min(cls.winEndMs, bucketEndMs) : cls.winEndMs;

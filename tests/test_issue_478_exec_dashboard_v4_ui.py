@@ -456,14 +456,15 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
         self.assertEqual(self.js("window.execV4State.window"), "30d")
 
+        # Matrix cell with 1 task opens the exact shared task inspector directly (Issue #543/#546),
+        # and closing restores Executive Home keeping 30d window intact!
         self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_dev']}:{ctx['biz_prod']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-tasks-loaded=\"true\"]')")
-        mat_txt = self.js("document.getElementById('execDetailSpace').textContent")
-        self.assertIn("제품개발", mat_txt)
-        self.assertIn("AI 협업 제품", mat_txt)
-        self.assertIn("v4 대시보드 출시 검증", mat_txt)
-        self.js("document.getElementById('execDetailBackBtn').click()")
-        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
+        self._wait_js_cls("!document.getElementById('taskInspectorDrawer').hidden && document.getElementById('taskInspectorTitle').value.includes('v4 대시보드 출시 검증')")
+        rect = json.loads(self.js("JSON.stringify(document.getElementById('taskInspectorDrawer').getBoundingClientRect())"))
+        self.assertGreater(rect["width"], 0)
+        self.assertGreater(rect["height"], 0)
+        self.js("document.getElementById('taskInspectorClose').click()")
+        self._wait_js_cls("document.getElementById('taskInspectorDrawer').hidden")
         self.assertEqual(self.js("window.execV4State.window"), "30d")
 
         # 6. Human Unread Full-Width Detail: confirmation modal does NOT mutate on 1st click, preserves bot queue & approvals
@@ -495,7 +496,10 @@ class ExecDashboardV4LiveChromeTests(live.BoardTopicColorLiveChromeTests):
 
         # 7. Bot Delivery Full-Width Detail: strictly separated from humans & orphans, confirmation modal retry
         self.js("document.getElementById('execOpsBotDelivery').click()")
-        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.getElementById('execDetailSpace').textContent.includes('대기봇')")
+        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace button[data-bot-class=\"offline_waiting\"]')")
+        # Issue #544: offline bot rows live honestly under offline_waiting (never lumped into actionable_pending)
+        self.js("document.querySelector('#execDetailSpace button[data-bot-class=\"offline_waiting\"]').click()")
+        self._wait_js_cls(f"document.getElementById('execDetailSpace').textContent.includes('대기봇') && !!document.querySelector('#execDetailSpace button[data-retry-bot-id=\"{ctx['bot_off']}\"]')")
         bot_detail_txt = self.js("document.getElementById('execDetailSpace').textContent")
         self.assertIn("레거시", bot_detail_txt)
         self.js(f"document.querySelector('#execDetailSpace button[data-retry-bot-id=\"{ctx['bot_off']}\"]').click()")

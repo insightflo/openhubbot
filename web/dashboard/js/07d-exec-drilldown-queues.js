@@ -10,18 +10,18 @@ var execDrawersState = {
  activeDrawer: null,
  returnFocus: null,
  drilldown: {
-  kind: '', payload: null, taskFilter: 'all', focusSection: '', unlinkedCategory: 'all', pageLimit: 100,
-  bucketStart: '', bucketEnd: '', bucketLabel: '', dateKst: '', unconfirmedCompletedAt: false,
+  kind: '', payload: null, taskFilter: 'all', focusSection: '', focusTaskId: null, focusBotId: '', botFilter: '', unlinkedCategory: 'all', pageLimit: 100,
+  bucketStart: '', bucketEnd: '', bucketLabel: '', dateKst: '', unconfirmedCompletedAt: false, confirmedCompletedAt: false,
   searchQuery: '', sortKey: 'default', cache: new Map(),
   tasks: { key: '', items: [], taskIds: [], total: 0, offset: 0, limit: 100, hasMore: false, loading: false, loadingMore: false, error: '', fallbackUsed: false, seq: 0, inFlightKey: '', driftResets: 0 },
  },
  human: {
-  kind: 'all', roomId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
+  kind: 'all', roomId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, focusMessageId: null, autoFocusSingle: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   data: null, items: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: '', status: '', statusTone: '',
   selectedIds: new Set(), pendingConfirm: null, busy: false, seq: 0,
  },
  bot: {
-  statusFilter: 'all', botId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, focusOrphans: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
+  statusFilter: 'all', botId: '', ageBucket: '', ageAsOf: '', expectedBucketCount: null, focusOrphans: false, focusMessageId: null, autoFocusSingle: false, searchQuery: '', sortDir: 'newest', pageLimit: 50, offset: 0,
   orphanPageLimit: 15, orphanOffset: 0, data: null, items: [], filteredTotal: 0, hasMore: false, loading: false, loadingMore: false,
   orphans: [], orphanTotal: 0, orphanFilteredTotal: 0, orphanHasMore: false, orphanLoadingMore: false,
   quarantined: [], quarantinedTotal: 0, quarantinedFilteredTotal: 0,
@@ -153,11 +153,151 @@ function execOpenRoomAtMessageSafe(roomId, messageId, questionId, decisionId) {
 
 function execOpenTaskSafe(taskId, triggerEl) {
  const tid = Number(taskId);
- if (!Number.isInteger(tid) || tid <= 0) return;
+ if (!Number.isInteger(tid) || tid <= 0) {
+  const msg = execT('유효하지 않은 업무 번호입니다.', 'Invalid task ID.');
+  if (typeof showToast === 'function') showToast(msg, 'error');
+  if (typeof status === 'function') status('globalError', msg);
+  return false;
+ }
  closeAllExecDrawers(false);
- if (typeof openTaskInspector === 'function') openTaskInspector(tid, triggerEl || null);
- else if (typeof focusBoardTask === 'function') focusBoardTask(tid, true);
- else if (typeof setBoardMode === 'function') setBoardMode(true);
+ if (typeof openTaskInspector === 'function') return openTaskInspector(tid, triggerEl || null);
+ if (typeof focusBoardTask === 'function') { focusBoardTask(tid, true); return true; }
+ if (typeof setBoardMode === 'function') { setBoardMode(true); return true; }
+ return false;
+}
+
+async function execOpenScheduleSafe(scheduleId, triggerEl) {
+ const sid = Number(scheduleId);
+ if (!Number.isInteger(sid) || sid <= 0) return false;
+ if (typeof api !== 'function') return false;
+ try {
+  const resp = await api('/api/schedules/' + encodeURIComponent(String(sid)));
+  const sched = resp && resp.schedule && Number(resp.schedule.id) === sid ? resp.schedule : null;
+  if (!sched) {
+   const msg = execT('일정 #' + sid + '을(를) 찾을 수 없습니다.', 'Schedule #' + sid + ' was not found.');
+   if (typeof showToast === 'function') showToast(msg, 'warn');
+   if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+   return false;
+  }
+  if (typeof upsertScheduleRouteRow === 'function') upsertScheduleRouteRow(sched);
+  if (typeof openScheduleInspector === 'function') {
+   if (typeof closeExecDetailWorkspace === 'function' && typeof execDetailState !== 'undefined' && execDetailState && execDetailState.open) {
+    closeExecDetailWorkspace({ restoreHome: false, syncHistory: 'none', restoreFocus: false, skipSurfaceSync: true });
+   }
+   if (typeof setScheduleMode === 'function') setScheduleMode(true, false);
+   openScheduleInspector(sched, triggerEl || null);
+   return true;
+  }
+ } catch (err) {
+  const msg = execT('일정 #' + sid + '을(를) 불러오지 못했습니다.', 'Failed to load schedule #' + sid + '.');
+  if (typeof showToast === 'function') showToast(msg, 'warn');
+  if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+ }
+ return false;
+}
+
+function execNotifyAlreadyResolvedAndRefresh(reasonText) {
+ const detail = execStr(reasonText).trim();
+ const msg = detail
+  ? execT('이미 해소된 항목입니다 (' + detail + '). 최신 대기 현황을 다시 집계합니다.', 'Already resolved (' + detail + '). Refreshing latest wait status.')
+  : execT('이미 해소된 항목입니다. 최신 대기 현황을 다시 집계합니다.', 'Already resolved. Refreshing latest wait status.');
+ if (typeof status === 'function') status('globalError', msg);
+ if (typeof showToast === 'function') showToast(msg, 'warn');
+ if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+ if (typeof refresh === 'function') void refresh();
+}
+
+async function execOpenOldestWaitTarget(oldestWait, triggerEl) {
+ const trig = triggerEl || document.activeElement;
+ if (!oldestWait || typeof oldestWait !== 'object') {
+  const msg = execT('현재 대기 중인 미처리 항목이 없습니다.', 'No pending wait items right now.');
+  if (typeof showToast === 'function') showToast(msg, 'success');
+  if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+  return;
+ }
+ const srcKind = execStr(oldestWait.source_kind).trim();
+ const decId = execStr(oldestWait.decision_id).trim();
+ const msgId = oldestWait.message_id != null ? Number(oldestWait.message_id) : null;
+
+ // 1. Canonical decision target (approval, person_question, task_review, org_case, incident)
+ if (decId) {
+  if (typeof api === 'function') {
+   try {
+    const res = await api('/api/executive-overview/decisions/' + encodeURIComponent(decId));
+    const st = execStr(res && ((res.fence && res.fence.state) || res.status)).toLowerCase();
+    const canDecide = res && res.fence ? res.fence.can_decide !== false : true;
+    const isResolved = !res || !res.ok || !canDecide || (st && !['open', 'new', 'pending', 'review', 'person', 'needs_decision'].includes(st));
+    if (isResolved) {
+     const reasonMap = { done: execT('완료됨', 'done'), approved: execT('승인됨', 'approved'), rejected: execT('반려됨', 'rejected'), answered: execT('답변 완료', 'answered'), closed: execT('종결됨', 'closed'), cancelled: execT('취소됨', 'cancelled'), resolved: execT('해소됨', 'resolved') };
+     execNotifyAlreadyResolvedAndRefresh(reasonMap[st] || st || execT('종결됨', 'resolved'));
+     return;
+    }
+   } catch (err) {
+    const httpSt = err && Number(err.status);
+    if (httpSt === 404 || httpSt === 410) {
+     execNotifyAlreadyResolvedAndRefresh(execT('대상 종결 또는 삭제됨', 'closed or removed'));
+     return;
+    }
+   }
+  }
+  if (typeof openExecDecisionDetail === 'function') {
+   openExecDecisionDetail(decId, trig);
+   return;
+  }
+ }
+
+ // 2. Bot delivery queue target (exact message_id in actionable_pending)
+ if (srcKind === 'bot_delivery' || oldestWait.source === 'bot_stuck') {
+  if (Number.isInteger(msgId) && msgId > 0 && typeof api === 'function') {
+   try {
+    const qs = new URLSearchParams({ status: 'actionable_pending', limit: '200', offset: '0' });
+    if (oldestWait.bot_id) qs.set('bot_id', execStr(oldestWait.bot_id));
+    const res = await api('/api/queues/bot-delivery?' + qs.toString());
+    const ids = Array.isArray(res && res.ids) ? res.ids.map(Number) : [];
+    if (!ids.includes(msgId)) {
+     execNotifyAlreadyResolvedAndRefresh(execT('전달 완료 또는 종결됨', 'delivered or reconciled'));
+     return;
+    }
+   } catch {}
+  }
+  if (typeof openExecBotDeliveryDrawer === 'function') {
+   openExecBotDeliveryDrawer({
+    status: 'actionable_pending',
+    botId: execStr(oldestWait.bot_id),
+    focusMessageId: Number.isInteger(msgId) && msgId > 0 ? msgId : null,
+   }, trig);
+   return;
+  }
+ }
+
+ // 3. Human action-pending queue target (exact message_id)
+ if (srcKind === 'human_unread' || oldestWait.source === 'human_action') {
+  if (Number.isInteger(msgId) && msgId > 0 && typeof api === 'function') {
+   try {
+    const qs = new URLSearchParams({ kind: 'action', limit: '200', offset: '0' });
+    if (oldestWait.room_id) qs.set('room_id', execStr(oldestWait.room_id));
+    const res = await api('/api/queues/human-unread?' + qs.toString());
+    const items = Array.isArray(res && res.items) ? res.items : [];
+    const found = items.some(it => Number(it && it.message_id) === msgId);
+    if (!found && (!res || !res.has_more)) {
+     execNotifyAlreadyResolvedAndRefresh(execT('읽음 확인 완료', 'acknowledged'));
+     return;
+    }
+   } catch {}
+  }
+  if (typeof openExecHumanUnreadDrawer === 'function') {
+   openExecHumanUnreadDrawer({
+    kind: 'action',
+    roomId: execStr(oldestWait.room_id),
+    focusMessageId: Number.isInteger(msgId) && msgId > 0 ? msgId : null,
+   }, trig);
+   return;
+  }
+ }
+
+ if (typeof openExecDecisionList === 'function') {
+  openExecDecisionList({ lane: 'ceo', dedup: true, status: 'open' }, trig);
+ }
 }
 
 function execInspectBotSafe(peerId) {
@@ -213,8 +353,13 @@ function execHandleDecisionAction(dec, triggerEl) {
    return;
   }
  }
- if (sk === 'task_review' && dec.task_id != null) {
-  const tid = Number(dec.task_id);
+ if (sk === 'task_review' && (dec.id || dec.task_id != null)) {
+  const decId = execStr(dec.id || (dec.task_id != null ? ('task_review:' + dec.task_id) : '')).trim();
+  if (decId && typeof openExecDecisionDetail === 'function') {
+   openExecDecisionDetail(decId, trig);
+   return;
+  }
+  const tid = Number(dec.task_id != null ? dec.task_id : dec.source_id);
   const tk = execAllSnapshotTasks().find(t => t && Number(t.id) === tid) || { id: tid, title: dec.title, description: dec.detail, room_id: dec.room_id };
   if (typeof openReviewDecisionModal === 'function') {
    openReviewDecisionModal({ kind: 'review_task', taskId: tid, task: tk, title: dec.title, detail: dec.detail }, trig);
@@ -311,9 +456,13 @@ function execBuildDrilldownTaskParams() {
   const kt = ctx.kpiTasks || {};
   const fb = { open: kt.open_task_ids, in_progress: kt.in_progress_task_ids, review: kt.review_task_ids, queued: kt.queued_task_ids, overdue: kt.overdue_task_ids, done_window: kt.done_in_window_task_ids };
   const isUnconfirmed = tf === 'done_window' && Boolean(dd.unconfirmedCompletedAt);
-  const hasBucket = !isUnconfirmed && tf === 'done_window' && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const isConfirmed = !isUnconfirmed && tf === 'done_window' && Boolean(dd.confirmedCompletedAt);
+  const hasBucket = !isUnconfirmed && !isConfirmed && tf === 'done_window' && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
   const unconfirmedIds = isUnconfirmed && kt.completion_series && Array.isArray(kt.completion_series.unconfirmed_task_ids)
    ? kt.completion_series.unconfirmed_task_ids
+   : null;
+  const confirmedIds = isConfirmed && Array.isArray(kt.done_confirmed_task_ids)
+   ? kt.done_confirmed_task_ids
    : null;
   const bucketIds = hasBucket && dd.payload && Array.isArray(dd.payload.bucketTaskIds) ? dd.payload.bucketTaskIds : null;
   return {
@@ -321,18 +470,19 @@ function execBuildDrilldownTaskParams() {
    scope: 'kpi_tasks',
    task_filter: tf,
    unconfirmed_completed_at: isUnconfirmed,
+   confirmed_completed_at: isConfirmed,
    bucket_start: hasBucket ? execStr(dd.bucketStart) : '',
    bucket_end: hasBucket ? execStr(dd.bucketEnd) : '',
    date_kst: hasBucket ? execStr(dd.dateKst) : '',
    limit,
-   fallbackIds: unconfirmedIds !== null ? unconfirmedIds : (bucketIds !== null ? bucketIds : (Array.isArray(fb[tf]) ? fb[tf] : [])),
+   fallbackIds: unconfirmedIds !== null ? unconfirmedIds : (confirmedIds !== null ? confirmedIds : (bucketIds !== null ? bucketIds : (Array.isArray(fb[tf]) ? fb[tf] : []))),
   };
  }
  return null;
 }
 
 function execDrilldownCacheKey(p) {
- return [p.window || '7d', p.scope || '', p.org_id != null ? String(p.org_id) : '', p.business_id != null ? String(p.business_id) : '', p.unlinked_category || '', p.task_filter || '', p.unconfirmed_completed_at ? 'u1' : '', p.bucket_start || '', p.bucket_end || '', p.date_kst || '', String(p.limit || 100)].join('|');
+ return [p.window || '7d', p.scope || '', p.org_id != null ? String(p.org_id) : '', p.business_id != null ? String(p.business_id) : '', p.unlinked_category || '', p.task_filter || '', p.unconfirmed_completed_at ? 'u1' : '', p.confirmed_completed_at ? 'c1' : '', p.bucket_start || '', p.bucket_end || '', p.date_kst || '', String(p.limit || 100)].join('|');
 }
 
 function execBuildDrilldownFallbackItems(ids) {
@@ -436,6 +586,7 @@ async function fetchExecDrilldownTasks(params, append, _driftResetDepth) {
   if (params.unlinked_category) qs.set('unlinked_category', params.unlinked_category);
   if (params.task_filter) qs.set('task_filter', params.task_filter);
   if (params.unconfirmed_completed_at) qs.set('unconfirmed_completed_at', '1');
+  if (params.confirmed_completed_at) qs.set('confirmed_completed_at', '1');
   if (params.bucket_start) qs.set('bucket_start', params.bucket_start);
   if (params.bucket_end) qs.set('bucket_end', params.bucket_end);
   if (params.date_kst && !params.bucket_start && !params.bucket_end) qs.set('date_kst', params.date_kst);
@@ -493,6 +644,7 @@ async function fetchExecDrilldownTasks(params, append, _driftResetDepth) {
    st.loadingMore = false;
    st.inFlightKey = '';
    renderExecDrilldownDrawer();
+   if (typeof execDwApplyFocusSectionAndTarget === 'function') execDwApplyFocusSectionAndTarget();
   }
  }
 }
@@ -542,6 +694,18 @@ async function loadExecHumanUnread(optsOrAppend) {
   st.total = execNum(res && res.total != null ? res.total : st.items.length);
   st.hasMore = Boolean(res && res.has_more && (append ? st.items.length < st.total : (st.offset + st.items.length) < st.total));
   st.error = '';
+  if (!append && st.focusMessageId && !st.items.some(it => Number(it.message_id) === Number(st.focusMessageId)) && !execStr(st.searchQuery).trim()) {
+   const targetId = Number(st.focusMessageId);
+   const qsOne = new URLSearchParams({ kind: st.kind || 'all', limit: '50', offset: '0', q: '#' + targetId });
+   if (st.roomId) qsOne.set('room_id', st.roomId);
+   try {
+    const resOne = await api('/api/queues/human-unread?' + qsOne.toString());
+    if (reqSeq === st.seq && Array.isArray(resOne && resOne.items)) {
+     const hit = resOne.items.find(it => Number(it.message_id) === targetId);
+     if (hit) st.items = [hit, ...st.items.filter(it => Number(it.message_id) !== targetId)];
+    }
+   } catch {}
+  }
   const present = new Set(st.items.map(it => Number(it.message_id)));
   for (const id of [...st.selectedIds]) if (!present.has(id)) st.selectedIds.delete(id);
  } catch (err) {
@@ -552,6 +716,7 @@ async function loadExecHumanUnread(optsOrAppend) {
    st.loading = false;
    st.loadingMore = false;
    renderExecHumanUnreadDrawer();
+   if (typeof execDwApplyFocusSectionAndTarget === 'function') execDwApplyFocusSectionAndTarget();
   }
  }
 }
@@ -634,6 +799,20 @@ async function loadExecBotDelivery(optsOrAppend) {
   st.filteredTotal = execNum(res && res.filtered_total != null ? res.filtered_total : st.items.length);
   st.hasMore = Boolean(res && res.has_more && (append ? st.items.length < st.filteredTotal : (st.offset + st.items.length) < st.filteredTotal));
   st.error = '';
+  if (!append && st.focusMessageId && !st.items.some(it => Number(it.message_id) === Number(st.focusMessageId))) {
+   const targetId = Number(st.focusMessageId);
+   const allIds = Array.isArray(res && res.ids) ? res.ids.map(Number) : [];
+   const idx = allIds.indexOf(targetId);
+   if (idx >= 0) {
+    const pageOffset = Math.floor(idx / limit) * limit;
+    if (pageOffset !== st.offset) {
+     st.offset = pageOffset;
+     st.loading = false;
+     await loadExecBotDelivery({ offset: pageOffset, orphanOffset: st.orphanOffset });
+     return;
+    }
+   }
+  }
  } catch (err) {
   if (reqSeq !== st.seq) return;
   st.error = (err && err.message) ? String(err.message) : execT('봇 전달 대기 큐를 불러오지 못했습니다.', 'Failed to load bot delivery queue.');
@@ -642,6 +821,7 @@ async function loadExecBotDelivery(optsOrAppend) {
    st.loading = false;
    st.loadingMore = false;
    renderExecBotDeliveryDrawer();
+   if (typeof execDwApplyFocusSectionAndTarget === 'function') execDwApplyFocusSectionAndTarget();
   }
  }
 }
@@ -852,6 +1032,9 @@ if (typeof window !== 'undefined') {
  window.openExecBotDeliveryDrawer = openExecBotDeliveryDrawer;
  window.closeAllExecDrawers = closeAllExecDrawers;
  window.execHandleDecisionAction = execHandleDecisionAction;
+ window.execOpenTaskSafe = execOpenTaskSafe;
+ window.execOpenScheduleSafe = execOpenScheduleSafe;
+ window.execOpenOldestWaitTarget = execOpenOldestWaitTarget;
  window.fetchExecDrilldownTasks = fetchExecDrilldownTasks;
  window.execBuildDrilldownTaskParams = execBuildDrilldownTaskParams;
  window.execBuildDrilldownFallbackItems = execBuildDrilldownFallbackItems;

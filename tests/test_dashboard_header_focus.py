@@ -668,7 +668,7 @@ syncUiModeUi();
 const noDataNoArgHidden = pill.hidden;
 const noDataNoArgCount = pill.dataset.count;
 
-// decide=2, unblock=1, respond=50 -> pill shows 3 (KO + EN), badge shows 53
+// decide=2, unblock=1, respond=50 (legacy payload without canonical_ceo_total) -> pill shows 3 (KO + EN), badge shows 53
 ceoInboxState = { data: { counts: { decide: 2, unblock: 1, respond: 50, total_action: 53 } } };
 updateCeoInboxBadge(ceoInboxState.data.counts);
 const decideUnblockBadge = ceoBadge.textContent;
@@ -680,6 +680,19 @@ lang = 'en';
 syncSimplePendingPill();
 const decideUnblockEnLbl = pillLbl.textContent;
 const decideUnblockEnAria = pill.getAttribute('aria-label');
+
+// Issue #541: when canonical_ceo_total is present (e.g. unblock=7 overdue tasks/schedules, canonical_ceo_total=1),
+// #simplePendingPill strictly displays canonical_ceo_total (1, NOT 7) and hides when canonical_ceo_total===0
+lang = 'ko';
+ceoInboxState = { data: { canonical_ceo_total: 1, counts: { decide: 0, unblock: 7, respond: 4, total_action: 11, canonical_ceo_total: 1 } } };
+updateCeoInboxBadge(ceoInboxState.data.counts);
+const canonicalOneHidden = pill.hidden;
+const canonicalOneCount = pill.dataset.count;
+const canonicalOneKoLbl = pillLbl.textContent;
+ceoInboxState = { data: { canonical_ceo_total: 0, counts: { decide: 0, unblock: 7, respond: 4, total_action: 11, canonical_ceo_total: 0 } } };
+updateCeoInboxBadge(ceoInboxState.data.counts);
+const canonicalZeroHidden = pill.hidden;
+const canonicalZeroCount = pill.dataset.count;
 
 console.log(JSON.stringify({
  fallbackMode,
@@ -712,6 +725,11 @@ console.log(JSON.stringify({
  decideUnblockShort,
  decideUnblockEnLbl,
  decideUnblockEnAria,
+ canonicalOneHidden,
+ canonicalOneCount,
+ canonicalOneKoLbl,
+ canonicalZeroHidden,
+ canonicalZeroCount,
 }));
 """
         )
@@ -736,12 +754,12 @@ console.log(JSON.stringify({
         self.assertNotRegex(res["advEnLbl"], r"[가-힣]")
         self.assertEqual(res["simpleEnLbl"], "Advanced tools: Off")
         self.assertNotRegex(res["simpleEnLbl"], r"[가-힣]")
-        self.assertEqual(res["simpleEnPill"], "2 approvals or blockers")
+        self.assertEqual(res["simpleEnPill"], "2 decisions needed")
         self.assertNotRegex(res["simpleEnPill"], r"[가-힣]")
         self.assertTrue(res["explicitExpandedInSimple"])
         self.assertTrue(res["slotIntact"])
 
-        # Strict decide + unblock scoping assertions
+        # Strict decide + unblock fallback scoping assertions (legacy payloads without canonical_ceo_total)
         self.assertEqual(res["respondOnlyBadge"], "50")
         self.assertFalse(res["respondOnlyBadgeHidden"])
         self.assertTrue(res["respondOnlyPillHidden"])
@@ -753,11 +771,18 @@ console.log(JSON.stringify({
         self.assertEqual(res["decideUnblockBadge"], "53")
         self.assertFalse(res["decideUnblockHidden"])
         self.assertEqual(res["decideUnblockCount"], "3")
-        self.assertEqual(res["decideUnblockKoLbl"], "승인·막힘 3건")
+        self.assertEqual(res["decideUnblockKoLbl"], "결정 필요 3건")
         self.assertEqual(res["decideUnblockShort"], "3")
-        self.assertEqual(res["decideUnblockEnLbl"], "3 approvals or blockers")
+        self.assertEqual(res["decideUnblockEnLbl"], "3 decisions needed")
         self.assertNotRegex(res["decideUnblockEnLbl"], r"[가-힣]")
         self.assertNotRegex(res["decideUnblockEnAria"], r"[가-힣]")
+
+        # Issue #541: canonical_ceo_total SSOT takes precedence over legacy unblock count
+        self.assertFalse(res["canonicalOneHidden"])
+        self.assertEqual(res["canonicalOneCount"], "1")
+        self.assertEqual(res["canonicalOneKoLbl"], "결정 필요 1건")
+        self.assertTrue(res["canonicalZeroHidden"])
+        self.assertEqual(res["canonicalZeroCount"], "0")
 
     def test_css_var_resolver_handles_recursion_fallbacks_and_fails_loudly(self) -> None:
         sample_css = (

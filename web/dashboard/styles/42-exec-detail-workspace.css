@@ -87,6 +87,10 @@ body.exec-detail-mode #instrumentsBar #clients{margin-left:auto;font-size:11px;f
 .exec-dw-table thead th{padding:8px 11px;text-align:left;font-size:11px;font-weight:700;color:var(--exec-muted);background:var(--exec-surface-2);border-bottom:1px solid var(--exec-border);white-space:nowrap}
 .exec-dw-table tbody td{padding:9px 11px;border-top:1px solid var(--exec-border-sub);vertical-align:top;color:var(--exec-ink);line-height:1.45}
 .exec-dw-table tbody tr:first-child td{border-top:0}
+.exec-dw-table tbody tr.is-focused-target td{background:var(--exec-teal-bg);border-top-color:var(--exec-teal-bd)}
+.exec-dw-table tbody tr.is-focused-target td:first-child{box-shadow:inset 3px 0 0 var(--exec-teal)}
+.exec-dw-table tbody tr.is-focused-target{outline:2px solid var(--exec-teal);outline-offset:-2px}
+.exec-tag-btn:disabled,.v4c-cnt-btn:disabled,.v4c-hist-row:disabled,.v4c-donut-leg-btn:disabled,.v4c-big-val-btn:disabled,.v4c-ops-stat-btn:disabled,.exec-matrix-cell:disabled,.exec-cell-btn:disabled,.v4c-line-pt-btn:disabled,.home-strip-pill:disabled,.exec-mini-btn:disabled{opacity:.52;cursor:not-allowed}
 .exec-dw-col-check{width:34px;text-align:center}
 .exec-dw-col-id{width:76px;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;color:var(--exec-soft)}
 .exec-dw-col-route{width:190px;min-width:150px}

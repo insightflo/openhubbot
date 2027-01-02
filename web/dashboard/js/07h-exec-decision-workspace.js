@@ -79,6 +79,9 @@ async function fetchExecDecisionList(opts) {
   execDecisionState.listData = res;
   execDecisionState.listLoading = false;
   if (res && res.decisions_revision) execDecisionState.lastSnapshotRevision = execStr(res.decisions_revision);
+  if (res && typeof res.canonical_ceo_total === 'number' && Number.isFinite(res.canonical_ceo_total) && typeof setSimplePendingCanonicalCount === 'function') {
+   setSimplePendingCanonicalCount(res.canonical_ceo_total);
+  }
  } catch (err) {
   if (seq !== execDecisionState.listSeq) return;
   execDecisionState.listLoading = false;
@@ -131,6 +134,9 @@ async function fetchExecDecisionDetail(decisionId, opts) {
 }
 
 function maybeRefreshExecDecisionWorkspaceOnSnapshot(snap) {
+ if (snap && typeof snap.ceo_decisions_count === 'number' && Number.isFinite(snap.ceo_decisions_count) && typeof setSimplePendingCanonicalCount === 'function') {
+  setSimplePendingCanonicalCount(snap.ceo_decisions_count);
+ }
  const rev = execStr(snap && snap.ceo_decisions_revision).trim();
  if (!rev) return;
  const prev = execDecisionState.lastSnapshotRevision;
@@ -225,11 +231,15 @@ async function execDecSubmitAction(decisionId, payload) {
    }
    const msg = payload.action === 'request_clarification'
     ? execT('담당 봇에게 보완 요청을 전달했습니다.', 'Clarification request sent to the bot.')
-    : payload.action === 'cancel'
-     ? execT('카드를 취소(불필요·철회) 처리하여 공식 닫았습니다.', 'Card cancelled and closed in SSOT.')
-     : payload.action === 'defer'
-      ? execT('결정을 24시간 보류했습니다 (열림 유지).', 'Decision deferred for 24 hours (stays open).')
-      : execT('결정이 공식 기록에 반영되어 카드가 닫혔습니다.', 'Decision recorded and closed in SSOT.');
+    : (payload.action === 'approve_task_review' || payload.action === 'complete_task')
+     ? execT('업무 완료를 승인했습니다.', 'Task completion approved.')
+     : (payload.action === 'reopen_task' || payload.action === 'return_to_in_progress')
+      ? execT('업무를 진행 중으로 반려했습니다.', 'Task returned to in progress.')
+      : payload.action === 'cancel'
+       ? execT('카드를 취소(불필요·철회) 처리하여 공식 닫았습니다.', 'Card cancelled and closed in SSOT.')
+       : payload.action === 'defer'
+        ? execT('결정을 24시간 보류했습니다 (열림 유지).', 'Decision deferred for 24 hours (stays open).')
+        : execT('결정이 공식 기록에 반영되어 카드가 닫혔습니다.', 'Decision recorded and closed in SSOT.');
    execDecisionState.feedback = { kind: 'ok', text: msg };
    await fetchExecDecisionDetail(submitId);
    return;
@@ -299,8 +309,11 @@ function execDwRenderDecisionListView(host) {
   laneBar.append(lb);
  }
  kindBar.append(laneBar);
+ const laneAllCount = execDecisionState.lane === 'ceo'
+  ? ceoTotal
+  : (execDecisionState.lane === 'ops' ? opsTotal : activeAllCount);
  const kinds = [
-  ['all', execT('전체', 'All'), activeAllCount],
+  ['all', execT('전체', 'All'), laneAllCount],
   ['approval', execT('승인 대기', 'Approvals'), execNum(counts.approval)],
   ['person_question', execT('대표 확인', 'Questions'), execNum(counts.person_question)],
   ['org_case', execT('조직 이슈', 'Org Cases'), execNum(counts.org_case)],
@@ -513,6 +526,15 @@ function execDwRenderDecisionDetailView(host) {
  if (execDecisionState.detailError || !d) {
   const errCard = execEl('section', 'exec-dw-card');
   errCard.append(execEl('p', 'exec-dec-err', execDecisionState.detailError || execT('결정 항목을 찾을 수 없습니다.', 'Decision not found.')));
+  const errActs = execEl('div', 'exec-dw-row-acts');
+  errActs.append(
+   execBtn('exec-cta-btn', execT('다시 시도', 'Retry'), () => { void fetchExecDecisionDetail(execDecisionState.selectedId); }, { 'data-dec-detail-retry': '1' }),
+   execBtn('exec-mini-btn', execT('홈 현황 갱신', 'Refresh Home'), () => {
+    if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+    if (typeof closeExecDetailWorkspace === 'function') closeExecDetailWorkspace({ restoreHome: true, syncHistory: 'replace', restoreFocus: true });
+   }, { 'data-dec-detail-refresh-home': '1' }),
+  );
+  errCard.append(errActs);
   shell.append(errCard);
   host.replaceChildren(topBar, shell);
   return;
@@ -548,6 +570,24 @@ function execDwRenderDecisionDetailView(host) {
    execBtn('exec-mini-btn', execT('업무 상세 열기', 'Open Task'), ev => execOpenTaskSafe(lt.id, ev.currentTarget)),
   );
   sec1.append(ltBox);
+  if (Array.isArray(lt.updates) && lt.updates.length) {
+   const updBox = execEl('div', 'exec-dec-prose-box');
+   updBox.dataset.decTaskUpdates = '1';
+   updBox.append(execEl('span', 'exec-dec-sub-lbl', execT('최근 업무 보고 · 진행 기록 (' + lt.updates.length + '건)', 'Recent Task Reports (' + lt.updates.length + ')')));
+   const updUl = execEl('ul', 'exec-dec-ctx-list');
+   for (const u of lt.updates.slice(-5).reverse()) {
+    const li = execEl('li', 'exec-dec-ctx-item');
+    const head = execEl('div', 'exec-dec-ctx-head');
+    head.append(
+     execEl('strong', '', execStr(u.by_label || u.by || execT('기록', 'Note'))),
+     execEl('span', '', execStr(u.at ? (execFormatTimeShort(u.at) || u.at) : '')),
+    );
+    li.append(head, execEl('p', 'exec-dec-ctx-text', execStr(u.text || '')));
+    updUl.append(li);
+   }
+   updBox.append(updUl);
+   sec1.append(updBox);
+  }
  }
  if (what.linked_ledger) {
   const ll = what.linked_ledger;
@@ -710,6 +750,58 @@ function execDwRenderDecisionDetailView(host) {
    actRow.append(cancelBtn);
    sec3.append(actRow);
   }
+ } else if (d.source_kind === 'task_review' && fence.can_decide) {
+  const ta = document.createElement('textarea');
+  ta.className = 'exec-dec-textarea';
+  ta.rows = 2;
+  ta.placeholder = execT('완료 승인 메모 또는 반려 시 수정 요청 사유를 입력하세요 (선택)', 'Optional approval note or rework reason');
+  ta.value = execDecisionState.answerText;
+  ta.addEventListener('input', () => { execDecisionState.answerText = ta.value; });
+  sec3.append(ta);
+
+  const rowActs = execEl('div', 'exec-dw-row-acts');
+  const approveBtn = execBtn('exec-cta-btn', execT('완료 승인', 'Approve Completion'), () => {
+   const noteTxt = execStr(execDecisionState.answerText).trim();
+   execDecOpenConfirm({
+    title: execT('업무 완료 승인 확인', 'Confirm Task Completion'),
+    body: execT('"' + what.title + '" 업무를 완료(done) 상태로 최종 승인할까요?' + (noteTxt ? (' 메모: ' + noteTxt) : ''), 'Approve and mark "' + what.title + '" as done?' + (noteTxt ? (' Note: ' + noteTxt) : '')),
+    confirmLabel: execT('완료 승인 확정', 'Confirm Approval'),
+    decisionId: d.id,
+    payload: {
+     action: 'approve_task_review',
+     confirm: true,
+     note: noteTxt,
+     expected_state: fence.state,
+     expected_revision: fence.revision_token,
+     idempotency_key: execDecMakeIdemKey('approve-task', d.id),
+    },
+   });
+  });
+  approveBtn.dataset.decApproveTaskBtn = '1';
+  approveBtn.disabled = execDecisionState.actionBusy;
+
+  const reopenBtn = execBtn('exec-mini-btn', execT('진행 중으로 반려', 'Return to In Progress'), () => {
+   const noteTxt = execStr(execDecisionState.answerText).trim();
+   execDecOpenConfirm({
+    title: execT('진행 중으로 반려 확인', 'Confirm Return to In Progress'),
+    body: execT('"' + what.title + '" 업무를 진행 중(in_progress) 상태로 되돌리고 담당 봇에게 보완을 요청할까요?' + (noteTxt ? (' 사유: ' + noteTxt) : ''), 'Return "' + what.title + '" to in_progress and notify the assignee?' + (noteTxt ? (' Reason: ' + noteTxt) : '')),
+    confirmLabel: execT('진행 중으로 반려', 'Return to In Progress'),
+    decisionId: d.id,
+    payload: {
+     action: 'reopen_task',
+     confirm: true,
+     note: noteTxt,
+     expected_state: fence.state,
+     expected_revision: fence.revision_token,
+     idempotency_key: execDecMakeIdemKey('reopen-task', d.id),
+    },
+   });
+  });
+  reopenBtn.dataset.decReopenTaskBtn = '1';
+  reopenBtn.disabled = execDecisionState.actionBusy;
+
+  rowActs.append(approveBtn, reopenBtn);
+  sec3.append(rowActs);
  } else if ((d.source_kind === 'org_case' || d.source_kind === 'incident') && fence.can_decide) {
   const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
   const lbl = d.source_kind === 'org_case' ? execT('조직 이슈 정리 완료', 'Mark Case Resolved') : execT('장애 해소 확인', 'Mark Incident Resolved');
@@ -769,20 +861,26 @@ function execDwRenderDecisionDetailView(host) {
   });
   rebriefBtn.dataset.decRebriefBtn = '1';
   rebriefBtn.disabled = execDecisionState.actionBusy;
-  const clarBtn = execBtn('exec-mini-btn', execT('추가 자료·선택지 보완만 요청', 'Request Clarification Only'), () => {
+  const clarLabel = d.source_kind === 'task_review'
+   ? execT('봇에게 추가 설명 요청', 'Request Bot Clarification')
+   : execT('추가 자료·선택지 보완만 요청', 'Request Clarification Only');
+  const clarBtn = execBtn('exec-mini-btn', clarLabel, () => {
    execDecOpenConfirm({
-    title: execT('추가 자료 · 선택지 보완 요청', 'Request Clarification'),
+    title: d.source_kind === 'task_review'
+     ? execT('봇에게 추가 설명 요청', 'Request Bot Clarification')
+     : execT('추가 자료 · 선택지 보완 요청', 'Request Clarification'),
     body: execT('담당 봇(' + target + ')에게 배경·비용/조건·선택지·원본 근거 보완을 요청할까요?', 'Ask bot (' + target + ') to provide missing facts, options, and source links?'),
     confirmLabel: execT('보완 요청 전송', 'Send Request'),
     decisionId: d.id,
     payload: {
      action: 'request_clarification',
      confirm: true,
-     note: execDecisionState.clarifyNote,
+     note: execDecisionState.clarifyNote || execStr(execDecisionState.answerText).trim(),
      idempotency_key: execDecMakeIdemKey('clarify', d.id),
     },
    });
   });
+  clarBtn.dataset.decClarifyBtn = '1';
   clarBtn.disabled = execDecisionState.actionBusy;
   clarWrap.append(rebriefBtn, clarBtn);
   sec3.append(clarWrap);
@@ -1361,6 +1459,54 @@ function renderKtmDecisionBar() {
   cancelBtn.dataset.ktmDecCancel = '1';
   cancelBtn.disabled = ktmDecisionState.busy;
   ctrlRow.append(noteInput, submitBtn, cancelBtn);
+ } else if (d.source_kind === 'task_review') {
+  const noteInput = document.createElement('input');
+  noteInput.type = 'text';
+  noteInput.className = 'ktm-dec-input';
+  noteInput.placeholder = execT('승인 메모 또는 반려 사유 입력…', 'Optional approval note or rework reason…');
+  noteInput.value = ktmDecisionState.note;
+  noteInput.addEventListener('input', () => { ktmDecisionState.note = noteInput.value; });
+  const approveBtn = execBtn('exec-cta-btn', execT('완료 승인', 'Approve'), () => {
+   ktmDecisionState.pendingConfirm = {
+    label: execT('완료 승인 확정', 'Confirm Approval'),
+    text: execT('동일 업무(' + d.id + ')를 완료(done)로 승인할까요?', 'Approve and mark ' + d.id + ' as done?'),
+    cfg: {
+     payload: {
+      action: 'approve_task_review',
+      confirm: true,
+      note: execStr(ktmDecisionState.note).trim(),
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-approve-task', d.id),
+     },
+     successText: execT('업무 완료가 승인되어 완료 처리되었습니다.', 'Task completion approved.'),
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  approveBtn.dataset.ktmDecSubmit = '1';
+  approveBtn.disabled = ktmDecisionState.busy;
+  const reopenBtn = execBtn('exec-mini-btn', execT('진행 중으로 반려', 'Return'), () => {
+   ktmDecisionState.pendingConfirm = {
+    label: execT('반려 확정', 'Confirm Return'),
+    text: execT('동일 업무(' + d.id + ')를 진행 중(in_progress)으로 반려할까요?', 'Return ' + d.id + ' to in_progress?'),
+    cfg: {
+     payload: {
+      action: 'reopen_task',
+      confirm: true,
+      note: execStr(ktmDecisionState.note).trim(),
+      expected_state: fence.state,
+      expected_revision: fence.revision_token,
+      idempotency_key: execDecMakeIdemKey('room-reopen-task', d.id),
+     },
+     successText: execT('업무를 진행 중으로 반려했습니다.', 'Task returned to in progress.'),
+    },
+   };
+   renderKtmDecisionBar();
+  });
+  reopenBtn.dataset.ktmDecCancel = '1';
+  reopenBtn.disabled = ktmDecisionState.busy;
+  ctrlRow.append(noteInput, approveBtn, reopenBtn);
  } else if (d.source_kind === 'org_case' || d.source_kind === 'incident') {
   const actName = d.source_kind === 'org_case' ? 'resolve_case' : 'resolve_incident';
   const resBtn = execBtn('exec-cta-btn', execT('해소 완료(닫기)', 'Resolve'), () => {

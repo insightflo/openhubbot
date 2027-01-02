@@ -1151,47 +1151,36 @@ class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
-        # 1b. Org 기간 완료/계획 -> done_window exact SSOT parity
+        # 1b. Org 기간 완료 (1건) -> opens exact single task inspector directly (Issue #543/#546)
         self.js(f"document.querySelector('button[data-exec-key=\"org-done:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
-        done_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
-        self.assertEqual(done_ids, [ctx["t_done"]])
-        self.assertEqual(self.js("window.execDrawersState.drilldown.taskFilter"), "done_window")
-        self.js("document.getElementById('execDetailBackBtn').click()")
-        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
+        self._wait_js_cls(f"!document.getElementById('taskInspectorDrawer').hidden && Number(document.getElementById('taskInspectorId').value) === {ctx['t_done']}")
+        self.js("document.getElementById('taskInspectorClose').click()")
+        self._wait_js_cls("document.getElementById('taskInspectorDrawer').hidden")
 
-        # 1c. Org 진행 -> in_progress exact SSOT parity
+        # 1c. Org 진행 (1건) -> opens exact single task inspector directly
         self.js(f"document.querySelector('button[data-exec-key=\"org-inprog:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
-        inprog_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
-        self.assertEqual(inprog_ids, [ctx["t_inprog"]])
-        self.assertEqual(self.js("window.execDrawersState.drilldown.taskFilter"), "in_progress")
-        self.js("document.getElementById('execDetailBackBtn').click()")
-        self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
+        self._wait_js_cls(f"!document.getElementById('taskInspectorDrawer').hidden && Number(document.getElementById('taskInspectorId').value) === {ctx['t_inprog']}")
+        self.js("document.getElementById('taskInspectorClose').click()")
+        self._wait_js_cls("document.getElementById('taskInspectorDrawer').hidden")
 
-        # 1d. Org 검토 -> review exact SSOT parity
+        # 1d. Org 검토 (1건) -> opens exact task_review:<id> decision detail directly
         self.js(f"document.querySelector('button[data-exec-key=\"org-review:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
-        rev_ids = json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))"))
-        self.assertEqual(rev_ids, [ctx["t_review"]])
-        self.assertEqual(self.js("window.execDrawersState.drilldown.taskFilter"), "review")
+        self._wait_js_cls(f"!document.getElementById('execDetailSpace').hidden && window.execDecisionState && window.execDecisionState.selectedId === 'task_review:{ctx['t_review']}'")
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
-        # 1e. Org 상태 태그 -> status cause + action section focused
+        # 1e. Org 상태 태그 ('막힘 1', bot_heavy degraded) -> opens Bot Delivery Queue scoped to bot_heavy directly!
         self.js(f"document.querySelector('button[data-exec-key=\"org-status:{ctx['org_dev']}\"]').click()")
-        self._wait_js_cls("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"status\"].is-focused')")
-        self.assertIn("상태 원인", self.js("document.getElementById('execDetailSpace').textContent"))
+        self._wait_js_cls(f"!document.getElementById('execDetailSpace').hidden && window.execDrawersState.bot.botId === {json.dumps(ctx['bot_heavy'])}")
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
 
-        # 1f. Business 결과 / 작업 단계 / 기한 / 상태 cells
+        # 1f. Business 결과 / 작업 단계 / 기한 / 상태 cells (and 0-step unlinked button honestly disabled)
         for cell_key, expected_sec in (
             (f"biz-result:{ctx['biz_prod']}", "measures"),
             (f"biz-steps:{ctx['biz_prod']}", "steps"),
             (f"biz-due:{ctx['biz_prod']}", "schedule"),
             (f"biz-status:{ctx['biz_prod']}", "status"),
-            (f"biz-steps:{ctx['biz_unlinked']}", "steps"),
         ):
             self.js(f"document.querySelector('button[data-exec-key=\"{cell_key}\"]').click()")
             self._wait_js_cls(f"!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"{expected_sec}\"].is-focused')")
@@ -1201,6 +1190,7 @@ class Issue494LiveChromeTests(live.BoardTopicColorLiveChromeTests):
                 self.assertEqual(sorted(biz_ids), sorted([ctx["t_inprog"], ctx["t_review"], ctx["t_done"]]))
             self.js("document.getElementById('execDetailBackBtn').click()")
             self._wait_js_cls("document.getElementById('execDetailSpace').hidden")
+        self.assertTrue(bool(self.js(f"document.querySelector('button[data-exec-key=\"biz-steps:{ctx['biz_unlinked']}\"]')?.disabled")))
 
         # --- Requirement 4 + CEO/Maradot Queue Scope: ZERO DB mutations across all read-only clicks ---
         before_undelivered = int(self._sqlite_all("SELECT COUNT(*) FROM messages WHERE delivered = 0")[0][0])

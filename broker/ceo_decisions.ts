@@ -220,6 +220,30 @@ interface TaskSummaryRow {
   updated_at: string | null;
 }
 
+interface TaskUpdateEntry {
+  at?: string;
+  by?: string;
+  kind?: string;
+  text?: string;
+}
+
+interface TaskFullRow extends TaskSummaryRow {
+  updates_json?: string | null;
+  latest_update?: string | null;
+  source_room_id?: string | null;
+  source_message_id?: number | null;
+  latest_message_id?: number | null;
+  parent_room_id?: string | null;
+  created_by?: string | null;
+  priority?: string | null;
+  completed_at?: string | null;
+  revision?: number | null;
+  version?: number | null;
+  responded_json?: string | null;
+  status_changed_at?: string | null;
+  status_changed_by?: string | null;
+}
+
 interface LedgerRow {
   id: number;
   bot_id: string;
@@ -307,6 +331,43 @@ function parseDueMs(dueAt: string | null | undefined): number | null {
   if (!s) return null;
   const ms = Date.parse(s);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function parsePositiveIntId(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function parseAssigneesJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((item) => (typeof item === "string" ? item.trim() : "")).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function parseTaskUpdatesJson(raw: string | null | undefined): TaskUpdateEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is TaskUpdateEntry => Boolean(item && typeof item === "object"));
+  } catch {
+    return [];
+  }
+}
+
+function appendTaskUpdateJson(
+  raw: string | null | undefined,
+  entry: { at: string; by: string; kind: string; text: string },
+): string {
+  const list = parseTaskUpdatesJson(raw);
+  list.push(entry);
+  return JSON.stringify(list.slice(-30));
 }
 
 function parseDecisionCompositeId(rawId: string): { kind: DecisionSourceKind; sourceId: string } | null {
@@ -786,6 +847,117 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     };
   }
 
+  function resolveTaskReviewAnchor(tk: TaskFullRow, assignees: string[]): DecisionSourceAnchor {
+    const preferredBot = assignees.find((id) => id !== deps.hubBotId && deps.isValidBot(id))
+      ?? assignees.find((id) => deps.isValidBot(id))
+      ?? deps.hubBotId;
+
+    if (tk.latest_message_id) {
+      const win = loadMessageWindow(tk.latest_message_id, 2);
+      if (win) {
+        return {
+          status: "exact_message",
+          room_id: win.anchor.room_id || tk.room_id || tk.source_room_id || null,
+          message_id: win.anchor.id,
+          sent_at: win.anchor.sent_at,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: win.messages,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: preferredBot,
+        };
+      }
+    }
+
+    const taskRoom = String(tk.room_id || "").trim();
+    if (taskRoom) {
+      const roomMsgs = loadRoomRecentMessages(taskRoom, 5);
+      if (roomMsgs.length > 0) {
+        return {
+          status: "exact_room",
+          room_id: taskRoom,
+          message_id: null,
+          sent_at: null,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: roomMsgs,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: preferredBot,
+        };
+      }
+    }
+
+    if (tk.source_message_id) {
+      const win = loadMessageWindow(tk.source_message_id, 2);
+      if (win) {
+        return {
+          status: "exact_message",
+          room_id: win.anchor.room_id || taskRoom || tk.source_room_id || null,
+          message_id: win.anchor.id,
+          sent_at: win.anchor.sent_at,
+          shared_briefing: false,
+          shared_question_ids: [],
+          question_id: null,
+          context_messages: win.messages,
+          reason: null,
+          can_request_bot_clarification: true,
+          target_bot_id: preferredBot,
+        };
+      }
+    }
+
+    if (taskRoom) {
+      return {
+        status: "exact_room",
+        room_id: taskRoom,
+        message_id: null,
+        sent_at: null,
+        shared_briefing: false,
+        shared_question_ids: [],
+        question_id: null,
+        context_messages: [],
+        reason: null,
+        can_request_bot_clarification: true,
+        target_bot_id: preferredBot,
+      };
+    }
+
+    const sourceRoom = String(tk.source_room_id || "").trim();
+    if (sourceRoom) {
+      return {
+        status: "exact_room",
+        room_id: sourceRoom,
+        message_id: null,
+        sent_at: null,
+        shared_briefing: false,
+        shared_question_ids: [],
+        question_id: null,
+        context_messages: loadRoomRecentMessages(sourceRoom, 5),
+        reason: null,
+        can_request_bot_clarification: true,
+        target_bot_id: preferredBot,
+      };
+    }
+
+    return {
+      status: "none",
+      room_id: null,
+      message_id: null,
+      sent_at: null,
+      shared_briefing: false,
+      shared_question_ids: [],
+      question_id: null,
+      context_messages: [],
+      reason: "업무에 연결된 대화방·메시지 근거가 없습니다. 담당 봇에게 완료 근거와 추가 설명을 요청할 수 있습니다.",
+      can_request_bot_clarification: true,
+      target_bot_id: preferredBot,
+    };
+  }
+
   function revisionForQuestion(q: PersonQuestionFullRow): string {
     return hashRevision([
       "pq", q.id, q.state, q.outcome, q.closed_at, q.next_at,
@@ -799,6 +971,10 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
 
   function revisionForIncident(inc: IncidentFullRow): string {
     return hashRevision(["inc", inc.target_key, inc.state, inc.resolved_at, inc.title]);
+  }
+
+  function revisionForTaskReview(tk: Pick<TaskSummaryRow, "id" | "status" | "updated_at">): string {
+    return hashRevision(["tk", tk.id, tk.status, tk.updated_at]);
   }
 
   function queryByKeys<T, K>(
@@ -1387,10 +1563,10 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         shown_message_id: null,
         room_id: tk.room_id || null,
         anchor_status: tk.room_id ? "exact_room" : "none",
-        revision_token: hashRevision(["tk", tk.id, tk.status, tk.updated_at]),
+        revision_token: revisionForTaskReview(tk),
         outcome: null,
         action_label: "업무 검토",
-        action_target: `/api/tasks/${tk.id}`,
+        action_target: `/api/executive-overview/decisions/task_review:${tk.id}`,
       });
     }
 
@@ -1609,6 +1785,11 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
         [`room:${roomIdFilter}`, roomIdFilter],
       );
       for (const r of ocRoomRows) verifiedRoomIds.add(`org_case:${r.key}`);
+      const tkRoomRows = safeQueryAll<{ id: number }>(
+        `SELECT id FROM tasks WHERE room_id = ? OR source_room_id = ?`,
+        [roomIdFilter, roomIdFilter],
+      );
+      for (const r of tkRoomRows) verifiedRoomIds.add(`task_review:${r.id}`);
       filtered = filtered.filter((item) => verifiedRoomIds.has(item.id));
     }
     if (q) {
@@ -2182,6 +2363,190 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       };
     }
 
+    if (parsed.kind === "task_review") {
+      const tid = parsePositiveIntId(parsed.sourceId);
+      if (!tid) {
+        return { status: 400, body: { ok: false, error: "invalid_task_id" } };
+      }
+      const tk = safeQueryGet<TaskFullRow>("SELECT * FROM tasks WHERE id = ?", [tid]);
+      if (!tk) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+
+      const assignees = parseAssigneesJson(tk.assignees_json);
+      const firstAssignee = assignees[0] ?? null;
+      const updates = parseTaskUpdatesJson(tk.updates_json);
+      const latestNoteEntry = [...updates].reverse().find((u) => String(u.text || "").trim());
+      const latestUpdateText = String(tk.latest_update || "").trim()
+        || String(latestNoteEntry?.text || "").trim()
+        || "";
+      const linkedLedger = safeQueryGet<LedgerRow>(
+        `SELECT id, bot_id, topic_key, topic, status, summary, next_action, task_id, created_at, updated_at
+           FROM shared_states
+          WHERE task_id = ?
+          ORDER BY id DESC LIMIT 1`,
+        [tk.id],
+      );
+      const linkedQuestion = safeQueryGet<{ id: number; state: string }>(
+        "SELECT id, state FROM person_questions WHERE hub_id = ? AND task_id = ? ORDER BY (state IN ('new', 'open')) DESC, id DESC LIMIT 1",
+        [hubId, tk.id],
+      );
+      const dueMs = parseDueMs(tk.due_at);
+      const isExpired = Boolean(dueMs !== null && dueMs < nowMs);
+      const isReview = tk.status === "review";
+      const anchor = resolveTaskReviewAnchor(tk, assignees);
+
+      const descText = String(tk.description || "").trim();
+      const situationText = latestUpdateText
+        || descText
+        || "담당 봇이 업무를 완료 검토 단계로 넘기고 대표님의 최종 확인을 기다리고 있습니다.";
+      const raisedText = descText || latestUpdateText;
+
+      const missingFields: string[] = [];
+      if (!latestUpdateText && !descText) missingFields.push("완료 보고·설명");
+      if (anchor.status === "none") missingFields.push("원본 대화 연결 근거");
+
+      const verifiedFacts: Array<{ label: string; value: string; confirmed: boolean }> = [
+        { label: "업무 번호", value: `#${tk.id}`, confirmed: true },
+        { label: "현재 상태", value: tk.status, confirmed: true },
+        {
+          label: "담당 봇",
+          value: assignees.length > 0
+            ? assignees.map((id) => `${deps.peerLabel(id)} (${id})`).join(", ")
+            : "미확인 (담당자 미지정)",
+          confirmed: assignees.length > 0,
+        },
+        { label: "생성 시각", value: tk.created_at || "미확인", confirmed: Boolean(tk.created_at) },
+        { label: "최근 갱신 시각", value: tk.updated_at || "미확인", confirmed: Boolean(tk.updated_at) },
+        {
+          label: "마감 기한",
+          value: tk.due_at ? (isExpired ? `${tk.due_at} (기한 경과)` : tk.due_at) : "미지정",
+          confirmed: Boolean(tk.due_at),
+        },
+        {
+          label: "최근 보고 · 업데이트",
+          value: latestUpdateText || "미확인 (최근 진행 보고 없음)",
+          confirmed: Boolean(latestUpdateText),
+        },
+      ];
+      if (tk.completed_at) {
+        verifiedFacts.push({ label: "완료 시각", value: tk.completed_at, confirmed: true });
+      }
+      if (tk.status_changed_at) {
+        verifiedFacts.push({
+          label: "상태 변경",
+          value: `${tk.status_changed_at}${tk.status_changed_by ? ` (${deps.peerLabel(tk.status_changed_by)})` : ""}`,
+          confirmed: true,
+        });
+      }
+      if (linkedLedger) {
+        verifiedFacts.push({
+          label: "연결 원장",
+          value: `#${linkedLedger.id} ${linkedLedger.topic} (${linkedLedger.status})`,
+          confirmed: true,
+        });
+      }
+
+      let readOnlyReason: string | null = null;
+      if (!isReview) {
+        if (tk.status === "done") {
+          readOnlyReason = `이미 완료('done') 승인된 업무입니다.${tk.completed_at ? ` 완료 시각: ${tk.completed_at}` : ""}`;
+        } else if (tk.status === "in_progress") {
+          readOnlyReason = "현재 진행 중('in_progress') 상태로 반려·재개된 업무입니다.";
+        } else {
+          readOnlyReason = `현재 '${tk.status}' 상태이므로 완료 검토 대상이 아닙니다.`;
+        }
+      }
+      const outcome = tk.status === "done"
+        ? `완료 승인됨${tk.completed_at ? ` (${tk.completed_at})` : ""}`
+        : tk.status === "in_progress"
+          ? "진행 중으로 반려됨"
+          : null;
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          id: `task_review:${tk.id}`,
+          source_kind: "task_review",
+          source_id: tk.id,
+          category_label: "완료 검토",
+          what_and_why: {
+            title: tk.title || `업무 #${tk.id}`,
+            question: "이 업무의 완료를 승인할까요, 아니면 진행 중으로 반려할까요?",
+            situation: situationText,
+            raised: raisedText,
+            source: "task",
+            source_key: `task:${tk.id}`,
+            requester: {
+              id: firstAssignee,
+              label: firstAssignee ? deps.peerLabel(firstAssignee) : "허브봇",
+            },
+            created_at: tk.created_at || null,
+            due_at: tk.due_at || null,
+            is_expired: isExpired,
+            linked_task: {
+              id: tk.id,
+              title: tk.title,
+              status: tk.status,
+              due_at: tk.due_at || null,
+              room_id: tk.room_id || null,
+              description: descText,
+              latest_update: latestUpdateText,
+              assignees,
+              updates: updates.slice(-10).map((u) => ({
+                at: String(u.at || ""),
+                by: String(u.by || ""),
+                by_label: u.by ? deps.peerLabel(String(u.by)) : "",
+                kind: String(u.kind || "note"),
+                text: String(u.text || ""),
+              })),
+            },
+            linked_ledger: linkedLedger ? {
+              id: linkedLedger.id,
+              topic: linkedLedger.topic,
+              status: linkedLedger.status,
+              summary: linkedLedger.summary,
+              next_action: linkedLedger.next_action,
+              updated_at: linkedLedger.updated_at,
+            } : null,
+            linked_approval: null,
+          },
+          facts_and_impact: {
+            facts: verifiedFacts,
+            card_snapshot_at: tk.updated_at || tk.created_at || null,
+            already_resolved_hint: linkedQuestion && (linkedQuestion.state === "new" || linkedQuestion.state === "open")
+              ? `연결 대표 확인 질문 #${linkedQuestion.id} (${linkedQuestion.state})도 함께 열려 있습니다.`
+              : null,
+            duplicate_title_items: linkedQuestion
+              ? [{ id: `question:${linkedQuestion.id}`, state: linkedQuestion.state }]
+              : [],
+            follows_question_id: null,
+          },
+          options_and_recommendation: {
+            options: [],
+            recommend: "",
+            reason: "",
+            available_actions: isReview
+              ? ["approve_task_review", "reopen_task", "request_clarification", "re_brief"]
+              : ["request_clarification", "re_brief"],
+            needs_clarification: missingFields.length > 0,
+            missing_fields: missingFields,
+          },
+          source_anchor: anchor,
+          fence: {
+            state: tk.status,
+            revision_token: revisionForTaskReview(tk),
+            can_decide: isReview,
+            can_defer: false,
+            can_request_clarification: true,
+            read_only_reason: readOnlyReason,
+            outcome,
+            closed_at: tk.completed_at || null,
+            official_approval_endpoint: null,
+          },
+        },
+      };
+    }
+
     return { status: 404, body: { ok: false, error: "decision_not_found" } };
   }
 
@@ -2218,7 +2583,21 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       return { status: 400, body: { ok: false, error: "invalid_decision_id" } };
     }
     const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
-    if (!["answer", "cancel", "defer", "request_clarification", "re_brief", "resolve_case", "resolve_incident"].includes(action)) {
+    if (
+      ![
+        "answer",
+        "cancel",
+        "defer",
+        "request_clarification",
+        "re_brief",
+        "resolve_case",
+        "resolve_incident",
+        "approve_task_review",
+        "complete_task",
+        "reopen_task",
+        "return_to_in_progress",
+      ].includes(action)
+    ) {
       return { status: 400, body: { ok: false, error: "invalid_action" } };
     }
     const canonicalId = `${parsed.kind === "person_question" ? "question" : parsed.kind}:${parsed.sourceId}`;
@@ -2241,7 +2620,9 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
     }
 
     const expectedState = typeof body.expected_state === "string" ? body.expected_state.trim() : "";
-    const expectedRev = typeof body.expected_revision === "string" ? body.expected_revision.trim() : "";
+    const expectedRev = typeof body.expected_revision === "string" && body.expected_revision.trim()
+      ? body.expected_revision.trim()
+      : (typeof body.expected_revision_token === "string" ? body.expected_revision_token.trim() : "");
     const nowIso = now().toISOString();
     const nowMs = now().getTime();
     const cleanActor = String(actorId || "operator").trim().slice(0, 64) || "operator";
@@ -2792,6 +3173,208 @@ export function createCeoDecisionsModule(deps: CeoDecisionsDeps) {
       }).immediate();
       if (tx.status === 200) {
         for (const k of tx.clearedKeys ?? []) deps.clearBriefingByKey?.(k);
+        deps.onStateChanged?.();
+      }
+      return { status: tx.status, body: tx.body };
+    }
+
+    if (
+      parsed.kind === "task_review" &&
+      (action === "approve_task_review" ||
+        action === "complete_task" ||
+        action === "reopen_task" ||
+        action === "return_to_in_progress")
+    ) {
+      const tid = parsePositiveIntId(parsed.sourceId);
+      if (!tid) {
+        return { status: 400, body: { ok: false, error: "invalid_task_id" } };
+      }
+      const isApprove = action === "approve_task_review" || action === "complete_task";
+      const normalizedAction = isApprove ? "approve_task_review" : "reopen_task";
+      const rawNote = typeof body.note === "string" && body.note.trim()
+        ? body.note.trim().slice(0, 400)
+        : (typeof body.reason === "string" ? body.reason.trim().slice(0, 400) : "");
+      const updateText = isApprove
+        ? (rawNote ? `대표님 완료 승인: ${rawNote}` : "대표님 완료 승인")
+        : (rawNote ? `대표님 반려(진행 중으로 되돌림): ${rawNote}` : "대표님 반려(진행 중으로 되돌림)");
+
+      const taskCols = new Set(
+        safeQueryAll<{ name: string }>("PRAGMA table_info(tasks)").map((c) => c.name),
+      );
+      const chatRoomCols = new Set(
+        safeQueryAll<{ name: string }>("PRAGMA table_info(chat_rooms)").map((c) => c.name),
+      );
+      const hasBotSchedules = Boolean(
+        safeQueryGet<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_schedules'"),
+      );
+      const hasScheduleSeries = Boolean(
+        safeQueryGet<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bot_schedule_series'"),
+      );
+
+      const tx = db.transaction(() => {
+        const tk = safeQueryGet<TaskFullRow>("SELECT * FROM tasks WHERE id = ?", [tid]);
+        if (!tk) return { status: 404, body: { ok: false, error: "decision_not_found" } };
+        const currentRev = revisionForTaskReview(tk);
+        if ((expectedState && tk.status !== expectedState) || (expectedRev && currentRev !== expectedRev)) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error: "decision_state_conflict",
+              state: tk.status,
+              completed_at: tk.completed_at || null,
+              revision_token: currentRev,
+            },
+          };
+        }
+        if (tk.status !== "review") {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              error: "decision_already_closed",
+              state: tk.status,
+              completed_at: tk.completed_at || null,
+              revision_token: currentRev,
+            },
+          };
+        }
+
+        const targetStatus = isApprove ? "done" : "in_progress";
+        const nextCompletedAt = isApprove ? (tk.completed_at || nowIso) : null;
+        const nextUpdatesJson = appendTaskUpdateJson(tk.updates_json, {
+          at: nowIso,
+          by: cleanActor,
+          kind: isApprove ? "status" : "followup",
+          text: updateText,
+        });
+        const nextRevision = (Number.isInteger(Number(tk.revision)) && Number(tk.revision) >= 1 ? Number(tk.revision) : 1) + 1;
+
+        const setClauses: string[] = ["status = ?", "updated_at = ?"];
+        const params: unknown[] = [targetStatus, nowIso];
+        if (taskCols.has("completed_at")) {
+          setClauses.push("completed_at = ?");
+          params.push(nextCompletedAt);
+        }
+        if (taskCols.has("updates_json")) {
+          setClauses.push("updates_json = ?");
+          params.push(nextUpdatesJson);
+        }
+        if (taskCols.has("latest_update")) {
+          setClauses.push("latest_update = ?");
+          params.push(updateText);
+        }
+        if (!isApprove && taskCols.has("responded_json")) {
+          setClauses.push("responded_json = '[]'");
+        }
+        if (taskCols.has("revision")) {
+          setClauses.push("revision = ?");
+          params.push(nextRevision);
+        }
+        if (taskCols.has("version")) {
+          setClauses.push("version = version + 1");
+        }
+        params.push(tk.id);
+        db.query(`UPDATE tasks SET ${setClauses.join(", ")} WHERE id = ? AND status = 'review'`).run(...params);
+
+        // Set status_changed_at / status_changed_by AFTER the status UPDATE so we override
+        // any `tasks_status_changed` AFTER UPDATE trigger with the exact timestamp & actor.
+        const statusActor = deps.isValidBot(cleanActor) ? cleanActor : "human";
+        if (taskCols.has("status_changed_at") && taskCols.has("status_changed_by")) {
+          db.query("UPDATE tasks SET status_changed_at = ?, status_changed_by = ? WHERE id = ?")
+            .run(nowIso, statusActor, tk.id);
+        } else if (taskCols.has("status_changed_by")) {
+          db.query("UPDATE tasks SET status_changed_by = ? WHERE id = ?").run(statusActor, tk.id);
+        }
+
+        const closedLinkedIds: string[] = [];
+        const clearedKeys: string[] = [];
+
+        if (isApprove) {
+          if (chatRoomCols.has("status") && chatRoomCols.has("completed_at")) {
+            db.query(
+              "UPDATE chat_rooms SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+            ).run(nextCompletedAt, nowIso, `task:${tk.id}`);
+          }
+          if (hasBotSchedules) {
+            db.query(
+              "UPDATE bot_schedules SET status = 'done', updated_at = ? WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred') AND datetime(scheduled_at) <= datetime(?)",
+            ).run(nowIso, tk.id, nowIso);
+          }
+          if (hasScheduleSeries && hasBotSchedules) {
+            db.query(
+              `UPDATE bot_schedule_series SET active = 0, updated_at = ?
+                WHERE task_id = ? AND active = 1 AND NOT EXISTS (
+                  SELECT 1 FROM bot_schedules
+                   WHERE task_id = ? AND status != 'done' AND datetime(scheduled_at) > datetime(?)
+                )`,
+            ).run(nowIso, tk.id, tk.id, nowIso);
+          }
+          const linkedPqs = safeQueryAll<{ id: number; key: string }>(
+            "SELECT id, key FROM person_questions WHERE hub_id = ? AND task_id = ? AND state IN ('new', 'open')",
+            [hubId, tk.id],
+          );
+          for (const pq of linkedPqs) {
+            db.query(
+              `UPDATE person_questions
+                  SET state = 'settled', outcome = ?, closed_at = ?, told = 1
+                WHERE hub_id = ? AND id = ? AND state IN ('new', 'open')`,
+            ).run(updateText, nowIso, hubId, pq.id);
+            closedLinkedIds.push(`question:${pq.id}`);
+            clearedKeys.push(pq.key);
+          }
+        }
+
+        const updated = safeQueryGet<TaskFullRow>("SELECT * FROM tasks WHERE id = ?", [tk.id])!;
+        const resBody = {
+          ok: true,
+          duplicate: false,
+          id: canonicalId,
+          action: normalizedAction,
+          actor_id: cleanActor,
+          state: updated.status,
+          status: updated.status,
+          outcome: updateText,
+          completed_at: updated.completed_at || null,
+          task_id: updated.id,
+          closed_linked_ids: closedLinkedIds,
+          revision_token: revisionForTaskReview(updated),
+        };
+        recordIdem(resBody);
+        return {
+          status: 200,
+          body: resBody,
+          clearedKeys,
+          taskRow: updated,
+        };
+      }).immediate();
+
+      if (tx.status === 200 && tx.taskRow) {
+        for (const k of tx.clearedKeys ?? []) deps.clearBriefingByKey?.(k);
+        const assignees = parseAssigneesJson(tx.taskRow.assignees_json);
+        const targetBot = assignees.find((id) => id !== deps.hubBotId && deps.isValidBot(id))
+          ?? assignees.find((id) => deps.isValidBot(id))
+          ?? null;
+        if (isApprove) {
+          if (targetBot && targetBot !== deps.hubBotId) {
+            deps.notifyBotDecision(
+              targetBot,
+              `[대표님 완료 승인 · 업무 #${tx.taskRow.id}] "${tx.taskRow.title}"\n${updateText}`,
+            );
+          }
+        } else if (targetBot) {
+          const reworkMsg = `[대표님 완료 검토 반려 · 업무 #${tx.taskRow.id}] "${tx.taskRow.title}"\n${updateText}\n상태가 진행 중(in_progress)으로 되돌아갔습니다. 보완 후 다시 보고해 주세요.`;
+          const taskRoom = String(tx.taskRow.room_id || "").trim();
+          if (taskRoom) {
+            deps.sendClarificationMessage({
+              targetBotId: targetBot,
+              text: reworkMsg,
+              roomId: taskRoom,
+            });
+          } else if (targetBot !== deps.hubBotId) {
+            deps.notifyBotDecision(targetBot, reworkMsg);
+          }
+        }
         deps.onStateChanged?.();
       }
       return { status: tx.status, body: tx.body };

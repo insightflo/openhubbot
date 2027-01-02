@@ -254,17 +254,21 @@ function getCommandPaletteRegistry(ctx) {
   },
  ];
  if (document.getElementById('openCeoInboxBtn')) {
+  const canonCnt = typeof getSimplePendingCount === 'function' ? getSimplePendingCount() : 0;
   quickActions.push({
    id: 'act:open-ceo-inbox',
    kubIcon: 'inbox',
-   title: t('CEO 인박스 열기', 'Open CEO Inbox'),
-   subtitle: t('승인·막힘 인박스 열기', 'Open approvals inbox'),
-   keywords: 'ceo inbox approval decision 인박스 승인',
+   title: t('CEO 결정 인박스 열기', 'Open CEO Decisions Inbox'),
+   subtitle: canonCnt > 0
+    ? t('지금 결정 필요 ' + canonCnt + '건 보기', 'View ' + canonCnt + ' CEO decisions needed')
+    : t('대표님이 지금 결정할 일 보기', 'View CEO decisions needed'),
+   keywords: 'ceo inbox approval decision 인박스 승인 결정',
+   meta: canonCnt > 0 ? String(canonCnt) : '',
    run: () => { const btn = document.getElementById('openCeoInboxBtn'); if (btn) btn.click(); },
   });
  }
  for (const qa of quickActions) {
-  items.push({ ...qa, group: t('빠른 실행', 'Quick Actions'), meta: '' });
+  items.push({ ...qa, group: t('빠른 실행', 'Quick Actions'), meta: qa.meta != null ? qa.meta : '' });
  }
  return items;
 }

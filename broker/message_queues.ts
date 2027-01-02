@@ -199,6 +199,88 @@ const RETRY_COOLDOWN_MS = 15_000;
 // unless explicitly configured by the operator.
 const DEFAULT_BOT_OUTBOX_TTL_HOURS = 0;
 const DEFAULT_BOT_OUTBOX_MAX_PER_BOT = 0;
+export const DEFAULT_BOT_DELIVERY_FRESH_GRACE_SEC = 120;
+
+export type BotDeliveryReconciliationClass =
+  | "actionable_pending"
+  | "offline_waiting"
+  | "delivery_ack_unknown"
+  | "resolved_or_informational";
+
+export const BOT_DELIVERY_RECONCILIATION_CLASSES: readonly BotDeliveryReconciliationClass[] = [
+  "actionable_pending",
+  "offline_waiting",
+  "delivery_ack_unknown",
+  "resolved_or_informational",
+] as const;
+
+export const BOT_RECONCILIATION_LABELS: Record<BotDeliveryReconciliationClass, string> = {
+  actionable_pending: "실제 조치 대기",
+  offline_waiting: "오프라인 대기",
+  delivery_ack_unknown: "전달 확인 불명",
+  resolved_or_informational: "이미 종결·참고",
+};
+
+export interface BotReconciliationRef {
+  kind: "task" | "schedule" | "reply";
+  id: number;
+  status?: string | null;
+}
+
+export interface BotReconciliationResult {
+  reconciliation_class: BotDeliveryReconciliationClass;
+  reconciliation_label: string;
+  reconciliation_reason: string;
+  reconciliation_detail: string;
+  reconciliation_ref: BotReconciliationRef | null;
+}
+
+export interface OldestQueueWaitItem {
+  message_id: number;
+  room_id: string | null;
+  raw_room_id?: string | null;
+  from_id: string;
+  from_label: string;
+  to_id?: string;
+  to_label?: string;
+  sent_at: string;
+  preview: string;
+}
+
+const RECON_CRITICAL_TEXT_RE =
+  /\[승인\s*완료|\[승인요청|\[승인\s*필요|\[결정\s*필요|\[확인\s*필요|\[업무\s*검토|\[검토\s*요청|\[확정|\[장애|approval_id|보안\s*확인|접근\s*권한|승인\s*요청|결정\s*요청|긴급/i;
+const RECON_INFO_PREFIX_RE =
+  /^\[(?:공지|참고|안내|알림|상태\s*공유|PR\s*머지\s*완료|머지\s*완료|철회\s*안내|완료\s*안내|FYI)\]/i;
+const RECON_ACTION_ASK_RE =
+  /(?:확인해|처리해|회신해|답변해|승인해|조치해|검토해|수정해|재확인|부탁|요청합니다|\?)/;
+const TASK_ROOM_ID_RE = /^task:(\d+)$/i;
+const SCHEDULE_ROOM_ID_RE = /^schedule:(\d+)$/i;
+const TASK_TEXT_REF_RE = /(?:업무|태스크|task)\s*#(\d+)/gi;
+const SCHEDULE_TEXT_REF_RE = /(?:일정|예약|스케줄|schedule)\s*#(\d+)/gi;
+
+export function parseBotDeliveryFreshGraceSec(raw = process.env.PEERS_BOT_DELIVERY_FRESH_GRACE_SEC): number {
+  if (raw === undefined || raw === null) return DEFAULT_BOT_DELIVERY_FRESH_GRACE_SEC;
+  const trimmed = String(raw).trim();
+  if (trimmed === "") return DEFAULT_BOT_DELIVERY_FRESH_GRACE_SEC;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_BOT_DELIVERY_FRESH_GRACE_SEC;
+  return Math.floor(parsed);
+}
+
+function extractNumericRefs(text: string, re: RegExp): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const id = parsePositiveIntId(m[1]);
+    if (id !== null && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
 
 export function parseBotOutboxTtlHours(raw = process.env.PEERS_BOT_OUTBOX_TTL_HOURS): number {
   if (raw === undefined || raw === null) return DEFAULT_BOT_OUTBOX_TTL_HOURS;
@@ -949,6 +1031,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     silent_routine_count: number;
     actionable_total: number;
     oldest_action_at: string | null;
+    oldest_action_item: OldestQueueWaitItem | null;
     human_peer_id: string | null;
   } {
     const { humanPeerIds, primaryHumanId } = resolveHumanScope(opts?.humanPeerId);
@@ -960,6 +1043,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         silent_routine_count: 0,
         actionable_total: 0,
         oldest_action_at: null,
+        oldest_action_item: null,
         human_peer_id: null,
       };
     }
@@ -970,17 +1054,38 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
        WHERE delivered = 0${activeDeliveryStateClause} AND to_id IN (${ph})`,
     ).all(...humanPeerIds) as RawUndeliveredRow[];
     const sets = loadActionClassifierSets();
+    const peerLabels = loadPeerLabelMap();
     let actionCount = 0;
     let silentRoutineCount = 0;
     let oldestActionAt: string | null = null;
+    let oldestActionRow: RawUndeliveredRow | null = null;
     for (const row of rows) {
       const cls = classifyHumanUnreadAction(row, sets);
       if (cls.requires_action) {
         actionCount += 1;
-        if (!oldestActionAt || row.sent_at < oldestActionAt) oldestActionAt = row.sent_at;
+        if (
+          !oldestActionRow
+          || row.sent_at < oldestActionRow.sent_at
+          || (row.sent_at === oldestActionRow.sent_at && row.id < oldestActionRow.id)
+        ) {
+          oldestActionRow = row;
+          oldestActionAt = row.sent_at;
+        }
       }
       if (cls.is_silent_routine) silentRoutineCount += 1;
     }
+    const oldestActionItem: OldestQueueWaitItem | null = oldestActionRow
+      ? {
+          message_id: oldestActionRow.id,
+          room_id: effectiveRoomKeyForHumanMsg(oldestActionRow),
+          raw_room_id: oldestActionRow.room_id,
+          from_id: oldestActionRow.from_id,
+          from_label: (oldestActionRow.from_alias ?? "").trim() || peerLabels.get(oldestActionRow.from_id) || oldestActionRow.from_id,
+          to_id: oldestActionRow.to_id,
+          sent_at: oldestActionRow.sent_at,
+          preview: previewText(oldestActionRow.text, 120),
+        }
+      : null;
     return {
       total: rows.length,
       action_count: actionCount,
@@ -988,6 +1093,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       silent_routine_count: silentRoutineCount,
       actionable_total: Math.max(0, rows.length - silentRoutineCount),
       oldest_action_at: oldestActionAt,
+      oldest_action_item: oldestActionItem,
       human_peer_id: primaryHumanId,
     };
   }
@@ -1159,20 +1265,39 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
   function getBotDelivery(searchParams?: URLSearchParams) {
     const nowMs = Date.now();
+    const freshGraceSec = parseBotDeliveryFreshGraceSec();
     const botIdFilter = (searchParams?.get("bot_id") ?? "").trim() || null;
     const ageBucket = parseQueueAgeBucketParam(searchParams?.get("age_bucket") ?? null, RequestValidationError);
     const ageAsOfIso = parseIsoParam(searchParams?.get("age_as_of") ?? null, "age_as_of", RequestValidationError);
     const ageRefMs = ageAsOfIso ? Date.parse(ageAsOfIso) : nowMs;
     const effectiveAgeAsOfIso = new Date(ageRefMs).toISOString();
+    const rawReconParam = (searchParams?.get("reconciliation_class") ?? searchParams?.get("class") ?? "").trim().toLowerCase();
     const rawStatusInput = (searchParams?.get("status") ?? "all").trim().toLowerCase() || "all";
-    const rawStatus = rawStatusInput === "online_stuck"
-      ? "online"
-      : rawStatusInput === "offline_queued"
-        ? "offline"
-        : rawStatusInput;
-    if (rawStatus !== "all" && rawStatus !== "online" && rawStatus !== "offline") {
-      throw new RequestValidationError("status must be one of all, online, offline, online_stuck, offline_queued");
-    }
+
+    type NormalizedBotFilter =
+      | "all"
+      | "actionable_pending"
+      | "offline_waiting"
+      | "delivery_ack_unknown"
+      | "resolved_or_informational"
+      | "online_raw";
+
+    const normalizeFilter = (raw: string, paramName: string): NormalizedBotFilter => {
+      if (!raw || raw === "all") return "all";
+      if (raw === "actionable_pending") return "actionable_pending";
+      if (raw === "offline_waiting" || raw === "offline_queued" || raw === "offline") return "offline_waiting";
+      if (raw === "delivery_ack_unknown") return "delivery_ack_unknown";
+      if (raw === "resolved_or_informational") return "resolved_or_informational";
+      if (raw === "online_stuck" || raw === "online" || raw === "online_raw" || raw === "online_all") return "online_raw";
+      throw new RequestValidationError(
+        `${paramName} must be one of all, actionable_pending, offline_waiting, delivery_ack_unknown, resolved_or_informational, online, offline, online_stuck, offline_queued`,
+      );
+    };
+
+    const statusFilter = normalizeFilter(rawStatusInput, "status");
+    const reconFilter = rawReconParam ? normalizeFilter(rawReconParam, "reconciliation_class") : "all";
+    const activeFilter: NormalizedBotFilter = reconFilter !== "all" ? reconFilter : statusFilter;
+
     const rawSort = (searchParams?.get("sort") ?? "newest").trim().toLowerCase() || "newest";
     if (rawSort !== "newest" && rawSort !== "oldest") {
       throw new RequestValidationError("sort must be one of newest, oldest");
@@ -1211,12 +1336,22 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const peerLabels = loadPeerLabelMap();
     const roomNames = loadRoomNameMap();
 
-    const botSelectCols = hasDeliveryStateColumn
-      ? "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id, delivery_state"
-      : "id, from_id, to_id, text, sent_at, from_alias, from_kind, room_id";
+    const botSelectParts = [
+      "id",
+      "from_id",
+      "to_id",
+      "text",
+      "sent_at",
+      "from_alias",
+      "from_kind",
+      "room_id",
+    ];
+    if (hasDeliveryStateColumn) botSelectParts.push("delivery_state");
+    if (hasTraceJsonColumn) botSelectParts.push("trace_json");
+    if (hasReplyToIdColumn) botSelectParts.push("reply_to_id");
 
     const undeliveredRows = db.query(
-      `SELECT ${botSelectCols}
+      `SELECT ${botSelectParts.join(", ")}
        FROM messages
        WHERE delivered = 0
        ORDER BY sent_at DESC, id DESC`,
@@ -1246,9 +1381,591 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       botRows.push({ row, peer: targetPeer });
     }
 
-    let onlineBotStuckTotal = 0;
-    let offlineBotQueuedTotal = 0;
+    // 100% READ-ONLY deterministic ledger reconciliation for active undelivered bot messages.
+    // Strictly separates AUTHORITATIVE server provenance (exact task:<id>/schedule:<id> room,
+    // tasks.source_message_id/latest_message_id, bot_schedule_wake_attempts.message_id with
+    // recipient match) from CANDIDATE hints (trace_json metadata & raw message text regex).
+    // Raw text/metadata alone NEVER proves binding or downgrades a message to resolved.
+    // ZERO SQLite mutations (never forges delivered=1, never deletes, never bulk-retries).
+    const referencedTaskIds = new Set<number>();
+    const referencedScheduleIds = new Set<number>();
+    const rowRefs = new Map<number, {
+      authTaskIds: number[];
+      authSchedRoomIds: number[];
+      candidateTaskIds: number[];
+      candidateScheduleIds: number[];
+      traceMeta: Record<string, unknown> | null;
+    }>();
+    const onlineMsgIds: number[] = [];
+    const onlineBotIds = new Set<string>();
+    let earliestOnlineSentAt: string | null = null;
+
+    for (const { row, peer } of botRows) {
+      const traceMeta = parseStoredTraceMeta(row.trace_json);
+      const authTaskIds: number[] = [];
+      const authSchedRoomIds: number[] = [];
+      const candidateTaskIds: number[] = [];
+      const candidateScheduleIds: number[] = [];
+      const roomStr = String(row.room_id ?? "").trim();
+
+      const taskRoomMatch = TASK_ROOM_ID_RE.exec(roomStr);
+      if (taskRoomMatch) {
+        const tid = parsePositiveIntId(taskRoomMatch[1]);
+        if (tid !== null) authTaskIds.push(tid);
+      }
+      const schedRoomMatch = SCHEDULE_ROOM_ID_RE.exec(roomStr);
+      if (schedRoomMatch) {
+        const sid = parsePositiveIntId(schedRoomMatch[1]);
+        if (sid !== null) authSchedRoomIds.push(sid);
+      }
+      // Untrusted metadata and raw text regex are CANDIDATE HINTS ONLY (never binding proof).
+      if (traceMeta) {
+        const tTid = parsePositiveIntId(traceMeta.task_id);
+        if (tTid !== null && !candidateTaskIds.includes(tTid)) candidateTaskIds.push(tTid);
+        const tSid = parsePositiveIntId(traceMeta.schedule_id);
+        if (tSid !== null && !candidateScheduleIds.includes(tSid)) candidateScheduleIds.push(tSid);
+      }
+      for (const tid of extractNumericRefs(String(row.text ?? ""), TASK_TEXT_REF_RE)) {
+        if (!candidateTaskIds.includes(tid)) candidateTaskIds.push(tid);
+      }
+      for (const sid of extractNumericRefs(String(row.text ?? ""), SCHEDULE_TEXT_REF_RE)) {
+        if (!candidateScheduleIds.includes(sid)) candidateScheduleIds.push(sid);
+      }
+
+      for (const tid of authTaskIds) referencedTaskIds.add(tid);
+      for (const tid of candidateTaskIds) referencedTaskIds.add(tid);
+      for (const sid of authSchedRoomIds) referencedScheduleIds.add(sid);
+      for (const sid of candidateScheduleIds) referencedScheduleIds.add(sid);
+      rowRefs.set(row.id, {
+        authTaskIds,
+        authSchedRoomIds,
+        candidateTaskIds,
+        candidateScheduleIds,
+        traceMeta,
+      });
+
+      if (peer.status === "online") {
+        onlineMsgIds.push(row.id);
+        onlineBotIds.add(peer.id);
+        if (!earliestOnlineSentAt || row.sent_at < earliestOnlineSentAt) {
+          earliestOnlineSentAt = row.sent_at;
+        }
+      }
+    }
+
+    // Batch-load authoritative server wake attempts (`bot_schedule_wake_attempts.message_id = msg.id`)
+    const wakeAttemptsByMsgId = new Map<
+      number,
+      Array<{ schedule_id: number; bot_id: string; room_id: string }>
+    >();
+    if (onlineMsgIds.length > 0) {
+      try {
+        for (let i = 0; i < onlineMsgIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = onlineMsgIds.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const rows = db.query(
+            `SELECT schedule_id, bot_id, room_id, message_id
+             FROM bot_schedule_wake_attempts
+             WHERE message_id IN (${ph})`,
+          ).all(...chunk) as Array<{
+            schedule_id: number;
+            bot_id: string;
+            room_id: string | null;
+            message_id: number;
+          }>;
+          for (const a of rows) {
+            const mid = Number(a.message_id);
+            const sid = Number(a.schedule_id);
+            if (!Number.isSafeInteger(mid) || !Number.isSafeInteger(sid)) continue;
+            referencedScheduleIds.add(sid);
+            const list = wakeAttemptsByMsgId.get(mid) ?? [];
+            list.push({
+              schedule_id: sid,
+              bot_id: String(a.bot_id ?? "").trim(),
+              room_id: String(a.room_id ?? "").trim(),
+            });
+            wakeAttemptsByMsgId.set(mid, list);
+          }
+        }
+      } catch {
+        /* bot_schedule_wake_attempts table may not exist in isolated unit tests */
+      }
+    }
+
+    // Batch-load authoritative task message links (`tasks.source_message_id` / `latest_message_id`)
+    const authTaskIdsByMsgLink = new Map<number, number[]>();
+    if (onlineMsgIds.length > 0) {
+      try {
+        for (let i = 0; i < onlineMsgIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = onlineMsgIds.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const rows = db.query(
+            `SELECT id, source_message_id, latest_message_id
+             FROM tasks
+             WHERE source_message_id IN (${ph}) OR latest_message_id IN (${ph})`,
+          ).all(...chunk, ...chunk) as Array<{
+            id: number;
+            source_message_id: number | null;
+            latest_message_id: number | null;
+          }>;
+          const chunkSet = new Set(chunk);
+          for (const t of rows) {
+            const tid = Number(t.id);
+            if (!Number.isSafeInteger(tid)) continue;
+            for (const rawMid of [t.source_message_id, t.latest_message_id]) {
+              const mid = parsePositiveIntId(rawMid);
+              if (mid !== null && chunkSet.has(mid)) {
+                referencedTaskIds.add(tid);
+                const list = authTaskIdsByMsgLink.get(mid) ?? [];
+                if (!list.includes(tid)) list.push(tid);
+                authTaskIdsByMsgLink.set(mid, list);
+              }
+            }
+          }
+        }
+      } catch {
+        /* tasks table or columns may not exist in isolated unit tests */
+      }
+    }
+
+    const scheduleById = new Map<
+      number,
+      { id: number; bot_id: string; status: string; title: string; task_id: number | null }
+    >();
+    if (referencedScheduleIds.size > 0) {
+      const ids = [...referencedScheduleIds];
+      try {
+        for (let i = 0; i < ids.length; i += ACK_CHUNK_SIZE) {
+          const chunk = ids.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const rows = db.query(
+            `SELECT id, bot_id, status, title, task_id FROM bot_schedules WHERE id IN (${ph})`,
+          ).all(...chunk) as Array<{
+            id: number;
+            bot_id: string;
+            status: string;
+            title: string;
+            task_id: number | null;
+          }>;
+          for (const s of rows) {
+            const linkedTid = parsePositiveIntId(s.task_id);
+            if (linkedTid !== null) referencedTaskIds.add(linkedTid);
+            scheduleById.set(Number(s.id), {
+              id: Number(s.id),
+              bot_id: String(s.bot_id ?? "").trim(),
+              status: String(s.status ?? "").trim().toLowerCase(),
+              title: String(s.title ?? ""),
+              task_id: linkedTid,
+            });
+          }
+        }
+      } catch {
+        /* bot_schedules table may not exist in isolated unit tests */
+      }
+    }
+
+    const taskById = new Map<
+      number,
+      { id: number; status: string; title: string; completed_at: string | null }
+    >();
+    if (referencedTaskIds.size > 0) {
+      const ids = [...referencedTaskIds];
+      try {
+        for (let i = 0; i < ids.length; i += ACK_CHUNK_SIZE) {
+          const chunk = ids.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const rows = db.query(
+            `SELECT id, status, title, completed_at FROM tasks WHERE id IN (${ph})`,
+          ).all(...chunk) as Array<{
+            id: number;
+            status: string;
+            title: string;
+            completed_at: string | null;
+          }>;
+          for (const t of rows) {
+            taskById.set(Number(t.id), {
+              id: Number(t.id),
+              status: String(t.status ?? "").trim().toLowerCase(),
+              title: String(t.title ?? ""),
+              completed_at: typeof t.completed_at === "string" && t.completed_at.trim() ? t.completed_at.trim() : null,
+            });
+          }
+        }
+      } catch {
+        /* tasks table may not exist in isolated unit tests */
+      }
+    }
+
+    // Batch-load direct replies (`reply_to_id = msg.id` from target bot)
+    const directReplyByMsgId = new Map<number, { reply_id: number; sent_at: string }>();
+    if (hasReplyToIdColumn && onlineMsgIds.length > 0) {
+      const expectedResponderByMsgId = new Map<number, string>();
+      for (const { row, peer } of botRows) {
+        if (peer.status === "online") expectedResponderByMsgId.set(row.id, peer.id);
+      }
+      try {
+        for (let i = 0; i < onlineMsgIds.length; i += ACK_CHUNK_SIZE) {
+          const chunk = onlineMsgIds.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const replyRows = db.query(
+            `SELECT id, from_id, reply_to_id, sent_at
+             FROM messages
+             WHERE reply_to_id IN (${ph})
+             ORDER BY sent_at ASC, id ASC`,
+          ).all(...chunk) as Array<{ id: number; from_id: string; reply_to_id: number; sent_at: string }>;
+          for (const r of replyRows) {
+            const parentId = Number(r.reply_to_id);
+            const expectedBot = expectedResponderByMsgId.get(parentId);
+            if (expectedBot && r.from_id === expectedBot && !directReplyByMsgId.has(parentId)) {
+              directReplyByMsgId.set(parentId, { reply_id: Number(r.id), sent_at: r.sent_at });
+            }
+          }
+        }
+      } catch {
+        /* ignore if reply_to_id query fails */
+      }
+    }
+
+    // Batch-load subsequent turns sent by online target bots in the same named/task/group room
+    const latestBotRoomTurn = new Map<string, { id: number; sent_at: string }>();
+    if (onlineBotIds.size > 0 && earliestOnlineSentAt) {
+      const botIdsArr = [...onlineBotIds];
+      try {
+        for (let i = 0; i < botIdsArr.length; i += ACK_CHUNK_SIZE) {
+          const chunk = botIdsArr.slice(i, i + ACK_CHUNK_SIZE);
+          const ph = chunk.map(() => "?").join(", ");
+          const sentRows = db.query(
+            `SELECT id, from_id, room_id, sent_at
+             FROM messages
+             WHERE from_id IN (${ph}) AND sent_at >= ? AND COALESCE(room_id, '') != ''
+             ORDER BY sent_at DESC, id DESC`,
+          ).all(...chunk, earliestOnlineSentAt) as Array<{
+            id: number;
+            from_id: string;
+            room_id: string | null;
+            sent_at: string;
+          }>;
+          for (const m of sentRows) {
+            const rId = String(m.room_id ?? "").trim();
+            if (rId && !rId.startsWith("direct:")) {
+              const roomKey = `${m.from_id}\u0000${rId}`;
+              if (!latestBotRoomTurn.has(roomKey)) {
+                latestBotRoomTurn.set(roomKey, { id: Number(m.id), sent_at: m.sent_at });
+              }
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    function reconcileBotRow(row: RawUndeliveredRow, peer: QueuePeerRow): BotReconciliationResult {
+      // 1. Offline target bot: ALWAYS preserve visibly in `offline_waiting` (never buried/resolved).
+      if (peer.status !== "online") {
+        const offlineNote = peer.backend_error
+          ? `대상 봇 오프라인 (${peer.backend_error})`
+          : peer.offline_since
+            ? `대상 봇 오프라인 대기 (재연결 시 자동 전달)`
+            : "대상 봇 오프라인 대기 (재연결 시 자동 전달)";
+        return {
+          reconciliation_class: "offline_waiting",
+          reconciliation_label: BOT_RECONCILIATION_LABELS.offline_waiting,
+          reconciliation_reason: "peer_offline",
+          reconciliation_detail: offlineNote,
+          reconciliation_ref: null,
+        };
+      }
+
+      const refs = rowRefs.get(row.id) ?? {
+        authTaskIds: [],
+        authSchedRoomIds: [],
+        candidateTaskIds: [],
+        candidateScheduleIds: [],
+        traceMeta: null,
+      };
+      const text = String(row.text ?? "");
+      const ageSec = ageSecFromIso(row.sent_at, nowMs);
+      const roomStr = String(row.room_id ?? "").trim();
+
+      const isClosedTaskStatus = (status: string): boolean =>
+        status === "done" || status === "cancelled" || status === "canceled";
+      const isClosedScheduleStatus = (status: string): boolean =>
+        status === "done" || status === "cancelled" || status === "canceled";
+
+      // Check critical/open/ambiguous/cross-ref boundaries FIRST before ANY resolved downgrade.
+      const isCritical =
+        RECON_CRITICAL_TEXT_RE.test(text)
+        || ACTION_TEXT_RE.test(text)
+        || TASK_ACTION_TEXT_RE.test(text)
+        || OUTBOX_CRITICAL_MARKER_RE.test(text);
+
+      // Authoritative task bindings ONLY from exact task:<id> room or tasks.source_message_id/latest_message_id.
+      const authTaskSet = new Set<number>(refs.authTaskIds);
+      for (const tid of authTaskIdsByMsgLink.get(row.id) ?? []) {
+        authTaskSet.add(tid);
+      }
+
+      // Authoritative schedule bindings ONLY from bot_schedule_wake_attempts.message_id or schedule:<id> room,
+      // Authoritative schedule bindings ONLY from exact bot_schedule_wake_attempts.message_id
+      // with strict recipient match (`attempt.bot_id === peer.id && sched.bot_id === peer.id`)
+      // AND strict non-empty exact room match (`attempt.room_id !== "" && roomStr !== "" && attempt.room_id === roomStr`).
+      // A `schedule:<id>` room name alone without a matching wake_attempt row NEVER proves binding.
+      const verifiedAuthSchedSet = new Set<number>();
+      let hasInvalidOrMismatchedBinding = false;
+      const wakeAttempts = wakeAttemptsByMsgId.get(row.id) ?? [];
+      for (const attempt of wakeAttempts) {
+        const sched = scheduleById.get(attempt.schedule_id);
+        const roomOk = attempt.room_id !== "" && roomStr !== "" && attempt.room_id === roomStr;
+        if (!sched || attempt.bot_id !== peer.id || sched.bot_id !== peer.id || !roomOk) {
+          hasInvalidOrMismatchedBinding = true;
+        } else {
+          verifiedAuthSchedSet.add(attempt.schedule_id);
+        }
+      }
+
+      // Collect linked task IDs from authoritative schedules and ALL cross-referenced tasks/schedules
+      // (including candidate hints & schedule:<id> rooms so open/unknown/mismatched refs ALWAYS block resolved).
+      const linkedAuthSchedTaskSet = new Set<number>();
+      for (const sid of verifiedAuthSchedSet) {
+        const sched = scheduleById.get(sid);
+        if (sched && sched.task_id !== null) linkedAuthSchedTaskSet.add(sched.task_id);
+      }
+
+      const allTaskRefSet = new Set<number>([
+        ...authTaskSet,
+        ...linkedAuthSchedTaskSet,
+        ...refs.candidateTaskIds,
+      ]);
+      const allSchedRefSet = new Set<number>([
+        ...verifiedAuthSchedSet,
+        ...refs.authSchedRoomIds,
+        ...wakeAttempts.map((a) => a.schedule_id),
+        ...refs.candidateScheduleIds,
+      ]);
+      for (const sid of allSchedRefSet) {
+        const sched = scheduleById.get(sid);
+        if (sched && sched.task_id !== null) allTaskRefSet.add(sched.task_id);
+      }
+
+      let hasOpenTask = false;
+      let hasOpenSchedule = false;
+      let hasUnverifiedRef = false;
+      let hasWrongBotSchedule = false;
+      let hasPostCompletionMessage = false;
+
+      for (const tid of allTaskRefSet) {
+        const t = taskById.get(tid);
+        if (!t) {
+          hasUnverifiedRef = true;
+        } else {
+          if (!isClosedTaskStatus(t.status)) hasOpenTask = true;
+          if (t.completed_at && row.sent_at > t.completed_at) hasPostCompletionMessage = true;
+        }
+      }
+      for (const sid of allSchedRefSet) {
+        const s = scheduleById.get(sid);
+        if (!s) {
+          hasUnverifiedRef = true;
+        } else {
+          if (s.bot_id !== peer.id) hasWrongBotSchedule = true;
+          if (!isClosedScheduleStatus(s.status)) hasOpenSchedule = true;
+          if (s.task_id !== null) {
+            const linkedTask = taskById.get(s.task_id);
+            if (!linkedTask) hasUnverifiedRef = true;
+            else {
+              if (!isClosedTaskStatus(linkedTask.status)) hasOpenTask = true;
+              if (linkedTask.completed_at && row.sent_at > linkedTask.completed_at) {
+                hasPostCompletionMessage = true;
+              }
+            }
+          }
+        }
+      }
+
+      // Ambiguous multi-reference or unproved external candidate/room reference blocks resolved_or_informational.
+      const hasExternalCandidateTask = refs.candidateTaskIds.some(
+        (tid) => !authTaskSet.has(tid) && !linkedAuthSchedTaskSet.has(tid),
+      );
+      const hasExternalCandidateSched = refs.candidateScheduleIds.some(
+        (sid) => !verifiedAuthSchedSet.has(sid),
+      );
+      const hasUnboundSchedRoom = refs.authSchedRoomIds.some(
+        (sid) => !verifiedAuthSchedSet.has(sid),
+      );
+      const hasAmbiguousRefs =
+        hasInvalidOrMismatchedBinding
+        || hasUnverifiedRef
+        || hasWrongBotSchedule
+        || hasPostCompletionMessage
+        || hasUnboundSchedRoom
+        || allTaskRefSet.size > 1
+        || allSchedRefSet.size > 1
+        || hasExternalCandidateTask
+        || hasExternalCandidateSched;
+
+      // 2. Authoritative server-proven closed task or closed/cancelled schedule -> `resolved_or_informational`.
+      //    Raw text regex, untrusted trace_json metadata, schedule:<id> room alone, or ANY message sent
+      //    after task completion (`sent_at > completed_at`) NEVER enters this branch.
+      if (!isCritical && !hasOpenTask && !hasOpenSchedule && !hasAmbiguousRefs) {
+        if (authTaskSet.size === 1) {
+          const authTaskId = [...authTaskSet][0];
+          const doneTask = taskById.get(authTaskId) ?? null;
+          if (doneTask && isClosedTaskStatus(doneTask.status)) {
+            return {
+              reconciliation_class: "resolved_or_informational",
+              reconciliation_label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
+              reconciliation_reason: "linked_task_done",
+              reconciliation_detail: `연결된 업무 #${doneTask.id} 완료됨 (서버 원장 바인딩 대조 · 읽기 전용)`,
+              reconciliation_ref: { kind: "task", id: doneTask.id, status: doneTask.status },
+            };
+          }
+        }
+
+        if (verifiedAuthSchedSet.size === 1) {
+          const authSchedId = [...verifiedAuthSchedSet][0];
+          const closedSchedule = scheduleById.get(authSchedId) ?? null;
+          if (
+            closedSchedule
+            && closedSchedule.bot_id === peer.id
+            && isClosedScheduleStatus(closedSchedule.status)
+          ) {
+            const stLbl = closedSchedule.status === "done" ? "완료됨" : "취소됨";
+            return {
+              reconciliation_class: "resolved_or_informational",
+              reconciliation_label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
+              reconciliation_reason: "linked_schedule_closed",
+              reconciliation_detail: `연결된 일정 #${closedSchedule.id} ${stLbl} (깨우기 원장·수신 봇·방 일치 대조 · 읽기 전용)`,
+              reconciliation_ref: { kind: "schedule", id: closedSchedule.id, status: closedSchedule.status },
+            };
+          }
+        }
+      }
+
+      // 3. Delivery ACK unknown: bot replied to this message, acted in the same room after sent_at,
+      //    or message is still inside the fresh grace window (< freshGraceSec).
+      const directReply = directReplyByMsgId.get(row.id);
+      if (directReply) {
+        return {
+          reconciliation_class: "delivery_ack_unknown",
+          reconciliation_label: BOT_RECONCILIATION_LABELS.delivery_ack_unknown,
+          reconciliation_reason: "target_replied_to_message",
+          reconciliation_detail: `전달 확인 불명 (작업 완료 미확인) · 대상 봇 답장(#${directReply.reply_id}) 확인, 전달 ACK(delivered=1) 미기록`,
+          reconciliation_ref: { kind: "reply", id: directReply.reply_id },
+        };
+      }
+
+      const isDirectRoom =
+        !roomStr
+        || roomStr === `direct:${row.to_id}`
+        || roomStr === `direct:${row.from_id}`;
+      // In named/task/group rooms, a subsequent turn by the target bot in the exact
+      // same room after sent_at indicates an un-ACKed transport rather than silence.
+      // In 1:1 direct rooms, bots emit unrelated proactive reports/routines, so only
+      // an explicit `reply_to_id = row.id` (handled above) proves the bot saw this DM.
+      const subsequentTurn = !isDirectRoom
+        ? latestBotRoomTurn.get(`${row.to_id}\u0000${roomStr}`)
+        : undefined;
+      if (
+        subsequentTurn
+        && (subsequentTurn.sent_at > row.sent_at
+          || (subsequentTurn.sent_at === row.sent_at && subsequentTurn.id > row.id))
+      ) {
+        return {
+          reconciliation_class: "delivery_ack_unknown",
+          reconciliation_label: BOT_RECONCILIATION_LABELS.delivery_ack_unknown,
+          reconciliation_reason: "target_active_in_room_after_sent",
+          reconciliation_detail: `전달 확인 불명 (작업 완료 미확인) · 같은 방 이후 응답(#${subsequentTurn.id}) 확인, 전달 ACK 미기록`,
+          reconciliation_ref: { kind: "reply", id: subsequentTurn.id },
+        };
+      }
+
+      if (freshGraceSec > 0 && ageSec < freshGraceSec) {
+        return {
+          reconciliation_class: "delivery_ack_unknown",
+          reconciliation_label: BOT_RECONCILIATION_LABELS.delivery_ack_unknown,
+          reconciliation_reason: "within_fresh_grace_window",
+          reconciliation_detail: `전달 확인 불명 (작업 완료 미확인) · 전송 직후 유예 구간 (${ageSec}초 < ${freshGraceSec}초)`,
+          reconciliation_ref: null,
+        };
+      }
+
+      // 4. Conservative server-marked informational check ONLY:
+      //    NEVER downgrade based on free-text notice prefixes (`[공지]`/`[PR 머지 완료]`) or untrusted trace_json.
+      //    ONLY server-controlled `delivery_state === 'ephemeral_pending'` (or strict historical silent routine text)
+      //    with zero critical/open/unverified/wrong-bot/candidate refs.
+      if (
+        !isCritical
+        && !hasOpenTask
+        && !hasOpenSchedule
+        && !hasUnverifiedRef
+        && !hasWrongBotSchedule
+        && !hasPostCompletionMessage
+        && authTaskSet.size === 0
+        && verifiedAuthSchedSet.size === 0
+        && refs.authSchedRoomIds.length === 0
+        && refs.candidateTaskIds.length === 0
+        && refs.candidateScheduleIds.length === 0
+      ) {
+        const isStructuredInfo =
+          String(row.delivery_state ?? "").trim() === SERVER_EPHEMERAL_DELIVERY_STATE
+          || isStrictHistoricalSilentRoutineText(text);
+        if (isStructuredInfo) {
+          return {
+            reconciliation_class: "resolved_or_informational",
+            reconciliation_label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
+            reconciliation_reason: "informational_notice",
+            reconciliation_detail: "서버 표시 단순 참고 알림 (별도 수행 요청 없음)",
+            reconciliation_ref: null,
+          };
+        }
+      }
+
+      // 5. Genuine actionable online pending work (candidate refs preserved read-only without hiding).
+      const primaryAuthTask = authTaskSet.size > 0 ? taskById.get([...authTaskSet][0]) : undefined;
+      const primaryAuthSched = verifiedAuthSchedSet.size > 0 ? scheduleById.get([...verifiedAuthSchedSet][0]) : undefined;
+      const primaryCandTask = refs.candidateTaskIds.length > 0 ? taskById.get(refs.candidateTaskIds[0]) : undefined;
+      const primaryCandSched = refs.candidateScheduleIds.length > 0 ? scheduleById.get(refs.candidateScheduleIds[0]) : undefined;
+      const fallbackRef: BotReconciliationRef | null = primaryAuthTask
+        ? { kind: "task", id: primaryAuthTask.id, status: primaryAuthTask.status }
+        : primaryAuthSched
+          ? { kind: "schedule", id: primaryAuthSched.id, status: primaryAuthSched.status }
+          : primaryCandTask
+            ? { kind: "task", id: primaryCandTask.id, status: primaryCandTask.status }
+            : primaryCandSched
+              ? { kind: "schedule", id: primaryCandSched.id, status: primaryCandSched.status }
+              : null;
+      return {
+        reconciliation_class: "actionable_pending",
+        reconciliation_label: BOT_RECONCILIATION_LABELS.actionable_pending,
+        reconciliation_reason: "online_unacked_actionable",
+        reconciliation_detail: "온라인 봇 미수신 · 실제 수행/후속 조치 필요",
+        reconciliation_ref: fallbackRef,
+      };
+    }
+
+    const classifiedBotRows = botRows.map(({ row, peer }) => ({
+      row,
+      peer,
+      recon: reconcileBotRow(row, peer),
+    }));
+
+    const reconCounts: Record<BotDeliveryReconciliationClass, number> = {
+      actionable_pending: 0,
+      offline_waiting: 0,
+      delivery_ack_unknown: 0,
+      resolved_or_informational: 0,
+    };
+    const reconIdsByClass: Record<BotDeliveryReconciliationClass, number[]> = {
+      actionable_pending: [],
+      offline_waiting: [],
+      delivery_ack_unknown: [],
+      resolved_or_informational: [],
+    };
+    let onlineRawTotal = 0;
+    let offlineRawTotal = 0;
     let oldestOnlineStuckAt: string | null = null;
+    let oldestOnlineStuckEntry: { row: RawUndeliveredRow; peer: QueuePeerRow } | null = null;
 
     const byBotMap = new Map<string, {
       bot_id: string;
@@ -1258,18 +1975,34 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       backend_status: string | null;
       backend_error: string | null;
       count: number;
+      actionable_pending_count: number;
+      offline_waiting_count: number;
+      delivery_ack_unknown_count: number;
+      resolved_or_informational_count: number;
       oldest_at: string;
       can_retry: boolean;
       retry_policy_note: string;
     }>();
 
-    for (const { row, peer } of botRows) {
+    for (const entry of classifiedBotRows) {
+      const { row, peer, recon } = entry;
+      const cls = recon.reconciliation_class;
+      reconCounts[cls] += 1;
+      reconIdsByClass[cls].push(row.id);
+
       const isOnline = peer.status === "online";
-      if (isOnline) {
-        onlineBotStuckTotal += 1;
-        if (!oldestOnlineStuckAt || row.sent_at < oldestOnlineStuckAt) oldestOnlineStuckAt = row.sent_at;
-      } else {
-        offlineBotQueuedTotal += 1;
+      if (isOnline) onlineRawTotal += 1;
+      else offlineRawTotal += 1;
+
+      if (cls === "actionable_pending") {
+        if (
+          !oldestOnlineStuckEntry
+          || row.sent_at < oldestOnlineStuckEntry.row.sent_at
+          || (row.sent_at === oldestOnlineStuckEntry.row.sent_at && row.id < oldestOnlineStuckEntry.row.id)
+        ) {
+          oldestOnlineStuckEntry = { row, peer };
+          oldestOnlineStuckAt = row.sent_at;
+        }
       }
 
       const existing = byBotMap.get(peer.id);
@@ -1293,20 +2026,49 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           backend_status: peer.backend_status ?? null,
           backend_error: peer.backend_error ?? null,
           count: 1,
+          actionable_pending_count: cls === "actionable_pending" ? 1 : 0,
+          offline_waiting_count: cls === "offline_waiting" ? 1 : 0,
+          delivery_ack_unknown_count: cls === "delivery_ack_unknown" ? 1 : 0,
+          resolved_or_informational_count: cls === "resolved_or_informational" ? 1 : 0,
           oldest_at: row.sent_at,
           can_retry: canRetry,
           retry_policy_note: retryPolicyNote,
         });
       } else {
         existing.count += 1;
+        if (cls === "actionable_pending") existing.actionable_pending_count += 1;
+        else if (cls === "offline_waiting") existing.offline_waiting_count += 1;
+        else if (cls === "delivery_ack_unknown") existing.delivery_ack_unknown_count += 1;
+        else existing.resolved_or_informational_count += 1;
         if (row.sent_at < existing.oldest_at) existing.oldest_at = row.sent_at;
       }
     }
 
-    const baseFilteredBotRows = botRows.filter(({ row, peer }) => {
+    const onlineBotStuckTotal = reconCounts.actionable_pending;
+    const offlineBotQueuedTotal = reconCounts.offline_waiting;
+    const oldestOnlineStuckItem: OldestQueueWaitItem | null = oldestOnlineStuckEntry
+      ? {
+          message_id: oldestOnlineStuckEntry.row.id,
+          room_id: (oldestOnlineStuckEntry.row.room_id ?? "").trim() || `direct:${oldestOnlineStuckEntry.peer.id}`,
+          raw_room_id: oldestOnlineStuckEntry.row.room_id,
+          from_id: oldestOnlineStuckEntry.row.from_id,
+          from_label: (oldestOnlineStuckEntry.row.from_alias ?? "").trim()
+            || peerLabels.get(oldestOnlineStuckEntry.row.from_id)
+            || oldestOnlineStuckEntry.row.from_id,
+          to_id: oldestOnlineStuckEntry.peer.id,
+          to_label: (oldestOnlineStuckEntry.peer.alias ?? "").trim() || oldestOnlineStuckEntry.peer.id,
+          sent_at: oldestOnlineStuckEntry.row.sent_at,
+          preview: previewText(oldestOnlineStuckEntry.row.text, 120),
+        }
+      : null;
+
+    const baseFilteredBotRows = classifiedBotRows.filter(({ row, peer, recon }) => {
       if (botIdFilter && peer.id !== botIdFilter) return false;
-      if (rawStatus === "online" && peer.status !== "online") return false;
-      if (rawStatus === "offline" && peer.status === "online") return false;
+      if (activeFilter === "online_raw") {
+        if (peer.status !== "online") return false;
+      } else if (activeFilter !== "all" && recon.reconciliation_class !== activeFilter) {
+        return false;
+      }
       if (ageBucket && classifyQueueAgeBucket(ageSecFromIso(row.sent_at, ageRefMs)) !== ageBucket) return false;
       if (searchQuery) {
         const fromLabel = (row.from_alias ?? "").trim() || peerLabels.get(row.from_id) || row.from_id;
@@ -1324,6 +2086,10 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           row.text,
           peer.backend_error ?? "",
           peer.status,
+          recon.reconciliation_class,
+          recon.reconciliation_label,
+          recon.reconciliation_reason,
+          recon.reconciliation_detail,
         ].join(" ").toLowerCase();
         if (!hay.includes(searchQuery)) return false;
       }
@@ -1359,14 +2125,21 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
     const by_bot = [...byBotMap.values()]
       .filter((entry) => {
         if (botIdFilter && entry.bot_id !== botIdFilter) return false;
-        if (rawStatus === "online" && entry.status !== "online") return false;
-        if (rawStatus === "offline" && entry.status === "online") return false;
+        if (activeFilter === "actionable_pending" && entry.actionable_pending_count === 0) return false;
+        if (activeFilter === "offline_waiting" && entry.offline_waiting_count === 0) return false;
+        if (activeFilter === "delivery_ack_unknown" && entry.delivery_ack_unknown_count === 0) return false;
+        if (activeFilter === "resolved_or_informational" && entry.resolved_or_informational_count === 0) return false;
+        if (activeFilter === "online_raw" && entry.status !== "online") return false;
         return true;
       })
-      .sort((a, b) => b.count - a.count || a.oldest_at.localeCompare(b.oldest_at));
+      .sort((a, b) =>
+        b.actionable_pending_count - a.actionable_pending_count
+        || b.count - a.count
+        || a.oldest_at.localeCompare(b.oldest_at),
+      );
 
     const pageRows = filteredBotRows.slice(offset, offset + limit);
-    const items = pageRows.map(({ row, peer }) => ({
+    const items = pageRows.map(({ row, peer, recon }) => ({
       message_id: row.id,
       to_id: row.to_id,
       to_label: (peer.alias ?? "").trim() || peer.id,
@@ -1382,6 +2155,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       age_sec: ageSecFromIso(row.sent_at, nowMs),
       status: peer.status,
       error: peer.backend_error ?? null,
+      reconciliation_class: recon.reconciliation_class,
+      reconciliation_label: recon.reconciliation_label,
+      reconciliation_reason: recon.reconciliation_reason,
+      reconciliation_detail: recon.reconciliation_detail,
+      reconciliation_ref: recon.reconciliation_ref,
     }));
 
     const orphanSlice = filteredOrphanRows.slice(orphanOffset, orphanOffset + orphanLimit);
@@ -1461,6 +2239,44 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       online_bot_stuck_total: onlineBotStuckTotal,
       offline_bot_queued_total: offlineBotQueuedTotal,
       oldest_online_stuck_at: oldestOnlineStuckAt,
+      oldest_online_stuck_item: oldestOnlineStuckItem,
+      counts: {
+        total: botRows.length,
+        actionable_pending: reconCounts.actionable_pending,
+        offline_waiting: reconCounts.offline_waiting,
+        delivery_ack_unknown: reconCounts.delivery_ack_unknown,
+        resolved_or_informational: reconCounts.resolved_or_informational,
+        online_raw_total: onlineRawTotal,
+        offline_raw_total: offlineRawTotal,
+      },
+      breakdown: {
+        actionable_pending: {
+          label: BOT_RECONCILIATION_LABELS.actionable_pending,
+          count: reconCounts.actionable_pending,
+          message_ids: reconIdsByClass.actionable_pending,
+        },
+        offline_waiting: {
+          label: BOT_RECONCILIATION_LABELS.offline_waiting,
+          count: reconCounts.offline_waiting,
+          message_ids: reconIdsByClass.offline_waiting,
+        },
+        delivery_ack_unknown: {
+          label: BOT_RECONCILIATION_LABELS.delivery_ack_unknown,
+          count: reconCounts.delivery_ack_unknown,
+          message_ids: reconIdsByClass.delivery_ack_unknown,
+        },
+        resolved_or_informational: {
+          label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
+          count: reconCounts.resolved_or_informational,
+          message_ids: reconIdsByClass.resolved_or_informational,
+        },
+      },
+      reconciliation: {
+        read_only: true as const,
+        fresh_grace_sec: freshGraceSec,
+        counts: reconCounts,
+        ids_by_class: reconIdsByClass,
+      },
       orphan_total: orphanRows.length,
       orphan_filtered_total: filteredOrphanRows.length,
       orphan_limit: orphanLimit,

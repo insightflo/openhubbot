@@ -51,7 +51,7 @@ function execDwBuildHash() {
    if (tab === 'bot') {
     if (st.botId) qs.set('bot_id', st.botId);
     if (st.statusFilter && st.statusFilter !== 'all') {
-     qs.set('status', st.statusFilter === 'online' ? 'online_stuck' : st.statusFilter === 'offline' ? 'offline_queued' : st.statusFilter);
+     qs.set('status', st.statusFilter === 'online' ? 'actionable_pending' : st.statusFilter === 'offline' ? 'offline_waiting' : st.statusFilter);
     }
     const page = Math.floor(execNum(st.offset) / Math.max(1, execNum(st.pageLimit || 50))) + 1;
     if (page > 1) qs.set('page', String(page));
@@ -95,6 +95,7 @@ function execDwBuildHash() {
   qs.set('window', activeWin);
   if (dd.taskFilter) qs.set('task_filter', dd.taskFilter);
   if (dd.unconfirmedCompletedAt) qs.set('unconfirmed_completed_at', '1');
+  if (dd.confirmedCompletedAt) qs.set('confirmed_completed_at', '1');
   if (dd.bucketStart) qs.set('bucket_start', dd.bucketStart);
   if (dd.bucketEnd) qs.set('bucket_end', dd.bucketEnd);
   if (dd.dateKst) qs.set('date_kst', dd.dateKst);
@@ -111,6 +112,15 @@ function execDwBuildHash() {
  }
  const qs = new URLSearchParams();
  qs.set('window', activeWin);
+ if (dd.kind === 'activity_org' && dd.payload && dd.payload.orgActivity) {
+  qs.set('org_id', dd.payload.orgActivity.org_id == null ? 'unassigned' : String(dd.payload.orgActivity.org_id));
+ }
+ if (dd.kind === 'activity_bot' && dd.payload && dd.payload.bot && dd.payload.bot.peer_id) {
+  qs.set('peer_id', execStr(dd.payload.bot.peer_id));
+ }
+ if (dd.kind === 'kpi_bots' && dd.botFilter) {
+  qs.set('bot_filter', execStr(dd.botFilter));
+ }
  if (execStr(dd.searchQuery).trim()) qs.set('q', execStr(dd.searchQuery).trim());
  return '#detail/overview/' + encodeURIComponent(dd.kind || 'ops_failures') + '?' + qs.toString();
 }
@@ -141,8 +151,14 @@ function parseExecDetailRouteHash(hashValue) {
  if (sub === 'queues') {
   const tabRaw = execStr(qs.get('tab') || 'bot').toLowerCase();
   const tab = (tabRaw === 'human' || tabRaw === 'orphan') ? tabRaw : 'bot';
-  const statusRaw = execStr(qs.get('status') || 'all').toLowerCase();
-  const status = statusRaw === 'online_stuck' ? 'online' : statusRaw === 'offline_queued' ? 'offline' : (statusRaw === 'online' || statusRaw === 'offline' ? statusRaw : 'all');
+  const statusRaw = execStr(qs.get('status') || qs.get('reconciliation_class') || 'all').toLowerCase();
+  const status = (statusRaw === 'online_stuck' || statusRaw === 'online' || statusRaw === 'actionable_pending')
+   ? 'actionable_pending'
+   : (statusRaw === 'offline_queued' || statusRaw === 'offline' || statusRaw === 'offline_waiting')
+    ? 'offline_waiting'
+    : (statusRaw === 'delivery_ack_unknown' || statusRaw === 'resolved_or_informational')
+     ? statusRaw
+     : 'all';
   const kindRaw = execStr(qs.get('kind') || 'all').toLowerCase();
   const kind = ['all', 'action', 'info', 'silent'].includes(kindRaw) ? kindRaw : 'all';
   const sort = qs.get('sort') === 'oldest' ? 'oldest' : 'newest';
@@ -185,6 +201,7 @@ function parseExecDetailRouteHash(hashValue) {
   const payload = {
    initialTaskFilter: qs.get('task_filter') || (kind === 'kpi_tasks' ? 'open' : 'all'),
    unconfirmedCompletedAt: qs.get('unconfirmed_completed_at') === '1' || qs.get('unconfirmed_completed_at') === 'true',
+   confirmedCompletedAt: qs.get('confirmed_completed_at') === '1' || qs.get('confirmed_completed_at') === 'true',
    bucketStart: qs.get('bucket_start') || '',
    bucketEnd: qs.get('bucket_end') || '',
    dateKst: qs.get('date_kst') || '',
@@ -213,7 +230,18 @@ function parseExecDetailRouteHash(hashValue) {
   };
  }
  const overviewKind = decodeURIComponent(segs[2] || 'ops_failures');
- return { mode: 'drilldown', window: qs.get('window') || '', params: { kind: overviewKind, payload: {}, q: qs.get('q') || '', sort: qs.get('sort') || 'default' } };
+ const ovPayload = {};
+ if (overviewKind === 'activity_org' && qs.has('org_id')) {
+  const rawOid = qs.get('org_id') || '';
+  ovPayload.orgId = rawOid === 'unassigned' ? null : (Number(rawOid) || null);
+ }
+ if (overviewKind === 'activity_bot' && qs.get('peer_id')) {
+  ovPayload.peerId = qs.get('peer_id') || '';
+ }
+ if (overviewKind === 'kpi_bots' && qs.get('bot_filter')) {
+  ovPayload.botFilter = qs.get('bot_filter') || '';
+ }
+ return { mode: 'drilldown', window: qs.get('window') || '', params: { kind: overviewKind, payload: ovPayload, q: qs.get('q') || '', sort: qs.get('sort') || 'default' } };
 }
 
 function captureExecHomeSnapshot(triggerEl) {
@@ -269,10 +297,50 @@ function execDwRestoreHomeSnapshot(restoreFocus) {
  });
 }
 
+function execDwApplyFocusSectionAndTarget() {
+ const host = $('execDetailSpace');
+ if (!host || !execDetailState.open) return false;
+ const active = document.activeElement;
+ if (active && host.contains(active) && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) {
+  return false;
+ }
+ const targetRow = host.querySelector('[data-exec-focused-target="1"]');
+ if (targetRow) {
+  requestAnimationFrame(() => {
+   if (!targetRow.isConnected) return;
+   try { targetRow.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch { try { targetRow.scrollIntoView({ block: 'center' }); } catch {} }
+   const actBtn = targetRow.querySelector('button:not([disabled])');
+   if (actBtn && typeof actBtn.focus === 'function') {
+    try { actBtn.focus({ preventScroll: true }); } catch { try { actBtn.focus(); } catch {} }
+   }
+  });
+  return true;
+ }
+ const targetSecName = execStr(execDrawersState && execDrawersState.drilldown && execDrawersState.drilldown.focusSection).trim();
+ if (targetSecName) {
+  const safeSec = targetSecName.replace(/"/g, '');
+  const sec = host.querySelector('[data-exec-section="' + safeSec + '"]');
+  if (sec) {
+   requestAnimationFrame(() => {
+    if (!sec.isConnected) return;
+    try { sec.scrollIntoView({ block: 'start', behavior: 'instant' }); } catch { try { sec.scrollIntoView({ block: 'start' }); } catch {} }
+    const heading = sec.querySelector('h2, h3');
+    if (heading) {
+     if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+     try { heading.focus({ preventScroll: true }); } catch { try { heading.focus(); } catch {} }
+    }
+   });
+   return true;
+  }
+ }
+ return false;
+}
+
 function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
  const opts = navOpts || {};
  const p = params || {};
  const wasOpen = execDetailState.open;
+ const prevHashBeforeNav = wasOpen ? execDwBuildHash() : '';
  if (!wasOpen) {
   execDetailState.homeSnapshot = captureExecHomeSnapshot(triggerEl);
  }
@@ -314,6 +382,8 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
     ageBucket: p.ageBucket || '',
     ageAsOf: p.ageAsOf || '',
     expectedBucketCount: p.expectedBucketCount != null ? Number(p.expectedBucketCount) : null,
+    focusMessageId: p.focusMessageId != null ? Number(p.focusMessageId) : null,
+    autoFocusSingle: Boolean(p.autoFocusSingle),
     searchQuery: p.q != null ? execStr(p.q) : '',
     sortDir: p.sort === 'oldest' ? 'oldest' : 'newest',
     offset: (page - 1) * Math.max(1, Number(h.pageLimit) || 50),
@@ -323,13 +393,23 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
    const b = execDrawersState.bot;
    const lim = Math.max(1, Number(b.pageLimit) || 50);
    const oLim = Math.max(1, Number(b.orphanPageLimit) || 15);
+   const rawSt = execStr(p.status || 'all').toLowerCase();
+   const normSt = (rawSt === 'online' || rawSt === 'online_stuck' || rawSt === 'actionable_pending')
+    ? 'actionable_pending'
+    : (rawSt === 'offline' || rawSt === 'offline_queued' || rawSt === 'offline_waiting')
+     ? 'offline_waiting'
+     : (rawSt === 'delivery_ack_unknown' || rawSt === 'resolved_or_informational')
+      ? rawSt
+      : 'all';
    Object.assign(b, {
-    statusFilter: p.status || 'all',
+    statusFilter: normSt,
     botId: p.botId || '',
     ageBucket: p.ageBucket || '',
     ageAsOf: p.ageAsOf || '',
     expectedBucketCount: p.expectedBucketCount != null ? Number(p.expectedBucketCount) : null,
     focusOrphans: execDetailState.queueTab === 'orphan',
+    focusMessageId: p.focusMessageId != null ? Number(p.focusMessageId) : null,
+    autoFocusSingle: Boolean(p.autoFocusSingle),
     searchQuery: p.q != null ? execStr(p.q) : '',
     sortDir: p.sort === 'oldest' ? 'oldest' : 'newest',
     offset: execDetailState.queueTab === 'bot' ? (page - 1) * lim : 0,
@@ -351,12 +431,16 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
   dd.payload = payload;
   dd.taskFilter = execStr(payload.initialTaskFilter) || (kind === 'kpi_tasks' ? 'open' : 'all');
   dd.focusSection = execStr(payload.focusSection);
+  dd.focusTaskId = payload.focusTaskId != null ? Number(payload.focusTaskId) : null;
+  dd.focusBotId = execStr(payload.focusBotId);
+  dd.botFilter = execStr(payload.botFilter);
   dd.unlinkedCategory = execStr(payload.unlinkedCategory) || 'all';
   dd.bucketStart = execStr(payload.bucketStart);
   dd.bucketEnd = execStr(payload.bucketEnd);
   dd.bucketLabel = execStr(payload.bucketLabel);
   dd.dateKst = execStr(payload.dateKst);
   dd.unconfirmedCompletedAt = Boolean(payload.unconfirmedCompletedAt);
+  dd.confirmedCompletedAt = Boolean(payload.confirmedCompletedAt);
   dd.searchQuery = p.q != null ? execStr(p.q) : '';
   dd.sortKey = p.sort || 'default';
   dd.cache = new Map();
@@ -377,7 +461,9 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
   if (sp) sp.hidden = false;
  }
 
- const histMode = opts.fromHistory ? 'none' : (wasOpen ? 'replace' : 'push');
+ const nextHashAfterNav = execDwBuildHash();
+ const isDistinctSubRoute = wasOpen && prevHashBeforeNav && nextHashAfterNav && prevHashBeforeNav.split('?')[0] !== nextHashAfterNav.split('?')[0];
+ const histMode = opts.fromHistory ? 'none' : ((!wasOpen || isDistinctSubRoute) ? 'push' : 'replace');
  execDwSyncHistory(histMode);
 
  const host = $('execDetailSpace');
@@ -402,21 +488,17 @@ function openExecDetailWorkspace(mode, params, triggerEl, navOpts) {
   }
  } else {
   execTriggerDrilldownTasksFetch(false);
-  if (execDrawersState.drilldown.focusSection && host) {
-   const targetSec = execDrawersState.drilldown.focusSection.replace(/"/g, '');
-   requestAnimationFrame(() => {
-    const sec = host.querySelector('[data-exec-section="' + targetSec + '"]');
-    if (sec && typeof sec.scrollIntoView === 'function') { try { sec.scrollIntoView({ block: 'nearest' }); } catch {} }
-   });
-  }
  }
 
- requestAnimationFrame(() => {
-  const backBtn = $('execDetailBackBtn');
-  if (backBtn && typeof backBtn.focus === 'function') {
-   try { backBtn.focus({ preventScroll: true }); } catch { try { backBtn.focus(); } catch {} }
-  }
- });
+ const focusedTarget = execDwApplyFocusSectionAndTarget();
+ if (!focusedTarget) {
+  requestAnimationFrame(() => {
+   const backBtn = $('execDetailBackBtn');
+   if (backBtn && typeof backBtn.focus === 'function') {
+    try { backBtn.focus({ preventScroll: true }); } catch { try { backBtn.focus(); } catch {} }
+   }
+  });
+ }
 }
 
 function openExecDetailFromHash(hashValue, opts) {
@@ -842,6 +924,21 @@ function execDwRenderTasksSection(opts) {
 
  const visibleItems = execDwFilterAndSortTasks(st.items, dd.searchQuery, dd.sortKey);
  if (!visibleItems.length) {
+  const expectedCnt = opts.expectedCount != null ? execNum(opts.expectedCount) : 0;
+  if (!dd.searchQuery && expectedCnt > 0 && st.total === 0) {
+   const driftNotice = execEl('div', 'exec-dw-status is-warn', execT(
+    '이미 해소된 항목입니다 (스냅샷 기준 ' + expectedCnt + '건 → 현재 0건). 홈 현황을 자동으로 다시 집계합니다.',
+    'Already resolved (snapshot ' + expectedCnt + ' -> live 0). Refreshing overview automatically.',
+   ));
+   driftNotice.dataset.execLiveDeltaNotice = '1';
+   driftNotice.setAttribute('role', 'status');
+   sec.append(driftNotice);
+   const driftKey = 'task-drift:' + execStr(st.key) + ':' + expectedCnt;
+   if (execDetailState.lastDriftRefreshKey !== driftKey) {
+    execDetailState.lastDriftRefreshKey = driftKey;
+    if (typeof refreshExecutiveOverviewV4 === 'function') void refreshExecutiveOverviewV4({ force: true });
+   }
+  }
   const emp = execEl('div', 'exec-dw-empty');
   emp.append(execEl('p', 'exec-empty-msg', dd.searchQuery ? execT('검색어와 일치하는 업무가 없습니다.', 'No tasks match your search.') : opts.emptyText));
   if (opts.emptyCtaNodes && opts.emptyCtaNodes.length && !dd.searchQuery) {
@@ -875,6 +972,12 @@ function execDwRenderTasksSection(opts) {
  for (const tk of visibleItems) {
   const tr = document.createElement('tr');
   tr.dataset.execTaskId = String(tk.id);
+  const isTargetTask = (dd.focusTaskId != null && Number(dd.focusTaskId) === Number(tk.id))
+   || (visibleItems.length === 1 && opts.focused);
+  if (isTargetTask) {
+   tr.classList.add('is-focused-target');
+   tr.dataset.execFocusedTarget = '1';
+  }
 
   const stWrap = execEl('div', 'exec-dw-body-tags');
   if (tk.status) {
@@ -952,7 +1055,9 @@ function execDwRenderOrgDetail(host) {
  const hdrTitle = execEl('h2', 'exec-dw-card-title', execT('조직 요약 · 상태 원인', 'Org Summary & Status'));
  hdrTitle.append(execEl('span', 'exec-tag ' + stInfo.cls, stInfo.text));
  const hdrActs = execEl('div', 'exec-dw-row-acts');
- if (blkBots.length) hdrActs.append(execBtn('exec-cta-btn', execT('봇 전달 큐 점검', 'Inspect Bot Queue'), ev => openExecBotDeliveryDrawer({ botId: blkBots[0] }, ev.currentTarget)));
+ if (blkBots.length) {
+  hdrActs.append(execBtn('exec-cta-btn', execT('봇 전달 큐 점검', 'Inspect Bot Queue'), ev => openExecBotDeliveryDrawer(blkBots.length === 1 ? { botId: blkBots[0] } : { status: 'actionable_pending' }, ev.currentTarget)));
+ }
  if (org.room_id) hdrActs.append(execBtn('exec-mini-btn', execT('조직 대화방 열기', 'Open Org Room'), () => execOpenRoomSafe(org.room_id)));
  hdrTop.append(hdrTitle, hdrActs);
 
@@ -1026,6 +1131,11 @@ function execDwRenderOrgDetail(host) {
    const ab = actByBot.find(x => x && x.peer_id === bid);
    const measured = Boolean(hasHistory && ab && ab.measured && ab.utilization_pct != null);
    const tr = document.createElement('tr');
+   tr.dataset.execBotId = execStr(bid);
+   if ((dd.focusBotId && dd.focusBotId === bid) || (botIds.length === 1 && dd.focusSection === 'bots')) {
+    tr.classList.add('is-focused-target');
+    tr.dataset.execFocusedTarget = '1';
+   }
    const nameWrap = execEl('div', '');
    nameWrap.append(execEl('strong', '', execPeerLabelById(bid)), execEl('div', 'exec-dw-route-meta', bid));
    const utilTag = execEl('span', 'exec-tag ' + (measured ? 'is-teal' : ''), measured ? (Math.round(ab.utilization_pct) + '%') : execT('미측정', 'Unmeasured'));
@@ -1256,13 +1366,16 @@ function execDwRenderTasksOrOverviewDetail(host) {
  } else if (kind === 'kpi_tasks') {
   const kt = execResolveDrilldownContext('kpi_tasks', payload, data).kpiTasks || {};
   const isUnconfirmed = (dd.taskFilter === 'done_window') && Boolean(dd.unconfirmedCompletedAt);
-  const hasBucket = !isUnconfirmed && (dd.taskFilter === 'done_window') && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
+  const isConfirmed = !isUnconfirmed && (dd.taskFilter === 'done_window') && Boolean(dd.confirmedCompletedAt);
+  const hasBucket = !isUnconfirmed && !isConfirmed && (dd.taskFilter === 'done_window') && Boolean(dd.bucketStart || dd.bucketEnd || dd.dateKst);
   const bucketLbl = dd.bucketLabel || dd.dateKst || execT('KST 버킷', 'KST bucket');
   title = isUnconfirmed
    ? execT('전사 완료 업무 (완료일 미확정)', 'Completed Tasks (Unconfirmed completed_at)')
-   : hasBucket
-    ? execT('전사 완료 업무 (' + bucketLbl + ' KST)', 'Completed Tasks (' + bucketLbl + ' KST)')
-    : execT('전사 업무 목록 (SSOT)', 'Company Tasks (SSOT)');
+   : isConfirmed
+    ? execT('전사 완료 업무 (실측 완료일 기준)', 'Completed Tasks (Confirmed completed_at)')
+    : hasBucket
+     ? execT('전사 완료 업무 (' + bucketLbl + ' KST)', 'Completed Tasks (' + bucketLbl + ' KST)')
+     : execT('전사 업무 목록 (SSOT)', 'Company Tasks (SSOT)');
   const curFilter = dd.taskFilter || 'open';
   const boardFilter = ['in_progress', 'review', 'queued'].includes(curFilter) ? { status: curFilter } : {};
   rightNodes.push(execBtn('exec-mini-btn', execT('현황판에서 보기 →', 'Open Board →'), () => execJumpToBoardFromDetail(boardFilter)));
@@ -1279,6 +1392,7 @@ function execDwRenderTasksOrOverviewDetail(host) {
    onSelect: next => {
     dd.taskFilter = next;
     dd.unconfirmedCompletedAt = false;
+    dd.confirmedCompletedAt = false;
     if (next !== 'done_window') { dd.bucketStart = ''; dd.bucketEnd = ''; dd.dateKst = ''; dd.bucketLabel = ''; }
     execDwSyncHistory('replace');
     execTriggerDrilldownTasksFetch(false);
@@ -1292,6 +1406,18 @@ function execDwRenderTasksOrOverviewDetail(host) {
     active: true,
     onSelect: () => {
      dd.unconfirmedCompletedAt = false;
+     execDwSyncHistory('replace');
+     execTriggerDrilldownTasksFetch(false);
+    },
+   });
+  } else if (isConfirmed) {
+   chipModels.push({
+    id: 'clear_confirmed',
+    label: execT('실측 완료일만 ×', 'Confirmed completed_at only ×'),
+    attrName: 'data-exec-clear-confirmed',
+    active: true,
+    onSelect: () => {
+     dd.confirmedCompletedAt = false;
      execDwSyncHistory('replace');
      execTriggerDrilldownTasksFetch(false);
     },
@@ -1311,21 +1437,29 @@ function execDwRenderTasksOrOverviewDetail(host) {
   }
   shell.append(execDwRenderTasksSection({
    scope: 'kpi_tasks',
+   sectionKey: 'tasks',
+   focused: dd.focusSection === 'tasks',
    titlePrefix: isUnconfirmed
     ? execT('완료일 미확정 업무 (completed_at 없음)', 'Unconfirmed Completion Date (completed_at NULL)')
-    : hasBucket
-     ? execT('버킷 완료 업무 (' + bucketLbl + ' KST · 실측 완료일)', 'Bucket Tasks (' + bucketLbl + ' KST · Confirmed)')
-     : execT('업무 목록', 'Tasks'),
+    : isConfirmed
+     ? execT('실측 완료일 기준 완료 업무 (completed_at 확정)', 'Confirmed Completed Tasks (completed_at present)')
+     : hasBucket
+      ? execT('버킷 완료 업무 (' + bucketLbl + ' KST · 실측 완료일)', 'Bucket Tasks (' + bucketLbl + ' KST · Confirmed)')
+      : execT('업무 목록', 'Tasks'),
    expectedCount: isUnconfirmed
     ? execNum(kt.completion_series && kt.completion_series.unconfirmed_count)
-    : hasBucket
-     ? (dd.tasks ? dd.tasks.total : 0)
-     : (kpiChips.find(c => c[0] === curFilter) || kpiChips[0])[2],
+    : isConfirmed
+     ? execNum(kt.completion_series && kt.completion_series.verified_total)
+     : hasBucket
+      ? (dd.tasks ? dd.tasks.total : 0)
+      : (kpiChips.find(c => c[0] === curFilter) || kpiChips[0])[2],
    emptyText: isUnconfirmed
     ? execT('완료일 미확정 업무가 없습니다.', 'No completed tasks missing completed_at.')
-    : hasBucket
-     ? execT('이 KST 버킷에 실측 완료일 기준 완료된 업무는 0건입니다.', '0 confirmed tasks completed in this KST bucket.')
-     : execT('해당 조건의 업무가 없습니다.', 'No tasks match this filter.'),
+    : isConfirmed
+     ? execT('실측 완료일 기준 완료된 업무가 없습니다.', 'No tasks with confirmed completed_at in this window.')
+     : hasBucket
+      ? execT('이 KST 버킷에 실측 완료일 기준 완료된 업무는 0건입니다.', '0 confirmed tasks completed in this KST bucket.')
+      : execT('해당 조건의 업무가 없습니다.', 'No tasks match this filter.'),
    boardFilter,
    chips: chipModels,
   }));
@@ -1360,9 +1494,19 @@ function execDwRenderTasksOrOverviewDetail(host) {
   table.append(thead, tbody); wrap.append(table); card.append(wrap); shell.append(card);
  } else if (kind === 'kpi_businesses') {
   const businesses = Array.isArray(data.businesses) ? data.businesses : [];
-  title = execT('사업 포트폴리오', 'Business Portfolio');
+  title = execStr(payload.title) || execT('사업 포트폴리오', 'Business Portfolio');
   badgeText = execT(businesses.length + '개 사업', String(businesses.length));
   rightNodes.push(execBtn('exec-cta-btn', execT('사업 목표 편집', 'Edit Businesses'), () => execOpenCompanyUnitEditor(null)));
+  if (payload.focusUnlinked) {
+   const unlBanner = execEl('section', 'exec-dw-card is-focused');
+   unlBanner.dataset.execSection = 'unlinked-financials';
+   unlBanner.append(
+    execEl('h2', 'exec-dw-card-title', execT('매출 · 비용 지표 미연결 안내', 'Revenue & Cost Metrics Unlinked')),
+    execEl('p', 'exec-dw-card-sub', execT('현재 전사 매출/비용 자동 소스가 연결되지 않아 미측정으로 표시됩니다. 아래 사업 목표 편집에서 결과 지표(measure)를 등록하면 실제 수치를 추적합니다.', 'No automated revenue/cost source is linked yet. Configure outcome measures in Business settings to track real values.')),
+    execBtn('exec-cta-btn', execT('사업 · 지표 연결 설정 열기', 'Configure Measures'), () => execOpenCompanyUnitEditor(null)),
+   );
+   shell.append(unlBanner);
+  }
   const card = execEl('section', 'exec-dw-card');
   const wrap = execEl('div', 'exec-dw-table-wrap');
   const table = execEl('table', 'exec-dw-table');
@@ -1392,14 +1536,28 @@ function execDwRenderTasksOrOverviewDetail(host) {
  } else if (kind === 'kpi_bots' || kind === 'activity_org' || kind === 'activity_bot') {
   const act = data.activity_time || {};
   let botsList = Array.isArray(act.by_bot) ? act.by_bot : [];
-  title = execT('봇 활동 시간 · 가동 현황', 'Bot Activity & Utilization');
-  if (kind === 'activity_org' && payload.orgActivity) {
-   const oa = payload.orgActivity;
-   title = execStr(oa.org_name) + ' ' + execT('활동 시간', 'Activity Time');
-   botsList = botsList.filter(b => b && b.org_id === oa.org_id && b.org_name === oa.org_name);
-  } else if (kind === 'activity_bot' && payload.bot) {
-   title = execStr(payload.bot.label || payload.bot.peer_id) + ' ' + execT('활동 시간', 'Activity Time');
-   botsList = [payload.bot];
+  title = execStr(payload.title) || execT('봇 활동 시간 · 가동 현황', 'Bot Activity & Utilization');
+  if (kind === 'activity_org') {
+   const oa = payload.orgActivity || (Array.isArray(act.by_org) ? act.by_org.find(x => x && (payload.orgId == null ? x.org_id == null : Number(x.org_id) === Number(payload.orgId))) : null);
+   if (oa) {
+    title = execStr(oa.org_name) + ' ' + execT('활동 시간', 'Activity Time');
+    botsList = botsList.filter(b => b && b.org_id === oa.org_id && b.org_name === oa.org_name);
+   }
+  } else if (kind === 'activity_bot') {
+   const botEntry = payload.bot || botsList.find(b => b && b.peer_id === payload.peerId) || null;
+   if (botEntry) {
+    title = execStr(botEntry.label || botEntry.peer_id) + ' ' + execT('활동 시간', 'Activity Time');
+    botsList = [botEntry];
+   }
+  } else if (dd.botFilter === 'working') {
+   const workIds = new Set(Array.isArray(data.operations && data.operations.snapshot && data.operations.snapshot.working_bot_ids) ? data.operations.snapshot.working_bot_ids : []);
+   title = execT('현재 실행 중인 봇', 'Currently Working Bots');
+   botsList = botsList.filter(b => b && workIds.has(b.peer_id));
+   rightNodes.push(execBtn('exec-mini-btn', execT('전체 봇 보기', 'Show All Bots'), () => {
+    dd.botFilter = '';
+    execDwSyncHistory('replace');
+    renderExecDetailWorkspace();
+   }, { 'data-clear-bot-filter': '1' }));
   }
   badgeText = execT(botsList.length + '봇', botsList.length + ' bots');
   if (typeof execV4cBuildActivityHeatmapCard === 'function') {
@@ -1424,6 +1582,11 @@ function execDwRenderTasksOrOverviewDetail(host) {
     execBtn('exec-mini-btn', execT('봇 관리', 'Bot Manager'), () => execInspectBotSafe(b.peer_id)),
    );
    const tr = document.createElement('tr');
+   tr.dataset.execBotId = execStr(b.peer_id);
+   if (botsList.length === 1) {
+    tr.classList.add('is-focused-target');
+    tr.dataset.execFocusedTarget = '1';
+   }
    tr.append(
     execDwCell(execT('봇', 'Bot'), execEl('strong', '', execStr(b.label || b.peer_id))),
     execDwCell(execT('가동률', 'Util'), execEl('span', 'exec-tag ' + (measured ? 'is-teal' : ''), measured ? (Math.round(b.utilization_pct) + '%') : execT('미측정', 'Unmeasured'))),
@@ -1446,7 +1609,7 @@ function execDwRenderTasksOrOverviewDetail(host) {
   const ops = data.operations || {};
   const snap = ops.snapshot || {};
   const l24 = ops.last_24h || {};
-  title = execT('운영 상태 · 장애 및 큐 점검', 'Operations & Incident Detail');
+  title = execStr(payload.title) || (kind === 'ops_failures' ? execT('24시간 지연 · 실패 · 장애', '24h Delays, Failures & Incidents') : execT('운영 상태 · 장애 및 큐 점검', 'Operations & Incident Detail'));
   const card = execEl('section', 'exec-dw-card');
   const kpiGrid = execEl('div', 'exec-dw-kpi-grid');
   const mkKpi = (lbl, val, cls) => {
@@ -1454,10 +1617,11 @@ function execDwRenderTasksOrOverviewDetail(host) {
    b.append(execEl('span', 'exec-dw-kpi-lbl', lbl), execEl('strong', 'exec-dw-kpi-val ' + (cls || ''), String(val)));
    return b;
   };
+  const botActPending = execNum(snap.bot_actionable_pending_total != null ? snap.bot_actionable_pending_total : snap.bot_online_stuck_total);
   kpiGrid.append(
    mkKpi(execT('사람 확인 대기', 'Human Unread'), execNum(snap.human_unread_total), execNum(snap.human_unread_total) > 0 ? 'is-warn' : 'is-teal'),
-   mkKpi(execT('봇 전달 대기', 'Bot Delivery'), execNum(snap.bot_delivery_total), execNum(snap.bot_online_stuck_total) > 0 ? 'is-danger' : ''),
-   mkKpi(execT('24h 지연/실패', '24h Delays/Fail'), execNum(l24.delayed_or_failed_count), ''),
+   mkKpi(execT('봇 조치 대기 / 전체', 'Bot Action / Total'), botActPending + ' / ' + execNum(snap.bot_delivery_total), botActPending > 0 ? 'is-danger' : ''),
+   mkKpi(execT('24h 지연/실패', '24h Delays/Fail'), execNum(l24.delayed_or_failed_count), execNum(l24.delayed_or_failed_count) > 0 ? 'is-danger' : ''),
    mkKpi(execT('24h 어댑터 오류', '24h Adapter Err'), execNum(l24.adapter_error_count), execNum(l24.adapter_error_count) > 0 ? 'is-danger' : ''),
   );
   const quickActs = execEl('div', 'exec-dw-row-acts');
@@ -1468,6 +1632,87 @@ function execDwRenderTasksOrOverviewDetail(host) {
   );
   card.append(kpiGrid, quickActs);
   shell.append(card);
+
+  // Actionable 24h Delayed / Failed Schedules list
+  const delayedItems = Array.isArray(l24.delayed_or_failed_items) ? l24.delayed_or_failed_items : [];
+  const delCard = execEl('section', 'exec-dw-card' + (kind === 'ops_failures' ? ' is-focused' : ''));
+  delCard.dataset.execSection = 'delayed-schedules';
+  delCard.append(execEl('h2', 'exec-dw-card-title', execT('24시간 지연 · 보류 · 실패 일정 (' + execNum(l24.delayed_or_failed_count) + '건)', '24h Delayed / Failed Schedules (' + execNum(l24.delayed_or_failed_count) + ')')));
+  if (!delayedItems.length) {
+   delCard.append(execEl('p', 'exec-empty-msg', execT('최근 24시간 지연·실패한 일정이 없습니다.', 'No delayed or failed schedules in the last 24 hours.')));
+  } else {
+   const wrap = execEl('div', 'exec-dw-table-wrap');
+   const table = execEl('table', 'exec-dw-table');
+   const thead = document.createElement('thead');
+   const hr = document.createElement('tr');
+   for (const col of ['#ID', execT('일정 제목', 'Schedule'), execT('담당 봇', 'Bot'), execT('상태 / 사유', 'Status / Reason'), execT('예정 시각', 'Scheduled'), execT('조치', 'Actions')]) {
+    const th = execEl('th', '', col); th.scope = 'col'; hr.append(th);
+   }
+   thead.append(hr);
+   const tbody = document.createElement('tbody');
+   for (const it of delayedItems) {
+    const tr = document.createElement('tr');
+    tr.dataset.execScheduleId = String(it.id);
+    const acts = execEl('div', 'exec-dw-row-acts');
+    acts.append(execBtn('exec-mini-btn', execT('일정 상세', 'Open Schedule'), ev => { void execOpenScheduleSafe(it.id, ev.currentTarget); }, { 'data-open-schedule-id': String(it.id) }));
+    if (it.bot_id) acts.append(execBtn('exec-mini-btn', execT('봇 관리', 'Bot'), () => execInspectBotSafe(it.bot_id)));
+    tr.append(
+     execDwCell('#ID', '#' + it.id, 'exec-dw-col-id'),
+     execDwCell(execT('제목', 'Schedule'), execEl('strong', '', execStr(it.title)), 'exec-dw-col-body'),
+     execDwCell(execT('봇', 'Bot'), execStr(it.bot_label || it.bot_id || '-')),
+     execDwCell(execT('상태', 'Status'), [execStr(it.status), execStr(it.last_wakeup_skip_reason)].filter(Boolean).join(' · ')),
+     execDwCell(execT('시각', 'Scheduled'), execFormatTimeShort(it.scheduled_at) || '-'),
+     execDwCell(execT('조치', 'Actions'), acts, 'exec-dw-col-acts'),
+    );
+    tbody.append(tr);
+   }
+   table.append(thead, tbody); wrap.append(table); delCard.append(wrap);
+  }
+  shell.append(delCard);
+
+  // Degraded bots & open incidents
+  const degBots = Array.isArray(l24.degraded_bots) ? l24.degraded_bots : (Array.isArray(snap.degraded_bots) ? snap.degraded_bots : []);
+  if (degBots.length) {
+   const dbCard = execEl('section', 'exec-dw-card');
+   dbCard.dataset.execSection = 'degraded-bots';
+   dbCard.append(execEl('h2', 'exec-dw-card-title', execT('어댑터 오류 · 저하 봇 (' + degBots.length + '봇)', 'Degraded Bots (' + degBots.length + ')')));
+   const grid = execEl('div', 'exec-dw-summary-grid');
+   for (const b of degBots) {
+    const item = execEl('div', 'exec-dw-summary-item');
+    const main = execEl('div', 'exec-dw-summary-main');
+    main.append(execEl('span', 'exec-dw-summary-name', execStr(b.label || b.id)), execEl('div', 'exec-dw-summary-meta', execStr(b.backend_error || b.backend_status)));
+    const acts = execEl('div', 'exec-dw-summary-acts');
+    acts.append(
+     execBtn('exec-mini-btn', execT('전달 큐', 'Queue'), ev => openExecBotDeliveryDrawer({ botId: b.id }, ev.currentTarget)),
+     execBtn('exec-mini-btn', execT('봇 관리', 'Inspect'), () => execInspectBotSafe(b.id)),
+    );
+    item.append(main, acts);
+    grid.append(item);
+   }
+   dbCard.append(grid);
+   shell.append(dbCard);
+  }
+
+  const incidents = Array.isArray(l24.open_incidents) ? l24.open_incidents : (Array.isArray(snap.open_incidents) ? snap.open_incidents : []);
+  if (incidents.length) {
+   const incCard = execEl('section', 'exec-dw-card');
+   incCard.dataset.execSection = 'open-incidents';
+   incCard.append(execEl('h2', 'exec-dw-card-title', execT('열린 운영 장애 (' + incidents.length + '건)', 'Open Incidents (' + incidents.length + ')')));
+   const grid = execEl('div', 'exec-dw-summary-grid');
+   for (const inc of incidents) {
+    const item = execEl('div', 'exec-dw-summary-item');
+    const main = execEl('div', 'exec-dw-summary-main');
+    main.append(execEl('span', 'exec-dw-summary-name', execStr(inc.title || inc.target_key)), execEl('div', 'exec-dw-summary-meta', execStr(inc.target_key) + ' · ' + execFormatTimeShort(inc.opened_at)));
+    const acts = execEl('div', 'exec-dw-summary-acts');
+    acts.append(execBtn('exec-cta-btn', execT('장애 상세', 'Inspect'), ev => {
+     if (typeof openExecDecisionDetail === 'function') openExecDecisionDetail('incident:' + inc.target_key, ev.currentTarget);
+    }));
+    item.append(main, acts);
+    grid.append(item);
+   }
+   incCard.append(grid);
+   shell.append(incCard);
+  }
  }
 
  const topBar = execDwMakeTopBar({ title, badgeText, badgeCls, rightNodes });
@@ -1504,13 +1749,18 @@ function renderExecDetailWorkspace() {
  }
 }
 
-// Keyboard shortcut: Alt+Left returns to Home cleanly from full-width detail
+// Keyboard shortcut: Alt+Left closes task inspector first if open, otherwise returns to Home cleanly
 if (typeof document !== 'undefined') {
  document.addEventListener('keydown', ev => {
-  if (!execDetailState.open) return;
   if (ev.altKey && ev.key === 'ArrowLeft') {
    const tag = (document.activeElement && document.activeElement.tagName) || '';
    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+   if ($('taskInspectorDrawer') && !$('taskInspectorDrawer').hidden) {
+    ev.preventDefault();
+    if (typeof closeTaskInspector === 'function') closeTaskInspector(true);
+    return;
+   }
+   if (!execDetailState.open) return;
    ev.preventDefault();
    closeExecDetailWorkspace({ restoreHome: true, syncHistory: 'replace', restoreFocus: true });
   }
@@ -1523,6 +1773,7 @@ if (typeof window !== 'undefined') {
  window.openExecDetailFromHash = openExecDetailFromHash;
  window.closeExecDetailWorkspace = closeExecDetailWorkspace;
  window.renderExecDetailWorkspace = renderExecDetailWorkspace;
+ window.execDwApplyFocusSectionAndTarget = execDwApplyFocusSectionAndTarget;
  window.parseExecDetailRouteHash = parseExecDetailRouteHash;
  window.openExecConfirmModal = openExecConfirmModal;
  window.closeExecConfirmModal = closeExecConfirmModal;
