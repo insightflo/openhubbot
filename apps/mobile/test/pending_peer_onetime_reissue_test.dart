@@ -435,6 +435,60 @@ void main() {
       expect(isSingleCliCompatiblePeer(seenLaterOfflineCli), isTrue);
       expect(isNeverConnectedPendingCliPeer(seenLaterOfflineCli), isFalse);
 
+      // Missing/empty registered_at or last_seen: insufficient never-connected
+      // evidence for AddBotSheet pending reuse, while still valid for explicit
+      // PeersTab reconnect (isSingleCliCompatiblePeer == true).
+      final missingTimestampCases = <Map<String, dynamic>>[
+        {
+          'id': 'p-no-last-seen',
+          'alias': 'NoLastSeen',
+          'role': 'cli',
+          'kind': 'peer',
+          'status': 'offline',
+          'registered_at': createdAt,
+          'last_seen': '',
+        },
+        {
+          'id': 'p-no-registered-at',
+          'alias': 'NoRegisteredAt',
+          'role': 'cli',
+          'kind': 'peer',
+          'status': 'offline',
+          'registered_at': '',
+          'last_seen': createdAt,
+        },
+        {
+          'id': 'p-both-empty',
+          'alias': 'BothEmpty',
+          'role': 'cli',
+          'kind': 'peer',
+          'status': 'offline',
+        },
+        {
+          'id': 'p-whitespace-timestamps',
+          'alias': 'WhitespaceTs',
+          'role': 'cli',
+          'kind': 'peer',
+          'status': 'offline',
+          'registered_at': '   ',
+          'last_seen': '   ',
+        },
+      ];
+      for (final raw in missingTimestampCases) {
+        final peer = PeerInfo.fromJson(raw);
+        expect(
+          isSingleCliCompatiblePeer(peer),
+          isTrue,
+          reason: '${raw['id']} must remain single-CLI compatible',
+        );
+        expect(
+          isNeverConnectedPendingCliPeer(peer),
+          isFalse,
+          reason:
+              '${raw['id']} lacks non-empty matching registeredAt/lastSeen evidence',
+        );
+      }
+
       // Non-CLI & host peer types must be excluded from BOTH helpers.
       final nonCliPeers = <Map<String, dynamic>>[
         {'id': 'mcp-1', 'role': 'mcp', 'kind': 'mcp', 'status': 'offline'},
@@ -558,6 +612,97 @@ void main() {
       expect(_k('add-bot-error'), findsOneWidget);
       expect(hub.registered, 0);
       expect(hub.pairingCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'offline CLI peers with empty/missing registeredAt or lastSeen are excluded from AddBotSheet pending list while PeersTab explicit reconnect still works',
+    (tester) async {
+      final copies = _spyClipboard(tester);
+      const createdAt = '2027-01-02T00:00:00.000Z';
+      final hub = _FakePendingPeerHub(
+        initialPeers: [
+          {
+            'id': 'p-empty-last-seen',
+            'alias': 'EmptyLastSeen',
+            'role': 'cli',
+            'kind': 'peer',
+            'status': 'offline',
+            'registered_at': createdAt,
+            'last_seen': '',
+          },
+          {
+            'id': 'p-empty-registered',
+            'alias': 'EmptyRegistered',
+            'role': 'cli',
+            'kind': 'peer',
+            'status': 'offline',
+            'registered_at': '',
+            'last_seen': createdAt,
+          },
+          {
+            'id': 'p-empty-both',
+            'alias': 'EmptyBoth',
+            'role': 'cli',
+            'kind': 'peer',
+            'status': 'offline',
+          },
+        ],
+      );
+      await _pumpPeersTabWithHub(tester, hub);
+
+      // 1) AddBotSheet excludes all three from pending list and treats aliases
+      //    as normal conflicts (no pending-reuse card or banner).
+      await _openAddBotAndReachCliGuide(tester);
+      expect(_k('add-bot-pending-peers-card'), findsNothing);
+      expect(_k('add-bot-reuse-peer-p-empty-last-seen'), findsNothing);
+      expect(_k('add-bot-reuse-peer-p-empty-registered'), findsNothing);
+      expect(_k('add-bot-reuse-peer-p-empty-both'), findsNothing);
+
+      for (final alias in ['EmptyLastSeen', 'EmptyRegistered', 'EmptyBoth']) {
+        await tester.ensureVisible(_k('add-bot-guide-name-field'));
+        await tester.enterText(_k('add-bot-guide-name-field'), alias);
+        await tester.pumpAndSettle();
+        expect(_k('add-bot-alias-conflict-notice'), findsOneWidget);
+        expect(_k('add-bot-reuse-pending-banner'), findsNothing);
+      }
+      expect(hub.registered, 0);
+      expect(hub.pairingCalls, isEmpty);
+
+      // Close AddBotSheet cleanly.
+      Navigator.of(tester.element(_k('add-bot-guide-name-field'))).pop();
+      await tester.pumpAndSettle();
+
+      // 2) PeersTab explicit reconnect STILL works for each CLI peer.
+      for (final peerId in [
+        'p-empty-last-seen',
+        'p-empty-registered',
+        'p-empty-both',
+      ]) {
+        await _tapKey(tester, 'peer-card-$peerId');
+        await _tapKey(tester, 'peer-mcp-$peerId');
+
+        expect(
+          _k('connect-pc-onetime-card'),
+          findsOneWidget,
+          reason: '$peerId must still support PeersTab explicit reconnect',
+        );
+        expect(_k('reissue-onetime-command-btn'), findsOneWidget);
+
+        await _tapKey(tester, 'reissue-onetime-command-btn');
+        expect(hub.pairingCalls.last.peerId, peerId);
+        expect(hub.pairingCalls.last.adapterKind, 'cli_sse');
+        expect(hub.pairingCalls.last.reconnect, true);
+
+        await _tapKey(tester, 'copy-onetime-command-btn');
+        expect(copies.last, contains('PEER=$peerId'));
+        expect(copies.last, isNot(contains(_hubSecretToken)));
+
+        Navigator.of(tester.element(_k('copy-onetime-command-btn'))).pop();
+        await tester.pumpAndSettle();
+      }
+      expect(hub.registered, 0);
+      expect(hub.pairingCalls, hasLength(3));
     },
   );
 
@@ -732,6 +877,7 @@ void main() {
       try {
         for (final dark in [false, true]) {
           for (final lang in [AppLanguage.ko, AppLanguage.en]) {
+            const createdAt = '2027-01-02T00:00:00.000Z';
             final hub = _FakePendingPeerHub(
               initialPeers: [
                 {
@@ -740,6 +886,8 @@ void main() {
                   'role': 'cli',
                   'kind': 'service',
                   'status': 'offline',
+                  'registered_at': createdAt,
+                  'last_seen': createdAt,
                 },
                 {
                   'id': 'p-online',

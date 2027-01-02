@@ -1075,9 +1075,9 @@ bool isSingleCliCompatiblePeer(PeerInfo peer) {
 }
 
 /// Returns true only when [peer] is a single-CLI-compatible peer that is
-/// currently offline AND has never connected (no client adapter/version, not
-/// cloud-connected, no activity/update history, and no post-registration
-/// `lastSeen`).
+/// currently offline AND has positive never-connected evidence (no client
+/// adapter/version, not cloud-connected, no activity/update history, and
+/// non-empty `registeredAt` matching non-empty `lastSeen`).
 bool isNeverConnectedPendingCliPeer(PeerInfo peer) {
   if (!isSingleCliCompatiblePeer(peer)) {
     return false;
@@ -1100,10 +1100,9 @@ bool isNeverConnectedPendingCliPeer(PeerInfo peer) {
   if ((peer.remoteUpdateStatus ?? '').trim().isNotEmpty) {
     return false;
   }
-  final lastSeen = (peer.lastSeen ?? '').trim();
   final registeredAt = (peer.registeredAt ?? '').trim();
-  if (lastSeen.isNotEmpty &&
-      (registeredAt.isEmpty || lastSeen != registeredAt)) {
+  final lastSeen = (peer.lastSeen ?? '').trim();
+  if (registeredAt.isEmpty || lastSeen.isEmpty || registeredAt != lastSeen) {
     return false;
   }
   return true;
