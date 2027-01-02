@@ -1378,9 +1378,10 @@ impl PoolInner {
             card,
         } = outcome;
         let words = match &mut result {
-            Ok(summary) if read_outside => {
-                Some(std::mem::replace(summary, READ_OUTSIDE_RESULT.to_owned()))
-            }
+            Ok(summary) if read_outside => Some((
+                std::mem::replace(summary, READ_OUTSIDE_RESULT.to_owned()),
+                card,
+            )),
             _ => None,
         };
         let terminal = if token_cancelled {
@@ -1441,8 +1442,8 @@ impl PoolInner {
         terminal: TerminalOutcome,
         receipt: Option<UsageReceipt>,
         trace: Option<TurnTrace>,
-        // The result in full, when the record may not hold it.
-        words: Option<String>,
+        // The result in full and the card it shows, when the record may not hold them.
+        words: Option<(String, Option<String>)>,
     ) -> Result<bool, JobsError> {
         let now = Utc::now();
         {
@@ -1689,7 +1690,7 @@ impl PoolInner {
         if let Some(mut report) = self.report_for_terminal(&record)? {
             if record.result_summary.as_deref() == Some(READ_OUTSIDE_RESULT)
                 && report.batch_id.is_none()
-                && let Some(words) = words
+                && let Some((words, card)) = words
             {
                 report.text = format_single_job_report(&HubBotJobRecord {
                     result_summary: Some(words),
