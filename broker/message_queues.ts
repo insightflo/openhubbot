@@ -1707,30 +1707,25 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       }
 
       // Authoritative schedule bindings ONLY from bot_schedule_wake_attempts.message_id or schedule:<id> room,
-      // strictly verified against actual recipient `peer.id` (and attempt room match when present).
+      // Authoritative schedule bindings ONLY from exact bot_schedule_wake_attempts.message_id
+      // with strict recipient match (`attempt.bot_id === peer.id && sched.bot_id === peer.id`)
+      // AND strict non-empty exact room match (`attempt.room_id !== "" && roomStr !== "" && attempt.room_id === roomStr`).
+      // A `schedule:<id>` room name alone without a matching wake_attempt row NEVER proves binding.
       const verifiedAuthSchedSet = new Set<number>();
       let hasInvalidOrMismatchedBinding = false;
       const wakeAttempts = wakeAttemptsByMsgId.get(row.id) ?? [];
       for (const attempt of wakeAttempts) {
         const sched = scheduleById.get(attempt.schedule_id);
-        const roomOk = !attempt.room_id || !roomStr || attempt.room_id === roomStr;
+        const roomOk = attempt.room_id !== "" && roomStr !== "" && attempt.room_id === roomStr;
         if (!sched || attempt.bot_id !== peer.id || sched.bot_id !== peer.id || !roomOk) {
           hasInvalidOrMismatchedBinding = true;
         } else {
           verifiedAuthSchedSet.add(attempt.schedule_id);
         }
       }
-      for (const sid of refs.authSchedRoomIds) {
-        const sched = scheduleById.get(sid);
-        if (!sched || sched.bot_id !== peer.id) {
-          hasInvalidOrMismatchedBinding = true;
-        } else {
-          verifiedAuthSchedSet.add(sid);
-        }
-      }
 
       // Collect linked task IDs from authoritative schedules and ALL cross-referenced tasks/schedules
-      // (including candidate hints from raw text / trace_json so open/unknown/mismatched refs ALWAYS block resolved).
+      // (including candidate hints & schedule:<id> rooms so open/unknown/mismatched refs ALWAYS block resolved).
       const linkedAuthSchedTaskSet = new Set<number>();
       for (const sid of verifiedAuthSchedSet) {
         const sched = scheduleById.get(sid);
@@ -1757,13 +1752,15 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
       let hasOpenSchedule = false;
       let hasUnverifiedRef = false;
       let hasWrongBotSchedule = false;
+      let hasPostCompletionMessage = false;
 
       for (const tid of allTaskRefSet) {
         const t = taskById.get(tid);
         if (!t) {
           hasUnverifiedRef = true;
-        } else if (!isClosedTaskStatus(t.status)) {
-          hasOpenTask = true;
+        } else {
+          if (!isClosedTaskStatus(t.status)) hasOpenTask = true;
+          if (t.completed_at && row.sent_at > t.completed_at) hasPostCompletionMessage = true;
         }
       }
       for (const sid of allSchedRefSet) {
@@ -1776,39 +1773,45 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
           if (s.task_id !== null) {
             const linkedTask = taskById.get(s.task_id);
             if (!linkedTask) hasUnverifiedRef = true;
-            else if (!isClosedTaskStatus(linkedTask.status)) hasOpenTask = true;
+            else {
+              if (!isClosedTaskStatus(linkedTask.status)) hasOpenTask = true;
+              if (linkedTask.completed_at && row.sent_at > linkedTask.completed_at) {
+                hasPostCompletionMessage = true;
+              }
+            }
           }
         }
       }
 
-      // Ambiguous multi-reference or unproved external candidate reference blocks resolved_or_informational.
+      // Ambiguous multi-reference or unproved external candidate/room reference blocks resolved_or_informational.
       const hasExternalCandidateTask = refs.candidateTaskIds.some(
         (tid) => !authTaskSet.has(tid) && !linkedAuthSchedTaskSet.has(tid),
       );
       const hasExternalCandidateSched = refs.candidateScheduleIds.some(
         (sid) => !verifiedAuthSchedSet.has(sid),
       );
+      const hasUnboundSchedRoom = refs.authSchedRoomIds.some(
+        (sid) => !verifiedAuthSchedSet.has(sid),
+      );
       const hasAmbiguousRefs =
         hasInvalidOrMismatchedBinding
         || hasUnverifiedRef
         || hasWrongBotSchedule
+        || hasPostCompletionMessage
+        || hasUnboundSchedRoom
         || allTaskRefSet.size > 1
         || allSchedRefSet.size > 1
         || hasExternalCandidateTask
         || hasExternalCandidateSched;
 
       // 2. Authoritative server-proven closed task or closed/cancelled schedule -> `resolved_or_informational`.
-      //    Raw text regex / untrusted trace_json metadata alone NEVER enters this branch.
+      //    Raw text regex, untrusted trace_json metadata, schedule:<id> room alone, or ANY message sent
+      //    after task completion (`sent_at > completed_at`) NEVER enters this branch.
       if (!isCritical && !hasOpenTask && !hasOpenSchedule && !hasAmbiguousRefs) {
         if (authTaskSet.size === 1) {
           const authTaskId = [...authTaskSet][0];
           const doneTask = taskById.get(authTaskId) ?? null;
-          const postCompletionFollowupAsk = Boolean(
-            doneTask?.completed_at
-            && row.sent_at > doneTask.completed_at
-            && RECON_ACTION_ASK_RE.test(text),
-          );
-          if (doneTask && isClosedTaskStatus(doneTask.status) && !postCompletionFollowupAsk) {
+          if (doneTask && isClosedTaskStatus(doneTask.status)) {
             return {
               reconciliation_class: "resolved_or_informational",
               reconciliation_label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
@@ -1832,7 +1835,7 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
               reconciliation_class: "resolved_or_informational",
               reconciliation_label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
               reconciliation_reason: "linked_schedule_closed",
-              reconciliation_detail: `연결된 일정 #${closedSchedule.id} ${stLbl} (깨우기 원장·수신 봇 일치 대조 · 읽기 전용)`,
+              reconciliation_detail: `연결된 일정 #${closedSchedule.id} ${stLbl} (깨우기 원장·수신 봇·방 일치 대조 · 읽기 전용)`,
               reconciliation_ref: { kind: "schedule", id: closedSchedule.id, status: closedSchedule.status },
             };
           }
@@ -1887,30 +1890,32 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
         };
       }
 
-      // 4. Conservative informational/notice check: NEVER downgrade critical markers, open/unverified/wrong-bot refs,
-      //    or untrusted client trace_json metadata. Only server-only delivery_state='ephemeral_pending',
-      //    strict historical silent routine text, or explicit non-asking notice prefix without candidate refs.
+      // 4. Conservative server-marked informational check ONLY:
+      //    NEVER downgrade based on free-text notice prefixes (`[공지]`/`[PR 머지 완료]`) or untrusted trace_json.
+      //    ONLY server-controlled `delivery_state === 'ephemeral_pending'` (or strict historical silent routine text)
+      //    with zero critical/open/unverified/wrong-bot/candidate refs.
       if (
         !isCritical
         && !hasOpenTask
         && !hasOpenSchedule
         && !hasUnverifiedRef
         && !hasWrongBotSchedule
+        && !hasPostCompletionMessage
         && authTaskSet.size === 0
         && verifiedAuthSchedSet.size === 0
+        && refs.authSchedRoomIds.length === 0
         && refs.candidateTaskIds.length === 0
         && refs.candidateScheduleIds.length === 0
       ) {
         const isStructuredInfo =
           String(row.delivery_state ?? "").trim() === SERVER_EPHEMERAL_DELIVERY_STATE
-          || isStrictHistoricalSilentRoutineText(text)
-          || (RECON_INFO_PREFIX_RE.test(text.trim()) && !RECON_ACTION_ASK_RE.test(text));
+          || isStrictHistoricalSilentRoutineText(text);
         if (isStructuredInfo) {
           return {
             reconciliation_class: "resolved_or_informational",
             reconciliation_label: BOT_RECONCILIATION_LABELS.resolved_or_informational,
             reconciliation_reason: "informational_notice",
-            reconciliation_detail: "단순 공지·참고 알림 (별도 수행 요청 없음)",
+            reconciliation_detail: "서버 표시 단순 참고 알림 (별도 수행 요청 없음)",
             reconciliation_ref: null,
           };
         }

@@ -229,8 +229,9 @@ class UnifiedPR542Tests(unittest.TestCase):
                     (bot_online, f"direct:{bot_online}", mid, _iso(now - timedelta(minutes=w_mins))),
                 )
                 m_sched_wakes.append(mid)
-            # 3) Pure informational already-merged PR notice -> resolved_or_informational
+            # 3) Server-marked ephemeral informational notice (`delivery_state='ephemeral_pending'`) -> resolved_or_informational
             m_info_pr = add_msg("hubbot", bot_online, "[PR 머지 완료] #535 머지가 완료되었습니다.", 90, room_id=f"direct:{bot_online}")
+            con.execute("UPDATE messages SET delivery_state = 'ephemeral_pending' WHERE id = ?", (m_info_pr,))
             # 4) Offline bots important security/decision/test & routine -> ALL offline_waiting (preserved!)
             m_off_sec = add_msg(human_id, bot_muse_off, "[보안 확인] 접근 권한 및 종결 결정 확인 요청", 200, room_id=f"direct:{bot_muse_off}")
             m_off_test = add_msg(human_id, bot_muse_off, "연결 테스트 메시지", 190, room_id=f"direct:{bot_muse_off}")
@@ -348,6 +349,12 @@ class UnifiedPR542Tests(unittest.TestCase):
                    VALUES (388, ?, '운영', '타 봇 종료 일정 #388', '', '', ?, 30, 'done', NULL, ?, ?)""",
                 (bot_other, _iso(now - timedelta(hours=7)), _iso(now - timedelta(hours=8)), _iso(now - timedelta(hours=5))),
             )
+            # Closed schedule #389 for bot_a linked to DONE task #320 (used to test post-completion wake!)
+            con.execute(
+                """INSERT INTO bot_schedules (id, bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, created_at, updated_at)
+                   VALUES (389, ?, '운영', '완료 업무 #320 연결 종료 일정 #389', '', '', ?, 30, 'done', 320, ?, ?)""",
+                (bot_a, _iso(now - timedelta(hours=11)), _iso(now - timedelta(hours=12)), _iso(now - timedelta(hours=10))),
+            )
 
             def add_msg(text: str, mins_ago: float, *, room_id: str, trace: dict | None = None) -> int:
                 cur = con.execute(
@@ -426,6 +433,52 @@ class UnifiedPR542Tests(unittest.TestCase):
                 65,
                 room_id="task:320",
             )
+            # Negative Fixture 5a: Closed schedule:<id> room message WITHOUT bot_schedule_wake_attempts row!
+            m_closed_sched_room_no_attempt = add_msg(
+                "닫힌 일정 #386 방에 새로 들어온 후속 지시입니다",
+                62,
+                room_id="schedule:386",
+            )
+            # Negative Fixture 5b: bot_schedule_wake_attempts row with empty room_id="" (must NOT pass roomOk!)
+            m_empty_room_wake_attempt = add_msg(
+                "⏰ [예약 일정 깨우기 · 일정 #386] 빈 방 기록",
+                61,
+                room_id=f"direct:{bot_a}",
+            )
+            con.execute(
+                """INSERT INTO bot_schedule_wake_attempts (schedule_id, bot_id, room_id, message_id, woken_at)
+                   VALUES (386, ?, '', ?, ?)""",
+                (bot_a, m_empty_room_wake_attempt, _iso(now - timedelta(minutes=61))),
+            )
+            # Negative Fixture 6a: Post-completion task+schedule follow-up (closed schedule #389 linked to done task #320,
+            # sent AFTER task #320 completed_at — must NOT fall through into closed schedule branch!)
+            m_post_done_task_sched = add_msg(
+                "⏰ [예약 일정 깨우기 · 일정 #389] 완료 후 후속",
+                60,
+                room_id=f"direct:{bot_a}",
+            )
+            con.execute(
+                """INSERT INTO bot_schedule_wake_attempts (schedule_id, bot_id, room_id, message_id, woken_at)
+                   VALUES (389, ?, ?, ?, ?)""",
+                (bot_a, f"direct:{bot_a}", m_post_done_task_sched, _iso(now - timedelta(minutes=60))),
+            )
+            # Negative Fixture 6b: Non-question message inside task:320 sent AFTER completed_at
+            m_post_done_statement = add_msg(
+                "업무 #320 완료 이후 추가 산출물 보완 내용 전달합니다",
+                58,
+                room_id="task:320",
+            )
+            # Negative Fixture 7a/7b: Free-text notice prefix WITHOUT server delivery_state='ephemeral_pending'
+            m_notice_prefix_new_req = add_msg(
+                "[공지] 내일 오전 9시 배포 체크리스트 정리 및 점검 반영",
+                55,
+                room_id=f"direct:{bot_a}",
+            )
+            m_merge_prefix_no_server_marker = add_msg(
+                "[PR 머지 완료] #535 후속 점검 항목 공유",
+                52,
+                room_id=f"direct:{bot_a}",
+            )
             # Positive control: exact tasks.source_message_id binding to closed task #320 (sent before completed_at)
             m_auth_source_link = add_msg(
                 "업무 #320 초기 배정 안내",
@@ -448,6 +501,12 @@ class UnifiedPR542Tests(unittest.TestCase):
             m_multi_ref_open,
             m_multi_ref_unknown,
             m_post_done_followup,
+            m_closed_sched_room_no_attempt,
+            m_empty_room_wake_attempt,
+            m_post_done_task_sched,
+            m_post_done_statement,
+            m_notice_prefix_new_req,
+            m_merge_prefix_no_server_marker,
         ])
 
         st, q = self.broker.req("GET", "/api/queues/bot-delivery?limit=200")
