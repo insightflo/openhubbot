@@ -39,9 +39,9 @@ const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 
 /** Kept small: a long read makes the LLM slow enough to time out. A backlog takes several looks. */
-const MAX_CASES = 5;
+const MAX_CASES = 2;
 /** After a look without an answer, the next one reads less. */
-const RETRY_CASES = 2;
+const RETRY_CASES = 1;
 const BACKLOG_GAP_MS = 10 * MINUTE_MS;
 /** A case the answer left out is asked again this often, by itself, before it waits. */
 const MAX_LEFT_OUT = 3;
@@ -519,7 +519,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const woken = open.find((slot) => sleptThrough(slot, nowMs) && !bots.get(slot.bot_id)?.working);
       const carried = !woken && (next !== undefined || series.has(task.id)
         || open.some((slot) => slot.status === "hold" ? !news.includes(slot) && !stale.includes(slot)
-          : slot.status !== "pending" || slot.scheduled_at > iso(nowMs - DAY_MS)));
+          // A deferred slot only carries its work until the time it was put off to.
+          : slot.scheduled_at > iso(nowMs - DAY_MS)));
       const updates = parseList(task.updates_json) as Array<{ at?: string; by?: string; kind?: string; text?: string }>;
       const lastWord = updates.filter((entry) => entry.by !== undefined && owners.includes(entry.by) && entry.at)
         .map((entry) => entry.at!).sort().at(-1) ?? task.created_at;
@@ -1847,6 +1848,19 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     }
   }
 
+  /**
+   * Somebody else could not get this task moving: it is read in one of the next
+   * looks, also when it was taken for settled. True only when it stands on the
+   * list with that date. What a person is asked about is not taken back.
+   */
+  function lookSoon(taskId: number): boolean {
+    return db.run(
+      `UPDATE org_review_cases SET next_at = ?, state = CASE WHEN state = 'closed' THEN 'fixed' ELSE state END
+        WHERE key = ? AND state IN ('fine', 'waiting', 'problem', 'fixed', 'closed')`,
+      [iso(Date.now()), `task:${taskId}`],
+    ).changes > 0;
+  }
+
   /** True when this message is one of this review's questions to that bot. */
   function isQuestion(botId: string, messageId: number): boolean {
     return db.query(
@@ -1892,5 +1906,5 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     timer = null;
   }
 
-  return { sweep, start, stop, report, isQuestion, collect, due };
+  return { sweep, start, stop, report, isQuestion, lookSoon, collect, due };
 }

@@ -635,6 +635,14 @@ class RoutineRoundTests(TaskStatusCheckCase):
         task = self.wait_status(task_id, "done")
         self.assertEqual([u["text"] for u in task["updates"] if u["kind"] == "reply"], [self.summary])
 
+    def test_a_slot_put_off_to_a_time_long_past_does_not_carry_its_task(self) -> None:
+        self.engine.judge = lambda _task: verdict("finished", clean=True)
+        task_id, schedule_id = self.task_with_schedule("호스트 점검")
+        self.sqlite_exec("UPDATE bot_schedules SET status = 'deferred', scheduled_at = ?, updated_at = ? WHERE id = ?", (soon(-60 * 30), soon(-60 * 40), schedule_id))
+        self.sqlite_exec("INSERT OR REPLACE INTO task_status_checks (task_id, state, next_at) VALUES (?, 'due', ?)", (task_id, soon(-5)))
+        # HubBot does not close on a bot's word alone: a person looks at it.
+        self.wait_status(task_id, "review")
+
     def test_a_date_in_the_title_does_not_make_it_another_routine(self) -> None:
         self.round("12-26 아침 점검")
         self.round("아침 점검 (12월 27일)")

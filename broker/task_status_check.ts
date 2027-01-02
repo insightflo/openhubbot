@@ -319,16 +319,17 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
   /**
    * Open schedules still actively carrying the task forward. Excludes past-due
    * pending schedules that hit `max_wakeups_reached`, because the wakeup loop
-   * will never wake them again.
+   * will never wake them again, and slots put off to a time more than a day ago.
    */
   function carryingScheduleCount(taskId: number, nowIso: string): number {
     return Number((db.query(
       `SELECT (SELECT COUNT(*) FROM bot_schedules
                 WHERE task_id = ?1
                   AND status IN ('pending', 'hold', 'deferred')
-                  AND NOT (status = 'pending' AND scheduled_at <= ?2 AND COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached'))
+                  AND NOT (status = 'pending' AND scheduled_at <= ?2 AND COALESCE(last_wakeup_skip_reason, '') = 'max_wakeups_reached')
+                  AND NOT (status = 'deferred' AND scheduled_at <= ?3 AND updated_at <= ?3))
             + (SELECT COUNT(*) FROM bot_schedule_series WHERE task_id = ?1 AND active = 1) AS cnt`,
-    ).get(taskId, nowIso) as { cnt: number }).cnt);
+    ).get(taskId, nowIso, iso(Date.parse(nowIso) - DAY_MS)) as { cnt: number }).cnt);
   }
 
   function overdueInfo(task: TaskStatusCheckTaskRow, nowIso: string): OverdueInfo {

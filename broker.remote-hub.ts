@@ -61,6 +61,7 @@ import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper,
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema, priorityDurationMs } from "./broker/task_status_check";
+import { createCarryOnModule, ensureCarryOnSchema } from "./broker/carry_on";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
 import { CompanyError, createCompanyModule, ensureCompanySchema, type CompanyMode } from "./broker/company";
 import {
@@ -4727,6 +4728,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
       pending_approvals_count: countPendingApprovals(),
       hideable_completed_rooms_count: hideableCompletedRooms,
       org_review: orgReview.report(),
+      carry_on: carryOn.report(),
       person_questions: personQuestions.report(),
       rust_health: rustHealth,
     },
@@ -10395,6 +10397,7 @@ ensureCompanySchema(db);
 ensurePeerActivitySpansSchema(db);
 ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
+ensureCarryOnSchema(db);
 
 function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
   return status === "done" ? "done" : "queued";
@@ -17087,7 +17090,7 @@ function buildBotScheduleWakeupText(row: BotScheduleRow, timeZone: string): stri
     lines.push(`• 상세: ${details}`);
   }
   if ((Number(row.wakeup_count ?? 0) || 0) > 0) {
-    lines.push("이미 깨웠지만 일정 상태가 그대로입니다. 끝났으면 done, 진행이 어려우면 hold나 deferred로 바꾸고 사유를 남겨 주세요. 진행 중이면 업무에 지금 단계를 적고 이어서 해 주세요.");
+    lines.push("이미 깨웠지만 일정 상태가 그대로입니다. 끝났으면 done, 나중에 할 일이면 deferred와 새 시각으로, 정해진 때 없이 막혀 있으면 hold로 바꾸고 사유를 남겨 주세요. 진행 중이면 업무에 지금 단계를 적고 이어서 해 주세요.");
   } else {
     lines.push("예정된 일정 시각이 되었습니다. 지금 바로 작업을 시작하거나, 진행이 어렵다면 보류/이연 사유를 보고해 주세요.");
   }
@@ -17474,6 +17477,34 @@ function rearmOfflineHeldSchedulesForBot(botId: string): number {
   return count;
 }
 
+/**
+ * "Deferred" with a later time means "then, not now". Once that time comes the
+ * slot is due like any other: nothing else would ever call its bot again.
+ * `deferred_from` tells that the time was moved. A slot put off without a new
+ * time stays as it is, and so does one of a finished task: an open slot would
+ * open that task again.
+ */
+function bringBackDeferredSchedules(nowIso: string, sinceIso: string): void {
+  const rows = db.query(
+    `SELECT * FROM bot_schedules
+      WHERE status = 'deferred' AND scheduled_at <= ? AND scheduled_at >= ? AND scheduled_at > updated_at AND deferred_from IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = bot_schedules.task_id AND tasks.status = 'done')
+      ORDER BY id`,
+  ).all(nowIso, sinceIso) as BotScheduleRow[];
+  const back: number[] = [];
+  for (const row of rows) {
+    try {
+      updateBotScheduleRow(row, { status: "pending", re_arm: true, updated_by: HUBBOT_ID, expected_version: row.version }, HUBBOT_ID);
+      back.push(row.id);
+    } catch (error) {
+      console.warn(`[schedule-wakeup] deferred slot #${row.id} not brought back: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (!back.length) return;
+  emitBotScheduleDeltaForRows(back);
+  broadcastSnapshot();
+}
+
 function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): BotScheduleAutoWakeupResult {
   const nowIso = opts?.now !== undefined && opts?.now !== null && opts?.now !== ""
     ? normalizeBotScheduleTimestamp(opts.now, "now")
@@ -17543,6 +17574,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
   }
 
   const lookbackCutoffIso = new Date(nowMs - lookbackMs).toISOString();
+  bringBackDeferredSchedules(nowIso, lookbackCutoffIso);
   const allDueRows = db.query(
     `SELECT s.*, COALESCE(t.priority, 'normal') AS task_priority
      FROM bot_schedules s
@@ -28972,10 +29004,10 @@ function correctedOr<T>(fallback: T, act: () => T): T {
   }
 }
 
-function sendAsHubBot(botId: string, text: string): number | null {
+function sendAsHubBot(botId: string, text: string, key?: string): number | null {
   try {
     // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
-    const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true });
+    const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true, ...(key ? { idempotency_key: key } : {}) });
     return sent.ok && sent.message_id ? sent.message_id : null;
   } catch {
     return null;
@@ -29784,13 +29816,16 @@ const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
   askHubBot: async (look) => {
-    const result = await callRustHubBot<{ ok?: unknown; cases?: unknown; input_tokens?: unknown; output_tokens?: unknown }>("POST", "/internal/org-review", {
+    const result = await callRustHubBot<{ ok?: unknown; cases?: unknown; input_tokens?: unknown; output_tokens?: unknown; error?: unknown }>("POST", "/internal/org-review", {
       look,
       config: loadHubBotConfig(hubBotSettingStore),
     }, { timeoutMs: hubBotRustRoutineTimeoutMs() });
-    if (!result.ok || result.status < 200 || result.status >= 300) return null;
-    const { data } = result;
-    if (data?.ok !== true || !Array.isArray(data.cases)) return null;
+    const { data } = result.ok ? result : { data: null };
+    if (!result.ok || result.status < 200 || result.status >= 300 || data?.ok !== true || !Array.isArray(data.cases)) {
+      const why = !result.ok ? result.error : typeof data?.error === "string" ? data.error : `http_${result.status}`;
+      console.warn(`[org-review] no answer: ${redactHubBotRustError(why).slice(0, 300)}`);
+      return null;
+    }
     const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
     return { cases: data.cases, inputTokens: count(data.input_tokens), outputTokens: count(data.output_tokens) };
   },
@@ -29838,6 +29873,52 @@ const orgReview = createOrgReviewModule({
     tickMs: parseNonNegativeEnvNumber("PEERS_ORG_REVIEW_TICK_MS", 60_000),
     gapMs: parseNonNegativeEnvNumber("PEERS_ORG_REVIEW_GAP_MS", 60 * 60_000),
     stalledMs: parseNonNegativeEnvNumber("PEERS_ORG_REVIEW_STALLED_MS", 2 * 60 * 60_000),
+  },
+});
+
+const carryOn = createCarryOnModule({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  listBots: () => orgReviewBots().map((bot) => {
+    const peer = getPeer(bot.id);
+    // A bot that died in the middle of a turn keeps saying "working".
+    return { ...bot, working: bot.working && !isActivityStale(peer?.activity, peer?.activity_updated_at, Date.now()) };
+  }),
+  isHuman: isHumanPeerId,
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  sendToBot: sendAsHubBot,
+  sentAs: (key) => (db.query("SELECT message_id AS id FROM pairing_respond_idempotency WHERE hub_id = 'default' AND peer_id = ? AND idempotency_key = ?").get(HUBBOT_ID, key) as { id: number } | null)?.id ?? null,
+  noteAnswer: (taskId, botId, text, at) => {
+    const task = getTaskById(taskId);
+    if (!task) return;
+    db.run("UPDATE tasks SET updates_json = ?, version = version + 1 WHERE id = ?", [appendTaskUpdate(task.updates_json, { at, by: botId, kind: "reply", text }), taskId]);
+    emitDelta("task", { task: attachNextScheduleToTask(toTaskPublic(getTaskById(taskId)!)) });
+  },
+  checkFinished: (taskId) => {
+    if (taskStatusChecks.enabled()) taskStatusChecks.request(taskId, new Date().toISOString());
+    // A slot on hold keeps the status check away. The review closes such a task with its slot.
+    orgReview.lookSoon(taskId);
+  },
+  passOn: orgReview.lookSoon,
+  setIncident: (target, detail, open) => {
+    // A post that cannot ring is not recorded as open, so there is nothing to clear later either.
+    if (getHubBotNotifyMode() === "off") return false;
+    postHubBotInternalMessage({ text: `[${open ? "장애" : "장애해소"}] ${target}\n${detail}`, proactive: true });
+    return true;
+  },
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: "digest", priority: 1, bot_id: item.botId, source_room_id: item.taskId ? `task:${item.taskId}` : undefined, title: item.title, summary: item.summary, dedup_key: item.key,
+    });
+  },
+  hubBotId: HUBBOT_ID,
+  settings: {
+    // `PEERS_CARRY_ON_TICK_MS=0` turns this off. It never costs an LLM call by itself.
+    tickMs: parseNonNegativeEnvNumber("PEERS_CARRY_ON_TICK_MS", 60_000),
+    gapMs: parseNonNegativeEnvNumber("PEERS_CARRY_ON_GAP_MS", 30 * 60_000),
+    idleMs: parseNonNegativeEnvNumber("PEERS_CARRY_ON_IDLE_MS", 60 * 60_000),
+    againMs: parseNonNegativeEnvNumber("PEERS_CARRY_ON_AGAIN_MS", 60 * 60_000),
   },
 });
 
@@ -32907,6 +32988,7 @@ watchers.start();
 taskStatusChecks.start();
 scheduleFollowups.start();
 orgReview.start();
+carryOn.start();
 personQuestions.start();
 company.start();
 owedAnswers.start();
@@ -32979,6 +33061,7 @@ function shutdownBroker(): void {
   taskStatusChecks.stop();
   scheduleFollowups.stop();
   orgReview.stop();
+  carryOn.stop();
   personQuestions.stop();
   company.stop();
   owedAnswers.stop();
