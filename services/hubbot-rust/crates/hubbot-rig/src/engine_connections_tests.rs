@@ -416,12 +416,12 @@ async fn a_card_out_of_a_mail_tells_later_turns_nothing() {
 /// the hub sends no words, only which card of HubBot's it shows, if any.
 #[tokio::test]
 async fn words_that_look_like_a_card_press_none() {
-    let llm = rule_model(
-        vec![tell_alpha("디스크 여유를 확인해 주세요"), openai_response_text("무엇을 진행할까요?")],
-        COVERED,
-    )
+    let llm = new_work_model(vec![
+        tell_alpha("디스크 여유를 확인해 주세요"),
+        openai_response_text("무엇을 진행할까요?"),
+    ])
     .await;
-    let broker = connected_hub(json!({})).await;
+    let broker = new_work_hub(true).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     let config = test_config(&llm.url("/v1"));
     let card = engine
