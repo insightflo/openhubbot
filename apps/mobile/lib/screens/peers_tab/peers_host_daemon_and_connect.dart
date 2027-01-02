@@ -1006,17 +1006,117 @@ const String _kHermesPrereqCommands =
     'hermes config set API_SERVER_KEY "\$(openssl rand -hex 32)"\n'
     'hermes gateway restart';
 
+const Set<String> _kSingleCliRoles = <String>{
+  'cli',
+  'peers',
+  'codex',
+  'gemini',
+  'agy',
+  'pi',
+  'opencode',
+};
+
+const Set<String> _kNonCliServiceAdapters = <String>{
+  'web',
+  'api',
+  'webhook',
+};
+
+bool _isCliClientAdapter(String rawAdapter) {
+  final adapter = rawAdapter.trim().toLowerCase();
+  if (adapter.isEmpty) return false;
+  return adapter == 'peers' ||
+      adapter.startsWith('peers-') ||
+      adapter == 'cli_bridge.py';
+}
+
 bool _isHostKindPeer(PeerInfo peer) {
   final kind = (peer.kind ?? '').trim().toLowerCase();
   return peer.isHost || kind == 'openbot-host' || kind == 'hermes-host';
 }
 
+/// Returns true only for standalone non-host single CLI peers compatible with
+/// `cli_sse` one-time pairing (`POST /api/peers/:id/pairing`).
+///
+/// Explicitly excludes host peers (`openbot-host`/`hermes-host`), host-owned
+/// child peers (`kind == 'openbot'` or non-empty `hostId`), humans, HubBot,
+/// and non-CLI peer types (`mcp`, `web`, `api`, `webhook`, `claude`, `cursor`,
+/// `pickle`, `bui`, `appbot`, `muse`, `grokbot`, `cloud`, `openbot`, `hermes`).
+bool isSingleCliCompatiblePeer(PeerInfo peer) {
+  if (peer.isHuman || _isHostKindPeer(peer) || _isHubBotPeer(peer)) {
+    return false;
+  }
+  if ((peer.hostId ?? '').trim().isNotEmpty) {
+    return false;
+  }
+  final kind = (peer.kind ?? '').trim().toLowerCase();
+  if (kind.isNotEmpty && kind != 'peer' && kind != 'service') {
+    return false;
+  }
+  final serviceAdapter = (peer.serviceAdapter ?? '').trim().toLowerCase();
+  if (_kNonCliServiceAdapters.contains(serviceAdapter)) {
+    return false;
+  }
+  final role = (peer.role ?? '').trim().toLowerCase();
+  if (role.isNotEmpty && !_kSingleCliRoles.contains(role)) {
+    return false;
+  }
+  final provider = (peer.serviceProvider ?? '').trim().toLowerCase();
+  if (provider.isNotEmpty && !_kSingleCliRoles.contains(provider)) {
+    return false;
+  }
+  final clientAdapter = (peer.clientAdapter ?? '').trim().toLowerCase();
+  if (clientAdapter.isNotEmpty && !_isCliClientAdapter(clientAdapter)) {
+    return false;
+  }
+  return _kSingleCliRoles.contains(role) ||
+      _kSingleCliRoles.contains(provider) ||
+      _isCliClientAdapter(clientAdapter);
+}
+
+/// Returns true only when [peer] is a single-CLI-compatible peer that is
+/// currently offline AND has never connected (no client adapter/version, not
+/// cloud-connected, no activity/update history, and no post-registration
+/// `lastSeen`).
+bool isNeverConnectedPendingCliPeer(PeerInfo peer) {
+  if (!isSingleCliCompatiblePeer(peer)) {
+    return false;
+  }
+  if (peer.status.trim().toLowerCase() != 'offline') {
+    return false;
+  }
+  if ((peer.clientAdapter ?? '').trim().isNotEmpty) {
+    return false;
+  }
+  if ((peer.clientVersion ?? '').trim().isNotEmpty) {
+    return false;
+  }
+  if (peer.cloudConnected) {
+    return false;
+  }
+  if ((peer.activityUpdatedAt ?? '').trim().isNotEmpty) {
+    return false;
+  }
+  if ((peer.remoteUpdateStatus ?? '').trim().isNotEmpty) {
+    return false;
+  }
+  final lastSeen = (peer.lastSeen ?? '').trim();
+  final registeredAt = (peer.registeredAt ?? '').trim();
+  if (lastSeen.isNotEmpty &&
+      (registeredAt.isEmpty || lastSeen != registeredAt)) {
+    return false;
+  }
+  return true;
+}
+
 /// Wraps PC/CLI connection steps in `_showMcpConfigSheet`.
 ///
-/// For non-host single peers on a token-protected hub, renders the scoped
-/// 1-time pairing reissue section as the primary default and hides the legacy
-/// `buildPcLauncherCommand` (which can include `HUB_TOKEN`) inside a collapsed
-/// host/advanced tile with an explicit own-computer warning.
+/// For single-CLI-compatible peers on a token-protected hub, renders the
+/// scoped 1-time pairing reissue section as the primary default and hides the
+/// legacy `buildPcLauncherCommand` (which can include `HUB_TOKEN`) inside a
+/// collapsed host/advanced tile with an explicit own-computer warning.
+/// Non-CLI peers (MCP/web/Claude/OpenBot/etc.) and host peers never receive
+/// the `cli_sse` one-time CLI pairing reissue card.
 class _PcConnectModeBody extends StatelessWidget {
   const _PcConnectModeBody({
     required this.s,
@@ -1035,7 +1135,8 @@ class _PcConnectModeBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isHost = _isHostKindPeer(peer);
-    if (!hasToken || isHost) {
+    final supportsOneTimeCli = isSingleCliCompatiblePeer(peer);
+    if (!hasToken || !supportsOneTimeCli) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [

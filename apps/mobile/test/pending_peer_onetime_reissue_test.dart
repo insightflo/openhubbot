@@ -149,12 +149,20 @@ class _FakePendingPeerHub {
           }, 409);
         }
         registered++;
+        final nowIso = '2027-01-02T06:00:00.000Z';
         final peer = <String, Object?>{
           'id': 'p$registered',
           'alias': alias,
           'role': (body['role'] ?? 'cli').toString(),
-          'kind': 'service',
+          'kind': 'peer',
           'status': 'offline',
+          'registered_at': nowIso,
+          'last_seen': nowIso,
+          'service_config': {
+            'adapter': 'mcp',
+            'provider': (body['role'] ?? 'cli').toString(),
+            'cloud_connected': false,
+          },
         };
         peers.add(peer);
         return _json(peer);
@@ -377,18 +385,204 @@ void main() {
     },
   );
 
+  test(
+    'isSingleCliCompatiblePeer & isNeverConnectedPendingCliPeer enforce adapter compatibility and never-connected evidence',
+    () {
+      const createdAt = '2027-01-02T06:00:00.000Z';
+
+      final freshPendingCli = PeerInfo.fromJson({
+        'id': 'p-fresh',
+        'alias': 'MacBot',
+        'role': 'cli',
+        'kind': 'peer',
+        'status': 'offline',
+        'registered_at': createdAt,
+        'last_seen': createdAt,
+        'service_config': {
+          'adapter': 'mcp',
+          'provider': 'cli',
+          'cloud_connected': false,
+        },
+      });
+      expect(isSingleCliCompatiblePeer(freshPendingCli), isTrue);
+      expect(isNeverConnectedPendingCliPeer(freshPendingCli), isTrue);
+
+      // Previously connected offline CLI peer (adapter + version recorded).
+      final usedOfflineCli = PeerInfo.fromJson({
+        'id': 'p-used',
+        'alias': 'UsedMac',
+        'role': 'cli',
+        'kind': 'peer',
+        'status': 'offline',
+        'client_adapter': 'peers',
+        'client_version': '0.8.91',
+        'registered_at': createdAt,
+        'last_seen': '2027-01-02T06:15:00.000Z',
+      });
+      expect(isSingleCliCompatiblePeer(usedOfflineCli), isTrue);
+      expect(isNeverConnectedPendingCliPeer(usedOfflineCli), isFalse);
+
+      // Previously connected offline CLI peer with last_seen after registered_at.
+      final seenLaterOfflineCli = PeerInfo.fromJson({
+        'id': 'p-seen-later',
+        'alias': 'SeenLater',
+        'role': 'cli',
+        'kind': 'peer',
+        'status': 'offline',
+        'registered_at': createdAt,
+        'last_seen': '2027-01-02T06:10:00.000Z',
+      });
+      expect(isSingleCliCompatiblePeer(seenLaterOfflineCli), isTrue);
+      expect(isNeverConnectedPendingCliPeer(seenLaterOfflineCli), isFalse);
+
+      // Non-CLI & host peer types must be excluded from BOTH helpers.
+      final nonCliPeers = <Map<String, dynamic>>[
+        {'id': 'mcp-1', 'role': 'mcp', 'kind': 'mcp', 'status': 'offline'},
+        {
+          'id': 'mcp-2',
+          'role': 'mcp',
+          'kind': 'peer',
+          'status': 'offline',
+          'service_config': {'adapter': 'mcp', 'provider': 'mcp'},
+        },
+        {
+          'id': 'web-1',
+          'role': 'web',
+          'kind': 'service',
+          'status': 'offline',
+          'service_config': {'adapter': 'web', 'provider': 'web'},
+        },
+        {
+          'id': 'claude-1',
+          'role': 'claude',
+          'kind': 'peer',
+          'status': 'offline',
+          'service_config': {'adapter': 'mcp', 'provider': 'claude'},
+        },
+        {
+          'id': 'openbot-1',
+          'role': 'openbot',
+          'kind': 'openbot',
+          'status': 'offline',
+        },
+        {
+          'id': 'openbot-host-1',
+          'role': 'openbot',
+          'kind': 'openbot-host',
+          'status': 'offline',
+        },
+        {
+          'id': 'hermes-host-1',
+          'role': 'hermes',
+          'kind': 'hermes-host',
+          'status': 'offline',
+        },
+        {
+          'id': 'hermes-plugin',
+          'role': 'cli',
+          'kind': 'peer',
+          'status': 'offline',
+          'client_adapter': 'claude_peers_bridge',
+        },
+        {
+          'id': 'pickle-1',
+          'role': 'pickle',
+          'kind': 'service',
+          'status': 'offline',
+        },
+        {
+          'id': 'grok-1',
+          'role': 'grokbot',
+          'kind': 'service',
+          'status': 'offline',
+        },
+        {
+          'id': 'child-cli',
+          'role': 'cli',
+          'kind': 'peer',
+          'host_id': 'host-1',
+          'status': 'offline',
+        },
+      ];
+      for (final raw in nonCliPeers) {
+        final peer = PeerInfo.fromJson(raw);
+        expect(
+          isSingleCliCompatiblePeer(peer),
+          isFalse,
+          reason: '${raw['id']} must not be single-CLI compatible',
+        );
+        expect(
+          isNeverConnectedPendingCliPeer(peer),
+          isFalse,
+          reason: '${raw['id']} must not be never-connected pending CLI',
+        );
+      }
+    },
+  );
+
   testWidgets(
-    'AddBotSheet reuses offline pending CLI peer on case-insensitive alias match and refuses to hijack online or host peers',
+    'previously-used offline CLI peer is excluded from pending card and refuses implicit alias reconnection',
+    (tester) async {
+      final hub = _FakePendingPeerHub(
+        initialPeers: [
+          {
+            'id': 'p-used-offline',
+            'alias': 'OldMac',
+            'role': 'cli',
+            'kind': 'peer',
+            'status': 'offline',
+            'client_adapter': 'peers',
+            'client_version': '0.8.91',
+            'registered_at': '2027-01-01T00:00:00.000Z',
+            'last_seen': '2027-01-02T01:00:00.000Z',
+          },
+        ],
+      );
+      await _pumpPeersTabWithHub(tester, hub);
+      await _openAddBotAndReachCliGuide(tester);
+
+      // Previously-used offline CLI peer MUST NOT appear in pending card.
+      expect(_k('add-bot-pending-peers-card'), findsNothing);
+      expect(_k('add-bot-reuse-peer-p-used-offline'), findsNothing);
+
+      // Typing its alias shows conflict notice (NOT pending-reuse banner).
+      await tester.ensureVisible(_k('add-bot-guide-name-field'));
+      await tester.enterText(_k('add-bot-guide-name-field'), 'oldmac');
+      await tester.pumpAndSettle();
+      expect(_k('add-bot-alias-conflict-notice'), findsOneWidget);
+      expect(_k('add-bot-reuse-pending-banner'), findsNothing);
+      expect(_k('add-bot-confirm-reuse-pending-btn'), findsNothing);
+
+      // Tapping normal create button refuses without createMcpBot / pairing.
+      await _tapKey(tester, 'add-bot-make-command-btn');
+      expect(_k('add-bot-error'), findsOneWidget);
+      expect(hub.registered, 0);
+      expect(hub.pairingCalls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'verified never-connected pending CLI peer blocks implicit alias reconnection and requires explicit reuse tap',
     (tester) async {
       final copies = _spyClipboard(tester);
+      const createdAt = '2027-01-02T06:00:00.000Z';
       final hub = _FakePendingPeerHub(
         initialPeers: [
           {
             'id': 'p-pending',
             'alias': 'MacBot',
             'role': 'cli',
-            'kind': 'service',
+            'kind': 'peer',
             'status': 'offline',
+            'client_adapter': '',
+            'client_version': '',
+            'registered_at': createdAt,
+            'last_seen': createdAt,
+            'service_config': {
+              'adapter': 'mcp',
+              'provider': 'cli',
+              'cloud_connected': false,
+            },
           },
           {
             'id': 'p-online',
@@ -409,7 +603,7 @@ void main() {
       await _pumpPeersTabWithHub(tester, hub);
       await _openAddBotAndReachCliGuide(tester);
 
-      // 1) Typing an ONLINE peer's alias shows conflict notice and refuses to hijack.
+      // 1) Typing an ONLINE peer's alias shows conflict notice and refuses.
       await tester.ensureVisible(_k('add-bot-guide-name-field'));
       await tester.enterText(_k('add-bot-guide-name-field'), 'livebot');
       await tester.pumpAndSettle();
@@ -419,7 +613,7 @@ void main() {
       expect(hub.registered, 0);
       expect(hub.pairingCalls, isEmpty);
 
-      // 2) Typing a HOST peer's alias shows conflict notice and refuses to hijack.
+      // 2) Typing a HOST peer's alias shows conflict notice and refuses.
       await tester.ensureVisible(_k('add-bot-guide-name-field'));
       await tester.enterText(_k('add-bot-guide-name-field'), 'hostmac');
       await tester.pumpAndSettle();
@@ -428,21 +622,103 @@ void main() {
       expect(hub.registered, 0);
       expect(hub.pairingCalls, isEmpty);
 
-      // 3) Typing offline pending single CLI peer's alias (case-insensitive) reuses p-pending.
+      // 3) Typing verified never-connected pending CLI peer's alias MUST NOT
+      //    implicitly reconnect when tapping normal "연결 명령 만들기".
       await tester.ensureVisible(_k('add-bot-guide-name-field'));
       await tester.enterText(_k('add-bot-guide-name-field'), 'macbot');
       await tester.pumpAndSettle();
       expect(_k('add-bot-reuse-pending-banner'), findsOneWidget);
-      await _tapKey(tester, 'add-bot-make-command-btn');
+      expect(_k('add-bot-confirm-reuse-pending-btn'), findsOneWidget);
 
+      await _tapKey(tester, 'add-bot-make-command-btn');
+      expect(_k('add-bot-error'), findsOneWidget);
+      expect(hub.registered, 0);
+      expect(hub.pairingCalls, isEmpty);
+
+      // 4) Explicitly tapping the dedicated pending-reuse button reuses p-pending.
+      await _tapKey(tester, 'add-bot-confirm-reuse-pending-btn');
       expect(hub.registered, 0);
       expect(hub.pairingCalls, hasLength(1));
       expect(hub.pairingCalls.single.peerId, 'p-pending');
+      expect(hub.pairingCalls.single.adapterKind, 'cli_sse');
       expect(hub.pairingCalls.single.reconnect, true);
 
       await _tapKey(tester, 'add-bot-copy-command-btn');
       expect(copies.last, contains('PEER=p-pending'));
       expect(copies.last, isNot(contains(_hubSecretToken)));
+    },
+  );
+
+  testWidgets(
+    '_PcConnectModeBody never shows cli_sse one-time pairing reissue card for non-CLI non-host peer types (MCP, web, Claude, OpenBot)',
+    (tester) async {
+      final hub = _FakePendingPeerHub(
+        initialPeers: [
+          {
+            'id': 'peer-mcp',
+            'alias': 'McpBot',
+            'role': 'mcp',
+            'kind': 'mcp',
+            'status': 'offline',
+          },
+          {
+            'id': 'peer-web',
+            'alias': 'WebBot',
+            'role': 'web',
+            'kind': 'service',
+            'status': 'offline',
+            'service_config': {'adapter': 'web', 'provider': 'web'},
+          },
+          {
+            'id': 'peer-claude',
+            'alias': 'ClaudeApp',
+            'role': 'claude',
+            'kind': 'peer',
+            'status': 'offline',
+            'service_config': {'adapter': 'mcp', 'provider': 'claude'},
+          },
+          {
+            'id': 'peer-openbot',
+            'alias': 'OpenBotAgent',
+            'role': 'openbot',
+            'kind': 'openbot',
+            'status': 'offline',
+          },
+        ],
+      );
+      await _pumpPeersTabWithHub(tester, hub);
+
+      for (final peerId in [
+        'peer-mcp',
+        'peer-web',
+        'peer-claude',
+        'peer-openbot',
+      ]) {
+        await _tapKey(tester, 'peer-card-$peerId');
+        await _tapKey(tester, 'peer-mcp-$peerId');
+
+        // Even after switching to the PC/Server mode chip, non-CLI peers MUST
+        // NOT receive the cli_sse one-time pairing reissue card.
+        final pcChip = _k('connect-mode-chip-pc');
+        if (pcChip.evaluate().isNotEmpty) {
+          await _tapKey(tester, 'connect-mode-chip-pc');
+        }
+        expect(
+          _k('connect-pc-onetime-card'),
+          findsNothing,
+          reason: '$peerId must not show connect-pc-onetime-card',
+        );
+        expect(
+          _k('reissue-onetime-command-btn'),
+          findsNothing,
+          reason: '$peerId must not show reissue-onetime-command-btn',
+        );
+        expect(hub.pairingCalls, isEmpty);
+
+        // Close sheet cleanly before checking next peer type.
+        Navigator.of(tester.element(_k('connect-mode-chip-pc'))).pop();
+        await tester.pumpAndSettle();
+      }
     },
   );
 
@@ -515,7 +791,11 @@ void main() {
             await tester.enterText(_k('add-bot-guide-name-field'), '맥비서');
             await tester.pumpAndSettle();
             expect(_k('add-bot-reuse-pending-banner'), findsOneWidget);
-            await _tapKey(tester, 'add-bot-make-command-btn');
+            expect(
+              tester.getSize(_k('add-bot-confirm-reuse-pending-btn')).height,
+              greaterThanOrEqualTo(48),
+            );
+            await _tapKey(tester, 'add-bot-confirm-reuse-pending-btn');
             expect(_k('add-bot-copy-command-btn'), findsOneWidget);
 
             Navigator.of(tester.element(_k('add-bot-copy-command-btn'))).pop();
