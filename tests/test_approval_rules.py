@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,8 @@ class RulesEngine(Engine):
         self.acted: list[dict[str, Any]] = []
         # A HubBot from before the rules has no such path.
         self.old = False
+        self.act = threading.Event()
+        self.act.set()
         self.verdict: Any = None
         self.answer = threading.Event()
         self.answer.set()
@@ -58,7 +60,9 @@ class RulesEngine(Engine):
                     request.send_error(404)
                     return
                 outer.acted.append(body)
-                request.reply({"ok": True, "text": "완료로 바꿨습니다."})
+                outer.act.wait(20)
+                with suppress(BrokenPipeError):  # The hub may be gone by now.
+                    request.reply({"ok": True, "text": "완료로 바꿨습니다."})
                 return
             outer.read.append(body)
             outer.answer.wait(20)
@@ -127,8 +131,47 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual((self.engine.told, self.engine.turns), ([], []))
 
     def last_words(self) -> str:
+        return self.rows("SELECT text FROM messages WHERE from_id = 'hubbot' ORDER BY id DESC LIMIT 1")[0][0]
+
+    def rows(self, query: str, *values: Any) -> list[Any]:
         with closing(sqlite3.connect(self.db_path)) as db:
-            return str(db.execute("SELECT text FROM messages WHERE from_id = 'hubbot' ORDER BY id DESC LIMIT 1").fetchone()[0])
+            return db.execute(query, values).fetchall()
+
+    def unheard(self) -> list[Any]:
+        return self.rows("SELECT to_id, delivered, room_id FROM messages WHERE from_id = 'hubbot' AND text LIKE '%승인했지만%'")
+
+    def test_an_act_whose_end_nobody_heard_is_told_once(self) -> None:
+        self.accept()
+        heard = self.ask()
+        _wait_for(lambda: "완료로 바꿨습니다" in self.last_words(), description="the first act")
+        # The hub stops while HubBot is at it: approved, and nobody knows whether it is done.
+        self.engine.act.clear()
+        self.addCleanup(self.engine.act.set)
+        card = self.ask(title=f"{TITLE} 둘")
+        _wait_for(lambda: len(self.engine.acted) == 2, description="the second act to begin")
+        self._stop_broker()
+        self.engine.act.set()
+        self.assertEqual(self.unheard(), [])
+        self._start_broker()
+        # Unread, to the owner, and only about that card.
+        _wait_for(self.unheard, description="the word about it")
+        self.assertEqual(self.unheard(), [(self.human, 0, "direct:hubbot")])
+        for part in (f"#{card['id']}", "끝났는지 확인하지 못했습니다"):
+            self.assertIn(part, self.last_words())
+        self.assertNotIn(f"#{heard['id']}을", self.last_words())
+        # Another start says nothing more, and nothing was run again.
+        self._stop_broker()
+        # Stopped between the answer and the hub's own line about it.
+        self.sql("DELETE FROM messages WHERE text LIKE ?", f"✅ [승인 완료 #{heard['id']}]%")
+        self.sql("DELETE FROM messages WHERE text LIKE '완료로 바꿨습니다%'")
+        for _ in range(2):
+            self._start_broker()
+            _wait_for(lambda: len(self.unheard()) == 2, description="the word about the first")
+            time.sleep(0.3)
+            self.assertEqual(len(self.unheard()), 2)
+            self._stop_broker()
+        self._start_broker()
+        self.assertEqual(len(self.engine.acted), 2)
 
     def test_a_hubbot_rolled_back_after_the_reading_runs_nothing(self) -> None:
         rule = self.accept()

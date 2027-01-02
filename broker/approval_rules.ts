@@ -31,6 +31,8 @@ const MAX_A_DAY = 10;
 /** How far back an answer counts for a habit, and how many go along. */
 const HABIT_MS = 14 * DAY_MS;
 const MAX_EARLIER = 12;
+/** How far back a start of the hub looks for acts nobody heard the end of. */
+const UNHEARD_MS = 3 * DAY_MS;
 
 const SETTING = "ask_rule:";
 export const ruleOf = (bySetting: string | null | undefined): number | null =>
@@ -127,6 +129,24 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
       deps.tellHubBot({ person, bot: card.requester_id, request: answered(card), earlier: earlier.map(answered) }).catch((error) => {
         console.warn(`[approval-rules] #${id}: HubBot was not told: ${error instanceof Error ? error.message : String(error)}`);
       });
+    },
+
+    /**
+     * Cards a rule answered whose outcome nobody heard: the hub stopped while
+     * HubBot ran the act, or before it asked. `note` is the hub's line about the
+     * answer. A card that is gone from its room was cleared away by the owner.
+     */
+    unheard(): Array<{ id: number; rule: number; note: number | null; room: string | null }> {
+      return (db.query(
+        `SELECT a.id, a.by_setting, card.room_id AS card_room, note.id AS note, note.room_id AS note_room FROM human_approvals a
+          JOIN messages card ON card.id = a.relay_message_id
+          LEFT JOIN messages note ON note.from_id = 'dashboard' AND note.id > card.id AND note.text GLOB '✅ [[]승인 완료 #' || a.id || ']*'
+          WHERE a.by_setting GLOB ? AND a.status = 'approved' AND a.decided_at > ?
+            AND NOT EXISTS (SELECT 1 FROM messages heard WHERE heard.from_id = a.requester_id AND heard.id > card.id
+              AND (heard.reply_to_id = note.id OR heard.text LIKE '%승인 카드 #' || a.id || '을 승인했지만%'))
+          GROUP BY a.id ORDER BY a.id ASC LIMIT 20`,
+      ).all(`${SETTING}*`, ago(UNHEARD_MS)) as Array<{ id: number; by_setting: string; card_room: string | null; note: number | null; note_room: string | null }>)
+        .map((row) => ({ id: row.id, rule: ruleOf(row.by_setting) ?? 0, note: row.note, room: row.note_room ?? row.card_room }));
     },
 
     /** What went by a rule since yesterday, oldest first, for the daily briefing. */

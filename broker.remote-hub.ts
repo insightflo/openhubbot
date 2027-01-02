@@ -5362,6 +5362,9 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
   }
 }
 
+/** Cards whose act HubBot is running right now. */
+const actsByRule = new Set<number>();
+
 /**
  * A rule answered HubBot's card: have HubBot run what the card holds. Never sent
  * as a turn. A HubBot that is older, or was rolled back after it read the rule,
@@ -5370,6 +5373,7 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
  */
 async function actByRule(input: { senderId: string; text: string; messageId: number; roomId: string; decision: HubBotApprovalDecision; rule: number }): Promise<void> {
   const done = beginHubBotWork("규칙에 따라 승인된 일을 하고 있어요…");
+  actsByRule.add(input.decision.id);
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const result = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown }>("POST", "/internal/act-by-rule", {
@@ -5382,11 +5386,12 @@ async function actByRule(input: { senderId: string; text: string; messageId: num
       approval_decision: input.decision,
     }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
     const answer = result.ok && result.status >= 200 && result.status < 300 && result.data?.ok === true ? result.data : null;
-    const notRun = isHubBotRuntimeRefusal(result) || (result.status >= 400 && result.status < 500);
-    const text = (typeof answer?.text === "string" && answer.text.trim())
-      || `⚠️ 규칙 ${input.rule}번에 따라 승인 카드 #${input.decision.id}을 승인했지만, ${notRun
-        ? "허브봇이 그 일을 실행하지 못했습니다. 아직 하지 않은 일이니, 필요하면 다시 말씀해 주세요."
-        : "그 일이 끝났는지 확인하지 못했습니다. 됐는지 먼저 확인해 주세요."}`;
+    const text = typeof answer?.text === "string" ? answer.text.trim() : "";
+    if (!text) {
+      const notRun = isHubBotRuntimeRefusal(result) || (result.status >= 400 && result.status < 500);
+      tellUnheardAct({ id: input.decision.id, rule: input.rule, note: input.messageId, room: input.roomId }, notRun);
+      return;
+    }
     const replyId = insertMessageRow(HUBBOT_ID, input.senderId, text, HUBBOT_NAME, "peer", [], input.roomId, input.messageId, null, null,
       optionalTraceRecord(answer?.trace) ?? undefined,
       { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) });
@@ -5394,8 +5399,37 @@ async function actByRule(input: { senderId: string; text: string; messageId: num
     if (input.roomId === HUBBOT_ROOM_ID) void telegramModule.mirrorHubBotOutbound(text).catch(() => {});
   } catch (error) {
     console.warn(`[approval-rules] #${input.decision.id}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+    actsByRule.delete(input.decision.id);
+    tellUnheardActs();
   } finally {
+    actsByRule.delete(input.decision.id);
     done();
+  }
+}
+
+/** "Approved" is not "done": the owner hears of an act by a rule that did not run, or whose end is not known. It is never sent again. */
+function tellUnheardAct(act: { id: number; rule: number; note: number | null; room: string | null }, notRun: boolean): void {
+  const text = `⚠️ 규칙 ${act.rule}번에 따라 승인 카드 #${act.id}을 승인했지만, ${notRun
+    ? "허브봇이 그 일을 실행하지 못했습니다. 아직 하지 않은 일이니, 필요하면 다시 말씀해 주세요."
+    : "그 일이 끝났는지 확인하지 못했습니다. 됐는지 먼저 확인해 주세요."}`;
+  const target = getHumanApproval(act.id)?.target_human_id ?? "";
+  const toId = isHumanPeerId(target) ? target : resolvePrimaryHumanRecipient().id;
+  const roomId = hubBotTopicScopeRoomId(act.room) ?? HUBBOT_ROOM_ID;
+  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, act.note, null, null, null, { delivered: !isHumanPeerId(toId) });
+  broadcastDashboardMessage(id);
+  broadcastSnapshot();
+  dispatchBotHumanMessageAlerts({
+    messageId: id, senderId: HUBBOT_ID, senderLabel: HUBBOT_NAME, text, targetRoom: roomId, replyToId: act.note,
+    proactive: true, isDailyBriefing: false, decisionNeeded: false, isSystemNote: false, attachmentsCount: 0,
+  });
+}
+
+/** Every act by a rule without a word about its end: after a failure here, and when the hub starts again. */
+function tellUnheardActs(): void {
+  try {
+    for (const act of approvalRules.unheard()) if (!actsByRule.has(act.id)) tellUnheardAct(act, false);
+  } catch (error) {
+    console.warn(`[approval-rules] ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
   }
 }
 
@@ -32423,6 +32457,7 @@ orgReview.start();
 personQuestions.start();
 company.start();
 owedAnswers.start();
+tellUnheardActs();
 const modelCatalogRefresher = startHubBotModelCatalogRefresher(hubBotSettingStore);
 // HubBot starts beside the hub, so its first look waits a little.
 const approvalMergeResume = setTimeout(() => approvalMerge.resume(), 30_000);
