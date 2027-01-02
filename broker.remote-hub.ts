@@ -18828,83 +18828,67 @@ function markTaskInProgressOnDelivery(taskId: number, msgId: number, actorId: st
 
 function advanceTasksOnMessageDelivered(msgId: number): void {
   const msg = db.query("SELECT id, to_id, room_id FROM messages WHERE id = ?").get(msgId) as { id: number; to_id: string; room_id: string | null } | null;
-  if (!msg) return;
+  if (!msg || !msg.to_id) return;
   if (parseObjectThreadRoomId(msg.room_id)) return;
   const now = new Date().toISOString();
   const topicTaskId = parseTaskRoomId(msg.room_id);
-  if (topicTaskId !== null) {
-    markTaskInProgressOnDelivery(topicTaskId, msgId, msg.to_id, msg.room_id, now);
-    return;
-  }
-  // Match exact source/latest message OR most recent queued task assigned to this bot
-  const exact = db.query(
-    `SELECT id FROM tasks WHERE status = 'queued' AND (source_message_id = ? OR latest_message_id = ?)`,
-  ).all(msgId, msgId) as { id: number }[];
-  if (exact.length) {
-    for (const row of exact) {
-      markTaskInProgressOnDelivery(row.id, msgId, msg.to_id, msg.room_id, now);
-    }
-    return;
-  }
-  const queued = db.query("SELECT id, assignees_json FROM tasks WHERE status = 'queued' ORDER BY updated_at DESC LIMIT 20").all() as { id: number; assignees_json: string }[];
-  for (const row of queued) {
-    if (parseRoomMembersJson(row.assignees_json).includes(msg.to_id)) {
-      markTaskInProgressOnDelivery(row.id, msgId, msg.to_id, msg.room_id, now);
-      break;
-    }
-  }
-}
 
-/** Returns true only when a task changed status (e.g. queued -> in_progress). */
-function advanceTasksOnBotActivity(peerId: string, state: string, detail: string): boolean {
-  if (state !== "working" && state !== "waiting") return false;
-  const active = db.query(
-    "SELECT id, title, status, assignees_json, latest_update, room_id, revision FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY updated_at DESC LIMIT 25",
-  ).all() as Array<Pick<TaskRow, "id" | "title" | "status" | "assignees_json" | "latest_update" | "room_id" | "revision">>;
-  const now = new Date().toISOString();
-  let touched = false;
-  let transitioned = false;
-  for (const row of active) {
-    const assignees = parseRoomMembersJson(row.assignees_json);
-    if (!assignees.includes(peerId)) continue;
-    const applies = (state === "working" && row.status === "queued") || state === "waiting";
-    if (!applies) continue;
-    const nextStatus = row.status === "queued" ? "in_progress" : row.status;
-    const nextLatestUpdate = detail ? detail : row.latest_update;
-    const meaningful = nextStatus !== row.status || (detail !== "" && nextLatestUpdate !== row.latest_update);
-    const currentRevision = Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1;
-    const nextRevision = currentRevision + (meaningful ? 1 : 0);
-    db.transaction(() => {
-      db.run(
-        "UPDATE tasks SET status = ?, latest_update = ?, updated_at = ?, revision = ?, version = version + 1 WHERE id = ?",
-        [nextStatus, nextLatestUpdate, now, nextRevision, row.id],
-      );
-      if (meaningful) {
-        insertActivityEvent({
-          kind: "task",
-          objectKey: objectThreadKey("task", row.id),
-          roomId: row.room_id,
-          actorId: peerId,
-          revision: nextRevision,
-          summary: `봇 활동 보고: ${row.title}`,
-          payload: { action: "bot_activity", task_id: row.id, activity: state, detail },
-        });
-      }
-    })();
-    touched = true;
-    transitioned = nextStatus !== row.status;
-    break;
-  }
-  // An already in_progress task must keep a fresh heartbeat while its bot is
-  // still reporting `working`, otherwise it silently ages into "멈춤 의심".
-  if (!touched && state === "working") {
-    for (const row of active) {
-      if (row.status !== "in_progress") continue;
-      if (!parseRoomMembersJson(row.assignees_json).includes(peerId)) continue;
-      db.run("UPDATE tasks SET updated_at = ?, version = version + 1 WHERE id = ?", [now, row.id]);
+  // Collect ALL server-recorded task anchors for this exact message ID (all statuses)
+  // so conflicting multi-task references fail closed instead of mutating an unrelated task.
+  const anchoredById = new Map<number, TaskRow>();
+  const directRows = db.query(
+    "SELECT * FROM tasks WHERE source_message_id = ? OR latest_message_id = ?",
+  ).all(msgId, msgId) as TaskRow[];
+  for (const row of directRows) anchoredById.set(row.id, row);
+
+  const dispatchRows = db.query(
+    "SELECT * FROM tasks WHERE dispatch_message_ids_json IS NOT NULL AND dispatch_message_ids_json NOT IN ('', '{}', '[]')",
+  ).all() as TaskRow[];
+  for (const row of dispatchRows) {
+    if (!anchoredById.has(row.id) && flattenTaskDispatchMessageIds(row.dispatch_message_ids_json).includes(msgId)) {
+      anchoredById.set(row.id, row);
     }
   }
-  return transitioned;
+
+  // Conflicting multi-task anchors or room-vs-anchor contradiction: fail closed (no mutation).
+  if (anchoredById.size > 1) return;
+  if (topicTaskId !== null && anchoredById.size === 1 && !anchoredById.has(topicTaskId)) return;
+
+  let targetTask: TaskRow | null = null;
+  if (topicTaskId !== null) {
+    targetTask = getTaskById(topicTaskId);
+  } else if (anchoredById.size === 1) {
+    targetTask = anchoredById.values().next().value ?? null;
+  } else {
+    // Issue #552: NEVER fall back to an unrelated queued task assigned to msg.to_id.
+    return;
+  }
+
+  if (!targetTask || targetTask.status !== "queued") return;
+  const assignees = parseRoomMembersJson(targetTask.assignees_json);
+  if (!assignees.includes(msg.to_id)) return;
+
+  if (topicTaskId === null) {
+    const directSourceOrLatest =
+      Number(targetTask.source_message_id ?? 0) === msgId
+      || Number(targetTask.latest_message_id ?? 0) === msgId;
+    if (!directSourceOrLatest) {
+      const dispatchMap = parseTaskDispatchMessageIds(targetTask.dispatch_message_ids_json);
+      const allowedForRecipient =
+        (dispatchMap[msg.to_id] ?? []).includes(msgId)
+        || (dispatchMap._all ?? []).includes(msgId);
+      if (!allowedForRecipient) return;
+    }
+    const msgRoom = (msg.room_id ?? "").trim();
+    const allowedRooms = [targetTask.room_id, targetTask.parent_room_id, targetTask.source_room_id]
+      .map((r) => (r ?? "").trim())
+      .filter(Boolean);
+    if (allowedRooms.length > 0 && msgRoom !== "" && !allowedRooms.includes(msgRoom)) {
+      return;
+    }
+  }
+
+  markTaskInProgressOnDelivery(targetTask.id, msgId, msg.to_id, msg.room_id, now);
 }
 
 const INTERIM_PROGRESS_RE = /(?:확인해\s*볼게|확인\s*중|진행\s*중|진행할게|진행하겠|전달했|전했어요|보냈어요|답변\s*오면|알려드릴게|기다리|예약해\s*뒀|예약했|작업\s*중|먼저\s*확인|잠시만|곧\s*알려|1단계|단계\s*진행|working on|in progress|checking|will update|scheduled for|on it)/i;
@@ -22658,11 +22642,11 @@ function handleActivity(body: Record<string, unknown>): { ok: boolean; reregiste
     return { ok: false, reregister: true };
   }
   const activityChange = applyActivityPayload(existing, body);
-  let taskAdvanced = false;
-  if (typeof body.activity === "string") {
-    taskAdvanced = advanceTasksOnBotActivity(existing.id, body.activity.trim().toLowerCase(), typeof body.activity_detail === "string" ? body.activity_detail.trim() : "");
-  }
-  if (activityChange === "state_changed" || taskAdvanced) {
+  // Issue #552: Peer-global /activity heartbeats (`working`/`waiting`) record peer state
+  // ONLY (`peers.activity`, `activity_updated_at`, `peer_state_spans`) and NEVER mutate
+  // `tasks.updated_at`/`version`/`status`/`latest_update` (prevents false task freshness
+  // and CAS version drift; client-claimed task/room fields on /activity are not trusted).
+  if (activityChange === "state_changed") {
     broadcastSnapshot();
   } else if (activityChange === "detail_only") {
     broadcastActivitySnapshot();
