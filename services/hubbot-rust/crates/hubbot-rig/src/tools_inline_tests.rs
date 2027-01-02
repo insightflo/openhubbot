@@ -6921,11 +6921,11 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 42, "ACTION_READ must cover exactly 42");
+    assert_eq!(count(ACTION_READ), 44, "ACTION_READ must cover exactly 44");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 9);
-    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 20);
+    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 21);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
         count(hubbot_policy_core::ACTION_DESTRUCTIVE),
@@ -6936,7 +6936,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 25, "exactly 25 read-only inspections");
+    assert_eq!(inspections, 27, "exactly 27 read-only inspections");
 }
 
 #[test]

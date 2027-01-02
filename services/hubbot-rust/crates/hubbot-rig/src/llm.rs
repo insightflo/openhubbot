@@ -6912,8 +6912,8 @@ mod tests {
             serde_json::from_str(&requests[1].body).expect("narrowed request json");
         assert_eq!(
             followup_body["tools"].as_array().expect("tools").len(),
-            56,
-            "55 narrowed tools plus the server-side search tool"
+            57,
+            "56 narrowed tools plus the server-side search tool"
         );
         let mut references = Vec::new();
         assert!(collect_tool_reference_names(
