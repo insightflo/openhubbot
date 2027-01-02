@@ -28983,7 +28983,7 @@ async function askerOf(req: Request): Promise<Asker> {
  * hub make a call to a connected service. So neither a routine, nor a job, nor
  * a bot that writes in the owner's name gets at the owner's mail.
  */
-type ConnectionGrant = TurnReads & { until: number; asker: Asker; /** Short answers in a row since something was read. */ carried: number };
+type ConnectionGrant = TurnReads & { until: number; asker: Asker };
 const MAX_CARRIED = 3;
 const CONNECTION_GRANT_MS = 30 * 60_000;
 const MAX_CONNECTION_GRANTS = 50;

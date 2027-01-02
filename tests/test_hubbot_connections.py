@@ -432,6 +432,14 @@ class ConnectionsTest(HubBotOpsTestCase):
             grant = self.grant(text=text)
             self.assertIs(self.sidecar.turns[-1]["agrees_after_reading"], agrees, text)
             self.assertEqual(asks(grant, "other", "비밀"), error, text)
+        # Each look starts the count anew; without one it runs out.
+        for look in (True, True, True, True, False, False, False):
+            grant = self.grant(text="응")
+            self.assertIs(self.sidecar.turns[-1]["agrees_after_reading"], True)
+            if look:
+                asks(grant, "other", "비밀")
+        self.grant(text="응")
+        self.assertIs(self.sidecar.turns[-1]["agrees_after_reading"], False)
 
     def test_nothing_can_be_spelled_out_in_pieces(self) -> None:
         schema = {"properties": {"query": {"type": "string"}, "space": {"type": "string"}, "sort": {"enum": ["newest"]}, "limit": {"type": "integer"}}}

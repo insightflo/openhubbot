@@ -101,8 +101,12 @@ export interface ConnectorsDeps {
 }
 
 /** What a turn of HubBot has read from so far, and the words its person wrote. */
-export type TurnReads = { read: Set<string>; words: string };
-const NO_READS = (): TurnReads => ({ read: new Set(), words: "" });
+export type TurnReads = { read: Set<string>; words: string; /** Short answers in a row since something was read. */ carried: number };
+const NO_READS = (): TurnReads => ({ read: new Set(), words: "", carried: 0 });
+const hasRead = (turn: TurnReads, id: string) => {
+  turn.read.add(id);
+  turn.carried = 0;
+};
 
 export type Connectors = ReturnType<typeof createConnectors>;
 
@@ -633,7 +637,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         const all = rows();
         const one = query.connection ? mustHave(query.connection) : all.length === 1 ? all[0]! : mustHave(undefined);
         const { part, tool } = pick(one, query.tool);
-        turn.read.add(one.id);
+        hasRead(turn, one.id);
         return {
           connection: one.id,
           tool: fullName(partsOf(one), part, tool.name),
@@ -653,7 +657,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         if (!one) return [];
         const parts = partsOf(one);
         // Why a part does not work is the service's own text.
-        if (parts.some((part) => part.problem)) turn.read.add(id);
+        if (parts.some((part) => part.problem)) hasRead(turn, id);
         const names = (read: boolean) => parts.flatMap((part) => usable(one, part).filter((tool) => isRead(one, tool) === read).map((tool) => ({ ...tool, name: fullName(parts, part, tool.name) })));
         return [{
           id,
@@ -697,7 +701,7 @@ export function createConnectors(deps: ConnectorsDeps) {
         throw new ConnectorError(403, "read_elsewhere", `다른 서비스의 자료를 읽은 뒤라, ${one.name}에는 대표가 이번에 직접 쓴 말 그대로만 물을 수 있습니다(글자 인자만, 3개까지). 안 되면 ${one.name}에서 무엇을 찾을지 직접 적어 달라고 부탁하세요.`);
       }
       // What a refusal says is the service's text as well, so this comes first.
-      if (read) turn.read.add(one.id);
+      if (read) hasRead(turn, one.id);
       const offset = Number.isInteger(body.offset) && Number(body.offset) > 0 ? Number(body.offset) : 0;
       const key = `${one.id}\n${part.key}\n${tool.name}\n${written}`;
       for (const [old, { at }] of kept) if (now() - at > ANSWER_KEPT_MS) kept.delete(old);
