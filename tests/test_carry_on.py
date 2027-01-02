@@ -239,6 +239,19 @@ class AnswerTests(CarryOnCase):
         _wait_for(lambda: opened()[0][1] == "resolved", description="the end of the incident")
         self.assertIsNone(self.ask(task_id))
 
+    def test_a_bot_that_only_returns_errors_has_not_answered(self) -> None:
+        task_id = self.task()
+        self.begin()
+        for tries in (1, 2, 3):
+            row = self.wait_ask(task_id, tries)
+            self.answer(row["message_id"], "⚠️ [Worker] 처리 중 오류: context deadline exceeded")
+            self.hours_pass()
+        _wait_for(lambda: self.sqlite_all("SELECT 1 FROM hub_open_incidents"), description="the incident")
+        self.assertEqual(self.ask(task_id)["answered"], 0)
+        [(text,)] = self.sqlite_all("SELECT text FROM messages WHERE from_id = 'hubbot' AND text LIKE '[장애] 업무%'")
+        self.assertIn("오류만 돌아옵니다", text)
+        self.assertIn("context deadline exceeded", text)
+
     def test_what_was_passed_on_is_taken_up_again_a_day_later(self) -> None:
         task_id = self.task()
         self.begin()

@@ -41,6 +41,8 @@ const LOG_MAX = 220;
 
 const WITHIN_LIMITS = "이미 맡았거나 승인된 범위 안에서만 진행해 주세요. 돈, 삭제, 외부 발송·발행, 배포, 비밀값이 필요하면 하지 말고 무엇이 필요한지 알려 주세요.";
 
+/** What a connector sends by itself when its bot could not answer. */
+const FAILED_TURN = /^⚠️ \[[^\]\n]+\] 처리 중 오류/u;
 /** The words the message asks for, and what bots make of them. */
 const NOTHING_LEFT = /남은\s*(할\s*)?(일|작업|단계|것)\s*(이|은|은\s*더|이\s*더)?\s*(없|0\s*건)/u;
 
@@ -294,6 +296,7 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       const others = asks.filter((other) => other.message_id === ask.message_id && other.task_id !== ask.task_id).map((other) => other.task_id);
       let answered = ask.answered;
       for (const row of rows) {
+        if (FAILED_TURN.test(row.text ?? "")) continue;
         const quoted = row.reply_to_id === ask.message_id;
         if (!quoted && !mentions(row.text ?? "", ask.task_id)) continue;
         // An answer about one of several tasks says nothing about the others. One
@@ -315,11 +318,13 @@ export function createCarryOnModule(deps: CarryOnDeps) {
     let incident = ask!.incident;
     if (!ask!.answered) {
       const target = `업무 #${task.id} 멈춤`;
+      const back = (db.query("SELECT text FROM messages WHERE from_id = ? AND reply_to_id = ? ORDER BY id DESC LIMIT 1").get(bot.id, ask!.message_id) as { text: string } | null)?.text ?? "";
+      const silence = FAILED_TURN.test(back) ? `오류만 돌아옵니다(${text(back, 120)})` : "답이 없습니다";
       // The wake-up may have rung for the same silence already.
       const rung = db.query(
         `SELECT 1 FROM hub_open_incidents WHERE state = 'open' AND (title = ? OR title IN (SELECT '일정 #' || id || ' 멈춤' FROM bot_schedules WHERE task_id = ? AND status != 'done'))`,
       ).get(target, task.id);
-      if (!incident && !rung && deps.setIncident(target, `${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 답이 없습니다: ${text(task.title, 80)}`, true)) incident = target;
+      if (!incident && !rung && deps.setIncident(target, `${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 ${silence}: ${text(task.title, 80)}`, true)) incident = target;
     } else {
       const said = (parseList(task.updates_json) as Array<{ by?: string; text?: string }>).filter((entry) => entry.by === bot.id && entry.text).at(-1)?.text;
       deps.queueBriefing({
