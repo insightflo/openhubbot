@@ -9914,6 +9914,7 @@ fn about_event() -> Value {
     json!({
         "ok": true, "connection": "google", "tool": "calendar.create_event", "kind": "change",
         "name": "Google", "part": "캘린더", "account": "owner@example.com", "hard_to_undo": false,
+        "identity": "calendar, first sign-in",
         "arguments": {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}}},
     })
 }
@@ -9994,20 +9995,37 @@ async fn the_card_names_the_account_and_holds_to_it() {
     );
     let body: Value = serde_json::from_str(&call.body).expect("body");
     assert_eq!(
-        (&body["tool"], &body["change"], &body["arguments"]),
+        (
+            &body["tool"],
+            &body["change"],
+            &body["identity"],
+            &body["arguments"]
+        ),
         (
             &json!("calendar.create_event"),
             &json!(true),
+            &json!("calendar, first sign-in"),
             &json!({"summary": "회의"})
         )
     );
 
     // Between the card and the press the connection became someone else's.
-    let mut other = about_event();
-    other["account"] = json!("other@example.com");
-    let (client, _server) = connection_hub(other, json!({"ok": true})).await;
-    let refusal = action_live_preflight_error(&action, &granted(), &client, "human").await;
-    assert!(refusal.is_some_and(|text| text.contains("계정이 바뀌어")));
+    // The same account with another sign-in behind it is another one too, and
+    // so is a hub that does not say which one it means.
+    for (key, value) in [
+        ("account", "other@example.com"),
+        ("identity", "calendar, second sign-in"),
+        ("identity", ""),
+    ] {
+        let mut other = about_event();
+        other[key] = json!(value);
+        let (client, _server) = connection_hub(other, json!({"ok": true})).await;
+        let refusal = action_live_preflight_error(&action, &granted(), &client, "human").await;
+        assert!(
+            refusal.is_some_and(|text| text.contains("도구가 바뀌어")),
+            "{key} {value}"
+        );
+    }
     // A value the service needs is asked for before the card, not after.
     let (client, _server) = connection_hub(about_event(), json!({"ok": true})).await;
     let refusal =

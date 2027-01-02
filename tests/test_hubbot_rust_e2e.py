@@ -1086,8 +1086,13 @@ class HubBotRustE2ETestCase(unittest.TestCase):
 
         def asks(body: dict[str, Any]) -> tuple[str, int]:
             """What the person wrote last, and where it stands."""
-            texts = [(_content_text(one.get("content")), at) for at, one in enumerate(body.get("messages") or []) if one.get("role") == "user"]
-            return next((one for one in reversed(texts) if any(part in one[0] for part in ("메모를 읽어서", "[딴 일", "전달해 줘"))), ("", 0))
+            for at, one in reversed(list(enumerate(body.get("messages") or []))):
+                text = _content_text(one.get("content")) if one.get("role") == "user" else ""
+                # Two messages with no answer between them arrive as one text.
+                start = max(text.rfind(part) for part in ("메모를 읽어서", "[딴 일", "방금 내용을"))
+                if start >= 0:
+                    return text[start:], at
+            return "", 0
 
         def route(_path: str, body: dict[str, Any]) -> dict[str, Any]:
             messages = body.get("messages") or []
