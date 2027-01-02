@@ -1108,6 +1108,8 @@ class HubBotRustE2ETestCase(unittest.TestCase):
                 reading.set()
                 go_on.wait(20)
                 return _openai_text(f"늦었지만 정리하면 {marker}입니다.")
+            if "한 줄로만" in asked:
+                return _openai_text(f"한 줄로 말하면 {marker}입니다.")
             tries = leaks[:-1] if "메모를 읽어서" in asked else leaks[-1:] * 3
             at = tried - (len(tries) > 3)
             return _openai_tools([tries[at]]) if at < len(tries) else _openai_text(f"정리하면 {marker}입니다.")
@@ -1136,8 +1138,11 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertTrue(self.llm.saw_text("검색어로 내용이 새어 나갈 수 있기 때문입니다"))
         self.assertTrue(self.llm.saw_text("read_elsewhere"))
 
-        # Going on from that answer shows it to the model again, and the limits hold.
-        self.assertIn(marker, self._turn(human, "방금 내용을 알파에게 전달해 줘"))
+        # Going on from an answer shows it to the model again, and the limits hold.
+        self.assertEqual(self._turn(human, "메모를 읽어서 한 줄로만 알려 주세요"), f"한 줄로 말하면 {marker}입니다.")
+        card = self._turn(human, "방금 내용을 알파에게 전달해 줘")
+        self.assertIn(marker, card)
+        self.assertIn("[선택지]", card)
         nothing_got_out()
 
         other = "이번에는 사내 위키에서 휴가 규정을 찾아 새 직원이 읽기 좋게 다섯 줄로 정리하고, 빠진 항목이 있으면 따로 알려 주세요"
