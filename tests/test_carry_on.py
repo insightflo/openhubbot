@@ -151,8 +151,13 @@ class StoppedWorkTests(CarryOnCase):
         self.begin()
         self.after_rounds()
         self.assertEqual(self.briefing(), [], "the review takes it first")
+        # Not on the review's list yet, or the hub stopped before it was: tried again, never forgotten.
+        passed = lambda: self.sqlite_all("SELECT task_id FROM carry_on_absent WHERE passed_at != ''")
+        self.assertEqual(passed(), [])
         self.sqlite_exec("INSERT OR REPLACE INTO org_review_cases (key, area, state, summary) VALUES (?, 'owner', 'problem', '대신 맡을 봇을 못 찾음')", (f"task:{first}",))
-        self.sqlite_exec("UPDATE carry_on_absent SET passed_at = ?", (ago(hours=21),))
+        _wait_for(lambda: passed() == [(first,)], description="the review to have it")
+        self.assertNotEqual(self.sqlite_all("SELECT next_at FROM org_review_cases"), [("",)])
+        self.sqlite_exec("UPDATE carry_on_absent SET seen_at = ?", (ago(hours=21),))
         _wait_for(self.briefing, description="the briefing line")
         self.after_rounds()
         [(kind, title, summary)] = self.briefing()
@@ -266,6 +271,25 @@ class AnswerTests(CarryOnCase):
         self.assertEqual((self.log(task_id), self.ask(task_id)["answered"]), ([], 0))
         self.answer(new, "지금 이어서 합니다")
         _wait_for(lambda: self.log(task_id) == ["지금 이어서 합니다"], description="the answer")
+
+    def test_changes_between_two_rounds_void_what_was_asked(self) -> None:
+        given, reopened, touched = self.task("갔다 온 일"), self.task("닫았다 연 일"), self.task("그대로인 일")
+        self.begin()
+        row = self.wait_ask(touched)
+        # No round runs while work goes from A to B and back, or is closed and opened again.
+        self.restart(PEERS_CARRY_ON_TICK_MS="0")
+        other = self.create_peer("Other")
+        for bot in (other, self.worker):
+            self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([bot]), given))
+        for status in ("done", "in_progress"):
+            self.sqlite_exec("UPDATE tasks SET status = ? WHERE id = ?", (status, reopened))
+        self.sqlite_exec("UPDATE tasks SET status = 'queued', version = version + 1 WHERE id = ?", (touched,))
+        self.answer(row["message_id"], "\n".join(f"#{task_id}: 남은 일 없음" for task_id in (given, reopened, touched)))
+        self.restart(PEERS_CARRY_ON_TICK_MS="40")
+        self.begin()
+        _wait_for(lambda: self.log(touched), description="the answer that still counts")
+        self.after_rounds()
+        self.assertEqual((self.log(given), self.log(reopened)), ([], []))
 
     def test_naming_the_task_elsewhere_shows_that_the_bot_is_there(self) -> None:
         task_id = self.task()

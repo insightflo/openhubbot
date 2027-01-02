@@ -1848,9 +1848,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     }
   }
 
-  /** Somebody else could not get this task moving: it is read in one of the next looks. */
-  function lookSoon(taskId: number): void {
+  /** Somebody else could not get this task moving: it is read in one of the next looks. False while it is not on the list. */
+  function lookSoon(taskId: number): boolean {
     db.run("UPDATE org_review_cases SET next_at = ? WHERE key = ? AND state IN ('fine', 'waiting', 'problem')", [iso(Date.now()), `task:${taskId}`]);
+    return db.query("SELECT 1 FROM org_review_cases WHERE key = ?").get(`task:${taskId}`) !== null;
   }
 
   /** True when this message is one of this review's questions to that bot. */

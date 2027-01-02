@@ -79,8 +79,8 @@ export interface CarryOnDeps {
   noteAnswer: (taskId: number, botId: string, text: string, at: string) => void;
   /** The owner says nothing is left: somebody who can judge looks at it. */
   checkFinished: (taskId: number) => void;
-  /** The organization review reads the task next, and not hours from now. */
-  passOn: (taskId: number) => void;
+  /** The organization review reads the task next, and not hours from now. True once it has the task on its list. */
+  passOn: (taskId: number) => boolean;
   /** Posts or clears one incident line. For a bot that says nothing at all. False when alerts are off. */
   setIncident: (target: string, detail: string, open: boolean) => boolean;
   queueBriefing: (item: { taskId?: number; botId?: string; title: string; summary: string; key: string }) => void;
@@ -93,7 +93,7 @@ export type Standing = "scheduled" | "held" | "person" | "looked_after" | "no_bo
 
 interface TaskRow { id: number; title: string; status: string; priority: string | null; assignees_json: string; updates_json: string; room_id: string | null; created_at: string; due_at: string | null }
 interface SlotRow { id: number; task_id: number; bot_id: string; title: string; scheduled_at: string; status: string; last_wakeup_skip_reason: string | null; updated_at: string; updated_by: string | null }
-interface AskRow { task_id: number; bot_id: string; tries: number; first_asked_at: string; asked_at: string; message_id: number; seen_id: number; answered: number; passed_at: string; incident: string; send_key: string }
+interface AskRow { task_id: number; bot_id: string; tries: number; first_asked_at: string; asked_at: string; message_id: number; seen_id: number; answered: number; passed_at: string; incident: string; send_key: string; stale: number }
 
 type Stopped = { task: TaskRow; bot: CarryOnBot; why: string; lastWord: string; ask: AskRow | null };
 /** Stopped work whose bot is not there to be told. */
@@ -150,9 +150,15 @@ export function ensureCarryOnSchema(db: Database): void {
     answered INTEGER NOT NULL DEFAULT 0,
     passed_at TEXT NOT NULL DEFAULT '',
     incident TEXT NOT NULL DEFAULT '',
-    send_key TEXT NOT NULL DEFAULT ''
+    send_key TEXT NOT NULL DEFAULT '',
+    stale INTEGER NOT NULL DEFAULT 0
   )`);
-  db.run("CREATE TABLE IF NOT EXISTS carry_on_absent (task_id INTEGER PRIMARY KEY, passed_at TEXT NOT NULL, told_at TEXT NOT NULL DEFAULT '')");
+  // Work that changed hands, or was closed or opened again, is another piece of
+  // work even when it looks the same at the next round. What was asked before is void.
+  db.run(`CREATE TRIGGER IF NOT EXISTS carry_on_asks_stale AFTER UPDATE OF status, assignees_json ON tasks
+    WHEN OLD.assignees_json IS NOT NEW.assignees_json OR (OLD.status IN ('queued', 'in_progress')) IS NOT (NEW.status IN ('queued', 'in_progress'))
+    BEGIN UPDATE carry_on_asks SET stale = 1 WHERE task_id = NEW.id; END`);
+  db.run("CREATE TABLE IF NOT EXISTS carry_on_absent (task_id INTEGER PRIMARY KEY, seen_at TEXT NOT NULL, passed_at TEXT NOT NULL DEFAULT '', told_at TEXT NOT NULL DEFAULT '')");
   db.run(`CREATE TABLE IF NOT EXISTS carry_on_rounds (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -329,8 +335,9 @@ export function createCarryOnModule(deps: CarryOnDeps) {
     }
   }
 
-  /** Still open, and still this bot's. An answer that comes later than that says nothing any more. */
+  /** Still open, still this bot's, and so all the time since it was asked. An answer that comes later than that says nothing any more. */
   function stillTheirs(ask: AskRow): boolean {
+    if (ask.stale) return false;
     const task = db.query("SELECT status, assignees_json FROM tasks WHERE id = ?").get(ask.task_id) as { status: string; assignees_json: string } | null;
     return task !== null && (task.status === "queued" || task.status === "in_progress") && parseList(task.assignees_json).map(String).includes(ask.bot_id);
   }
@@ -395,8 +402,9 @@ export function createCarryOnModule(deps: CarryOnDeps) {
         summary: clip(`${text(task.title, 80)}: ${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 다음 단계가 잡히지 않았습니다.${said ? ` 마지막 답: ${text(said, 110)}` : ""}`, 260),
       });
     }
-    db.run("UPDATE carry_on_asks SET passed_at = ?, incident = ? WHERE task_id = ?", [now, incident, task.id]);
+    // Noted last: should the hub stop on the way, all of this is done again, and none of it twice.
     deps.passOn(task.id);
+    db.run("UPDATE carry_on_asks SET passed_at = ?, incident = ? WHERE task_id = ?", [now, incident, task.id]);
   }
 
   /** The silent bot said something about this very task, or moved a slot of it itself. */
@@ -422,7 +430,7 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       const over = !task || moved || standing === "scheduled" || standing === "held" || standing === "person";
       if (over && ask.incident) {
         if (task && !moved && !spoke(ask, task)) continue;
-        const how = !task ? "업무가 닫히거나 확인으로 넘어갔습니다." : moved ? "담당이 바뀌었습니다." : "담당 봇이 이 업무에 다시 답했습니다.";
+        const how = !task ? "업무가 닫히거나 확인으로 넘어갔습니다." : moved ? "담당이 바뀌었거나 업무가 새로 열렸습니다." : "담당 봇이 이 업무에 다시 답했습니다.";
         // While alerts are off the line stays open, and is cleared once they are back.
         if (!deps.setIncident(ask.incident, how, false)) continue;
       }
@@ -444,19 +452,19 @@ export function createCarryOnModule(deps: CarryOnDeps) {
    */
   function reportAbsent(absent: Absent[], standings: Map<number, Standing>, nowMs: number): void {
     const now = iso(nowMs);
-    const known = new Map((db.query("SELECT * FROM carry_on_absent").all() as Array<{ task_id: number; passed_at: string; told_at: string }>).map((row) => [row.task_id, row]));
+    const known = new Map((db.query("SELECT * FROM carry_on_absent").all() as Array<{ task_id: number; seen_at: string; passed_at: string; told_at: string }>).map((row) => [row.task_id, row]));
     for (const id of known.keys()) {
       if (standings.get(id) !== "away" && standings.get(id) !== "no_bot") db.run("DELETE FROM carry_on_absent WHERE task_id = ?", [id]);
     }
     for (const { task } of absent) {
-      if (known.has(task.id)) continue;
-      db.run("INSERT OR REPLACE INTO carry_on_absent (task_id, passed_at) VALUES (?, ?)", [task.id, now]);
-      deps.passOn(task.id);
+      if (!known.has(task.id)) db.run("INSERT INTO carry_on_absent (task_id, seen_at) VALUES (?, ?)", [task.id, now]);
+      // Passed on counts once the review has it on its list. Until then it is tried again each round.
+      if (!known.get(task.id)?.passed_at && deps.passOn(task.id)) db.run("UPDATE carry_on_absent SET passed_at = ? WHERE task_id = ?", [now, task.id]);
     }
     if ([...known.values()].some((row) => row.told_at > iso(nowMs - ABSENT_GAP_MS))) return;
     const left = absent.filter(({ task }) => {
       const row = known.get(task.id);
-      return row !== undefined && row.passed_at <= iso(nowMs - ABSENT_GAP_MS) && row.told_at <= iso(nowMs - ABSENT_AGAIN_MS);
+      return row !== undefined && row.seen_at <= iso(nowMs - ABSENT_GAP_MS) && row.told_at <= iso(nowMs - ABSENT_AGAIN_MS);
     });
     if (!left.length) return;
     const lines = left.slice(0, ABSENT_SHOWN).map(({ task, who }) => {
@@ -519,7 +527,7 @@ export function createCarryOnModule(deps: CarryOnDeps) {
           db.run(
             `INSERT INTO carry_on_asks (task_id, bot_id, tries, first_asked_at, asked_at, send_key) VALUES (?1, ?2, 1, ?3, ?3, ?4)
              ON CONFLICT(task_id) DO UPDATE SET bot_id = ?2, tries = tries + 1, first_asked_at = CASE WHEN first_asked_at = '' THEN ?3 ELSE first_asked_at END,
-               asked_at = ?3, message_id = 0, seen_id = 0, send_key = ?4`,
+               asked_at = ?3, message_id = 0, seen_id = 0, send_key = ?4, stale = 0`,
             [task.id, botId, now, key],
           );
         }
