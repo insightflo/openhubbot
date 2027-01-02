@@ -1,16 +1,32 @@
-//! What HubBot puts to the person by itself after a turn: a rule about an act
-//! they keep saying yes to, or a skill they taught it (see `ask_rules`).
+//! What HubBot puts to the person by itself: a rule about an act or an approval
+//! request they keep saying yes to, or a skill they taught it (see `ask_rules`
+//! and `approval_rules`).
 //!
 //! Nothing here acts. A proposal is an ordinary confirmation card, at most two
-//! a day, never while another card waits, and never twice about the same thing.
+//! a day, never right after another card, and never twice about the same thing.
+//! When the room is busy, a rule is tried again a little later: most rooms have
+//! some old card that nobody will press, and waiting for a room without one
+//! meant that no rule was ever proposed.
 
 use super::*;
+use crate::approval_rules;
 use crate::ask_rules;
 use crate::autonomy::Around;
 
 /// Lets the answer of the turn land in the room first.
 pub(super) const AFTER_TURN: Duration = Duration::from_secs(4);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
+/// The answer to an approval starts a turn of its own; let it come first.
+const AFTER_APPROVAL: Duration = Duration::from_secs(12);
+/// When a busy room is looked at again.
+#[cfg(not(test))]
+const AGAIN: [Duration; 3] = [
+    Duration::from_secs(11 * 60),
+    Duration::from_secs(40 * 60),
+    Duration::from_secs(3 * 60 * 60),
+];
+#[cfg(test)]
+const AGAIN: [Duration; 3] = [Duration::from_millis(60); 3];
 /// This many yeses to the same kind of act make a rule worth proposing.
 const YESES: usize = 2;
 const OFFERS_PER_DAY: usize = 2;
@@ -43,6 +59,29 @@ fn asks_something(answer: &str) -> bool {
     answer.contains("[선택지]") || last.contains(['?', '？'])
 }
 
+/// What may be worth a proposal.
+#[derive(Clone)]
+enum Cause {
+    /// A card of HubBot's own that ran.
+    Card(String),
+    /// A turn of talk.
+    Talk,
+    /// An approval request the person just answered.
+    Approval(Arc<AnsweredApprovalRequest>),
+}
+
+/// Whether there is anything left to do about a cause.
+#[derive(PartialEq, Eq)]
+enum Look {
+    Done,
+    /// Something else has the person's eye right now.
+    Busy,
+}
+
+fn approval_key(id: i64) -> String {
+    format!("approval:{id}")
+}
+
 impl HubBotEngine {
     /// Propose something after a turn of the person that is over. Runs beside
     /// the answer and never holds it up.
@@ -50,18 +89,84 @@ impl HubBotEngine {
         let Some(delay) = self.propose_after_turn else {
             return;
         };
-        if request.voice_call || !request.message_id.is_some_and(|id| id > 0) {
+        let by_rule = request
+            .approval_decision
+            .as_ref()
+            .is_some_and(|d| d.by_rule.is_some());
+        if request.voice_call || by_rule || !request.message_id.is_some_and(|id| id > 0) {
             return;
         }
         // A press on a card has run when its answer is no card itself.
         let ran = (!output.staged).then(|| output.action_id.clone()).flatten();
         // A "네" to HubBot's own question must not land on a proposal below it.
         let waits = output.staged || asks_something(&output.text);
-        let (engine, request) = (self.clone(), request.clone());
+        let cause = ran.map_or(Cause::Talk, Cause::Card);
+        self.propose_when_quiet(request.clone(), cause, delay, waits);
+    }
+
+    /// The person answered an approval request. Most of their presses are on
+    /// these, so this is where a rule mostly comes from.
+    pub fn propose_after_approval(&self, answered: AnsweredApprovalRequest) {
+        let Some(delay) = self.propose_after_turn else {
+            return;
+        };
+        if approval_rules::worth_comparing(&answered.request, &answered.earlier).is_none() {
+            return;
+        }
+        let Some(id) = approval_rules::id_of(&answered.request) else {
+            return;
+        };
+        let request = HubBotTurnRequest {
+            sender_id: answered.person.clone(),
+            text: answered.request["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            config: answered.config.clone(),
+            mode: answered.mode.clone(),
+            approval_decision: Some(ApprovalDecision {
+                id,
+                approved: true,
+                ..ApprovalDecision::default()
+            }),
+            ..HubBotTurnRequest::default()
+        };
+        let delay = if delay == AFTER_TURN {
+            AFTER_APPROVAL
+        } else {
+            delay
+        };
+        self.propose_when_quiet(request, Cause::Approval(Arc::new(answered)), delay, false);
+    }
+
+    fn propose_when_quiet(
+        &self,
+        request: HubBotTurnRequest,
+        cause: Cause,
+        delay: Duration,
+        waits: bool,
+    ) {
+        let engine = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            if let Err(error) = engine.propose(&request, ran.as_deref(), waits).await {
-                tracing::warn!(%error, "nothing could be proposed after a turn");
+            // A card that comes this much later may stand under anything.
+            let mut buttons = matches!(cause, Cause::Approval(_));
+            let mut busy = waits;
+            for again in AGAIN.into_iter().map(Some).chain([None]) {
+                let look = if busy && !matches!(cause, Cause::Talk) {
+                    Ok(Look::Busy)
+                } else {
+                    engine.propose(&request, &cause, busy, buttons).await
+                };
+                match (look, again) {
+                    (Ok(Look::Busy), Some(again)) => tokio::time::sleep(again).await,
+                    (Ok(_), _) => return,
+                    (Err(error), _) => {
+                        tracing::warn!(%error, "nothing could be proposed after a turn");
+                        return;
+                    }
+                }
+                (busy, buttons) = (false, true);
             }
         });
     }
@@ -69,44 +174,55 @@ impl HubBotEngine {
     async fn propose(
         &self,
         request: &HubBotTurnRequest,
-        ran: Option<&str>,
+        cause: &Cause,
         waits: bool,
-    ) -> Result<(), EngineError> {
+        button_only: bool,
+    ) -> Result<Look, EngineError> {
         let room = request.reply_room_id().to_owned();
-        let turns = match ran {
+        let turns = match cause {
+            Cause::Talk => self.pool.count_offer(&format!("turns:{room}"), 1)?,
             // A press on a card is an answer, not a talk.
-            Some(_) => 0,
-            None => self.pool.count_offer(&format!("turns:{room}"), 1)?,
+            Cause::Card(_) | Cause::Approval(_) => 0,
         };
-        let due = turns >= ask_rules::TURNS_PER_LOOK;
-        if waits || (ran.is_none() && !due) {
-            return Ok(());
+        let talk = matches!(cause, Cause::Talk);
+        if talk && (waits || turns < ask_rules::TURNS_PER_LOOK) {
+            return Ok(Look::Done);
         }
+        // The next turn of talk is due again by itself.
+        let busy = if talk { Look::Done } else { Look::Busy };
         // One at a time: the limits below are looked at before and after a
         // model answer that can take a while.
         let Ok(_alone) = self.proposing.try_lock() else {
-            return Ok(());
+            return Ok(busy);
         };
-        if !self.may_propose(&room)? {
-            return Ok(());
+        if self.pool.offers_since(epoch_ms() - DAY_MS)? >= OFFERS_PER_DAY {
+            return Ok(Look::Done);
+        }
+        if self.card_just_came(&room) {
+            return Ok(busy);
         }
         let context = self.load_context(request).await;
         let peers = parse_peer_infos(&context.peers);
         if !a_person_is_here(request, &peers) {
-            return Ok(());
+            return Ok(Look::Done);
         }
-        let proposal = match ran {
-            Some(card) => {
+        let mut asked = Vec::new();
+        let proposal = match cause {
+            Cause::Card(card) => {
                 self.rule_to_propose(request, card, &context, &peers)
                     .await?
             }
-            None => {
+            Cause::Approval(answered) => {
+                self.rule_from_approvals(answered, &context, &mut asked)
+                    .await?
+            }
+            Cause::Talk => {
                 self.pool.count_offer(&format!("turns:{room}"), -turns)?;
                 self.skill_to_propose(&room, &context, &peers).await?
             }
         };
         let Some((key, action, why)) = proposal else {
-            return Ok(());
+            return Ok(Look::Done);
         };
         let preview = render_confirmation_preview(
             std::slice::from_ref(&action),
@@ -125,11 +241,12 @@ impl HubBotEngine {
             request_text: request.text.clone(),
             preview: preview.clone(),
             created_at_ms: now_ms(),
+            button_only,
             ..PendingBatch::default()
         };
         // A card may have come up while the model was thinking.
-        if !self.may_propose(&room)? {
-            return Ok(());
+        if self.card_just_came(&room) {
+            return Ok(busy);
         }
         let cards = Cards(&self.pool);
         cards.stage(&batch)?;
@@ -151,22 +268,24 @@ impl HubBotEngine {
             // Nobody has seen it, so no "네" may run it.
             cards.withdraw(&batch.id);
             tracing::warn!(%error, "a proposal could not be posted");
-            return Ok(());
+            return Ok(Look::Done);
         }
         // Kept even when the card is refused or left alone: once is enough.
         self.pool.record_offer(&key, epoch_ms(), &batch.summary)?;
-        Ok(())
+        for id in asked {
+            // Noted as long ago, so it takes no place from today's proposals.
+            self.pool.record_offer(&approval_key(id), 1, "")?;
+        }
+        Ok(Look::Done)
     }
 
-    /// Not too many today, and no other card waiting in this room.
-    fn may_propose(&self, room: &str) -> Result<bool, EngineError> {
-        Ok(
-            self.pool.offers_since(epoch_ms() - DAY_MS)? < OFFERS_PER_DAY
-                && !Cards(&self.pool)
-                    .waiting(now_ms(), 0)
-                    .iter()
-                    .any(|card| card.room_id == room),
-        )
+    /// Whether another card came up in this room a moment ago. An older one
+    /// that nobody pressed is no reason to wait.
+    fn card_just_came(&self, room: &str) -> bool {
+        let now = now_ms();
+        Cards(&self.pool).waiting(now, 0).iter().any(|card| {
+            card.room_id == room && now.saturating_sub(card.created_at_ms) < pending_cards::FRESH_MS
+        })
     }
 
     /// A rule the person accepted, however it came up, is never proposed again:
@@ -178,7 +297,10 @@ impl HubBotEngine {
         words: &str,
         peers: &[PeerInfo],
     ) {
-        let mut bots: Vec<String> = bots.iter().map(|bot| resolve_peer_id(bot, peers)).collect();
+        let mut bots: Vec<String> = bots
+            .iter()
+            .map(|bot| ask_rules::bot_id(tool, bot, peers))
+            .collect();
         bots.sort();
         bots.dedup();
         let key = rule_key(tool, &bots);
@@ -193,6 +315,97 @@ impl HubBotEngine {
         if let Err(error) = noted {
             tracing::warn!(%error, "could not note an accepted rule");
         }
+    }
+
+    /// A rule about the approval request that was just answered, when the same
+    /// kind of request of this bot was approved before and never declined.
+    /// `asked`: the requests it rests on.
+    async fn rule_from_approvals(
+        &self,
+        answered: &AnsweredApprovalRequest,
+        context: &BrokerContext,
+        asked: &mut Vec<i64>,
+    ) -> Result<Option<(String, HubBotAction, String)>, EngineError> {
+        let AnsweredApprovalRequest {
+            bot,
+            request,
+            earlier,
+            ..
+        } = answered;
+        let Some(id) = approval_rules::id_of(request).filter(|_| ask_rules::is_hubbot(bot)) else {
+            return Ok(None);
+        };
+        // A rule speaks only for cards that run one plain act by themselves.
+        let cards = Cards(&self.pool);
+        let bound = cards.bound(id);
+        let picked = request["picked"].as_str().unwrap_or_default();
+        let Some(act) = one_plain_act(&bound, picked, context).map(HubBotAction::tool_name) else {
+            return Ok(None);
+        };
+        let earlier: Vec<Value> = earlier
+            .iter()
+            .filter(|other| {
+                let ran = approval_rules::id_of(other)
+                    .map(|other| cards.bound(other))
+                    .unwrap_or_default();
+                let acts: Vec<&str> = ran
+                    .iter()
+                    .flat_map(|batch| batch.actions.iter().map(HubBotAction::tool_name))
+                    .collect();
+                // Cards are kept for a week; an older one still says it ran something.
+                acts.contains(&act) || acts.is_empty() && approval_rules::runs_at_once(other)
+            })
+            .cloned()
+            .collect();
+        let Some(earlier) = approval_rules::worth_comparing(request, &earlier) else {
+            return Ok(None);
+        };
+        let prefix = rule_key(ask_rules::APPROVAL_CARDS, std::slice::from_ref(bot));
+        // What is on already would have answered this request, had it fitted.
+        let offered = self.pool.offered_labels(&prefix, 20)?;
+        let facts = approval_rules::offer_facts(request, &earlier, &offered);
+        let Some(answer) = self
+            .ask_quietly(context, approval_rules::OFFER_PROMPT, &facts)
+            .await
+        else {
+            return Ok(None);
+        };
+        let Some(kind) = approval_rules::kind(&answer, &earlier, bot) else {
+            return Ok(None);
+        };
+        // A kind that was put to the person once is known by its requests, and
+        // every new one of it is added, so a no stays the last word.
+        let mut asked_before = false;
+        for other in &kind.same {
+            asked_before |= self.pool.was_offered(&approval_key(*other), 0)?;
+        }
+        if asked_before {
+            self.pool.record_offer(&approval_key(id), 1, "")?;
+            return Ok(None);
+        }
+        let Some(words) = kind.words else {
+            return Ok(None);
+        };
+        if secret_redactor_for_config(&context.config).redact(&words) != words {
+            return Ok(None);
+        }
+        asked.extend(kind.same.iter().chain([&id]));
+        let numbers = asked
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let why = format!(
+            "이런 승인 요청을 {}번 승인하셔서 여쭙습니다({numbers}). 취소하시면 다시 권하지 않습니다.",
+            asked.len()
+        );
+        let action = HubBotAction::ProposeNoAskRule {
+            tool: ask_rules::APPROVAL_CARDS.to_owned(),
+            words,
+            bot_ids: vec![bot.clone()],
+            replaces: None,
+        };
+        Ok(Some((format!("{prefix}:{id}"), action, why)))
     }
 
     /// A rule about what this card did, when the person has now said yes to the
@@ -234,15 +447,17 @@ impl HubBotEngine {
                     .iter()
                     .any(|rule| rule.tool == tool && rule.bot_ids == bots)
                 || self.pool.was_offered(&key, 0)?
+                || !spares(action)
             {
                 continue;
             }
             let same: Vec<(&PendingBatch, bool, &HubBotAction)> = answered
                 .iter()
                 .flat_map(|(batch, yes)| batch.actions.iter().map(move |act| (batch, *yes, act)))
-                .filter(|(_, _, act)| kind_of(act) == (tool, bots.clone()))
+                // A deploy they were asked about says nothing about the rest.
+                .filter(|(_, _, act)| kind_of(act) == (tool, bots.clone()) && spares(act))
                 .collect();
-            if same.len() < YESES || !same.iter().all(|(_, yes, act)| *yes && spares(act)) {
+            if same.len() < YESES || !same.iter().all(|(_, yes, _)| *yes) {
                 continue;
             }
             let listed = same

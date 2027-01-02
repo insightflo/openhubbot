@@ -7,11 +7,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hubbot_rig::approval_rules::RuleForRequestResponse;
 use hubbot_rig::engine::{
-    CancellationToken, OrderCheckRequest, OrgCaseRequest, OrgReviewRequest, OwedAnswersRequest,
-    PersonQuestionsRequest, RoutineRunRequest, RoutineRunResponse, SameRequestsRequest,
-    ScheduleFollowupsRequest, TaskStatusCheckRequest, VerifiedDeployRequest, WatchdogTriageRequest,
-    WatchdogTriageResponse,
+    AnsweredApprovalRequest, CancellationToken, OrderCheckRequest, OrgCaseRequest,
+    OrgReviewRequest, OwedAnswersRequest, PersonQuestionsRequest, RoutineRunRequest,
+    RoutineRunResponse, RuleForRequestRequest, SameRequestsRequest, ScheduleFollowupsRequest,
+    TaskStatusCheckRequest, VerifiedDeployRequest, WatchdogTriageRequest, WatchdogTriageResponse,
 };
 use hubbot_rig::org_case::OrgCaseResponse;
 use hubbot_rig::org_review::OrgReviewResponse;
@@ -205,6 +206,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/person-questions", post(handle_person_questions))
         .route("/same-requests", post(handle_same_requests))
         .route("/verified-deploy", post(handle_verified_deploy))
+        .route("/rule-for-request", post(handle_rule_for_request))
+        .route("/approval-answered", post(handle_approval_answered))
+        .route("/act-by-rule", post(handle_act_by_rule))
         .route("/org-review", post(handle_org_review))
         .route("/org-case", post(handle_org_case))
         .route("/owed-answers", post(handle_owed_answers))
@@ -313,6 +317,13 @@ async fn handle_turn(
     Json(request): Json<HubBotTurnRequest>,
 ) -> Json<hubbot_rig::HubBotTurnResponse> {
     Json(state.engine.handle_turn(request).await)
+}
+
+async fn handle_act_by_rule(
+    State(state): State<AppState>,
+    Json(request): Json<HubBotTurnRequest>,
+) -> Json<hubbot_rig::HubBotTurnResponse> {
+    Json(state.engine.act_by_rule(request).await)
 }
 
 #[derive(serde::Deserialize)]
@@ -426,6 +437,22 @@ async fn handle_verified_deploy(
     Json(request): Json<VerifiedDeployRequest>,
 ) -> Json<VerifiedDeployResponse> {
     Json(state.engine.check_deploy_request(request).await)
+}
+
+async fn handle_rule_for_request(
+    State(state): State<AppState>,
+    Json(request): Json<RuleForRequestRequest>,
+) -> Json<RuleForRequestResponse> {
+    Json(state.engine.rule_for_request(request).await)
+}
+
+/// Answers at once: a proposal that comes of it is a card in the room.
+async fn handle_approval_answered(
+    State(state): State<AppState>,
+    Json(request): Json<AnsweredApprovalRequest>,
+) -> Json<Value> {
+    state.engine.propose_after_approval(request);
+    Json(json!({"ok": true}))
 }
 
 async fn handle_same_requests(
@@ -1578,9 +1605,11 @@ mod tests {
 
     #[tokio::test]
     async fn router_background_job_posts_completion_report() {
-        let llm = MockHttpServer::start(|request| {
+        // Far longer than a turn takes, also on a busy machine.
+        let job_takes = Duration::from_secs(2);
+        let llm = MockHttpServer::start(move |request| {
             if request.body.contains("UNIQUE_BACKGROUND_PROMPT") {
-                MockResponse::delayed(openai_text("조사 완료 결과"), Duration::from_millis(150))
+                MockResponse::delayed(openai_text("조사 완료 결과"), job_takes)
             } else if request.body.contains("도구 실행 결과") {
                 MockResponse::json(openai_text("백그라운드에 맡겼습니다"))
             } else {
@@ -1621,7 +1650,8 @@ mod tests {
             .await
             .expect("turn response");
         assert_eq!(response.status(), 200);
-        assert!(started.elapsed() < Duration::from_millis(900));
+        // The turn does not wait for the job.
+        assert!(started.elapsed() < job_takes);
         let body: Value = response.json().await.expect("turn json");
         assert!(body["job_id"].as_i64().unwrap_or_default() > 0);
 

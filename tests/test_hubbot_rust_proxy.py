@@ -104,6 +104,8 @@ INTERNAL_CONTEXT_KEYS = {
     "ask_rules",
     # Deploys that went under the owner's setting (broker/verified_deploys.ts).
     "verified_deploys",
+    # Approval requests that went by a rule (broker/approval_rules.ts).
+    "ruled_approvals",
     "company",
 }
 

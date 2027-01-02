@@ -120,7 +120,8 @@ import { readRequestThread } from "./broker/hubbot_request_thread";
 import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { GitHubReviewerError, createGitHubReviewer } from "./broker/github_reviewer";
 import { APPROVED_NOTE, RUN_NOTE, SETTING as VERIFIED_DEPLOY, type VerifiedDeploys, createVerifiedDeploys, ensureVerifiedDeploysSchema } from "./broker/verified_deploys";
-import { AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
+import { type ApprovalRules, createApprovalRules, ruleOf } from "./broker/approval_rules";
+import { APPROVAL_CARDS, AskRuleError, createAskRules, ensureAskRulesSchema } from "./broker/ask_rules";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -2032,6 +2033,8 @@ interface HubBotApprovalDecision {
   /** What the card said, title first, and every choice it offered. */
   card: string;
   choices: string[];
+  /** The rule of the owner that answered, when it was no press. */
+  by_rule?: number;
 }
 
 /** The HubBot message a person answers: a button press quotes the card it is on. */
@@ -2179,6 +2182,10 @@ function handleHubBotSendMessage(input: {
   // Explicit flag only: voice_call === true is the sole way to activate voice
   // mode for this turn (see processHubBotTurn).
   const voiceCall = input.voice_call === true;
+  if (input.approval_decision?.by_rule) {
+    void actByRule({ senderId, text: turnText, messageId: id, roomId: scopeRoomId, decision: input.approval_decision, rule: input.approval_decision.by_rule });
+    return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
+  }
   flushOtherHubBotCoalesceSenders(senderId);
   if (voiceCall || HUBBOT_INPUT_COALESCE_MS === 0 || input.approval_decision || isHubBotInstantReplyText(text)) {
     // Bypass the debounce entirely. Any pending same-sender burst is cleared
@@ -2832,8 +2839,16 @@ function isHubBotTransientFillerText(text: string): boolean {
 const HUBBOT_FRONTED_CARD_RE = /^\[승인요청 #\d+\][^\n]*\n요청한 봇: /;
 const HUBBOT_FRONTED_INCIDENT_RE = /^\[(?:장애|장애해소)\][^\n]*\n보고한 봇: /;
 
+/** The hub's note that a rule answered a card: it stands in the owner's place and is not their word. */
+function isNoteOfARule(fromId: string, text: string): boolean {
+  const card = fromId === "dashboard" ? /^✅ \[승인 완료 #(\d+)\]/.exec(text)?.[1] : undefined;
+  if (!card) return false;
+  const row = db.query("SELECT by_setting FROM human_approvals WHERE id = ?").get(Number(card)) as { by_setting: string | null } | null;
+  return ruleOf(row?.by_setting) !== null;
+}
+
 function isHubBotHistoryNoise(fromId: string, text: string): boolean {
-  if (fromId !== HUBBOT_ID) return false;
+  if (fromId !== HUBBOT_ID) return isNoteOfARule(fromId, text);
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
   // Not HubBot's own words; HubBot still sees them in pending_approvals or recent_messages.
@@ -4377,6 +4392,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
       .map(({ id, tool, words, bots }) => ({ id, tool, words, bot_ids: bots.map((bot) => bot.id) })),
     company: company.brief(),
     verified_deploys: verifiedDeploys.lately(),
+    ruled_approvals: approvalRules.lately(),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
@@ -5344,6 +5360,77 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
     if (input.reportMessageId > 0) {
       inFlightInitialBotReportIds.delete(input.reportMessageId);
     }
+  }
+}
+
+/** Cards whose act HubBot is running right now. */
+const actsByRule = new Set<number>();
+
+/**
+ * A rule answered HubBot's card: have HubBot run what the card holds. Never sent
+ * as a turn. A HubBot that is older, or was rolled back after it read the rule,
+ * does not know `by_rule` and would take the answer for the owner's own; it has
+ * no such path, so there nothing runs.
+ */
+async function actByRule(input: { senderId: string; text: string; messageId: number; roomId: string; decision: HubBotApprovalDecision; rule: number }): Promise<void> {
+  const done = beginHubBotWork("규칙에 따라 승인된 일을 하고 있어요…");
+  actsByRule.add(input.decision.id);
+  try {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    const result = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown }>("POST", "/internal/act-by-rule", {
+      sender_id: input.senderId,
+      text: input.text,
+      message_id: input.messageId,
+      config,
+      mode: deriveHubBotMode(config),
+      scope_room_id: input.roomId,
+      approval_decision: input.decision,
+    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    const answer = result.ok && result.status >= 200 && result.status < 300 && result.data?.ok === true ? result.data : null;
+    const text = typeof answer?.text === "string" ? answer.text.trim() : "";
+    if (!text) {
+      const notRun = isHubBotRuntimeRefusal(result) || (result.status >= 400 && result.status < 500);
+      tellUnheardAct({ id: input.decision.id, rule: input.rule, note: input.messageId, room: input.roomId }, notRun);
+      return;
+    }
+    const replyId = insertMessageRow(HUBBOT_ID, input.senderId, text, HUBBOT_NAME, "peer", [], input.roomId, input.messageId, null, null,
+      optionalTraceRecord(answer?.trace) ?? undefined,
+      { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) });
+    broadcastDashboardMessage(replyId);
+    if (input.roomId === HUBBOT_ROOM_ID) void telegramModule.mirrorHubBotOutbound(text).catch(() => {});
+  } catch (error) {
+    console.warn(`[approval-rules] #${input.decision.id}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+    actsByRule.delete(input.decision.id);
+    tellUnheardActs();
+  } finally {
+    actsByRule.delete(input.decision.id);
+    done();
+  }
+}
+
+/** "Approved" is not "done": the owner hears of an act by a rule that did not run, or whose end is not known. It is never sent again. */
+function tellUnheardAct(act: { id: number; rule: number; note: number | null; room: string | null }, notRun: boolean): void {
+  const text = `⚠️ 규칙 ${act.rule}번에 따라 승인 카드 #${act.id}을 승인했지만, ${notRun
+    ? "허브봇이 그 일을 실행하지 못했습니다. 아직 하지 않은 일이니, 필요하면 다시 말씀해 주세요."
+    : "그 일이 끝났는지 확인하지 못했습니다. 됐는지 먼저 확인해 주세요."}`;
+  const target = getHumanApproval(act.id)?.target_human_id ?? "";
+  const toId = isHumanPeerId(target) ? target : resolvePrimaryHumanRecipient().id;
+  const roomId = hubBotTopicScopeRoomId(act.room) ?? HUBBOT_ROOM_ID;
+  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, act.note, null, null, null, { delivered: !isHumanPeerId(toId) });
+  broadcastDashboardMessage(id);
+  broadcastSnapshot();
+  dispatchBotHumanMessageAlerts({
+    messageId: id, senderId: HUBBOT_ID, senderLabel: HUBBOT_NAME, text, targetRoom: roomId, replyToId: act.note,
+    proactive: true, isDailyBriefing: false, decisionNeeded: false, isSystemNote: false, attachmentsCount: 0,
+  });
+}
+
+/** Every act by a rule without a word about its end: after a failure here, and when the hub starts again. */
+function tellUnheardActs(): void {
+  try {
+    for (const act of approvalRules.unheard()) if (!actsByRule.has(act.id)) tellUnheardAct(act, false);
+  } catch (error) {
+    console.warn(`[approval-rules] ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
   }
 }
 
@@ -12776,8 +12863,8 @@ function createHumanApprovalWithRelay(input: {
     }
   };
   // What the person may have answered already does not ring before that is clear.
-  // Nor does a deploy that may go under the owner's setting.
-  const looking = [approvalMerge.answering(approval.id), verifiedDeploys.reading(approval.id)].filter((look) => look !== null);
+  // Nor does one that may go under a setting or a rule of the owner.
+  const looking = [approvalMerge.answering(approval.id), verifiedDeploys.reading(approval.id), approvalRules.reading(approval.id)].filter((look) => look !== null);
   if (looking.length) void Promise.all(looking).then(() => { if (getHumanApproval(approval.id)?.status === "pending") ring(); });
   else ring();
   return { approval, message_id: msgId };
@@ -13612,6 +13699,7 @@ function applyHumanApprovalDecision(
 
   approvalMerge.settled(id);
   const takenOver = approvalMerge.takenOver(id);
+  if (!input.bySetting) approvalRules.decided(id);
   markApprovalRelayMessagesDelivered([approval.relay_message_id], { virtualOnly: false });
   broadcastCardMessage(approval.relay_message_id);
 
@@ -13713,6 +13801,7 @@ function applyHumanApprovalDecision(
           || approval.fields.length > 0,
         card: `${approval.title}\n${approval.summary}`.trim(),
         choices: approval.options,
+        ...(ruleOf(input.bySetting) ? { by_rule: ruleOf(input.bySetting)! } : {}),
       },
     });
     if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {
@@ -28878,18 +28967,7 @@ const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
   },
   compared: (id) => approvalMerge.compared(id),
   isHubBot: isHubBotTargetId,
-  approve: (id, choice) => {
-    const card = getHumanApproval(id);
-    const picks = Boolean(card && card.options.length >= APPROVAL_OPTION_MIN_COUNT);
-    if (!card || (picks ? !card.options.includes(choice) : choice !== "")) return false;
-    return applyHumanApprovalDecision(id, {
-      decision: "approved",
-      note: `${APPROVED_NOTE}. ${RUN_NOTE}`,
-      selectedOption: choice,
-      decidedById: HUBBOT_ID,
-      bySetting: VERIFIED_DEPLOY,
-    }).ok;
-  },
+  approve: (id, choice) => approveBySetting(id, choice, VERIFIED_DEPLOY, `${APPROVED_NOTE}. ${RUN_NOTE}`),
   giveBack: (id, text) => {
     const card = getHumanApproval(id);
     if (!card || !withdrawHubBotCard(id, "배포에 필요한 확인이 빠져 봇에게 돌려보냈습니다", VERIFIED_DEPLOY)) return false;
@@ -28899,6 +28977,40 @@ const verifiedDeploys: VerifiedDeploys = createVerifiedDeploys({
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
   localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
 });
+
+const approvalRules: ApprovalRules = createApprovalRules({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  rules: () => askRules.list()
+    .filter((rule) => rule.enabled && rule.tool === APPROVAL_CARDS)
+    .map(({ id, words }) => ({ id, words })),
+  used: (ruleId) => askRules.used(ruleId),
+  askHubBot: async (request, rules) => {
+    const { ok, status, data } = await callRustHubBot<{ ok?: unknown; rule?: unknown; choice?: unknown }>("POST", "/internal/rule-for-request", {
+      request, rules, config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: Math.min(hubBotRustTimeoutMs(75_000), 75_000) });
+    if (!ok || status < 200 || status >= 300 || data?.ok !== true || typeof data.rule !== "number") return null;
+    return { rule: data.rule, choice: typeof data.choice === "string" ? data.choice : "" };
+  },
+  tellHubBot: async (answered) => {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    const { ok, status } = await callRustHubBot("POST", "/internal/approval-answered", { ...answered, config, mode: deriveHubBotMode(config) });
+    if (!ok || status < 200 || status >= 300) throw new Error(`HTTP ${status}`);
+  },
+  compared: (id) => approvalMerge.compared(id),
+  approve: (id, choice, bySetting, note) => approveBySetting(id, choice, bySetting, note),
+  isHubBot: isHubBotTargetId,
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  localTime: (at) => localTime(at, resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)),
+});
+
+/** A setting or a rule of the owner answers a card in their place. False when the choice is not on it or it was answered meanwhile. */
+function approveBySetting(id: number, choice: string, bySetting: string, note: string): boolean {
+  const card = getHumanApproval(id);
+  const picks = Boolean(card && card.options.length >= APPROVAL_OPTION_MIN_COUNT);
+  if (!card || (picks ? !card.options.includes(choice) : choice !== "")) return false;
+  return applyHumanApprovalDecision(id, { decision: "approved", note, selectedOption: choice, decidedById: HUBBOT_ID, bySetting }).ok;
+}
 
 const owedAnswers = createOwedAnswers({
   db,
@@ -32418,6 +32530,7 @@ orgReview.start();
 personQuestions.start();
 company.start();
 owedAnswers.start();
+tellUnheardActs();
 const modelCatalogRefresher = startHubBotModelCatalogRefresher(hubBotSettingStore);
 // HubBot starts beside the hub, so its first look waits a little.
 const approvalMergeResume = setTimeout(() => approvalMerge.resume(), 30_000);

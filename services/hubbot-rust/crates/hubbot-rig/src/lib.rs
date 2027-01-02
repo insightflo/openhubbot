@@ -6,6 +6,7 @@
 
 pub mod activation_gate;
 pub mod approval_policy;
+pub mod approval_rules;
 pub(crate) mod approved_work;
 pub(crate) mod ask_rules;
 pub(crate) mod autonomy;
@@ -45,6 +46,7 @@ pub mod tools;
 pub mod verified_deploy;
 mod working_notes;
 
+pub use approval_rules::RuleForRequestResponse;
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};
 pub use compaction::{
     TokenCompactionConfig, TokenCompactionOutcome, TokenCompactionPlan, adjust_safe_cut_index,
@@ -59,10 +61,11 @@ pub use deferred_queue::{
     MAX_PENDING_PER_ROOM, format_drained_queue_message, is_urgent_report_bypass,
 };
 pub use engine::{
-    BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
-    SameRequestsRequest, ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest,
-    VerifiedDeployRequest, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
-    is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
+    AnsweredApprovalRequest, BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest,
+    HubBotTurnResponse, PendingBatch, RuleForRequestRequest, SameRequestsRequest,
+    ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest, VerifiedDeployRequest,
+    WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text, is_confirm_text,
+    parse_job_status, strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
