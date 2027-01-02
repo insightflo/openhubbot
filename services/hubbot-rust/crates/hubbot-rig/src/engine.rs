@@ -10557,7 +10557,50 @@ impl HubBotEngine {
     /// threshold is NOT aborted: it keeps running in the background (adopted
     /// by the pool), the foreground slot and guard are released immediately,
     /// and interim guidance is returned with `detached: true` and the job id.
+    /// Runs what a card holds after a rule of the person answered it. It has a
+    /// way of its own: a version that does not know rules has no such way, so it
+    /// can never take the answer for the person's own. It is no turn of the
+    /// person either, and stops none of theirs.
+    pub async fn act_by_rule(&self, request: HubBotTurnRequest) -> HubBotTurnResponse {
+        let by_rule = request
+            .approval_decision
+            .as_ref()
+            .is_some_and(|decision| decision.approved && decision.by_rule.is_some());
+        if !by_rule || request.sender_id.trim().is_empty() {
+            return HubBotTurnResponse::fallback();
+        }
+        let engine = self.clone();
+        // A hub that hangs up does not stop an act half way.
+        let act = tokio::spawn(async move {
+            let room = request.reply_room_id().to_owned();
+            engine
+                .execute_turn_request(
+                    request,
+                    CancellationToken::new(),
+                    Arc::new(AtomicBool::new(false)),
+                    new_shared_usage_accumulator(),
+                    new_trace_recorder(),
+                    ProgressNotificationContext::new(
+                        room,
+                        None,
+                        Some(engine.pool.clone()),
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                )
+                .await
+        });
+        match act.await {
+            Ok(result) => Self::settle_turn_result(Ok(result), false),
+            Err(_) => HubBotTurnResponse::fallback(),
+        }
+    }
+
     pub async fn handle_turn(&self, request: HubBotTurnRequest) -> HubBotTurnResponse {
+        if let Some(decision) = &request.approval_decision
+            && decision.by_rule.is_some()
+        {
+            return self.act_by_rule(request).await;
+        }
         let foreground_guard = self.pool.enter_foreground_turn();
 
         if request.sender_id.trim().is_empty() || request.text.trim().is_empty() {

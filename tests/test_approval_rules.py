@@ -27,7 +27,7 @@ from tests.test_one_card_per_request import Engine, OneCardTestCase
 WORDS = "담당 봇이 마쳤다고 보고한 조사 업무를 완료로 바꾸기"
 TITLE = "조사 업무 완료 확인"
 SUMMARY = "담당 봇이 보고서를 냈습니다. 완료로 바꿀까요?"
-PATHS = ("/internal/rule-for-request", "/internal/approval-answered")
+PATHS = ("/internal/rule-for-request", "/internal/approval-answered", "/internal/act-by-rule")
 
 
 class RulesEngine(Engine):
@@ -35,6 +35,9 @@ class RulesEngine(Engine):
         super().__init__()
         self.read: list[dict[str, Any]] = []
         self.told: list[dict[str, Any]] = []
+        self.acted: list[dict[str, Any]] = []
+        # A HubBot from before the rules has no such path.
+        self.old = False
         self.verdict: Any = None
         self.answer = threading.Event()
         self.answer.set()
@@ -49,6 +52,13 @@ class RulesEngine(Engine):
             if request.path == PATHS[1]:
                 outer.told.append(body)
                 request.reply({"ok": True})
+                return
+            if request.path == PATHS[2]:
+                if outer.old:
+                    request.send_error(404)
+                    return
+                outer.acted.append(body)
+                request.reply({"ok": True, "text": "완료로 바꿨습니다."})
                 return
             outer.read.append(body)
             outer.answer.wait(20)
@@ -103,7 +113,7 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual(self.engine.read[0]["rules"], [{"id": rule, "words": WORDS}])
         self.assertEqual(self.engine.read[0]["request"]["title"], TITLE)
         # HubBot hears that a rule answered, so it stands for nothing beyond the card.
-        turn = _wait_for(lambda: self.engine.turns, description="HubBot's turn")[0]
+        turn = _wait_for(lambda: self.engine.acted, description="HubBot's act")[0]
         self.assertEqual((turn["approval_decision"]["id"], turn["approval_decision"]["by_rule"]), (card["id"], rule))
         for part in (f"승인 완료 #{card['id']}", "선택: 진행", f"규칙 {rule}번", WORDS):
             self.assertIn(part, turn["text"])
@@ -112,9 +122,28 @@ class ApprovalRulesTest(OneCardTestCase):
         self.assertEqual([(entry["id"], entry["title"], entry["bot"], entry["rule"]) for entry in lately], [(card["id"], TITLE, "허브봇", rule)])
         listed = self.request("GET", "/api/hubbot/rules")[1]["rules"][0]
         self.assertEqual((listed["kind"], listed["used_count"]), ("승인 카드 승인하기", 1))
-        # An answer by a rule is no habit of the owner's.
+        # An answer by a rule is no habit of the owner's, and no turn of theirs.
         time.sleep(0.3)
-        self.assertEqual(self.engine.told, [])
+        self.assertEqual((self.engine.told, self.engine.turns), ([], []))
+
+    def last_words(self) -> str:
+        with closing(sqlite3.connect(self.db_path)) as db:
+            return str(db.execute("SELECT text FROM messages WHERE from_id = 'hubbot' ORDER BY id DESC LIMIT 1").fetchone()[0])
+
+    def test_a_hubbot_rolled_back_after_the_reading_runs_nothing(self) -> None:
+        rule = self.accept()
+        self.engine.old = True
+        card = self.ask()
+        self.settled(card)
+        _wait_for(lambda: "실행하지 못했습니다" in self.last_words(), description="the word that nothing ran")
+        for part in (f"규칙 {rule}번", f"#{card['id']}", "아직 하지 않은 일"):
+            self.assertIn(part, self.last_words())
+        # The old one hears of it in no way that reads as the owner's yes.
+        self.assertEqual((self.engine.acted, self.engine.turns), ([], []))
+        self.request("POST", "/api/messages", {"from_id": self.human, "to_id": "hubbot", "text": "지금 상태 알려 주세요"})
+        turn = _wait_for(lambda: self.engine.turns, description="the owner's own turn")[0]
+        self.assertIsNone(turn["approval_decision"])
+        self.assertNotIn("승인 완료", json.dumps([line for line in turn["history"] if line["role"] == "user"], ensure_ascii=False))
 
     def test_everything_else_waits_for_the_owner(self) -> None:
         first = self.ask(title="규칙이 없을 때")

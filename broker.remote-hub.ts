@@ -2181,6 +2181,10 @@ function handleHubBotSendMessage(input: {
   // Explicit flag only: voice_call === true is the sole way to activate voice
   // mode for this turn (see processHubBotTurn).
   const voiceCall = input.voice_call === true;
+  if (input.approval_decision?.by_rule) {
+    void actByRule({ senderId, text: turnText, messageId: id, roomId: scopeRoomId, decision: input.approval_decision, rule: input.approval_decision.by_rule });
+    return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
+  }
   flushOtherHubBotCoalesceSenders(senderId);
   if (voiceCall || HUBBOT_INPUT_COALESCE_MS === 0 || input.approval_decision || isHubBotInstantReplyText(text)) {
     // Bypass the debounce entirely. Any pending same-sender burst is cleared
@@ -2834,8 +2838,16 @@ function isHubBotTransientFillerText(text: string): boolean {
 const HUBBOT_FRONTED_CARD_RE = /^\[승인요청 #\d+\][^\n]*\n요청한 봇: /;
 const HUBBOT_FRONTED_INCIDENT_RE = /^\[(?:장애|장애해소)\][^\n]*\n보고한 봇: /;
 
+/** The hub's note that a rule answered a card: it stands in the owner's place and is not their word. */
+function isNoteOfARule(fromId: string, text: string): boolean {
+  const card = fromId === "dashboard" ? /^✅ \[승인 완료 #(\d+)\]/.exec(text)?.[1] : undefined;
+  if (!card) return false;
+  const row = db.query("SELECT by_setting FROM human_approvals WHERE id = ?").get(Number(card)) as { by_setting: string | null } | null;
+  return ruleOf(row?.by_setting) !== null;
+}
+
 function isHubBotHistoryNoise(fromId: string, text: string): boolean {
-  if (fromId !== HUBBOT_ID) return false;
+  if (fromId !== HUBBOT_ID) return isNoteOfARule(fromId, text);
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
   // Not HubBot's own words; HubBot still sees them in pending_approvals or recent_messages.
@@ -5347,6 +5359,43 @@ async function processHubBotBotReport(input: BotReportDeliveryInput): Promise<vo
     if (input.reportMessageId > 0) {
       inFlightInitialBotReportIds.delete(input.reportMessageId);
     }
+  }
+}
+
+/**
+ * A rule answered HubBot's card: have HubBot run what the card holds. Never sent
+ * as a turn. A HubBot that is older, or was rolled back after it read the rule,
+ * does not know `by_rule` and would take the answer for the owner's own; it has
+ * no such path, so there nothing runs.
+ */
+async function actByRule(input: { senderId: string; text: string; messageId: number; roomId: string; decision: HubBotApprovalDecision; rule: number }): Promise<void> {
+  const done = beginHubBotWork("규칙에 따라 승인된 일을 하고 있어요…");
+  try {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    const result = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown }>("POST", "/internal/act-by-rule", {
+      sender_id: input.senderId,
+      text: input.text,
+      message_id: input.messageId,
+      config,
+      mode: deriveHubBotMode(config),
+      scope_room_id: input.roomId,
+      approval_decision: input.decision,
+    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    const answer = result.ok && result.status >= 200 && result.status < 300 && result.data?.ok === true ? result.data : null;
+    const notRun = isHubBotRuntimeRefusal(result) || (result.status >= 400 && result.status < 500);
+    const text = (typeof answer?.text === "string" && answer.text.trim())
+      || `⚠️ 규칙 ${input.rule}번에 따라 승인 카드 #${input.decision.id}을 승인했지만, ${notRun
+        ? "허브봇이 그 일을 실행하지 못했습니다. 아직 하지 않은 일이니, 필요하면 다시 말씀해 주세요."
+        : "그 일이 끝났는지 확인하지 못했습니다. 됐는지 먼저 확인해 주세요."}`;
+    const replyId = insertMessageRow(HUBBOT_ID, input.senderId, text, HUBBOT_NAME, "peer", [], input.roomId, input.messageId, null, null,
+      optionalTraceRecord(answer?.trace) ?? undefined,
+      { delivered: input.senderId === "dashboard" || !isHumanPeerId(input.senderId) });
+    broadcastDashboardMessage(replyId);
+    if (input.roomId === HUBBOT_ROOM_ID) void telegramModule.mirrorHubBotOutbound(text).catch(() => {});
+  } catch (error) {
+    console.warn(`[approval-rules] #${input.decision.id}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+  } finally {
+    done();
   }
 }
 

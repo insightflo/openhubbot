@@ -208,6 +208,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/verified-deploy", post(handle_verified_deploy))
         .route("/rule-for-request", post(handle_rule_for_request))
         .route("/approval-answered", post(handle_approval_answered))
+        .route("/act-by-rule", post(handle_act_by_rule))
         .route("/org-review", post(handle_org_review))
         .route("/org-case", post(handle_org_case))
         .route("/owed-answers", post(handle_owed_answers))
@@ -316,6 +317,13 @@ async fn handle_turn(
     Json(request): Json<HubBotTurnRequest>,
 ) -> Json<hubbot_rig::HubBotTurnResponse> {
     Json(state.engine.handle_turn(request).await)
+}
+
+async fn handle_act_by_rule(
+    State(state): State<AppState>,
+    Json(request): Json<HubBotTurnRequest>,
+) -> Json<hubbot_rig::HubBotTurnResponse> {
+    Json(state.engine.act_by_rule(request).await)
 }
 
 #[derive(serde::Deserialize)]
