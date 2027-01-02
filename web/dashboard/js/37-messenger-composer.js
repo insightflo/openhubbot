@@ -16,13 +16,40 @@ function renderMentionParagraph(rawText, bubbleEl = null) {
  };
  for (let i = 0; i < lines.length; ) {
   const line = lines[i];
-  // 1) Fenced code / mermaid / svg block
-  if (/^\s*```/.test(line)) {
+  // 1) Fenced code / mermaid / svg block (backtick-length aware for nested fences)
+  const openFenceMatch = /^\s*(`{3,})(.*)$/.exec(line);
+  if (openFenceMatch) {
+   const fenceTicks = openFenceMatch[1].length;
+   const fenceRest = openFenceMatch[2];
+   const closeFenceRe = new RegExp('^\\s*`{' + fenceTicks + ',}\\s*$');
+   const inlineChartMatch = fenceTicks === 3
+    ? /^[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{).*)$/i.exec(fenceRest)
+    : null;
+   if (inlineChartMatch) {
+    let closeIdx = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+     if (closeFenceRe.test(lines[j])) { closeIdx = j; break; }
+     if (/^\s*`{3,}[ \t]*\S/.test(lines[j])) break;
+    }
+    if (closeIdx !== -1) {
+     const chartContent = [inlineChartMatch[2], ...lines.slice(i + 1, closeIdx)].join('\n').trim();
+     if (isCompleteInlineChartBody(chartContent)) {
+      flushText();
+      blocks.push({type:'chart', content:chartContent});
+      i = closeIdx + 1;
+      continue;
+     }
+    }
+    // Prose/meta line mentioning ```chart JSON(...) / {...} without a clean closed body stays plain prose.
+    textBuf.push(line);
+    i++;
+    continue;
+   }
    flushText();
-   const fenceLang = line.replace(/^\s*```/,'').trim().toLowerCase().split(/\s+/)[0] || '';
+   const fenceLang = fenceRest.trim().toLowerCase().split(/\s+/)[0] || '';
    const codeLines = [];
    i++;
-   while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
+   while (i < lines.length && !closeFenceRe.test(lines[i])) { codeLines.push(lines[i]); i++; }
    if (i < lines.length) i++;
    const content = codeLines.join('\n');
    const trimmedContent = content.trim();
