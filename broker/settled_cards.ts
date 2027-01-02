@@ -17,6 +17,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { ruleOf } from "./approval_rules";
 import { answerOf } from "./approval_merge";
 
 /** As `CARD_LIFETIME_MS` in `pending_cards.rs`: a card can be pressed this long. */
@@ -184,6 +185,8 @@ export function createSettledCards(deps: SettledCardsDeps) {
     const at = approval.decided_at ? `${when(Date.parse(approval.decided_at))}에 ` : "";
     const words = (approval.decision_note ?? approval.selected_option ?? "").trim();
     const tail = words ? `: ${words}` : "";
+    const rule = ruleOf(approval.by_setting);
+    if (rule && approval.status === "approved") return `✅ ${at}묻지 않고 승인했어요. 수락하신 '앞으로 묻지 않기' 규칙 ${rule}번이에요.`;
     if (approval.by_setting && approval.status === "approved") return `✅ ${at}묻지 않고 승인했어요. 켜 두신 '확인이 끝난 배포는 묻지 않기' 설정이에요.`;
     if (approval.by_setting && approval.status === "cancelled") return `↩️ ${at}봇에게 돌려보냈어요. 시험, 검토, 백업 가운데 빠진 것을 채워 다시 올려요.`;
     if (approval.status === "approved") return `✅ ${at}승인하셨어요${tail || "."}`;

@@ -7,6 +7,8 @@
 //! orchestrates those primitives into the foreground/background lifecycle.
 
 use crate::activation_gate;
+use crate::approval_rules::{self, RuleForRequestResponse};
+use crate::autonomy;
 use crate::broker_client::{
     BriefingItem, BriefingItemEnqueueInput, BrokerClient, BrokerContext, BrokerError,
     HubBotPostOptions,
@@ -768,6 +770,9 @@ pub struct PendingBatch {
     /// The choice of a decision card that runs this batch; `None` runs it on
     /// any approval of that card.
     pub option: Option<String>,
+    /// A card that came up by itself and may stand under a question: a bare
+    /// "네" in the room is not meant for it.
+    pub button_only: bool,
 }
 
 /// How the person answered a decision card, told by the broker as data.
@@ -784,6 +789,9 @@ pub struct ApprovalDecision {
     pub card: String,
     /// Every choice the card offered.
     pub choices: Vec<String>,
+    /// The rule that answered in the person's place. It stands for what the
+    /// card runs and for nothing else.
+    pub by_rule: Option<i64>,
 }
 
 /// What became of one approved card.
@@ -1199,6 +1207,29 @@ pub struct SameRequestsRequest {
 pub struct VerifiedDeployRequest {
     pub request: Value,
     pub config: Option<HubBotConfig>,
+}
+
+/// An approval request the person just answered, with what the same bot asked
+/// them lately (see `approval_rules`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnsweredApprovalRequest {
+    pub person: String,
+    /// The bot that asked, `hubbot` for HubBot itself.
+    pub bot: String,
+    pub request: Value,
+    pub earlier: Vec<Value>,
+    pub config: HubBotConfig,
+    pub mode: String,
+}
+
+/// A new approval request and the rules that may speak for it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleForRequestRequest {
+    pub request: Value,
+    pub rules: Vec<Value>,
+    pub config: HubBotConfig,
 }
 
 /// One bot's new reports next to the schedule that already stands.
@@ -8841,6 +8872,111 @@ impl HubBotEngine {
         answer
     }
 
+    /// Which rule of the person covers a new approval request of HubBot's own
+    /// (see `approval_rules`). Only a card that runs one plain act by itself can
+    /// go: what happens is then that act, whatever the card's words say. Any
+    /// doubt or failure leaves it to the person.
+    pub async fn rule_for_request(&self, asked: RuleForRequestRequest) -> RuleForRequestResponse {
+        let RuleForRequestRequest {
+            request,
+            rules,
+            config,
+        } = asked;
+        let is_cut = ["title_is_cut", "summary_is_cut"]
+            .iter()
+            .any(|key| request[*key] == true);
+        let id = match same_request::id_of(&request) {
+            Some(id) if !rules.is_empty() && !is_cut => id,
+            _ => return RuleForRequestResponse::for_the_person("cannot be read in full"),
+        };
+        if approval_rules::always_asked(&request) {
+            return RuleForRequestResponse::for_the_person("its words");
+        }
+        if !approval_rules::runs_at_once(&request) {
+            return RuleForRequestResponse::for_the_person("it runs nothing by itself");
+        }
+        let bound = self.bound_soon(id).await;
+        let Ok(context) = self.broker.fetch_context().await else {
+            return RuleForRequestResponse::failed("no context");
+        };
+        if !bound.iter().any(|batch| {
+            let choice = batch.option.as_deref().unwrap_or_default();
+            one_plain_act(&bound, choice, &context).is_some()
+        }) {
+            return RuleForRequestResponse::for_the_person("what it runs");
+        }
+        let llm = match self.background_llm_client(Some(config)).await {
+            Ok(client) => client.with_reasoning_effort(ReasoningEffort::Low),
+            Err(error) => return RuleForRequestResponse::failed(error),
+        };
+        let started = Instant::now();
+        let messages =
+            |prompt: String, facts: String| [LlmMessage::system(prompt), LlmMessage::user(facts)];
+        let runs = runs_of(&bound, &context);
+        let plain = messages(
+            format!("{}{}", approval_rules::RUNS, approval_rules::RULE_PROMPT),
+            approval_rules::rule_facts(&request, Some(&runs), &rules),
+        );
+        // The doubting one sees the card alone: next to a harmless act, a model
+        // takes the card's other words for harmless as well.
+        let doubting = messages(
+            format!("{}{}", approval_rules::DOUBT, approval_rules::RULE_PROMPT),
+            approval_rules::rule_facts(&request, None, &rules),
+        );
+        let read = |messages| llm.complete(messages, &[], None, CancellationToken::new());
+        let mut answer = match tokio::try_join!(read(&plain), read(&doubting)) {
+            Ok((first, second)) => {
+                approval_rules::verdict(&first.text, &second.text, &request, &rules)
+            }
+            Err(error) => return RuleForRequestResponse::failed(error.to_string()),
+        };
+        if answer.rule.is_some() && one_plain_act(&bound, &answer.choice, &context).is_none() {
+            answer = RuleForRequestResponse::for_the_person("what it runs");
+        }
+        tracing::info!(
+            request = id,
+            rule = answer.rule,
+            reason = answer.reason,
+            ms = started.elapsed().as_millis() as u64,
+            "approval request read against the rules"
+        );
+        answer
+    }
+
+    /// Whether a card that a rule answered may still run. The answer and the act
+    /// are two steps: the person may have switched the rule off, and the task or
+    /// the bot may have changed between them.
+    async fn still_stands(&self, rule: i64, decision: &ApprovalDecision) -> bool {
+        let Ok(context) = self.broker.fetch_context().await else {
+            return false;
+        };
+        let is_on = crate::ask_rules::rules(&context.ask_rules)
+            .iter()
+            .any(|known| {
+                known.id == rule
+                    && known.tool == crate::ask_rules::APPROVAL_CARDS
+                    && known
+                        .bot_ids
+                        .iter()
+                        .any(|bot| crate::ask_rules::is_hubbot(bot))
+            });
+        let picked = decision.options.first().map_or("", String::as_str);
+        let bound = Cards(&self.pool).bound(decision.id);
+        is_on && decision.options.len() <= 1 && one_plain_act(&bound, picked, &context).is_some()
+    }
+
+    /// What a card runs is stored right after the card is made.
+    async fn bound_soon(&self, approval_id: i64) -> Vec<PendingBatch> {
+        for _ in 0..BOUND_TRIES {
+            let bound = Cards(&self.pool).bound(approval_id);
+            if !bound.is_empty() {
+                return bound;
+            }
+            tokio::time::sleep(BOUND_POLL).await;
+        }
+        Vec::new()
+    }
+
     /// Returns when a confirmation card may have changed.
     pub async fn confirm_card_changed(&self) {
         self.pool.confirm_card_changed().await;
@@ -9268,11 +9404,18 @@ impl HubBotEngine {
                         let cards =
                             waiting_cards_block(&Cards(&self.pool).waiting(now, CARD_LEFT_MS), now);
                         let deploys = verified_deploy::briefing_block(&context.verified_deploys);
-                        [items, cards, own_acts_block(&self.pool, now), deploys]
-                            .into_iter()
-                            .filter(|block| !block.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n\n")
+                        let ruled = approval_rules::briefing_block(&context.ruled_approvals);
+                        [
+                            items,
+                            cards,
+                            own_acts_block(&self.pool, now),
+                            deploys,
+                            ruled,
+                        ]
+                        .into_iter()
+                        .filter(|block| !block.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, routine_id = meta.id, "failed to fetch briefing queue items");
@@ -10486,7 +10629,50 @@ impl HubBotEngine {
     /// threshold is NOT aborted: it keeps running in the background (adopted
     /// by the pool), the foreground slot and guard are released immediately,
     /// and interim guidance is returned with `detached: true` and the job id.
+    /// Runs what a card holds after a rule of the person answered it. It has a
+    /// way of its own: a version that does not know rules has no such way, so it
+    /// can never take the answer for the person's own. It is no turn of the
+    /// person either, and stops none of theirs.
+    pub async fn act_by_rule(&self, request: HubBotTurnRequest) -> HubBotTurnResponse {
+        let by_rule = request
+            .approval_decision
+            .as_ref()
+            .is_some_and(|decision| decision.approved && decision.by_rule.is_some());
+        if !by_rule || request.sender_id.trim().is_empty() {
+            return HubBotTurnResponse::fallback();
+        }
+        let engine = self.clone();
+        // A hub that hangs up does not stop an act half way.
+        let act = tokio::spawn(async move {
+            let room = request.reply_room_id().to_owned();
+            engine
+                .execute_turn_request(
+                    request,
+                    CancellationToken::new(),
+                    Arc::new(AtomicBool::new(false)),
+                    new_shared_usage_accumulator(),
+                    new_trace_recorder(),
+                    ProgressNotificationContext::new(
+                        room,
+                        None,
+                        Some(engine.pool.clone()),
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                )
+                .await
+        });
+        match act.await {
+            Ok(result) => Self::settle_turn_result(Ok(result), false),
+            Err(_) => HubBotTurnResponse::fallback(),
+        }
+    }
+
     pub async fn handle_turn(&self, request: HubBotTurnRequest) -> HubBotTurnResponse {
+        if let Some(decision) = &request.approval_decision
+            && decision.by_rule.is_some()
+        {
+            return self.act_by_rule(request).await;
+        }
         let foreground_guard = self.pool.enter_foreground_turn();
 
         if request.sender_id.trim().is_empty() || request.text.trim().is_empty() {
@@ -11025,6 +11211,15 @@ impl HubBotEngine {
         let mut confirmed: Option<ConfirmedCard> = None;
         let mut followed: Option<Followed> = None;
         if let Some(decision) = request.approval_decision.clone() {
+            if let Some(rule) = decision.by_rule
+                && !self.still_stands(rule, &decision).await
+            {
+                Cards(&self.pool).approve(decision.id, &decision.options, false);
+                return Ok(TurnExecutionOutput {
+                    text: RULE_CAME_TO_NOTHING.to_owned(),
+                    ..TurnExecutionOutput::default()
+                });
+            }
             followed = self
                 .run_approved(
                     &decision,
@@ -11034,6 +11229,17 @@ impl HubBotEngine {
                     &trace,
                 )
                 .await?;
+            if decision.by_rule.is_some() {
+                // The rule was accepted for what the card runs. With nobody
+                // there, no turn goes on from it.
+                return Ok(followed.map_or_else(
+                    || TurnExecutionOutput {
+                        text: RULE_CAME_TO_NOTHING.to_owned(),
+                        ..TurnExecutionOutput::default()
+                    },
+                    |(output, ..)| output,
+                ));
+            }
         } else {
             match self.press_card(&request) {
                 CardAnswer::Say(text) => {
@@ -12296,10 +12502,9 @@ impl HubBotEngine {
                     said: person_said(request),
                     answered: request.answered_text.as_deref(),
                     // Work bound to the card has run by itself already.
-                    decided: request
-                        .approval_decision
-                        .as_ref()
-                        .filter(|_| request.carried_on.is_none()),
+                    decided: request.approval_decision.as_ref().filter(|decision| {
+                        request.carried_on.is_none() && decision.by_rule.is_none()
+                    }),
                     job_id: None,
                     reporter: None,
                 };
@@ -13647,6 +13852,7 @@ impl HubBotEngine {
             preview: preview.clone(),
             created_at_ms: now_ms(),
             option: None,
+            button_only: false,
         };
         if let Err(error) = Cards(&self.pool).stage(&batch) {
             tracing::error!(%error, "confirmation card could not be stored");
@@ -13698,6 +13904,10 @@ impl HubBotEngine {
             sender: &request.sender_id,
             room: request.reply_room_id(),
             plain: plain || is_cancel_text(&request.text),
+            button: matches!(
+                compact_control_text(&request.text).as_str(),
+                "확인바로실행" | "취소"
+            ),
             retry: compact_control_text(&request.text) == "다시시도",
             quoted: request.quoted_text.as_deref(),
             // A spoken card is worded differently in the room than on the card.
@@ -13743,6 +13953,11 @@ impl HubBotEngine {
         let Some(first) = batches.first().cloned() else {
             return Ok(None);
         };
+        if decision.by_rule.is_some() {
+            for batch in &batches {
+                Cards(&self.pool).finish(&batch.id, pending_cards::BY_RULE);
+            }
+        }
         entered_work_phase.store(true, Ordering::SeqCst);
         let batch = PendingBatch {
             actions: batches
@@ -14288,6 +14503,95 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
     lines.join("\n")
 }
 
+const RULE_CAME_TO_NOTHING: &str = "규칙에 따라 승인했지만, 그 사이 규칙이나 대상이 바뀌어 카드의 일은 실행하지 않았습니다. 필요하면 말씀해 주세요.";
+/// How long to wait for what a new card runs.
+const BOUND_TRIES: usize = 20;
+#[cfg(not(test))]
+const BOUND_POLL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const BOUND_POLL: Duration = Duration::from_millis(2);
+
+/// The acts bound to a card, as the card shows them.
+fn runs_of(bound: &[PendingBatch], context: &BrokerContext) -> Vec<Value> {
+    let peers = parse_peer_infos(&context.peers);
+    let redactor = secret_redactor_for_config(&context.config);
+    bound
+        .iter()
+        .flat_map(|batch| batch.actions.iter().map(move |action| (batch, action)))
+        .map(|(batch, action)| {
+            let lines = action_preview_lines_with_context(action, &peers, Some(context));
+            json!({"choice": batch.option, "act": redactor.redact(&lines.join(" / "))})
+        })
+        .collect()
+}
+
+/// Closing a task and handing it to someone else are two matters.
+fn changes_one_thing(action: &HubBotAction) -> bool {
+    let HubBotAction::UpdateTask {
+        title,
+        status,
+        priority,
+        due_at,
+        assignees,
+        ..
+    } = action
+    else {
+        return true;
+    };
+    let changes = [
+        title.is_some(),
+        status.is_some(),
+        priority.is_some(),
+        due_at.is_some(),
+        assignees.is_some(),
+    ];
+    changes.into_iter().filter(|changes| *changes).count() <= 1
+}
+
+/// The one act that this choice of the card runs, when a rule may cover it.
+fn one_plain_act<'b>(
+    bound: &'b [PendingBatch],
+    choice: &str,
+    context: &BrokerContext,
+) -> Option<&'b HubBotAction> {
+    let mut acts = bound
+        .iter()
+        .filter(|batch| {
+            batch
+                .option
+                .as_deref()
+                .is_none_or(|option| option.trim() == choice.trim())
+        })
+        .flat_map(|batch| &batch.actions);
+    let (Some(action), None) = (acts.next(), acts.next()) else {
+        return None;
+    };
+    let peers = parse_peer_infos(&context.peers);
+    let around = autonomy::Around {
+        peers: &peers,
+        tasks: &context.tasks,
+        person: "",
+        unattended: true,
+        reporter: None,
+    };
+    let redactor = secret_redactor_for_config(&context.config);
+    let shown = action_preview_lines_with_context(action, &peers, Some(context)).join("\n");
+    let is_plain = crate::ask_rules::COVERABLE.contains(&action.tool_name())
+        && changes_one_thing(action)
+        && evaluate_action(action, &peers, true, true, false, false) == DECISION_ALLOW
+        && !alone::plainly_the_persons(&redactor, &shown)
+        && match autonomy::way(action, &around) {
+            autonomy::Way::Go => true,
+            // Closing what a person made takes their own word, and the rule
+            // they accepted for these cards is that.
+            autonomy::Way::Read(text) | autonomy::Way::Note(text) | autonomy::Way::Told(text) => {
+                !alone::plainly_the_persons(&redactor, &text)
+            }
+            autonomy::Way::Ask => false,
+        };
+    is_plain.then_some(action)
+}
+
 /// The person's own words of this turn. A decision on a card is worded by the
 /// hub around what a bot wrote, and a turn that carries on after a card answers
 /// nothing new, so neither counts.
@@ -14303,7 +14607,10 @@ fn person_said(request: &HubBotTurnRequest) -> Option<&str> {
 /// outside and no message; nothing goes without a card there.
 fn a_person_is_here(request: &HubBotTurnRequest, peers: &[PeerInfo]) -> bool {
     (request.carried_on.is_some()
-        || request.approval_decision.is_some()
+        || request
+            .approval_decision
+            .as_ref()
+            .is_some_and(|decision| decision.by_rule.is_none())
         || request.message_id.is_some_and(|id| id > 0))
         && (request.sender_id == "dashboard"
             || resolve_peer(&request.sender_id, peers)

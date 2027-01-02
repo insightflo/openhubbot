@@ -111,6 +111,7 @@ mod tests {
     fn answered(card: &str, choices: &[&str], picked: &[&str]) -> ApprovalDecision {
         let owned = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         ApprovalDecision {
+            by_rule: None,
             id: 7,
             approved: true,
             options: owned(picked),

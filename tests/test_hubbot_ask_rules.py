@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -191,7 +192,7 @@ class HubBotAskRulesTests(HubBotOpsTestCase):
     def test_both_sides_know_the_same_kinds_of_act(self) -> None:
         source = (REPO_ROOT / "broker/ask_rules.ts").read_text(encoding="utf-8")
         kinds = dict(re.findall(r'^  ([a-z_]+): "(.+)",$', source, re.M))
-        rust = RUST.read_text(encoding="utf-8")
+        rust = RUST.read_text(encoding="utf-8").replace("APPROVAL_CARDS", '"approve_request"')
         block = rust.split("COVERABLE", 1)[1].split("];", 1)[0]
         self.assertEqual(set(kinds), set(re.findall(r'"([a-z_]+)"', block)))
         self.assertEqual(kinds, dict(re.findall(r'"([a-z_]+)" => "(.+)",', rust)))
@@ -268,3 +269,77 @@ class HubBotAskRulesTogetherTests(HubBotOpsTestCase):
         asked = self.ask_hubbot(owner, "그림도 전해 줘", timeout=15)
         self.assertIn("실행 전 확인이 필요합니다", asked["text"])
         self.assertEqual(len(sent()), 3)
+
+    def test_approved_cards_become_a_rule_that_answers_the_next(self) -> None:
+        """The hub and HubBot together, for HubBot's own cards that run an act."""
+        owner = self.create_peer("대표", "human")
+        alpha = self.create_peer("알파")
+        words = "담당 봇이 마쳤다고 보고한 조사 업무를 완료로 바꾸기"
+        tasks = [int(self.create_task(f"{what} 조사", [alpha])["id"]) for what in ("시장", "장비 가격", "경쟁사", "교육 자료")]
+        model = CardModel(tasks, {
+            "같은 종류의 요청이": {"same": list(range(1, 9)), "offer": True, "words": words},
+            "봇이 올린 승인 요청(request)이": {
+                "choice": "완료로 바꾸기", "acts": ["업무를 완료로 바꾸기"], "things": ["조사 업무"], "later": False,
+                "beyond": [], "rule": 1, "always_asks": False},
+        })
+        self.addCleanup(model.close)
+        status, payload = self.put_config({"provider": "openai", "auth_type": "api_key", "api_key": "k", "model": "m", "base_url": model.base_url})
+        self.assertEqual(status, 200, payload)
+
+        def ask() -> tuple[int, str, str | None]:
+            """HubBot raises its next card."""
+            known = self.sqlite_all("SELECT COALESCE(MAX(id), 0) FROM human_approvals", ())[0][0]
+            self.ask_hubbot(owner, "끝난 업무를 정리해 줘", timeout=15)
+            row = _wait_for(lambda: self.sqlite_all("SELECT id FROM human_approvals WHERE id > ?", (known,)), description="a card")
+            return int(row[0][0])
+
+        def state(card: int) -> tuple[str, str | None]:
+            return self.sqlite_all("SELECT status, by_setting FROM human_approvals WHERE id = ?", (card,))[0]
+
+        def is_done(task: int) -> bool:
+            return self.sqlite_all("SELECT status FROM tasks WHERE id = ?", (task,))[0][0] == "done"
+
+        for task in tasks[:2]:
+            status, payload = self.request("POST", f"/api/approvals/{ask()}/decide", {
+                "decision": "approved", "selected_option": "완료로 바꾸기", "decided_by": owner})
+            self.assertEqual(status, 200, payload)
+            _wait_for(lambda task=task: is_done(task), timeout=15, description="the card to run its act")
+        offer = _wait_for(
+            lambda: next((m for m in self.messages() if m["from_id"] == "hubbot" and "앞으로 묻지 않기" in m["text"]), None),
+            timeout=40, description="a proposed rule")
+        for part in (words, "일의 종류: 승인 카드 승인하기", "대상 봇: 허브봇", "2번 승인하셔서"):
+            self.assertIn(part, offer["text"])
+        # Nothing goes by itself before the owner's yes.
+        before = ask()
+        _, answer = self.request("POST", "/api/messages", {
+            "from_id": owner, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "✅ 확인 · 바로 실행", "reply_to_id": offer["id"]})
+        self.assertIn("묻지 않고 하겠습니다", self.wait_hub_reply(answer["id"], timeout=15)["text"])
+        after = ask()
+        _wait_for(lambda: state(after)[0] == "approved", timeout=20, description="the next card to go")
+        _wait_for(lambda: is_done(tasks[3]), timeout=15, description="its act to run")
+        self.assertEqual((state(after)[1], state(before), is_done(tasks[2])), ("ask_rule:1", ("pending", None), False))
+        # A card of another bot says the same, and still asks.
+        status, payload = self.request("POST", "/api/approvals", {
+            "requester_id": alpha, "title": "교육 자료 조사 완료 확인", "summary": "마쳤다고 보고했습니다.", "options": ["완료로 바꾸기", "보류"]})
+        self.assertEqual(status, 201, payload)
+        time.sleep(1.5)
+        self.assertEqual(state(payload["approval"]["id"]), ("pending", None))
+
+
+class CardModel(AskRuleModel):
+    """HubBot raises a card that closes the next of `tasks`."""
+
+    def __init__(self, tasks: list[int], verdicts: dict[str, dict[str, Any]]) -> None:
+        super().__init__("", [], verdicts)
+        self.tasks = list(tasks)
+
+    def pop(self, index: int) -> dict[str, Any]:
+        last = self.requests[-1]["messages"][-1]
+        if last.get("role") != "user" or "끝난 업무를 정리해 줘" not in json.dumps(last, ensure_ascii=False):
+            return super().pop(index)
+        task = self.tasks.pop(0)
+        act = {"option": "완료로 바꾸기", "tool": "update_task",
+               "args": {"task_id": task, "status": "done", "evidence": "담당 봇의 완료 보고"}}
+        return _openai_tool_call("call", "create_decision_card", {
+            "title": f"업무 #{task} 완료 확인", "summary": "담당 봇이 마쳤다고 보고했습니다.",
+            "options": ["완료로 바꾸기", "보류"], "on_approve_json": json.dumps([act], ensure_ascii=False)})

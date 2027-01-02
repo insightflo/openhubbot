@@ -27,7 +27,13 @@ export const ASK_RULE_KINDS: Readonly<Record<string, string>> = {
   reconnect_bot: "봇 다시 연결하기",
   create_room: "대화방 만들기",
   update_room: "대화방 이름·참여자 바꾸기",
+  approve_request: "승인 카드 승인하기",
 };
+
+/** The kind that answers HubBot's own approval cards (broker/approval_rules.ts). Its rules name HubBot and no other bot. */
+export const APPROVAL_CARDS = "approve_request";
+/** What the card calls HubBot itself. */
+const HUBBOT_NAMES = ["허브봇", "HubBot"];
 
 /** More than this and nobody knows any more what HubBot does unasked. */
 const MAX_ACTIVE = 30;
@@ -103,6 +109,9 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 export function createAskRules(deps: AskRulesDeps) {
   const { db } = deps;
 
+  const isHubBot = (id: string) => id.trim().toLowerCase() === deps.hubBotId;
+  const nameOf = (id: string) => isHubBot(id) ? HUBBOT_NAMES[0] : deps.peer(id)?.name ?? id;
+
   function view(row: Row): AskRule {
     let ids: string[] = [];
     try {
@@ -116,7 +125,7 @@ export function createAskRules(deps: AskRulesDeps) {
       tool: row.tool,
       kind: ASK_RULE_KINDS[row.tool] ?? row.tool,
       words: row.words,
-      bots: ids.map((id) => ({ id, name: deps.peer(id)?.name ?? id })),
+      bots: ids.map((id) => ({ id, name: nameOf(id) })),
       enabled: row.enabled === 1,
       created_at: row.created_at,
       updated_at: row.updated_at,
@@ -151,7 +160,7 @@ export function createAskRules(deps: AskRulesDeps) {
       WHERE from_id = ? AND room_id IS ? AND id < ? AND sent_at >= ? AND text LIKE '%실행 전 확인이 필요합니다%'
       ORDER BY id DESC LIMIT 200
     `).all(deps.hubBotId, answer.room_id, confirmMessageId, since) as Array<{ text: string }>;
-    const bots = rule.botIds.map((id) => deps.peer(id)?.names ?? []);
+    const bots = rule.botIds.map((id) => isHubBot(id) ? [...HUBBOT_NAMES, deps.hubBotId] : deps.peer(id)?.names ?? []);
     return cards.some((card) => {
       const lines = card.text.split("\n").map(oneLine);
       return lines.some((line, at) => {
@@ -180,10 +189,15 @@ export function createAskRules(deps: AskRulesDeps) {
     const rawBots = Array.isArray(body.bot_ids) ? body.bot_ids : [];
     if (rawBots.length > BOTS_MAX) throw invalid(`at most ${BOTS_MAX} bots`);
     const botIds = [...new Set(rawBots.map((raw) => {
+      if (tool === APPROVAL_CARDS) {
+        if (typeof raw === "string" && isHubBot(raw)) return deps.hubBotId;
+        throw invalid("a rule about approval cards is only for HubBot's own");
+      }
       const peer = typeof raw === "string" ? deps.peer(raw.trim()) : null;
       if (!peer?.isOwnBot) throw invalid(`not a bot of this hub: ${String(raw)}`);
       return peer.id;
     }))].sort();
+    if (tool === APPROVAL_CARDS && !botIds.length) throw invalid("a rule about approval cards names HubBot");
     if (!wasShown({ tool, words, botIds }, confirmation.messageId)) {
       throw new AskRuleError("the owner has not seen these words on a card", 403, "human_only");
     }

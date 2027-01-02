@@ -18,6 +18,8 @@ use crate::tools::{
     parse_tool_call,
 };
 
+/// Stands on every card that runs work as soon as it is approved.
+pub(crate) const RUNS_AT_ONCE: &str = "승인하시면 다시 묻지 않고 바로 실행합니다.";
 /// The broker takes this many characters in a card's summary.
 const SUMMARY_MAX_CHARS: usize = 2_000;
 
@@ -103,7 +105,7 @@ pub(crate) fn card_summary(
     if other_card {
         return Err("on_approve_json은 입력 칸이 없는 허브봇 자신의 카드에서만 쓸 수 있습니다. 빼고 다시 부르세요.".to_owned());
     }
-    let mut lines = vec!["승인하시면 다시 묻지 않고 바로 실행합니다.".to_owned()];
+    let mut lines = vec![RUNS_AT_ONCE.to_owned()];
     for item in bound {
         match &item.option {
             Some(option) if !options.iter().any(|known| known.trim() == option) => {

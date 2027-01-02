@@ -1160,9 +1160,10 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-ops-item{display:grid;gap:6px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px}
 .hubbot-ops-item.is-inactive{opacity:.72}
 .hubbot-connections .hubbot-ops-actions button,.hubbot-connections .hubbot-ops-acts button,.hubbot-connection-guide button{min-height:36px}
-.hubbot-connections p.error{padding:6px 8px;border:1px solid var(--danger-border);border-radius:8px}
+.hubbot-connections p.error{color:var(--error-text);padding:6px 8px;border:1px solid var(--danger-border);border-radius:8px}
 .hubbot-connection-guide ol{display:grid;gap:8px;margin:6px 0 0;padding-left:20px;font-size:12px;line-height:1.55;color:var(--text)}
-.hubbot-connection-guide a{color:var(--teal);text-decoration:underline}
+.hubbot-connections button:not(:disabled):hover{border-color:var(--teal)}
+.hubbot-connection-guide a{color:var(--btn-active-text);text-decoration:underline}
 .hubbot-connection-address{display:block;margin:6px 0;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-card-head);color:var(--text);overflow-wrap:anywhere;user-select:all}
 .hubbot-connection-parts{display:flex;flex-wrap:wrap;gap:4px 16px}
 .hubbot-connection-parts .check{margin:4px 0}

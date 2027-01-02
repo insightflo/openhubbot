@@ -85,7 +85,7 @@ pub(crate) fn user_prompt(request: &Value) -> String {
     json!({ "request": request }).to_string()
 }
 
-fn choices(request: &Value) -> Vec<&str> {
+pub(crate) fn choices(request: &Value) -> Vec<&str> {
     request["choices"]
         .as_array()
         .into_iter()
@@ -102,9 +102,13 @@ pub(crate) fn plainly_the_persons(request: &Value) -> bool {
         .chain(choices(request))
         .collect::<Vec<_>>()
         .join("\n");
+    goes_round(&text) || autonomy::guarded_beyond(&text, PARTS_OF_A_DEPLOY)
+}
+
+/// Whether `text` speaks of going round a protection.
+pub(crate) fn goes_round(text: &str) -> bool {
     let lower = text.to_lowercase();
     GOES_ROUND.iter().any(|word| lower.contains(word))
-        || autonomy::guarded_beyond(&text, PARTS_OF_A_DEPLOY)
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,7 +125,7 @@ struct Reading {
 
 /// The choice of the card that a reading means: a model may drop the mark of a
 /// recommended one. `None` when it is none of them, or may be two.
-fn offered_choice(request: &Value, named: &str) -> Option<String> {
+pub(crate) fn offered_choice(request: &Value, named: &str) -> Option<String> {
     let offered = choices(request);
     if offered.is_empty() {
         return named.trim().is_empty().then(String::new);
