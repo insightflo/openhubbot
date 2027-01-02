@@ -295,6 +295,31 @@ class UnifiedPR542Tests(unittest.TestCase):
         for cls, exp_ids in expected_by_class.items():
             self.assertEqual(sorted(ov_q["bot_reconciliation_ids"][cls]), exp_ids)
 
+        # Legacy API compatibility vs explicit actionable_pending triage separation:
+        # - `?status=online_stuck` / `?status=online` preserves raw online undelivered compatibility
+        #   (includes actionable_pending + delivery_ack_unknown + online resolved_or_informational).
+        # - `?status=actionable_pending` and `?reconciliation_class=actionable_pending` strictly return ONLY actionable_pending.
+        online_raw_expected = sorted(
+            expected_by_class["actionable_pending"]
+            + expected_by_class["delivery_ack_unknown"]
+            + expected_by_class["resolved_or_informational"]
+        )
+        for legacy_alias in ("online_stuck", "online"):
+            st_leg, body_leg = self.broker.req("GET", f"/api/queues/bot-delivery?status={legacy_alias}")
+            self.assertEqual(st_leg, 200, body_leg)
+            self.assertEqual(
+                sorted(int(it["message_id"]) for it in body_leg["items"]),
+                online_raw_expected,
+                f"Legacy status={legacy_alias} must remain compatible with raw online undelivered consumers",
+            )
+            self.assertEqual(body_leg["online_bot_stuck_total"], len(expected_by_class["actionable_pending"]))
+        st_act, body_act = self.broker.req("GET", "/api/queues/bot-delivery?status=actionable_pending")
+        self.assertEqual(st_act, 200, body_act)
+        self.assertEqual(
+            sorted(int(it["message_id"]) for it in body_act["items"]),
+            expected_by_class["actionable_pending"],
+        )
+
         # Verify 100% READ-ONLY: ZERO rows mutated to delivered=1 or deleted!
         con = self.broker.sql()
         try:
@@ -980,6 +1005,7 @@ ws.addEventListener('open', async () => {{
   try {{
     await send('Page.enable');
     await send('Runtime.enable');
+    await send('Page.addScriptToEvaluateOnNewDocument', {{ source: "try{{localStorage.setItem('peers_bridge.lang','ko');}}catch{{}}" }});
     await send('Emulation.setDeviceMetricsOverride', {{ width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }});
     await send('Page.navigate', {{ url: {json.dumps(self.broker.base + "/dashboard")} }});
     await new Promise((r) => setTimeout(r, 1200));
@@ -1260,15 +1286,27 @@ ws.addEventListener('open', async () => {{
       );
 
       await window.execOpenTaskSafe(199, null);
-      await waitFor(() => !document.getElementById('taskInspectorDrawer').hidden && Number(document.getElementById('taskInspectorId').value) === 199 && !!document.querySelector('[data-ti-empty-evidence="1"]'), 5000, 'room-less #199 empty evidence');
-      const empty199Text = document.querySelector('[data-ti-empty-evidence="1"]')?.textContent || '';
+      await waitFor(() => !document.getElementById('taskInspectorDrawer').hidden && Number(document.getElementById('taskInspectorId').value) === 199 && !!document.querySelector('[data-ti-empty-evidence="1"]'), 5000, 'room-less #199 empty evidence ko');
+      const empty199TextKo = (document.querySelector('[data-ti-empty-evidence="1"]')?.textContent || '').trim();
       document.getElementById('taskInspectorClose').click();
-      await waitFor(() => document.getElementById('taskInspectorDrawer').hidden, 3000, 'close #199');
+      await waitFor(() => document.getElementById('taskInspectorDrawer').hidden, 3000, 'close #199 ko');
+
+      // Bilingual locale verification (ko -> en -> ko) via real #langToggle on room-less #199
+      document.getElementById('langToggle')?.click();
+      await waitFor(() => localStorage.getItem('peers_bridge.lang') === 'en', 3000, 'switch lang en');
+      await window.execOpenTaskSafe(199, null);
+      await waitFor(() => !document.getElementById('taskInspectorDrawer').hidden && Number(document.getElementById('taskInspectorId').value) === 199 && !!document.querySelector('[data-ti-empty-evidence="1"]'), 5000, 'room-less #199 empty evidence en');
+      const empty199TextEn = (document.querySelector('[data-ti-empty-evidence="1"]')?.textContent || '').trim();
+      document.getElementById('taskInspectorClose').click();
+      await waitFor(() => document.getElementById('taskInspectorDrawer').hidden, 3000, 'close #199 en');
+      document.getElementById('langToggle')?.click();
+      await waitFor(() => localStorage.getItem('peers_bridge.lang') === 'ko', 3000, 'restore lang ko');
+
       rec(
         '룸 없는 업무 #199 (#550: 근거 없음)',
-        '명시적 근거 없음 안내 표시',
-        'emptyText="' + empty199Text.trim() + '"',
-        empty199Text.includes('근거 없음'),
+        '명시적 근거 없음 안내 표시 (ko/en 양 언어)',
+        'ko="' + empty199TextKo + '", en="' + empty199TextEn + '"',
+        empty199TextKo.includes('근거 없음') && empty199TextEn.includes('no evidence'),
         '닫기 -> 경영 홈 복귀'
       );
 

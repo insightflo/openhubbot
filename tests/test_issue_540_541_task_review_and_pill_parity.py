@@ -519,7 +519,8 @@ class Issue540And541Tests(unittest.TestCase):
                 f"--remote-debugging-port={cdp_port}",
                 f"--user-data-dir={profile_dir}",
                 "--window-size=1440,900",
-                f"{self.broker.base}/dashboard",
+                "--lang=ko-KR",
+                "about:blank",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -565,8 +566,11 @@ function send(method, params = {{}}) {{
 
 ws.addEventListener('open', async () => {{
   try {{
+    await send('Page.enable');
     await send('Runtime.enable');
-    for (let i = 0; i < 60; i++) {{
+    await send('Page.addScriptToEvaluateOnNewDocument', {{ source: "try{{localStorage.setItem('peers_bridge.lang','ko');}}catch{{}}" }});
+    await send('Page.navigate', {{ url: base + '/dashboard' }});
+    for (let i = 0; i < 80; i++) {{
       const ready = await send('Runtime.evaluate', {{ expression: "typeof window.openExecDecisionDetail === 'function'", returnByValue: true }}).catch(() => null);
       if (ready && ready.result && ready.result.value === true) break;
       await new Promise(r => setTimeout(r, 100));
@@ -605,6 +609,14 @@ ws.addEventListener('open', async () => {{
         ovCardBadge: document.querySelector('#ovCardDecisions .exec-head-controls .exec-tag')?.textContent || '',
         ovItemCount: document.querySelectorAll('#ovCardDecisions .ov-item').length,
       }};
+
+      // Bilingual locale verification (ko -> en -> ko) via real #langToggle
+      document.getElementById('langToggle')?.click();
+      await waitFor(() => (pillLbl?.textContent || '').includes('decisions needed'));
+      out.pillLabelEn = pillLbl ? pillLbl.textContent : '';
+      document.getElementById('langToggle')?.click();
+      await waitFor(() => (pillLbl?.textContent || '') === '결정 필요 1건');
+      out.pillLabelKoRestored = pillLbl ? pillLbl.textContent : '';
 
       // Click #simplePendingPill -> jumps to #ovCardDecisions -> click task_review item
       pill.click();
@@ -658,6 +670,8 @@ ws.addEventListener('open', async () => {{
             self.assertFalse(out["pillHiddenBefore"])
             self.assertEqual(out["pillCountBefore"], "1")
             self.assertEqual(out["pillLabelBefore"], "결정 필요 1건")
+            self.assertEqual(out["pillLabelEn"], "1 decisions needed")
+            self.assertEqual(out["pillLabelKoRestored"], "결정 필요 1건")
             self.assertEqual(out["ovCardBadge"], "1건")
             self.assertEqual(out["ovItemCount"], 1)
             self.assertEqual(out["detailError"], "")

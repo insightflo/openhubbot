@@ -486,11 +486,32 @@ class Issue494Stage2FullWidthDetailChromeTests(live.BoardTopicColorLiveChromeTes
         self._wait_js("document.getElementById('execDetailSpace').hidden && document.body.classList.contains('overview-mode')")
 
         # --- 2. 1440x900 Desktop: Org & Business Metric Cells + SSOT IDs + Optional Bot Inspector ---
-        # Org 진행 cell -> full-width Org Detail with exact in_progress ID
+        # Single-item Org 진행 (1 task) -> directly opens #taskInspectorDrawer for t_inprog (Issue #546)
         self.js(f"document.querySelector('button[data-exec-key=\"org-inprog:{ctx['org_dev']}\"]').click()")
+        self._wait_js(
+            "!document.getElementById('taskInspectorDrawer').hidden"
+            f" && Number(document.getElementById('taskInspectorId').value) === {ctx['t_inprog']}"
+        )
+        self.js("document.getElementById('taskInspectorClose').click()")
+        self._wait_js("document.getElementById('taskInspectorDrawer').hidden")
+
+        # Single-item Org 상태 ('막힘 1', bot_heavy) -> directly opens queues filtered to bot_heavy (Issue #546)
+        self.js(f"document.querySelector('button[data-exec-key=\"org-status:{ctx['org_dev']}\"]').click()")
+        self._wait_js(
+            "!document.getElementById('execDetailSpace').hidden"
+            " && window.execDetailState?.routeType === 'queues'"
+            f" && window.execDrawersState?.bot?.botId === {json.dumps(ctx['bot_heavy'])}"
+        )
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js("document.getElementById('execDetailSpace').hidden")
+
+        # Org row (N=3 tasks) -> full-width Org Detail with SSOT IDs & filter switching
+        self.js(f"document.querySelector('button[data-exec-key=\"org-row:{ctx['org_dev']}\"]').click()")
         self._wait_js("!document.getElementById('execDetailSpace').hidden && document.querySelector('#execDetailSpace [data-exec-tasks-scope=\"org\"]')?.dataset.execTasksLoaded === 'true'")
         self.assertGreaterEqual(float(self.js("document.getElementById('execDetailSpace').getBoundingClientRect().width")), 1440 * 0.85)
         self.assertTrue(bool(self.js("document.getElementById('workspace').classList.contains('inspector-collapsed')")))
+        self.js("document.querySelector('#execDetailSpace button[data-exec-task-filter=\"in_progress\"]').click()")
+        self._wait_js("document.querySelector('#execDetailSpace button[data-exec-task-filter=\"in_progress\"]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('#execDetailSpace [data-exec-task-id]').length === 1")
         self.assertEqual(json.loads(self.js("JSON.stringify([...document.querySelectorAll('#execDetailSpace [data-exec-task-id]')].map(e => Number(e.dataset.execTaskId)))")), [ctx["t_inprog"]])
         # Switch filter to 기간 전체 to capture rich Org Detail screenshot
         self.js("document.querySelector('#execDetailSpace button[data-exec-task-filter=\"all\"]').click()")
@@ -505,12 +526,11 @@ class Issue494Stage2FullWidthDetailChromeTests(live.BoardTopicColorLiveChromeTes
         self.js("document.getElementById('execDetailBackBtn').click()")
         self._wait_js("document.getElementById('execDetailSpace').hidden")
 
-        # Org 봇 수 & 상태 cells
-        for cell_key, expected_sec in ((f"org-bots:{ctx['org_dev']}", "bots"), (f"org-status:{ctx['org_dev']}", "status")):
-            self.js(f"document.querySelector('button[data-exec-key=\"{cell_key}\"]').click()")
-            self._wait_js(f"!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"{expected_sec}\"].is-focused')")
-            self.js("document.getElementById('execDetailBackBtn').click()")
-            self._wait_js("document.getElementById('execDetailSpace').hidden")
+        # Org 봇 수 cell -> full-width Org Detail focused on bots section
+        self.js(f"document.querySelector('button[data-exec-key=\"org-bots:{ctx['org_dev']}\"]').click()")
+        self._wait_js("!document.getElementById('execDetailSpace').hidden && !!document.querySelector('#execDetailSpace [data-exec-section=\"bots\"].is-focused')")
+        self.js("document.getElementById('execDetailBackBtn').click()")
+        self._wait_js("document.getElementById('execDetailSpace').hidden")
 
         # Business 결과 vs 목표 & 작업 단계 cells
         self.js(f"document.querySelector('button[data-exec-key=\"biz-result:{ctx['biz_prod']}\"]').click()")

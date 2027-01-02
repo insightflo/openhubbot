@@ -679,12 +679,20 @@ class ExecV4SSOTDrilldownLiveChromeTests(live.BoardTopicColorLiveChromeTests):
         self.js("window.execDrawersState.drilldown.pageLimit = 100;")
         self._close_drawer()
 
-        # 6. Matrix cell (Org B, Biz X): MUST include T_role_cycle_only even though snapshot dropped it!
+        # 6. Matrix cell (Org B, Biz X): 1-item cell opens #taskInspectorDrawer directly with T_role_cycle_only
+        #    via /api/tasks/:id cache-miss fallback even though /api/snapshot dropped it (Issue #543/#546 contract)!
         self.js(f"document.querySelector('button[data-exec-key=\"mat:{ctx['org_b']}:{ctx['biz_x']}\"]').click()")
-        dom_cell_b_x = self._collect_all_drawer_task_ids()
+        self._wait_js_cls(
+            "!document.getElementById('taskInspectorDrawer').hidden"
+            f" && Number(document.getElementById('taskInspectorId').value) === {ctx['T_role_cycle_only']}"
+        )
+        ti_title = self.js("document.getElementById('taskInspectorTitle')?.value || ''")
+        self.assertIn("T_role_cycle_only", ti_title)
+        dom_cell_b_x = [int(self.js("Number(document.getElementById('taskInspectorId').value)"))]
         self._assert_dom_ids(dom_cell_b_x, cells7[(ctx["org_b"], ctx["biz_x"])], "DOM cell(OrgB,BizX)")
         self.assertEqual(dom_cell_b_x, [ctx["T_role_cycle_only"]])
-        self._close_drawer()
+        self.js("document.getElementById('taskInspectorClose').click()")
+        self._wait_js_cls("document.getElementById('taskInspectorDrawer').hidden")
 
         # 7. Matrix unlinked: 전체, 사업 미연결, 조직 미연결, 둘 다 미연결 (zero overlap with matrix cells!)
         self.js("document.querySelector('#execPanelMatrix .exec-unlinked-btn').click()")

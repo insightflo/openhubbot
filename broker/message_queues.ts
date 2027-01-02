@@ -1284,11 +1284,11 @@ export function createMessageQueuesModule(deps: MessageQueuesDeps) {
 
     const normalizeFilter = (raw: string, paramName: string): NormalizedBotFilter => {
       if (!raw || raw === "all") return "all";
-      if (raw === "actionable_pending" || raw === "online_stuck" || raw === "online") return "actionable_pending";
+      if (raw === "actionable_pending") return "actionable_pending";
       if (raw === "offline_waiting" || raw === "offline_queued" || raw === "offline") return "offline_waiting";
       if (raw === "delivery_ack_unknown") return "delivery_ack_unknown";
       if (raw === "resolved_or_informational") return "resolved_or_informational";
-      if (raw === "online_raw" || raw === "online_all") return "online_raw";
+      if (raw === "online_stuck" || raw === "online" || raw === "online_raw" || raw === "online_all") return "online_raw";
       throw new RequestValidationError(
         `${paramName} must be one of all, actionable_pending, offline_waiting, delivery_ack_unknown, resolved_or_informational, online, offline, online_stuck, offline_queued`,
       );
