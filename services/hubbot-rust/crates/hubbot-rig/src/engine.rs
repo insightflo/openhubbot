@@ -860,6 +860,9 @@ pub struct HubBotTurnRequest {
     /// What HubBot itself said that this message answers. Missing when that was
     /// a bot's report or card, which also stand under HubBot's name.
     pub answered_text: Option<String>,
+    /// The hub's leave to use the owner's connected services on this turn.
+    #[serde(skip_serializing)]
+    pub connection_grant: Option<String>,
     /// Set when this message is the decision on one of HubBot's own cards.
     pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
@@ -2034,6 +2037,8 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::SearchLedger { .. }
             | HubBotAction::WebSearch { .. }
             | HubBotAction::WebFetch { .. }
+            | HubBotAction::ListConnections { .. }
+            | HubBotAction::ReadConnection { .. }
             | HubBotAction::FleetHealthAudit
             | HubBotAction::ExecutiveBriefing
             | HubBotAction::OpsSelfAudit
@@ -2057,15 +2062,38 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
 
 /// Whether the person has to read the card: never by voice.
 fn is_read_before_yes(action: &HubBotAction) -> bool {
-    is_custom_skill_authoring(action) || matches!(action, HubBotAction::ProposeNoAskRule { .. })
+    is_shown_in_full(action) || matches!(action, HubBotAction::ProposeNoAskRule { .. })
 }
 
-fn is_custom_skill_authoring(action: &HubBotAction) -> bool {
+/// Whether the card has to show all of it, or there is no card.
+fn is_shown_in_full(action: &HubBotAction) -> bool {
     matches!(
         action,
-        HubBotAction::CreateCustomSkill { .. } | HubBotAction::UpdateCustomSkill { .. }
+        HubBotAction::CreateCustomSkill { .. }
+            | HubBotAction::UpdateCustomSkill { .. }
+            | HubBotAction::ChangeConnection { .. }
     )
 }
+
+/// Whether the model now holds text that others wrote in the owner's mail,
+/// calendar or files, or that a service says of itself.
+fn reads_outside(action: &HubBotAction) -> bool {
+    matches!(
+        action,
+        HubBotAction::ReadConnection { .. } | HubBotAction::ListConnections { tool: Some(_), .. }
+    )
+}
+
+/// What may still happen without a card once the turn has read such text:
+/// looking things up, and talking to the person themselves. Text from outside
+/// could otherwise have HubBot pass on what it read.
+fn stays_with_the_person(action: &HubBotAction) -> bool {
+    is_read_only_action(action)
+        || is_local_brain_action(action)
+        || matches!(action, HubBotAction::NotifyUserProgress { .. })
+}
+
+const NO_FETCH_AFTER_READING: &str = "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 필요하면 주소를 알리고 열어도 되는지 여쭈세요.";
 
 /// Enabled hub-authored custom skills from `BrokerContext.custom_skills`.
 ///
@@ -10998,8 +11026,14 @@ impl HubBotEngine {
                             _ => "failed",
                         },
                     );
-                    if !failed.is_empty() && carry_on.is_none() && !request.voice_call {
-                        self.offer_retry(card, failed, &mut output);
+                    // A service may have done it without saying so: no button
+                    // that does it twice.
+                    let again = failed
+                        .into_iter()
+                        .filter(|action| !matches!(action, HubBotAction::ChangeConnection { .. }))
+                        .collect::<Vec<_>>();
+                    if !again.is_empty() && carry_on.is_none() && !request.voice_call {
+                        self.offer_retry(card, again, &mut output);
                     }
                     // A card that only added a bot leaves the request behind it
                     // unfinished: carry on in the same turn.
@@ -11210,6 +11244,7 @@ impl HubBotEngine {
         // provenance and decision-card placement (Issue #239).
         context.turn_room_id = Some(request.reply_room_id().to_owned());
         context.person_waits = true;
+        context.connection_grant = request.connection_grant.clone();
         context
     }
 
@@ -11252,6 +11287,7 @@ impl HubBotEngine {
                 }
                 fresh.turn_room_id = Some(request.reply_room_id().to_owned());
                 fresh.person_waits = current.person_waits;
+                fresh.connection_grant = current.connection_grant.clone();
                 fresh.request_thread = current.request_thread.clone();
                 fresh
             }
@@ -11398,6 +11434,8 @@ impl HubBotEngine {
         let mut external_tool_executions = 0_usize;
         let mut external_tool_outcomes: Vec<String> = Vec::new();
         let mut turn_status_inquiry_targets: HashSet<String> = HashSet::new();
+        // Calls of the round that read it were written before it was seen.
+        let mut read_outside = false;
         let mut rounds_since_todo_write = 0_usize;
         let mut active_checkpoint = checkpoint.clone();
         let mut handoff_state = AutoHandoffState::default();
@@ -11983,16 +12021,16 @@ impl HubBotEngine {
             let mut round_read_executed = 0_usize;
             let mut round_had_todo_write = false;
             let mut held_for_answer = false;
-            let round_custom_skill_actions = grouped_actions
+            let round_actions_in_full = grouped_actions
                 .iter()
-                .filter(|(_, action)| is_custom_skill_authoring(action))
+                .filter(|(_, action)| is_shown_in_full(action))
                 .map(|(_, action)| action.clone())
                 .collect::<Vec<_>>();
-            let round_custom_card_overflow = if round_custom_skill_actions.is_empty() {
+            let round_card_overflow = if round_actions_in_full.is_empty() {
                 false
             } else {
                 let mut candidate = pending_confirmation.clone();
-                candidate.extend(round_custom_skill_actions.iter().cloned());
+                candidate.extend(round_actions_in_full.iter().cloned());
                 render_confirmation_preview(&candidate, &peers, Some(context), 0, 0)
                     .chars()
                     .count()
@@ -12049,6 +12087,23 @@ impl HubBotEngine {
                             call_id: call.id,
                             tool_name: call.name,
                             content: guidance.to_owned(),
+                            is_error: true,
+                        });
+                    }
+                    continue;
+                }
+                if read_outside
+                    && matches!(&action, HubBotAction::WebFetch { url, .. } if !request.text.contains(url.trim()))
+                {
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(NO_FETCH_AFTER_READING.to_owned());
+                    executed_tool_details.push(NO_FETCH_AFTER_READING.to_owned());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: NO_FETCH_AFTER_READING.to_owned(),
                             is_error: true,
                         });
                     }
@@ -12173,6 +12228,16 @@ impl HubBotEngine {
                     is_unattended_routine,
                     false,
                 );
+                // What was read may be speaking now, so neither the switch nor a
+                // rule lets anything out: the person sees it first.
+                let decision = if read_outside
+                    && decision == DECISION_ALLOW
+                    && !stays_with_the_person(&action)
+                {
+                    DECISION_REQUIRE_CONFIRMATION
+                } else {
+                    decision
+                };
                 // An act that needs no person goes ahead, unless this turn
                 // already ends on a card: then it waits there with the rest, so
                 // nothing runs ahead of what the person has yet to decide.
@@ -12194,6 +12259,7 @@ impl HubBotEngine {
                     reporter: None,
                 };
                 let clearance = if decision == DECISION_REQUIRE_CONFIRMATION
+                    && !read_outside
                     && !is_unattended_routine
                     && a_person_is_here(request, peers)
                     && pending_confirmation.is_empty()
@@ -12596,7 +12662,7 @@ impl HubBotEngine {
                         }
                     }
                     DECISION_REQUIRE_CONFIRMATION => {
-                        if is_custom_skill_authoring(&action) && round_custom_card_overflow {
+                        if is_shown_in_full(&action) && round_card_overflow {
                             non_duplicate_non_confirm_count =
                                 non_duplicate_non_confirm_count.saturating_add(1);
                             let message = CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE;
@@ -12749,9 +12815,11 @@ impl HubBotEngine {
                         trace_elapsed_ms(&trace).saturating_sub(reads_window_start),
                         result.ok,
                         &clip_chars(&result.message, 280),
-                        Some(&rendered_for_llm),
+                        // The owner's mail is nobody's trace.
+                        (!reads_outside(&action)).then_some(rendered_for_llm.as_str()),
                         Some(action_trace_enrichment(&action, &peers, Some(context))),
                     );
+                    read_outside |= reads_outside(&action);
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
                     if let Some(key) = read_key {
@@ -12879,9 +12947,8 @@ impl HubBotEngine {
                 overflow_count = pending_confirmation.len() - max;
                 pending_confirmation.truncate(max);
             }
-            let actions_contain_custom_skill =
-                pending_confirmation.iter().any(is_custom_skill_authoring);
-            if actions_contain_custom_skill {
+            let shown_in_full = pending_confirmation.iter().any(is_shown_in_full);
+            if shown_in_full {
                 let preview = render_confirmation_preview(
                     &pending_confirmation,
                     &peers,
@@ -18142,6 +18209,7 @@ mod activation_gate_turn_exit_tests {
             quoted_text: None,
             line_above: None,
             answered_text: None,
+            connection_grant: None,
             approval_decision: None,
             carried_on: None,
         }

@@ -141,6 +141,8 @@ const ROUTINE_RUN_BROKER_TIMEOUT: Duration = Duration::from_secs(300);
 /// that HubBot knows nothing of: what it promises to run on approval is lost,
 /// and HubBot asks the same thing again.
 const DECISION_CARD_BROKER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The hub may renew a sign-in and try a service twice within one call.
+const CONNECTION_BROKER_TIMEOUT: Duration = Duration::from_secs(100);
 /// Defect reports are strictly fail-quiet telemetry: even a slow or wedged
 /// broker must never be allowed to hold (or delay) a user turn behind this
 /// call, so it carries its own short request timeout.
@@ -239,6 +241,10 @@ pub struct BrokerContext {
     /// did not. Its questions are for a person when that message was.
     #[serde(skip)]
     pub on_behalf_of: Option<i64>,
+    /// The hub's leave to use the owner's connected services, on a turn that
+    /// the owner started and on no other.
+    #[serde(skip)]
+    pub connection_grant: Option<String>,
     /// The human request behind this turn, read back from the room.
     #[serde(skip)]
     pub request_thread: Option<RequestThread>,
@@ -1323,6 +1329,77 @@ impl BrokerClient {
         let result: WebFetchResult = serde_json::from_value(value)
             .map_err(|_| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
         Ok(WebFetchOutcome::Ok(result))
+    }
+
+    /// What HubBot is connected to, or the details of one tool.
+    pub async fn connections(
+        &self,
+        grant: &str,
+        connection: Option<&str>,
+        tool: Option<&str>,
+    ) -> Result<Value, BrokerError> {
+        let query = [("connection", connection), ("tool", tool)]
+            .into_iter()
+            .filter_map(|(key, value)| Some((key, value?)))
+            .collect::<Vec<_>>();
+        self.connection_answer(
+            self.request(Method::GET, "/api/hubbot/internal/connections")
+                .query(&query),
+            grant,
+        )
+        .await
+    }
+
+    /// One call to a connected service. The hub holds the keys and makes it.
+    pub async fn call_connection(
+        &self,
+        grant: &str,
+        connection: &str,
+        tool: &str,
+        arguments: &Value,
+        offset: usize,
+        change: bool,
+    ) -> Result<Value, BrokerError> {
+        self.connection_answer(
+            self.request(Method::POST, "/api/hubbot/internal/connections/call")
+                .json(&serde_json::json!({
+                    "connection": connection,
+                    "tool": tool,
+                    "arguments": arguments,
+                    "offset": offset,
+                    "change": change,
+                })),
+            grant,
+        )
+        .await
+    }
+
+    /// A refusal comes back as `ok: false`. Errors are told without the
+    /// address, which names what was asked for.
+    async fn connection_answer(
+        &self,
+        request: RequestBuilder,
+        grant: &str,
+    ) -> Result<Value, BrokerError> {
+        let lost = |error: reqwest::Error| {
+            BrokerError::Transport(self.redact(&error.without_url().to_string()))
+        };
+        let response = request
+            .header("X-Connection-Grant", grant)
+            .timeout(CONNECTION_BROKER_TIMEOUT)
+            .send()
+            .await
+            .map_err(lost)?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "connection_request_failed".to_owned(),
+            });
+        }
+        let bytes = response.bytes().await.map_err(lost)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| BrokerError::Decode("connection_response_malformed".to_owned()))
     }
 
     /// List chat rooms, optionally filtering by room kind and search text.

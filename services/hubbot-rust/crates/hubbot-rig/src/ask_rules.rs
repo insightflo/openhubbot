@@ -432,6 +432,8 @@ mod tests {
             "register_host_agent",
             "add_host_cli_bot",
             "add_external_bot",
+            "read_connection",
+            "change_connection",
             "remove_peer",
             "update_peer",
             "update_peer_profile",

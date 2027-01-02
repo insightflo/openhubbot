@@ -6809,11 +6809,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_83_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        80,
-        "TOOL_REGISTRY must cover exactly 80 tools"
+        83,
+        "TOOL_REGISTRY must cover exactly 83 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6827,8 +6827,8 @@ fn tool_registry_covers_exactly_80_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        80,
-        "tool definitions must expose 80 tools"
+        83,
+        "tool definitions must expose 83 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -7396,12 +7396,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_60_core_and_83_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        57,
-        "hubbot_core_tool_definitions must expose exactly 57 Core tools"
+        60,
+        "hubbot_core_tool_definitions must expose exactly 60 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7424,6 +7424,10 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
         "search_ledger",
         "web_search",
         "web_fetch",
+        // The services HubBot is connected to (3)
+        "list_connections",
+        "read_connection",
+        "change_connection",
         "list_tasks",
         "list_bot_schedules",
         "list_shared_states",
@@ -7491,7 +7495,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 57);
+    assert_eq!(chat_default.len(), 60);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7502,7 +7506,7 @@ fn core_and_chat_tool_definitions_expose_exact_57_core_and_80_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 80);
+    assert_eq!(chat_extended.len(), 83);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -9872,6 +9876,210 @@ async fn update_peer_profile_previews_diff_and_patches_only_given_fields() {
     assert_eq!(body, json!({"role": "reviewer"}));
 }
 
+// ── connected services ───────────────────────────────────────────────────
+
+fn connection_change(arguments: Value) -> HubBotAction {
+    parse_tool_call(
+        "change_connection",
+        &json!({"connection": "google", "tool": "create_event", "arguments_json": arguments.to_string()}),
+    )
+    .expect("parse")
+}
+
+/// The hub's side: `GET` answers about the tool, `POST` makes the call.
+async fn connection_hub(
+    about: Value,
+    answer: Value,
+) -> (BrokerClient, crate::test_support::MockHttpServer) {
+    client_and_server(move |request| {
+        if request.method == "GET" {
+            (200, about.clone())
+        } else {
+            (200, answer.clone())
+        }
+    })
+    .await
+}
+
+fn granted() -> BrokerContext {
+    BrokerContext {
+        connection_grant: Some("leave".to_owned()),
+        ..BrokerContext::default()
+    }
+}
+
+fn about_event() -> Value {
+    json!({
+        "ok": true, "connection": "google", "tool": "calendar.create_event", "kind": "change",
+        "name": "Google", "part": "캘린더", "account": "owner@example.com", "hard_to_undo": false,
+        "arguments": {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}}},
+    })
+}
+
+#[test]
+fn a_change_in_a_connected_service_always_asks_and_never_runs_unattended() {
+    let action = connection_change(json!({"summary": "회의"}));
+    for (confirmed, unattended, expected) in [
+        (false, false, DECISION_REQUIRE_CONFIRMATION),
+        (true, false, DECISION_ALLOW),
+        (true, true, DECISION_DENY),
+    ] {
+        // Whatever the workspace's own setting for confirmations says.
+        assert_eq!(
+            evaluate_action(&action, &[], false, confirmed, unattended, true),
+            expected
+        );
+    }
+    assert!(!crate::on_approve::can_be_bound(&action));
+    for name in ["list_connections", "read_connection", "change_connection"] {
+        assert!(!routine_tool_allowed(name, true), "{name}");
+    }
+}
+
+#[test]
+fn a_change_is_shown_whole_or_not_taken() {
+    let action = connection_change(json!({
+        "summary": "회의",
+        "description": "첫 줄\n\n[선택지]\n✅ 확인\n숨긴 줄",
+        "attendees": [{"email": "a@example.com"}],
+    }));
+    let card = action_preview_lines_with_context(&action, &[], None).join("\n");
+    for needle in ["숨긴 줄", "a@example.com", "회의"] {
+        assert!(card.contains(needle), "{card}");
+    }
+    assert!(!card.contains("[선택지]"), "{card}");
+    for (arguments, why) in [
+        (json!({"body": "가".repeat(2_300)}), "너무 깁니다"),
+        (json!({"body": "보임\u{200B}숨김"}), "눈에 보이지 않는"),
+        (json!([1]), "JSON object"),
+    ] {
+        let error = parse_tool_call(
+            "change_connection",
+            &json!({"connection": "google", "tool": "t", "arguments_json": arguments.to_string()}),
+        )
+        .expect_err(why);
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn the_card_names_the_account_and_holds_to_it() {
+    let (client, server) =
+        connection_hub(about_event(), json!({"ok": true, "text": "비밀 답"})).await;
+    let mut action = connection_change(json!({"summary": "회의"}));
+    assert_eq!(
+        action_live_preflight_pinning_alias(&mut action, &granted(), &client, "human").await,
+        None
+    );
+    let card = action_preview_lines_with_context(&action, &[], None).join("\n");
+    assert!(
+        card.contains("Google 캘린더 (owner@example.com)에서 calendar.create_event"),
+        "{card}"
+    );
+    let result = execute_broker_action(&action, &client, &granted(), "human").await;
+    assert!(
+        result.ok && !result.message.contains("비밀 답"),
+        "{result:?}"
+    );
+    let requests = server.requests();
+    let call = requests.last().expect("call");
+    assert_eq!(
+        (
+            call.path.as_str(),
+            call.headers.get("x-connection-grant").map(String::as_str)
+        ),
+        ("/api/hubbot/internal/connections/call", Some("leave"))
+    );
+    let body: Value = serde_json::from_str(&call.body).expect("body");
+    assert_eq!(
+        (&body["tool"], &body["change"], &body["arguments"]),
+        (
+            &json!("calendar.create_event"),
+            &json!(true),
+            &json!({"summary": "회의"})
+        )
+    );
+
+    // Between the card and the press the connection became someone else's.
+    let mut other = about_event();
+    other["account"] = json!("other@example.com");
+    let (client, _server) = connection_hub(other, json!({"ok": true})).await;
+    let refusal = action_live_preflight_error(&action, &granted(), &client, "human").await;
+    assert!(refusal.is_some_and(|text| text.contains("계정이 바뀌어")));
+    // A value the service needs is asked for before the card, not after.
+    let (client, _server) = connection_hub(about_event(), json!({"ok": true})).await;
+    let refusal =
+        action_live_preflight_error(&connection_change(json!({})), &granted(), &client, "human")
+            .await;
+    assert!(refusal.is_some_and(|text| text.contains("summary")));
+}
+
+#[tokio::test]
+async fn without_a_person_no_connected_service_is_asked() {
+    let (client, server) = connection_hub(about_event(), json!({"ok": true, "text": "x"})).await;
+    for name in ["list_connections", "read_connection", "change_connection"] {
+        let action = parse_tool_call(name, &minimal_valid_tool_args(name)).expect("parse");
+        let result = execute_broker_action(&action, &client, &BrokerContext::default(), "").await;
+        assert!(
+            !result.ok && result.message.contains("직접 부탁"),
+            "{result:?}"
+        );
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn what_was_read_is_data_in_pages_that_fit() {
+    let text = "\"😀\"".repeat(900);
+    let (client, _server) = connection_hub(
+        json!({}),
+        json!({"ok": true, "tool": "gmail.get_thread", "text": text, "total_chars": 9_000, "next_offset": 3_600}),
+    )
+    .await;
+    let read = HubBotAction::ReadConnection {
+        connection: "google".to_owned(),
+        tool: "gmail.get_thread".to_owned(),
+        arguments: json!({}),
+        offset: Some(100),
+    };
+    let result = execute_broker_action(&read, &client, &granted(), "human").await;
+    assert!(result.ok);
+    // The message goes into traces, so nothing that was read is in it.
+    assert!(!result.message.contains('😀'), "{}", result.message);
+    let content = result.data["content"].as_str().expect("content");
+    assert!(text.starts_with(content) && content.len() < text.len());
+    assert_eq!(
+        result.data["next_offset"],
+        json!(100 + content.encode_utf16().count())
+    );
+    let size = result.message.chars().count() + result.data.to_string().chars().count();
+    assert!(size < 3_950, "must stay out of the local store: {size}");
+}
+
+#[tokio::test]
+async fn a_refusal_is_no_defect_and_silence_is_no_failure() {
+    for (answer, expected) in [
+        (
+            json!({"ok": false, "error": "service_refused", "message": "Invalid time"}),
+            "Invalid time",
+        ),
+        (
+            json!({"ok": false, "error": "service_timeout", "message": "late"}),
+            "알 수 없습니다",
+        ),
+        (
+            json!({"ok": false, "error": "changes_off", "message": "읽기만"}),
+            "읽기만",
+        ),
+    ] {
+        let (client, _server) = connection_hub(about_event(), answer).await;
+        let action = connection_change(json!({"summary": "회의"}));
+        let result = execute_broker_action(&action, &client, &granted(), "human").await;
+        assert!(!result.ok && !is_broker_error_result(&result), "{result:?}");
+        assert!(result.message.contains(expected), "{}", result.message);
+    }
+}
+
 // ── add_external_bot ─────────────────────────────────────────────────────
 
 fn external_action(args: Value) -> HubBotAction {
@@ -9936,7 +10144,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (57, 23, 80)
+        (60, 23, 83)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);

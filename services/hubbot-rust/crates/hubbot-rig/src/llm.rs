@@ -2830,7 +2830,7 @@ impl HubBotLlmClient {
     }
 }
 
-const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 13] = [
+const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 14] = [
     "list_peers",
     "list_tasks",
     "list_rooms",
@@ -2844,6 +2844,8 @@ const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 13] = [
     "update_bot_schedule_status",
     "todo_write",
     "read_spill",
+    // Nothing else tells the model that it may see the owner's mail at all.
+    "list_connections",
 ];
 
 enum DeferredFailure {
@@ -6859,7 +6861,7 @@ mod tests {
         .await;
         let client = deferred_client(base_url, false);
         let all_tools = crate::tools::hubbot_tool_definitions();
-        assert_eq!(all_tools.len(), 80);
+        assert_eq!(all_tools.len(), 83);
         let first = client
             .complete(
                 &[
@@ -6879,7 +6881,7 @@ mod tests {
             .filter(|tool| !crate::tools::is_read_only_inspection_tool(&tool.name))
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(narrowed.len(), 55);
+        assert_eq!(narrowed.len(), 56);
         assert!(
             !narrowed
                 .iter()

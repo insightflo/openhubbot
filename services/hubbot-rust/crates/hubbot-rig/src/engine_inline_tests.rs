@@ -734,6 +734,7 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         quoted_text: None,
         line_above: None,
         answered_text: None,
+        connection_grant: None,
         approval_decision: None,
         carried_on: None,
     }
@@ -5034,6 +5035,16 @@ fn read_only_tool_names_match_action_set() {
             offset: None,
         },
         HubBotAction::ReadOperatorManual { topic: None },
+        HubBotAction::ListConnections {
+            connection: None,
+            tool: None,
+        },
+        HubBotAction::ReadConnection {
+            connection: "google".to_owned(),
+            tool: "gmail.search_threads".to_owned(),
+            arguments: json!({}),
+            offset: None,
+        },
     ];
     for action in &read_actions {
         assert!(is_read_only_action(action), "{}", action.tool_name());
@@ -9443,7 +9454,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 80);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 83);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -9476,7 +9487,7 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "80-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "83-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
     assert_eq!(base.len(), 23, "routine base is exactly 23 tools");
@@ -12522,6 +12533,7 @@ include!("engine_watchdog_triage_tests.rs");
 include!("engine_resume_tests.rs");
 include!("engine_request_thread_tests.rs");
 include!("engine_files_tests.rs");
+include!("engine_connections_tests.rs");
 include!("engine_new_work_tests.rs");
 include!("engine_card_tests.rs");
 include!("engine_alone_tests.rs");

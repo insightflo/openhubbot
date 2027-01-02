@@ -659,6 +659,7 @@ pub fn tool_phase_label(tool_name: &str) -> String {
         "ask_bot_status" | "send_message_to_bot" => "타 봇 확인 요청".to_owned(),
         "share_files" => "파일 붙이기".to_owned(),
         "web_fetch" | "web_search" => "웹 자료 조회".to_owned(),
+        "list_connections" | "read_connection" => "연결된 서비스 조회".to_owned(),
         other => clean_fragment(other, 40),
     }
 }

@@ -33,7 +33,8 @@ const MAX_KEPT = 20;
 const MAX_KEPT_CHARS = 400_000;
 const PAGE_CHARS = 2_800;
 const MAX_ARGS_CHARS = 20_000;
-const MAX_SCHEMA_CHARS = 6_000;
+/** What HubBot is told at once; more would be written down on its side. */
+const MAX_SCHEMA_CHARS = 2_600;
 const LIST_CHARS = 3_000;
 const HOW = "연결된 서비스가 없습니다. 웹 대시보드의 허브봇 설정 '연결된 서비스'에서 대표가 직접 연결합니다.";
 const KEY = /^[\x21-\x7e]{8,4096}$/;
@@ -605,6 +606,10 @@ export function createConnectors(deps: ConnectorsDeps) {
           connection: one.id,
           tool: fullName(partsOf(one), part, tool.name),
           kind: isRead(one, tool) ? "read" : "change",
+          name: one.name,
+          part: part.label,
+          account: one.account,
+          hard_to_undo: tool.destructive,
           does: tool.description,
           arguments: tool.schema,
         };
@@ -656,36 +661,25 @@ export function createConnectors(deps: ConnectorsDeps) {
       if (text === undefined) {
         const result = await withToken(one, async (bearer) => await mcp.callTool(part.url, bearer, part.era, tool.name, args as Record<string, unknown>));
         patch(one.id, { used_at: new Date(now()).toISOString() });
-        text = resultText(result).slice(0, MAX_KEPT_CHARS);
+        if (!read) forget(one.id);
+        text = resultText(result).slice(0, MAX_KEPT_CHARS).toWellFormed();
         if (result.isError === true) throw new ConnectorError(422, "service_refused", cut(flat(text), 600) || "서비스가 거절했습니다.");
         if (read && text.length > PAGE_CHARS) {
           while (kept.size >= MAX_KEPT) kept.delete(kept.keys().next().value!);
           kept.set(key, { text, at: now() });
         }
       }
-      const page = text.slice(offset, offset + PAGE_CHARS);
+      let end = Math.min(offset + PAGE_CHARS, text.length);
+      // Never through the middle of an emoji.
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end -= 1;
+      const page = text.slice(offset, end).toWellFormed();
       return {
         connection: one.id,
         name: one.name,
         tool: fullName(partsOf(one), part, tool.name),
         text: page,
         total_chars: text.length,
-        ...(offset + page.length < text.length ? { next_offset: offset + page.length } : {}),
-      };
-    },
-
-    /** For the card: what exactly would be done, and with which account. */
-    about(connection: unknown, toolName: unknown): Record<string, unknown> {
-      const one = mustHave(connection);
-      const { part, tool } = pick(one, toolName);
-      return {
-        connection: one.id,
-        name: one.name,
-        part: part.label,
-        account: one.account,
-        tool: fullName(partsOf(one), part, tool.name),
-        kind: isRead(one, tool) ? "read" : "change",
-        destructive: tool.destructive,
+        ...(end < text.length ? { next_offset: end } : {}),
       };
     },
   };
