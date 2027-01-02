@@ -361,8 +361,9 @@ class PutOffSlotTests(CarryOnCase):
         # Put aside before its time came, with the time left as it was.
         no_time = self.slot(self.task("새 시각 없이 미룸"), "deferred", ago(minutes=9), ago(hours=20))
         finished = self.task("끝난 업무")
-        kept = self.slot(finished, "deferred", ago(minutes=9), ago(hours=20), moved_from=was)
+        kept = self.slot(finished, "deferred", ago(minutes=9), ago(hours=20))
         self.sqlite_exec("UPDATE tasks SET status = 'done' WHERE id = ?", (finished,))
+        self.sqlite_exec("UPDATE bot_schedules SET deferred_from = ? WHERE id = ?", (was, kept))
         due = self.slot(self.task("때가 됨"), "deferred", ago(minutes=5), ago(hours=20), moved_from=was)
         _wait_for(lambda: self.state(due) == ("pending", 1), description="the wake-up")
         self.assertEqual([self.state(slot)[0] for slot in (later, no_time, kept)], ["deferred"] * 3)
