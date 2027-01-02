@@ -1848,10 +1848,17 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     }
   }
 
-  /** Somebody else could not get this task moving: it is read in one of the next looks. False while it is not on the list. */
+  /**
+   * Somebody else could not get this task moving: it is read in one of the next
+   * looks, also when it was taken for settled. True only when it stands on the
+   * list with that date. What a person is asked about is not taken back.
+   */
   function lookSoon(taskId: number): boolean {
-    db.run("UPDATE org_review_cases SET next_at = ? WHERE key = ? AND state IN ('fine', 'waiting', 'problem')", [iso(Date.now()), `task:${taskId}`]);
-    return db.query("SELECT 1 FROM org_review_cases WHERE key = ?").get(`task:${taskId}`) !== null;
+    return db.run(
+      `UPDATE org_review_cases SET next_at = ?, state = CASE WHEN state = 'closed' THEN 'fixed' ELSE state END
+        WHERE key = ? AND state IN ('fine', 'waiting', 'problem', 'fixed', 'closed')`,
+      [iso(Date.now()), `task:${taskId}`],
+    ).changes > 0;
   }
 
   /** True when this message is one of this review's questions to that bot. */

@@ -63,7 +63,7 @@ class CarryOnCase(OrgReviewCase):
         return json.loads(self.sqlite_all("SELECT left_json FROM carry_on_rounds ORDER BY id DESC LIMIT 1")[0][0])
 
     def ask(self, task_id: int) -> dict[str, Any] | None:
-        columns = ["bot_id", "tries", "message_id", "answered", "passed_at", "incident"]
+        columns = ["bot_id", "tries", "message_id", "answered", "told_at", "passed_at", "incident"]
         rows = self.sqlite_all(f"SELECT {', '.join(columns)} FROM carry_on_asks WHERE task_id = ?", (task_id,))
         return dict(zip(columns, rows[0])) if rows else None
 
@@ -73,6 +73,13 @@ class CarryOnCase(OrgReviewCase):
             # Written down before it is sent: the number comes a moment later.
             return row if row and row["tries"] == tries and row["message_id"] else None
         return _wait_for(found, description=f"ask {tries} about #{task_id}")
+
+    def case(self, task_id: int, state: str, summary: str = "") -> None:
+        """What the organization review has on its list about a task."""
+        self.sqlite_exec("INSERT OR REPLACE INTO org_review_cases (key, area, state, summary) VALUES (?, 'owner', ?, ?)", (f"task:{task_id}", state, summary))
+
+    def cases(self) -> list[tuple[Any, ...]]:
+        return self.sqlite_all("SELECT key, state, next_at != '' FROM org_review_cases ORDER BY key")
 
     def hours_pass(self, hours: float = 2) -> None:
         """Everything said so far was said that long ago."""
@@ -154,7 +161,7 @@ class StoppedWorkTests(CarryOnCase):
         # Not on the review's list yet, or the hub stopped before it was: tried again, never forgotten.
         passed = lambda: self.sqlite_all("SELECT task_id FROM carry_on_absent WHERE passed_at != ''")
         self.assertEqual(passed(), [])
-        self.sqlite_exec("INSERT OR REPLACE INTO org_review_cases (key, area, state, summary) VALUES (?, 'owner', 'problem', '대신 맡을 봇을 못 찾음')", (f"task:{first}",))
+        self.case(first, "problem", "대신 맡을 봇을 못 찾음")
         _wait_for(lambda: passed() == [(first,)], description="the review to have it")
         self.assertNotEqual(self.sqlite_all("SELECT next_at FROM org_review_cases"), [("",)])
         self.sqlite_exec("UPDATE carry_on_absent SET seen_at = ?", (ago(hours=21),))
@@ -338,7 +345,7 @@ class AnswerTests(CarryOnCase):
         for tries in (1, 2, 3):
             self.wait_ask(task_id, tries)
             self.hours_pass()
-        row = _wait_for(lambda: (lambda one: one if one and one["passed_at"] else None)(self.ask(task_id)), description="passed on")
+        row = _wait_for(lambda: (lambda one: one if one and one["told_at"] else None)(self.ask(task_id)), description="passed on")
         self.assertEqual(row["incident"], "")
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM hub_open_incidents"), [(0,)])
 
@@ -350,13 +357,43 @@ class AnswerTests(CarryOnCase):
             self.answer(row["message_id"], "확인하겠습니다")
             _wait_for(lambda: (self.ask(task_id) or {}).get("answered"), description="the answer")
             self.hours_pass()
-        _wait_for(lambda: (self.ask(task_id) or {}).get("passed_at"), description="passed on")
+        _wait_for(lambda: (self.ask(task_id) or {}).get("told_at"), description="passed on")
         self.after_rounds()
         self.assertEqual(len(self.told()), 3)
         [(kind, title, summary)] = self.briefing()
         self.assertEqual((kind, title), ("digest", f"이어서 진행되지 않는 업무 #{task_id}"))
         self.assertIn("확인하겠습니다", summary)
         self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM hub_open_incidents"), [(0,)])
+
+    def test_a_hand_over_counts_once_the_review_has_it(self) -> None:
+        unknown, settled = self.task("점검이 모르는 일"), self.task("점검이 닫은 일")
+        self.case(settled, "closed")
+        self.begin()
+        for tries in (1, 2, 3):
+            row = self.wait_ask(unknown, tries)
+            self.answer(row["message_id"], "확인하겠습니다")
+            _wait_for(lambda: self.ask(unknown)["answered"] and self.ask(settled)["answered"], description="the answer")
+            self.hours_pass()
+        # What was settled is on the list again, with a date. What is not on it stays with us.
+        _wait_for(lambda: self.ask(settled)["passed_at"] and self.ask(unknown)["told_at"], description="one hand-over")
+        self.after_rounds()
+        self.assertEqual(self.cases(), [(f"task:{settled}", "fixed", 1)])
+        self.assertEqual(self.ask(unknown)["passed_at"], "")
+        self.assertEqual((len(self.told()), len(self.briefing())), (3, 2), "tried again in silence")
+        self.case(unknown, "fine")
+        _wait_for(lambda: self.ask(unknown)["passed_at"], description="the other hand-over")
+        self.assertIn((f"task:{unknown}", "fine", 1), self.cases())
+        self.assertEqual(len(self.briefing()), 2)
+
+    def test_what_a_person_is_asked_about_is_not_taken_back(self) -> None:
+        first, second = self.task("첫 일"), self.task("여쭙는 일")
+        self.begin()
+        row = self.wait_ask(second)
+        self.case(second, "person")
+        self.answer(row["message_id"], f"#{first}: 남은 일 없음\n#{second}: 남은 일 없음")
+        _wait_for(lambda: self.log(first), description="the answer")
+        self.after_rounds()
+        self.assertEqual(self.cases(), [(f"task:{second}", "person", 0)])
 
     def test_silence_is_one_incident_that_closes_when_the_work_moves(self) -> None:
         task_id = self.task()
@@ -400,10 +437,10 @@ class AnswerTests(CarryOnCase):
         task_id = self.task()
         self.begin()
         self.wait_ask(task_id)
-        self.sqlite_exec("UPDATE carry_on_asks SET tries = 3, answered = 1, passed_at = ?", (ago(hours=25),))
+        self.sqlite_exec("UPDATE carry_on_asks SET tries = 3, answered = 1, told_at = ?1, passed_at = ?1", (ago(hours=25),))
         self.hours_pass()
         _wait_for(lambda: len(self.told()) == 2, description="a new start")
-        self.assertEqual(self.wait_ask(task_id)["passed_at"], "")
+        self.assertEqual(self.wait_ask(task_id)["told_at"], "")
 
 
 class WordTests(unittest.TestCase):

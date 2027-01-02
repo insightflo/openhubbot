@@ -79,7 +79,7 @@ export interface CarryOnDeps {
   noteAnswer: (taskId: number, botId: string, text: string, at: string) => void;
   /** The owner says nothing is left: somebody who can judge looks at it. */
   checkFinished: (taskId: number) => void;
-  /** The organization review reads the task next, and not hours from now. True once it has the task on its list. */
+  /** The organization review reads the task next, and not hours from now. True once it stands on its list with that date. */
   passOn: (taskId: number) => boolean;
   /** Posts or clears one incident line. For a bot that says nothing at all. False when alerts are off. */
   setIncident: (target: string, detail: string, open: boolean) => boolean;
@@ -93,7 +93,7 @@ export type Standing = "scheduled" | "held" | "person" | "looked_after" | "no_bo
 
 interface TaskRow { id: number; title: string; status: string; priority: string | null; assignees_json: string; updates_json: string; room_id: string | null; created_at: string; due_at: string | null }
 interface SlotRow { id: number; task_id: number; bot_id: string; title: string; scheduled_at: string; status: string; last_wakeup_skip_reason: string | null; updated_at: string; updated_by: string | null }
-interface AskRow { task_id: number; bot_id: string; tries: number; first_asked_at: string; asked_at: string; message_id: number; seen_id: number; answered: number; passed_at: string; incident: string; send_key: string; stale: number }
+interface AskRow { task_id: number; bot_id: string; tries: number; first_asked_at: string; asked_at: string; message_id: number; seen_id: number; answered: number; told_at: string; passed_at: string; incident: string; send_key: string; stale: number }
 
 type Stopped = { task: TaskRow; bot: CarryOnBot; why: string; lastWord: string; ask: AskRow | null };
 /** Stopped work whose bot is not there to be told. */
@@ -148,6 +148,7 @@ export function ensureCarryOnSchema(db: Database): void {
     message_id INTEGER NOT NULL DEFAULT 0,
     seen_id INTEGER NOT NULL DEFAULT 0,
     answered INTEGER NOT NULL DEFAULT 0,
+    told_at TEXT NOT NULL DEFAULT '',
     passed_at TEXT NOT NULL DEFAULT '',
     incident TEXT NOT NULL DEFAULT '',
     send_key TEXT NOT NULL DEFAULT '',
@@ -382,19 +383,17 @@ export function createCarryOnModule(deps: CarryOnDeps) {
     }
   }
 
-  /** Asked often enough: others take over, and a person hears of it once. */
-  function passOn({ task, bot, ask }: Stopped, nowMs: number): void {
-    const now = iso(nowMs);
+  /** A person hears once that asking did not help: at once of a silent bot, in the daily briefing of the rest. */
+  function tell({ task, bot, ask }: Stopped, nowMs: number): void {
     let incident = ask!.incident;
     if (!ask!.answered) {
       const target = `업무 #${task.id} 멈춤`;
       const back = (db.query("SELECT text FROM messages WHERE from_id = ? AND reply_to_id = ? ORDER BY id DESC LIMIT 1").get(bot.id, ask!.message_id) as { text: string } | null)?.text ?? "";
       const silence = FAILED_TURN.test(back) ? `오류만 돌아옵니다(${text(back, 120)})` : "답이 없습니다";
+      const open = new Set((db.query("SELECT title FROM hub_open_incidents WHERE state = 'open'").all() as Array<{ title: string }>).map((row) => row.title));
       // The wake-up may have rung for the same silence already.
-      const rung = db.query(
-        `SELECT 1 FROM hub_open_incidents WHERE state = 'open' AND (title = ? OR title IN (SELECT '일정 #' || id || ' 멈춤' FROM bot_schedules WHERE task_id = ? AND status != 'done'))`,
-      ).get(target, task.id);
-      if (!incident && !rung && deps.setIncident(target, `${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 ${silence}: ${text(task.title, 80)}`, true)) incident = target;
+      const rung = (db.query("SELECT id FROM bot_schedules WHERE task_id = ? AND status != 'done'").all(task.id) as Array<{ id: number }>).some((slot) => open.has(`일정 #${slot.id} 멈춤`));
+      if (open.has(target) || (!incident && !rung && deps.setIncident(target, `${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 ${silence}: ${text(task.title, 80)}`, true))) incident = target;
     } else {
       const said = (parseList(task.updates_json) as Array<{ by?: string; text?: string }>).filter((entry) => entry.by === bot.id && entry.text).at(-1)?.text;
       deps.queueBriefing({
@@ -402,9 +401,15 @@ export function createCarryOnModule(deps: CarryOnDeps) {
         summary: clip(`${text(task.title, 80)}: ${bot.name}에게 ${ask!.tries}번 이어서 해 달라고 했지만 다음 단계가 잡히지 않았습니다.${said ? ` 마지막 답: ${text(said, 110)}` : ""}`, 260),
       });
     }
-    // Noted last: should the hub stop on the way, all of this is done again, and none of it twice.
-    deps.passOn(task.id);
-    db.run("UPDATE carry_on_asks SET passed_at = ?, incident = ? WHERE task_id = ?", [now, incident, task.id]);
+    db.run("UPDATE carry_on_asks SET told_at = ?, incident = ? WHERE task_id = ?", [iso(nowMs), incident, task.id]);
+  }
+
+  /** Asked often enough: the review takes over. It counts once the review has it. Until then it is tried again each round. */
+  function passOn(item: Stopped, nowMs: number): boolean {
+    if (!item.ask!.told_at) tell(item, nowMs);
+    if (!deps.passOn(item.task.id)) return false;
+    db.run("UPDATE carry_on_asks SET passed_at = ? WHERE task_id = ?", [iso(nowMs), item.task.id]);
+    return true;
   }
 
   /** The silent bot said something about this very task, or moved a slot of it itself. */
@@ -438,10 +443,10 @@ export function createCarryOnModule(deps: CarryOnDeps) {
         db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [ask.task_id]);
         continue;
       }
-      if (ask.passed_at === "" || Date.parse(ask.passed_at) > nowMs - PASSED_MS) continue;
+      if (ask.told_at === "" || Date.parse(ask.told_at) > nowMs - PASSED_MS) continue;
       if (!ask.incident) db.run("DELETE FROM carry_on_asks WHERE task_id = ?", [ask.task_id]);
       // The incident still stands. Only the count starts again.
-      else db.run("UPDATE carry_on_asks SET tries = 0, passed_at = '', first_asked_at = '', answered = 0 WHERE task_id = ?", [ask.task_id]);
+      else db.run("UPDATE carry_on_asks SET tries = 0, told_at = '', passed_at = '', first_asked_at = '', answered = 0 WHERE task_id = ?", [ask.task_id]);
     }
   }
 
@@ -508,8 +513,7 @@ export function createCarryOnModule(deps: CarryOnDeps) {
       item.ask = askOf(item.task.id);
       if (item.ask?.passed_at || (item.ask && Date.parse(item.ask.asked_at) > nowMs - settings.againMs)) continue;
       if (item.ask && item.ask.tries >= MAX_TRIES) {
-        passOn(item, nowMs);
-        passed += 1;
+        if (passOn(item, nowMs)) passed += 1;
         continue;
       }
       const list = perBot.get(item.bot.id) ?? [];
