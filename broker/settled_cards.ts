@@ -19,6 +19,7 @@
 import type { Database } from "bun:sqlite";
 import { ruleOf } from "./approval_rules";
 import { answerOf } from "./approval_merge";
+import { ensureOutsideWordsSchema } from "./outside_words";
 
 /** As `CARD_LIFETIME_MS` in `pending_cards.rs`: a card can be pressed this long. */
 const CARD_LIFETIME_MS = 24 * 60 * 60_000;
@@ -64,6 +65,8 @@ export interface CardMessage {
   from_id: string;
   text: string;
   sent_at: string;
+  /** Of a message that holds what was read elsewhere: the card it shows, or null. Its words find none. */
+  card?: string | null;
 }
 
 export interface SettledCardsDeps {
@@ -75,6 +78,7 @@ export interface SettledCardsDeps {
 }
 
 export function ensureSettledCardsSchema(db: Database): void {
+  ensureOutsideWordsSchema(db);
   db.run(`
     CREATE TABLE IF NOT EXISTS hubbot_card_states (
       card_id TEXT PRIMARY KEY,
@@ -111,7 +115,8 @@ export function createSettledCards(deps: SettledCardsDeps) {
       const answeredAt = Number.isFinite(card.answered_at_ms) && card.answered_at_ms !== null ? Number(card.answered_at_ms) : null;
       const known = db.query("SELECT * FROM hubbot_card_states WHERE card_id = ?").get(id) as StateRow | null;
       const place = placeOf(card);
-      const messageId = known?.message_id ?? (place ? findMessage(place) : null);
+      const outside = db.query("SELECT message_id FROM hubbot_outside_words WHERE card = ?").get(id) as { message_id: number } | null;
+      const messageId = known?.message_id ?? outside?.message_id ?? (place ? findMessage(place) : null);
       // A message that is not there yet is found when it is shown (`cardLine`).
       const unplaced = messageId === null && place ? JSON.stringify(place) : null;
       db.run(
@@ -142,10 +147,15 @@ export function createSettledCards(deps: SettledCardsDeps) {
     return rows.find((row) => shows(body(row.text), card.text))?.id ?? null;
   }
 
+  /** HubBot says that this message shows its card. Nothing has to be found by its words. */
+  function place(cardId: string, messageId: number): void {
+    db.run("UPDATE hubbot_card_states SET message_id = ?, unplaced_json = NULL WHERE card_id = ?", [messageId, cardId]);
+  }
+
   /** The state of the card this message shows, also when the card was answered before its message was stored. */
   function stateOf(message: CardMessage): StateRow | null {
     const placed = db.query("SELECT * FROM hubbot_card_states WHERE message_id = ?").get(message.id) as StateRow | null;
-    if (placed) return placed;
+    if (placed || message.card !== undefined) return placed;
     const rows = db.query("SELECT * FROM hubbot_card_states WHERE unplaced_json IS NOT NULL ORDER BY json_extract(unplaced_json, '$.created_at_ms'), rowid").all() as
       Array<StateRow & { unplaced_json: string }>;
     const [shown, sentAt] = [body(message.text), Date.parse(message.sent_at)];
@@ -196,7 +206,7 @@ export function createSettledCards(deps: SettledCardsDeps) {
   }
 
   function cardLine(message: CardMessage): string | null {
-    if (message.from_id !== deps.hubBotId || !isCard(message.text)) return null;
+    if (message.from_id !== deps.hubBotId || message.card === null || !isCard(message.text)) return null;
     const row = stateOf(message);
     if (row && row.state !== "open") return stateLine(row);
     const sentAt = Date.parse(message.sent_at);
@@ -235,7 +245,7 @@ export function createSettledCards(deps: SettledCardsDeps) {
     return `${part("month")}월 ${part("day")}일 ${part("hour")}:${part("minute")}`;
   }
 
-  return { tell, view };
+  return { tell, place, view };
 }
 
 function placeOf(card: Record<string, unknown>): Unplaced | null {

@@ -47,6 +47,7 @@ pub(crate) fn can_be_bound(action: &HubBotAction) -> bool {
         HubBotAction::CreateCustomSkill { .. }
             | HubBotAction::UpdateCustomSkill { .. }
             | HubBotAction::UpdateOperatorManualNote { .. }
+            | HubBotAction::ChangeConnection { .. }
     )
 }
 

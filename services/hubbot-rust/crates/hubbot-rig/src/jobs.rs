@@ -1111,7 +1111,14 @@ pub struct HubBotJobReport {
     pub batch_id: Option<String>,
     pub jobs: Vec<HubBotJobRecord>,
     pub text: String,
+    /// `text` holds what was read from a connected service. `jobs` never does.
+    pub read_outside: bool,
+    /// The card that `text` shows, where the turn ended in one.
+    pub card: Option<String>,
 }
+
+/// Kept in place of a result that holds what was read from a connected service.
+pub(crate) const READ_OUTSIDE_RESULT: &str = "연결된 서비스에서 읽은 내용을 담은 답이라 여기에는 남기지 않았습니다. 대화방에는 그대로 올렸습니다.";
 
 /// Result produced by a job executor: a concise user-visible summary or an
 /// operator-safe failure string. This legacy shape is deliberately preserved
@@ -1124,6 +1131,11 @@ pub struct JobExecutionOutcome {
     pub result: JobExecutionResult,
     pub receipt: Option<UsageReceipt>,
     pub trace: Option<TurnTrace>,
+    /// The result holds what was read from a connected service: the person
+    /// gets it, and the job's record does not.
+    pub read_outside: bool,
+    /// The card the result shows, where the turn ended in one.
+    pub card: Option<String>,
 }
 
 impl JobExecutionOutcome {
@@ -1132,6 +1144,8 @@ impl JobExecutionOutcome {
             result,
             receipt: None,
             trace: None,
+            read_outside: false,
+            card: None,
         }
     }
 }
@@ -1356,17 +1370,31 @@ impl PoolInner {
             .lock_running()
             .get(&id)
             .is_some_and(|running| running.cancellation.is_cancelled());
+        let JobExecutionOutcome {
+            mut result,
+            receipt,
+            trace,
+            read_outside,
+            card,
+        } = outcome;
+        let words = match &mut result {
+            Ok(summary) if read_outside => Some((
+                std::mem::replace(summary, READ_OUTSIDE_RESULT.to_owned()),
+                card,
+            )),
+            _ => None,
+        };
         let terminal = if token_cancelled {
             TerminalOutcome::Cancelled {
                 reason: "job cancelled".to_owned(),
             }
         } else {
-            match outcome.result {
+            match result {
                 Ok(summary) => TerminalOutcome::Completed { summary },
                 Err(error) => TerminalOutcome::Failed { error },
             }
         };
-        if let Err(error) = self.settle_job(id, terminal, outcome.receipt, outcome.trace) {
+        if let Err(error) = self.settle_job(id, terminal, receipt, trace, words) {
             tracing::error!(job_id = id, error = %error, "failed to settle HubBot job");
         }
     }
@@ -1414,6 +1442,8 @@ impl PoolInner {
         terminal: TerminalOutcome,
         receipt: Option<UsageReceipt>,
         trace: Option<TurnTrace>,
+        // The result in full and the card it shows, when the record may not hold them.
+        words: Option<(String, Option<String>)>,
     ) -> Result<bool, JobsError> {
         let now = Utc::now();
         {
@@ -1657,7 +1687,18 @@ impl PoolInner {
         self.job_state_changed.notify_waiters();
 
         let record = self.require_job(id)?;
-        if let Some(report) = self.report_for_terminal(&record)? {
+        if let Some(mut report) = self.report_for_terminal(&record)? {
+            if record.result_summary.as_deref() == Some(READ_OUTSIDE_RESULT)
+                && report.batch_id.is_none()
+                && let Some((words, card)) = words
+            {
+                report.text = format_single_job_report(&HubBotJobRecord {
+                    result_summary: Some(words),
+                    ..record
+                });
+                report.read_outside = true;
+                report.card = card;
+            }
             self.emit_or_defer(report);
         }
         self.pump_queue();
@@ -1682,6 +1723,8 @@ impl PoolInner {
                 batch_id: None,
                 jobs: vec![record.clone()],
                 text: format_single_job_report(record),
+                read_outside: false,
+                card: None,
             }));
         };
         let jobs = {
@@ -1704,6 +1747,8 @@ impl PoolInner {
             batch_id: Some(batch_id.clone()),
             text: format_batch_jobs_report(&batch_id, &jobs),
             jobs,
+            read_outside: false,
+            card: None,
         }))
     }
 
@@ -2337,8 +2382,13 @@ impl WorkSessionPool {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .or(current.result_summary);
-        self.inner
-            .settle_job(id, TerminalOutcome::ForceCompleted { summary }, None, None)?;
+        self.inner.settle_job(
+            id,
+            TerminalOutcome::ForceCompleted { summary },
+            None,
+            None,
+            None,
+        )?;
         self.inner.require_job(id)
     }
 
@@ -2665,7 +2715,7 @@ impl WorkSessionPool {
             .unwrap_or("cancelled by operator")
             .to_owned();
         self.inner
-            .settle_job(id, TerminalOutcome::Cancelled { reason }, None, None)?;
+            .settle_job(id, TerminalOutcome::Cancelled { reason }, None, None, None)?;
         self.inner.require_job(id)
     }
 
@@ -9228,6 +9278,8 @@ mod tests {
                             result: Ok("completed".to_owned()),
                             receipt: Some(receipt),
                             trace: Some(trace),
+                            read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -9244,6 +9296,8 @@ mod tests {
                             result: Err("failed after one billed round".to_owned()),
                             receipt: Some(receipt),
                             trace: Some(trace),
+                            read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -9500,6 +9554,8 @@ mod tests {
                             result: Ok("completed".to_owned()),
                             receipt: Some(receipt),
                             trace: None,
+                            read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -9520,6 +9576,8 @@ mod tests {
                             result: Err("failed after one billed round".to_owned()),
                             receipt: Some(receipt),
                             trace: None,
+                            read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -10512,6 +10570,8 @@ mod tests {
                                 cached_tokens: None,
                             }),
                             trace: None,
+                            read_outside: false,
+                            card: None,
                         }
                     }
                 },
@@ -10575,6 +10635,8 @@ mod tests {
                             cached_tokens: None,
                         }),
                         trace: None,
+                        read_outside: false,
+                        card: None,
                     }
                 }
             },

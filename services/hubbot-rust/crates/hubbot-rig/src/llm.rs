@@ -581,6 +581,19 @@ pub struct TurnTrace {
 impl TurnTrace {
     /// Current wire shape version.
     pub const VERSION: u8 = 1;
+
+    /// Leave what was done and how long it took, and none of the words. For a
+    /// turn that read from a connected service.
+    pub(crate) fn drop_words(&mut self) {
+        for span in &mut self.spans {
+            span.summary.clear();
+            span.detail = None;
+            span.purpose = None;
+            span.reason = None;
+            span.subtask_title = None;
+        }
+        self.split_reason = None;
+    }
 }
 
 /// Char-safe clip that never slices a UTF-8 multi-byte sequence.
@@ -2830,7 +2843,7 @@ impl HubBotLlmClient {
     }
 }
 
-const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 13] = [
+const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 14] = [
     "list_peers",
     "list_tasks",
     "list_rooms",
@@ -2844,6 +2857,8 @@ const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 13] = [
     "update_bot_schedule_status",
     "todo_write",
     "read_spill",
+    // Nothing else tells the model that it may see the owner's mail at all.
+    "list_connections",
 ];
 
 enum DeferredFailure {
@@ -6859,7 +6874,7 @@ mod tests {
         .await;
         let client = deferred_client(base_url, false);
         let all_tools = crate::tools::hubbot_tool_definitions();
-        assert_eq!(all_tools.len(), 81);
+        assert_eq!(all_tools.len(), 84);
         let first = client
             .complete(
                 &[
@@ -6879,7 +6894,7 @@ mod tests {
             .filter(|tool| !crate::tools::is_read_only_inspection_tool(&tool.name))
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(narrowed.len(), 55);
+        assert_eq!(narrowed.len(), 56);
         assert!(
             !narrowed
                 .iter()
@@ -6910,8 +6925,8 @@ mod tests {
             serde_json::from_str(&requests[1].body).expect("narrowed request json");
         assert_eq!(
             followup_body["tools"].as_array().expect("tools").len(),
-            56,
-            "55 narrowed tools plus the server-side search tool"
+            57,
+            "56 narrowed tools plus the server-side search tool"
         );
         let mut references = Vec::new();
         assert!(collect_tool_reference_names(

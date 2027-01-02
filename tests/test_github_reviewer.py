@@ -276,34 +276,39 @@ class GitHubReviewerTest(HubBotOpsTestCase):
         self.assertFalse(self.web("GET", "/api/github-reviewer")[1]["connected"])
 
 
+def cloudflare_access(keys: Path) -> dict[str, str]:
+    """A hub's settings behind a Cloudflare Access whose key lies in `keys`."""
+    subprocess.run(["openssl", "genrsa", "-out", "cf.pem", "2048"], cwd=keys, check=True, capture_output=True)
+    modulus = subprocess.run(["openssl", "rsa", "-in", "cf.pem", "-noout", "-modulus"], cwd=keys, check=True, capture_output=True, text=True).stdout
+    number = base64.urlsafe_b64encode(bytes.fromhex(modulus.strip().split("=")[1])).decode().rstrip("=")
+    (keys / "jwks.json").write_text(json.dumps({"keys": [{"kid": "k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": number, "e": "AQAB"}]}))
+    return {
+        "CLAUDE_PEERS_CF_ACCESS_TEAM_DOMAIN": "https://127.0.0.1:1", "CLAUDE_PEERS_CF_ACCESS_AUD": "aud",
+        "CLAUDE_PEERS_CF_ACCESS_JWKS_FILE": str(keys / "jwks.json")}
+
+
+def passport(keys: Path, **who: str) -> str:
+    part = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+    body = f"{part({'alg': 'RS256', 'kid': 'k'})}.{part({'iss': 'https://127.0.0.1:1', 'aud': ['aud'], 'exp': 4_000_000_000, **who})}"
+    signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "cf.pem"], cwd=keys, input=body.encode(), check=True, capture_output=True).stdout
+    return f"{body}.{base64.urlsafe_b64encode(signature).decode().rstrip('=')}"
+
+
 @unittest.skipUnless(shutil.which("openssl"), "openssl is required")
 class BehindCloudflareAccessTest(GitHubReviewerTest):
     """There the owner is who signed in by e-mail. A web session made with the hub token is not enough."""
 
     def setUp(self) -> None:
-        keys = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, keys)
-        subprocess.run(["openssl", "genrsa", "-out", "cf.pem", "2048"], cwd=keys, check=True, capture_output=True)
-        modulus = subprocess.run(["openssl", "rsa", "-in", "cf.pem", "-noout", "-modulus"], cwd=keys, check=True, capture_output=True, text=True).stdout
-        number = base64.urlsafe_b64encode(bytes.fromhex(modulus.strip().split("=")[1])).decode().rstrip("=")
-        (keys / "jwks.json").write_text(json.dumps({"keys": [{"kid": "k", "kty": "RSA", "alg": "RS256", "use": "sig", "n": number, "e": "AQAB"}]}))
-        self.keys = keys
-        self.cf = {
-            "CLAUDE_PEERS_CF_ACCESS_TEAM_DOMAIN": "https://127.0.0.1:1", "CLAUDE_PEERS_CF_ACCESS_AUD": "aud",
-            "CLAUDE_PEERS_CF_ACCESS_JWKS_FILE": str(keys / "jwks.json")}
+        self.keys = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.keys)
+        self.cf = cloudflare_access(self.keys)
         super().setUp()
 
     def signed_in(self) -> str:
-        return self.extra if hasattr(self, "extra") else f"; CF_Authorization={self.passport(email='owner@example.com')}"
-
-    def passport(self, **who: str) -> str:
-        part = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-        body = f"{part({'alg': 'RS256', 'kid': 'k'})}.{part({'iss': 'https://127.0.0.1:1', 'aud': ['aud'], 'exp': 4_000_000_000, **who})}"
-        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "cf.pem"], cwd=self.keys, input=body.encode(), check=True, capture_output=True).stdout
-        return f"{body}.{base64.urlsafe_b64encode(signature).decode().rstrip('=')}"
+        return self.extra if hasattr(self, "extra") else f"; CF_Authorization={passport(self.keys, email='owner@example.com')}"
 
     def test_a_session_from_the_hub_token_is_not_the_owner(self) -> None:
-        for who in ("", f"; CF_Authorization={self.passport(common_name='a-script')}"):
+        for who in ("", f"; CF_Authorization={passport(self.keys, common_name='a-script')}"):
             self.extra = who
             self.assertEqual(self.web("POST", "/api/github-reviewer/start", {"reviewers": [self.reviewer]})[1]["error"], "human_only")
 

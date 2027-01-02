@@ -732,8 +732,12 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         history: Vec::new(),
         scope_room_id: None,
         quoted_text: None,
+        quoted_card: None,
         line_above: None,
+        card_above: None,
         answered_text: None,
+        connection_grant: None,
+        agrees_after_reading: false,
         approval_decision: None,
         carried_on: None,
     }
@@ -5047,6 +5051,16 @@ fn read_only_tool_names_match_action_set() {
             offset: None,
         },
         HubBotAction::ReadOperatorManual { topic: None },
+        HubBotAction::ListConnections {
+            connection: None,
+            tool: None,
+        },
+        HubBotAction::ReadConnection {
+            connection: "google".to_owned(),
+            tool: "gmail.search_threads".to_owned(),
+            arguments: json!({}),
+            offset: None,
+        },
     ];
     for action in &read_actions {
         assert!(is_read_only_action(action), "{}", action.tool_name());
@@ -9456,7 +9470,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 81);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 84);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -9489,7 +9503,7 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "81-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "84-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
     assert_eq!(base.len(), 23, "routine base is exactly 23 tools");
@@ -12256,7 +12270,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_58_core_by_default_and_81_when_extended() {
+async fn foreground_and_background_turns_advertise_61_core_by_default_and_84_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -12272,7 +12286,7 @@ async fn foreground_and_background_turns_advertise_58_core_by_default_and_81_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 58_usize), (true, 81_usize)] {
+    for (extended, expected_count) in [(false, 61_usize), (true, 84_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
@@ -12535,6 +12549,7 @@ include!("engine_watchdog_triage_tests.rs");
 include!("engine_resume_tests.rs");
 include!("engine_request_thread_tests.rs");
 include!("engine_files_tests.rs");
+include!("engine_connections_tests.rs");
 include!("engine_new_work_tests.rs");
 include!("engine_card_tests.rs");
 include!("engine_alone_tests.rs");
@@ -12701,6 +12716,7 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
         job_id: None,
         trace: None,
         rule_execution_status: None,
+        read_outside: false,
     };
     let outcome = detached_turn_job_outcome(&Ok(output), None, None);
     let result = outcome.result.expect("visual detached turn must complete");
@@ -12716,6 +12732,7 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
         job_id: None,
         trace: None,
         rule_execution_status: None,
+        read_outside: false,
     };
     let prose_outcome = detached_turn_job_outcome(&Ok(prose_output), None, None);
     assert_eq!(prose_outcome.result.expect("prose turn"), report);

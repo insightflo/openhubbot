@@ -773,6 +773,20 @@ pub struct PendingBatch {
     /// A card that came up by itself and may stand under a question: a bare
     /// "네" in the room is not meant for it.
     pub button_only: bool,
+    /// Its turn had read from a connected service, so the card may say what was
+    /// read there. Running it goes on under the same limits.
+    pub read_outside: bool,
+}
+
+impl PendingBatch {
+    /// What other turns are told of this card.
+    pub(crate) fn told(&self) -> &str {
+        if self.read_outside {
+            "연결된 서비스에서 읽은 내용을 담은 카드 (내용은 대화방의 그 카드에만 보입니다)"
+        } else {
+            &self.summary
+        }
+    }
 }
 
 /// How the person answered a decision card, told by the broker as data.
@@ -874,12 +888,25 @@ pub struct HubBotTurnRequest {
     /// The HubBot message this one answers, such as the card whose button was
     /// pressed.
     pub quoted_text: Option<String>,
+    /// Set in place of it where that message holds what was read from a
+    /// connected service: the card it shows, blank for none. Its words may be a
+    /// stranger's and look like a card, so they never come along.
+    pub quoted_card: Option<String>,
     /// The newest line of the room above this message when HubBot wrote it,
     /// blank when someone else did. Missing from an older broker.
     pub line_above: Option<String>,
+    /// The same as `quoted_card`, for the line above.
+    pub card_above: Option<String>,
     /// What HubBot itself said that this message answers. Missing when that was
     /// a bot's report or card, which also stand under HubBot's name.
     pub answered_text: Option<String>,
+    /// The hub's leave to use the owner's connected services on this turn.
+    #[serde(skip_serializing)]
+    pub connection_grant: Option<String>,
+    /// The person only agrees ("응") right after HubBot read from a connected
+    /// service, so the words are HubBot's and may come from what it read. Such a
+    /// turn gets no more leave than that one.
+    pub agrees_after_reading: bool,
     /// Set when this message is the decision on one of HubBot's own cards.
     pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
@@ -911,6 +938,9 @@ pub struct HubBotTurnResponse {
     /// (`confirmed` | `not_run` | `unheard`). Omitted on normal foreground turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_execution_status: Option<RuleExecutionStatus>,
+    /// The text holds what was read from a service the owner connected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_outside: bool,
 }
 
 impl HubBotTurnResponse {
@@ -925,6 +955,7 @@ impl HubBotTurnResponse {
             trace: None,
             cancelled: false,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 
@@ -939,6 +970,7 @@ impl HubBotTurnResponse {
             trace: None,
             cancelled: false,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 
@@ -960,6 +992,7 @@ impl HubBotTurnResponse {
             trace: None,
             cancelled: false,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 }
@@ -1352,6 +1385,8 @@ struct TurnExecutionOutput {
     job_id: Option<i64>,
     trace: Option<TurnTrace>,
     rule_execution_status: Option<RuleExecutionStatus>,
+    /// The turn has read from a service the owner connected.
+    read_outside: bool,
 }
 
 #[derive(Debug)]
@@ -2072,6 +2107,12 @@ fn detached_turn_job_outcome(
         result,
         receipt,
         trace,
+        read_outside: matches!(outcome, Ok(output) if output.read_outside),
+        card: outcome
+            .as_ref()
+            .ok()
+            .filter(|output| output.staged)
+            .and_then(|output| output.action_id.clone()),
     }
 }
 
@@ -2085,6 +2126,8 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::SearchLedger { .. }
             | HubBotAction::WebSearch { .. }
             | HubBotAction::WebFetch { .. }
+            | HubBotAction::ListConnections { .. }
+            | HubBotAction::ReadConnection { .. }
             | HubBotAction::FleetHealthAudit
             | HubBotAction::ExecutiveBriefing
             | HubBotAction::OpsSelfAudit
@@ -2109,14 +2152,73 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
 
 /// Whether the person has to read the card: never by voice.
 fn is_read_before_yes(action: &HubBotAction) -> bool {
-    is_custom_skill_authoring(action) || matches!(action, HubBotAction::ProposeNoAskRule { .. })
+    is_shown_in_full(action) || matches!(action, HubBotAction::ProposeNoAskRule { .. })
 }
 
-fn is_custom_skill_authoring(action: &HubBotAction) -> bool {
+/// Whether the card has to show all of it, or there is no card.
+fn is_shown_in_full(action: &HubBotAction) -> bool {
     matches!(
         action,
-        HubBotAction::CreateCustomSkill { .. } | HubBotAction::UpdateCustomSkill { .. }
+        HubBotAction::CreateCustomSkill { .. }
+            | HubBotAction::UpdateCustomSkill { .. }
+            | HubBotAction::ChangeConnection { .. }
     )
+}
+
+/// Whether the answer comes from the owner's connected services. None of it is
+/// written down: no trace, no local store.
+fn asks_connections(action: &HubBotAction) -> bool {
+    matches!(
+        action,
+        HubBotAction::ReadConnection { .. } | HubBotAction::ListConnections { .. }
+    )
+}
+
+/// Whether the model now holds text that others wrote in the owner's mail,
+/// calendar or files, or that a service says of itself. The plain list is the
+/// hub's own, unless it passes on why a service does not work.
+fn reads_outside(action: &HubBotAction, result: &crate::tools::ActionExecutionResult) -> bool {
+    match action {
+        HubBotAction::ReadConnection { .. }
+        | HubBotAction::ListConnections { tool: Some(_), .. } => true,
+        HubBotAction::ListConnections { tool: None, .. } => {
+            !result.ok || result.data.to_string().contains("\"not_working\"")
+        }
+        _ => false,
+    }
+}
+
+/// What may still happen without a card once the turn has read such text:
+/// looking things up, and talking to the person themselves. Text from outside
+/// could otherwise have HubBot pass on what it read.
+fn stays_with_the_person(action: &HubBotAction) -> bool {
+    is_read_only_action(action)
+        || matches!(
+            action,
+            HubBotAction::ReadSpill { .. } | HubBotAction::NotifyUserProgress { .. }
+        )
+}
+
+/// What a card cannot make good once the turn has read such text, and what the
+/// model is told instead. An address or a search carries words to others, and
+/// a plan is read again in turns that know nothing of where it came from.
+fn stopped_after_reading(action: &HubBotAction, said: &str) -> Option<&'static str> {
+    match action {
+        HubBotAction::WebFetch { url, .. } if !said.contains(url.trim()) => Some(
+            "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 적어 주신 주소만 열 수 있습니다. 주소로 내용이 새어 나갈 수 있기 때문입니다. 꼭 필요하면 열 주소를 직접 보내 달라고 부탁하세요.",
+        ),
+        HubBotAction::WebSearch { query, .. }
+            if query.trim().chars().count() < 2 || !said.contains(query.trim()) =>
+        {
+            Some(
+                "⛔ 연결된 서비스의 자료를 읽은 뒤에는 대표님이 직접 쓰신 말 그대로만 웹을 검색할 수 있습니다. 검색어로 내용이 새어 나갈 수 있기 때문입니다. 이번 말씀에서 이어진 부분을 그대로 검색어로 쓰거나, 무엇을 찾을지 직접 적어 달라고 부탁하세요.",
+            )
+        }
+        HubBotAction::TodoWrite { .. } => Some(
+            "⛔ 연결된 서비스의 자료를 읽은 차례에는 작업 계획을 적지 않습니다. 계획 없이 이어서 하세요.",
+        ),
+        _ => None,
+    }
 }
 
 /// Enabled hub-authored custom skills from `BrokerContext.custom_skills`.
@@ -2609,7 +2711,8 @@ impl DefectReportSink {
     /// validation/schema rejection). Soft policy and preflight refusals are
     /// expected model-guidance outcomes and are never reported.
     fn report_broker_tool_failure(&self, action: &HubBotAction, result: &ActionExecutionResult) {
-        if !is_broker_error_result(result) {
+        // What a connected service said, or made HubBot say, is in no report.
+        if !is_broker_error_result(result) || live_turn::read_outside() {
             return;
         }
         self.emit(
@@ -2624,7 +2727,9 @@ impl DefectReportSink {
     /// that resolves to no peer in the broker roster, so HubBot could not
     /// perform the requested job at all.
     fn report_target_unknown_denial(&self, action: &HubBotAction, peers: &[PeerInfo]) {
-        let Some(target) = unknown_peer_target(action, peers) else {
+        let Some(target) =
+            unknown_peer_target(action, peers).filter(|_| !live_turn::read_outside())
+        else {
             return;
         };
         let target = target.trim().to_owned();
@@ -3748,7 +3853,11 @@ fn format_tool_result_for_llm_scoped(
     user_tz: &str,
 ) -> String {
     let raw = raw_redacted_tool_result_text(tool_name, result, redactor, user_tz);
-    if raw.chars().count() > 4_000
+    // What the owner's services say is kept nowhere.
+    let may_be_kept =
+        !live_turn::read_outside() && !matches!(tool_name, "list_connections" | "read_connection");
+    if may_be_kept
+        && raw.chars().count() > 4_000
         && let Some(scope_key) = scope_key
     {
         match pool.save_tool_spill(scope_key, tool_name, call_id, &raw, redactor) {
@@ -5456,11 +5565,16 @@ fn finish_worker_turn_trace(
     outcome: &TurnExecutionResult,
     receipt: Option<&UsageReceipt>,
     actor_label: &str,
+    read_outside: bool,
 ) -> TurnTrace {
     if let Err(error) = outcome {
         record_turn_level_error_span(trace, "turn", &error.display_message());
     }
-    finish_shared_trace(trace, receipt, actor_label)
+    let mut trace = finish_shared_trace(trace, receipt, actor_label);
+    if read_outside {
+        trace.drop_words();
+    }
+    trace
 }
 
 /// Attach a finished trace to a successful turn output so the foreground
@@ -5756,7 +5870,8 @@ fn persist_token_compaction(
     outcome: &TokenCompactionOutcome,
     redactor: &SecretRedactor,
 ) {
-    let Some(scope_key) = scope_key else {
+    // A summary of what the owner's services say is kept nowhere either.
+    let Some(scope_key) = scope_key.filter(|_| !live_turn::read_outside()) else {
         return;
     };
     let input = HubBotCompactionInput {
@@ -6597,6 +6712,8 @@ impl HubBotEngine {
                     daily_briefing: false,
                     decision_needed,
                     notify: decision_needed,
+                    read_outside: report.read_outside,
+                    card: report.card.clone(),
                 };
                 if !file_reports.is_empty() {
                     hand_over_report_files(&broker, &report_room_id, &file_reports).await;
@@ -10225,6 +10342,8 @@ impl HubBotEngine {
             daily_briefing: meta.is_daily_briefing,
             decision_needed: false,
             notify: false,
+            read_outside: false,
+            card: None,
         };
         let (posted, reply_message_id) = match self
             .broker
@@ -10689,6 +10808,7 @@ impl HubBotEngine {
             let worker_token = token.clone();
             let worker_entered = Arc::clone(&entered_work_phase);
             let worker_progress_context = progress_context.clone();
+            let worker_telemetry = progress_context.telemetry().clone();
             let usage = new_shared_usage_accumulator();
             let worker_usage = usage.clone();
             let trace = new_trace_recorder();
@@ -10708,8 +10828,13 @@ impl HubBotEngine {
                     .await;
                 let receipt =
                     finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
-                let turn_trace =
-                    finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
+                let turn_trace = finish_worker_turn_trace(
+                    &worker_trace,
+                    &outcome,
+                    Some(&receipt),
+                    &actor_label,
+                    worker_telemetry.read_outside(),
+                );
                 detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace))
             });
             match self.pool.register_detached(
@@ -10749,6 +10874,7 @@ impl HubBotEngine {
                         trace: None,
                         cancelled: false,
                         rule_execution_status: None,
+                        read_outside: false,
                     };
                 }
                 Err(error) => {
@@ -10799,6 +10925,7 @@ impl HubBotEngine {
         let worker_entered = Arc::clone(&entered_work_phase);
         let worker_completed = Arc::clone(&completed);
         let worker_progress_context = progress_context.clone();
+        let worker_telemetry = progress_context.telemetry().clone();
         let usage = new_shared_usage_accumulator();
         let worker_usage = usage.clone();
         let trace = new_trace_recorder();
@@ -10819,8 +10946,13 @@ impl HubBotEngine {
                 .await;
             worker_completed.store(true, Ordering::SeqCst);
             let receipt = finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
-            let turn_trace =
-                finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
+            let turn_trace = finish_worker_turn_trace(
+                &worker_trace,
+                &outcome,
+                Some(&receipt),
+                &actor_label,
+                worker_telemetry.read_outside(),
+            );
             let job_outcome =
                 detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace.clone()));
             let _ = result_tx.send(attach_outcome_trace(outcome, turn_trace));
@@ -10925,6 +11057,7 @@ impl HubBotEngine {
                         trace: None,
                         cancelled: false,
                         rule_execution_status: None,
+                        read_outside: false,
                     }
                 }
             }
@@ -10932,7 +11065,14 @@ impl HubBotEngine {
 
         self.remove_foreground_slot(&slot_key, turn_id);
         if response.ok && !response.text.trim().is_empty() {
-            self.record_chat_turn(&request, &response.text);
+            self.record_chat_turn(
+                &request,
+                if response.read_outside {
+                    crate::jobs::READ_OUTSIDE_RESULT
+                } else {
+                    &response.text
+                },
+            );
         }
         response
     }
@@ -10975,6 +11115,7 @@ impl HubBotEngine {
                 trace: output.trace,
                 cancelled: false,
                 rule_execution_status: output.rule_execution_status,
+                read_outside: output.read_outside,
             },
             Ok(Err(error)) => match error {
                 // A cancelled turn is not a detach: no background job was
@@ -11120,6 +11261,7 @@ impl HubBotEngine {
         // No progress line may land once the final answer is due.
         progress_context.close().await;
         let outcome = outcome.map(|mut output| {
+            output.read_outside = progress_context.telemetry().read_outside();
             output.text = strip_runtime_meter_mentions(&output.text);
             if !output.staged
                 && (output.text.trim().is_empty() || is_silent_reply_marker(&output.text))
@@ -11172,6 +11314,9 @@ impl HubBotEngine {
             return Err(TurnExecutionError::Cancelled);
         }
 
+        if request.agrees_after_reading {
+            progress_context.telemetry().mark_read_outside();
+        }
         let mut confirmed: Option<ConfirmedCard> = None;
         let mut followed: Option<Followed> = None;
         if let Some(decision) = request.approval_decision.clone() {
@@ -11222,6 +11367,10 @@ impl HubBotEngine {
                 CardAnswer::Run(batch) => {
                     entered_work_phase.store(true, Ordering::SeqCst);
                     let card = (*batch).clone();
+                    if card.read_outside {
+                        request.agrees_after_reading = true;
+                        progress_context.telemetry().mark_read_outside();
+                    }
                     let cards = Cards(&self.pool);
                     let ran = self
                         .run_card(*batch, &request, cancellation.clone(), &trace)
@@ -11248,8 +11397,14 @@ impl HubBotEngine {
                             _ => "failed",
                         },
                     );
-                    if !failed.is_empty() && carry_on.is_none() && !request.voice_call {
-                        self.offer_retry(card, failed, &mut output);
+                    // A service may have done it without saying so: no button
+                    // that does it twice.
+                    let again = failed
+                        .into_iter()
+                        .filter(|action| !matches!(action, HubBotAction::ChangeConnection { .. }))
+                        .collect::<Vec<_>>();
+                    if !again.is_empty() && carry_on.is_none() && !request.voice_call {
+                        self.offer_retry(card, again, &mut output);
                     }
                     // A card that only added a bot leaves the request behind it
                     // unfinished: carry on in the same turn.
@@ -11460,6 +11615,7 @@ impl HubBotEngine {
         // provenance and decision-card placement (Issue #239).
         context.turn_room_id = Some(request.reply_room_id().to_owned());
         context.person_waits = true;
+        context.connection_grant = request.connection_grant.clone();
         context
     }
 
@@ -11502,6 +11658,7 @@ impl HubBotEngine {
                 }
                 fresh.turn_room_id = Some(request.reply_room_id().to_owned());
                 fresh.person_waits = current.person_waits;
+                fresh.connection_grant = current.connection_grant.clone();
                 fresh.request_thread = current.request_thread.clone();
                 fresh
             }
@@ -11648,6 +11805,8 @@ impl HubBotEngine {
         let mut external_tool_executions = 0_usize;
         let mut external_tool_outcomes: Vec<String> = Vec::new();
         let mut turn_status_inquiry_targets: HashSet<String> = HashSet::new();
+        // Calls of the round that read it were written before it was seen.
+        let mut read_outside = telemetry.read_outside();
         let mut rounds_since_todo_write = 0_usize;
         let mut active_checkpoint = checkpoint.clone();
         let mut handoff_state = AutoHandoffState::default();
@@ -11697,6 +11856,7 @@ impl HubBotEngine {
                 );
             }
             if !request.voice_call
+                && !read_outside
                 && rounds_since_todo_write >= 3
                 && let Some(reminder) =
                     stale_working_plan_reminder(&self.pool, brain_scope_key.as_deref())
@@ -11809,7 +11969,9 @@ impl HubBotEngine {
                         trigger: trigger.to_owned(),
                         packet_json,
                     };
-                    if let Err(error) = self.pool.record_handoff(&input, &brain_redactor) {
+                    if !read_outside
+                        && let Err(error) = self.pool.record_handoff(&input, &brain_redactor)
+                    {
                         tracing::warn!(error = %error, trigger, "failed to persist auto-handoff audit row");
                     }
                 }
@@ -12233,16 +12395,16 @@ impl HubBotEngine {
             let mut round_read_executed = 0_usize;
             let mut round_had_todo_write = false;
             let mut held_for_answer = false;
-            let round_custom_skill_actions = grouped_actions
+            let round_actions_in_full = grouped_actions
                 .iter()
-                .filter(|(_, action)| is_custom_skill_authoring(action))
+                .filter(|(_, action)| is_shown_in_full(action))
                 .map(|(_, action)| action.clone())
                 .collect::<Vec<_>>();
-            let round_custom_card_overflow = if round_custom_skill_actions.is_empty() {
+            let round_card_overflow = if round_actions_in_full.is_empty() {
                 false
             } else {
                 let mut candidate = pending_confirmation.clone();
-                candidate.extend(round_custom_skill_actions.iter().cloned());
+                candidate.extend(round_actions_in_full.iter().cloned());
                 render_confirmation_preview(&candidate, &peers, Some(context), 0, 0)
                     .chars()
                     .count()
@@ -12290,6 +12452,23 @@ impl HubBotEngine {
                 // full-text review requires a text chat confirmation card.
                 if request.voice_call && is_read_before_yes(&action) {
                     let guidance = CUSTOM_SKILL_VOICE_REJECTION_MESSAGE;
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(guidance.to_owned());
+                    executed_tool_details.push(guidance.to_owned());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: guidance.to_owned(),
+                            is_error: true,
+                        });
+                    }
+                    continue;
+                }
+                if read_outside
+                    && let Some(guidance) = stopped_after_reading(&action, &request.text)
+                {
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
                     executed_tool_summaries.push(guidance.to_owned());
@@ -12423,6 +12602,16 @@ impl HubBotEngine {
                     is_unattended_routine,
                     false,
                 );
+                // What was read may be speaking now, so neither the switch nor a
+                // rule lets anything out: the person sees it first.
+                let decision = if read_outside
+                    && decision == DECISION_ALLOW
+                    && !stays_with_the_person(&action)
+                {
+                    DECISION_REQUIRE_CONFIRMATION
+                } else {
+                    decision
+                };
                 // An act that needs no person goes ahead, unless this turn
                 // already ends on a card: then it waits there with the rest, so
                 // nothing runs ahead of what the person has yet to decide.
@@ -12443,6 +12632,7 @@ impl HubBotEngine {
                     reporter: None,
                 };
                 let clearance = if decision == DECISION_REQUIRE_CONFIRMATION
+                    && !read_outside
                     && !is_unattended_routine
                     && a_person_is_here(request, peers)
                     && pending_confirmation.is_empty()
@@ -12845,7 +13035,7 @@ impl HubBotEngine {
                         }
                     }
                     DECISION_REQUIRE_CONFIRMATION => {
-                        if is_custom_skill_authoring(&action) && round_custom_card_overflow {
+                        if is_shown_in_full(&action) && round_card_overflow {
                             non_duplicate_non_confirm_count =
                                 non_duplicate_non_confirm_count.saturating_add(1);
                             let message = CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE;
@@ -12960,6 +13150,10 @@ impl HubBotEngine {
                 // summaries and logs stay stable regardless of completion order.
                 joined_reads.sort_by_key(|(order, _, _, _, _)| *order);
                 for (_, group_calls, action, read_key, result) in joined_reads {
+                    if reads_outside(&action, &result) {
+                        read_outside = true;
+                        telemetry.mark_read_outside();
+                    }
                     // Genuine broker failures on deferred read-only lookups
                     // become defect telemetry exactly like direct executions.
                     self.defect_sink
@@ -12998,7 +13192,8 @@ impl HubBotEngine {
                         trace_elapsed_ms(&trace).saturating_sub(reads_window_start),
                         result.ok,
                         &clip_chars(&result.message, 280),
-                        Some(&rendered_for_llm),
+                        // The owner's mail is nobody's trace.
+                        (!asks_connections(&action)).then_some(rendered_for_llm.as_str()),
                         Some(action_trace_enrichment(&action, &peers, Some(context))),
                     );
                     executed_tool_summaries.push(summary_line);
@@ -13128,9 +13323,8 @@ impl HubBotEngine {
                 overflow_count = pending_confirmation.len() - max;
                 pending_confirmation.truncate(max);
             }
-            let actions_contain_custom_skill =
-                pending_confirmation.iter().any(is_custom_skill_authoring);
-            if actions_contain_custom_skill {
+            let shown_in_full = pending_confirmation.iter().any(is_shown_in_full);
+            if shown_in_full {
                 let preview = render_confirmation_preview(
                     &pending_confirmation,
                     &peers,
@@ -13146,6 +13340,7 @@ impl HubBotEngine {
                         job_id: None,
                         trace: None,
                         rule_execution_status: None,
+                        read_outside: false,
                     });
                 }
             }
@@ -13786,6 +13981,7 @@ impl HubBotEngine {
             created_at_ms: now_ms(),
             option: None,
             button_only: false,
+            read_outside: live_turn::read_outside(),
         };
         if let Err(error) = Cards(&self.pool).stage(&batch) {
             tracing::error!(%error, "confirmation card could not be stored");
@@ -13802,6 +13998,7 @@ impl HubBotEngine {
             job_id: None,
             trace: None,
             rule_execution_status: None,
+            read_outside: false,
         }
     }
 
@@ -13834,6 +14031,22 @@ impl HubBotEngine {
     fn press_card(&self, request: &HubBotTurnRequest) -> CardAnswer {
         let cards = Cards(&self.pool);
         let plain = is_confirm_text(&request.text);
+        if !plain && !is_cancel_text(&request.text) && !is_yes_text(&request.text) {
+            return CardAnswer::None;
+        }
+        // Under an answer out of a mail only HubBot's own number for the card
+        // counts, and what the card says is read from its own store.
+        let shown = |card: &Option<String>| card.as_deref().and_then(|id| cards.preview(id));
+        let (quoted_card, card_above) = (shown(&request.quoted_card), shown(&request.card_above));
+        if let Some(id) = request.quoted_card.as_deref()
+            && quoted_card.is_none()
+        {
+            return if id.is_empty() {
+                CardAnswer::None
+            } else {
+                CardAnswer::Say(pending_cards::EXPIRED.to_owned())
+            };
+        }
         let answer = Answer {
             sender: &request.sender_id,
             room: request.reply_room_id(),
@@ -13843,9 +14056,10 @@ impl HubBotEngine {
                 "확인바로실행" | "취소"
             ),
             retry: compact_control_text(&request.text) == "다시시도",
-            quoted: request.quoted_text.as_deref(),
+            quoted: quoted_card.as_deref().or(request.quoted_text.as_deref()),
             // A spoken card is worded differently in the room than on the card.
             above: match request.line_above.as_deref() {
+                _ if request.card_above.is_some() => Above::Line(card_above.as_deref()),
                 Some(line) if !request.voice_call => {
                     Above::Line(Some(line).filter(|line| !line.trim().is_empty()))
                 }
@@ -13861,9 +14075,6 @@ impl HubBotEngine {
                 Press::Settled(text) => CardAnswer::Say(text.to_owned()),
                 Press::None => CardAnswer::None,
             };
-        }
-        if !plain && !is_yes_text(&request.text) {
-            return CardAnswer::None;
         }
         match cards.confirm(answer) {
             Press::Run(batch) => CardAnswer::Run(batch),
@@ -13939,6 +14150,7 @@ impl HubBotEngine {
             actions: failed,
             preview: preview.clone(),
             created_at_ms: now_ms(),
+            read_outside: card.read_outside || live_turn::read_outside(),
             ..card
         };
         if let Err(error) = Cards(&self.pool).stage(&batch) {
@@ -14132,6 +14344,9 @@ impl HubBotEngine {
                         None,
                         Some(action_trace_enrichment(action, &peers, Some(&context))),
                     );
+                    if matches!(action, HubBotAction::ChangeConnection { .. }) {
+                        live_turn::mark_read_outside();
+                    }
                     (result.ok, result.message)
                 }
             } else {
@@ -14224,6 +14439,7 @@ impl HubBotEngine {
                 job_id: last_job_id,
                 trace: None,
                 rule_execution_status: None,
+                read_outside: false,
             },
             carry_on,
             failed: failed_actions,
@@ -14444,7 +14660,7 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
         } else {
             format!("{}시간 전", minutes / 60)
         };
-        lines.push(format!("- {age}: {}", clip_chars(&card.summary, 220)));
+        lines.push(format!("- {age}: {}", clip_chars(card.told(), 220)));
     }
     if cards.len() > BRIEFING_CARDS {
         lines.push(format!("- 그 밖에 {}장", cards.len() - BRIEFING_CARDS));
@@ -15476,7 +15692,7 @@ fn open_cards(pool: &WorkSessionPool, room_id: &str) -> Vec<UnconfirmedCard> {
         .into_iter()
         .map(|card| UnconfirmedCard {
             at: iso_from_ms(card.created_at_ms),
-            text: clip_chars(&card.summary, 460),
+            text: clip_chars(card.told(), 460),
         })
         .collect()
 }
@@ -15804,6 +16020,9 @@ async fn run_background_job(
         result,
         receipt: Some(receipt),
         trace: Some(turn_trace),
+        // No job gets the hub's leave to ask a connected service.
+        read_outside: false,
+        card: None,
     }
 }
 
@@ -18512,8 +18731,12 @@ mod activation_gate_turn_exit_tests {
             history: Vec::new(),
             scope_room_id: None,
             quoted_text: None,
+            quoted_card: None,
             line_above: None,
+            card_above: None,
             answered_text: None,
+            connection_grant: None,
+            agrees_after_reading: false,
             approval_decision: None,
             carried_on: None,
         }

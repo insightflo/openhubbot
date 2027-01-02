@@ -796,6 +796,7 @@ platform_toolsets:
 - **기본 안전 게이트:** 쓰기·파괴적 작업은 기본값 `confirm_before_action: true`로 보호되어 실행 전 반드시 운영자의 명시적 승인을 요청합니다.
 - **되돌릴 수 있는 일은 알아서 하기 (기본 꺼짐):** `action_autonomy: "operator"`로 켜면 우리 봇에게 묻고 일 시키기, 업무 정리, 봇 다시 연결처럼 허브 안에서 되돌릴 수 있는 일은 확인 카드 없이 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포·재시작·설치, 계정·비밀값, 새 봇·루틴은 계속 묻고, 판단이 서지 않는 일도 묻습니다. 사람만 켤 수 있습니다(설정 → 운영 동작).
 - **확인이 끝난 배포는 묻지 않기 (기본 꺼짐):** `deploy_autonomy: "verified"`로 켜면 자동 시험 통과, 다른 봇의 검토, 백업, 되돌리는 방법이 모두 적힌 배포 승인 요청은 바로 승인되고, 결과는 매일 브리핑에서 알려 드립니다. 빠진 것이 있으면 카드 대신 봇에게 돌려보내 채우게 합니다. 돈, 삭제, 글 발행, 권한, 저장소 보호 규칙을 건너뛰는 병합, 되돌릴 수 없는 배포, 판단이 서지 않는 요청은 계속 묻습니다. 사람만 켤 수 있습니다(설정 → 운영 동작).
+- **연결된 서비스 (선택):** 설정 → 운영 동작에서 허브봇을 **Google(Gmail, 캘린더, 드라이브, 할 일)**, **Notion**, **Linear**, **Jira·Confluence**, **Canva**, 또는 주소가 있는 다른 MCP 서버에 연결하고, 메일·일정·파일을 허브봇 대화에서 물어보세요. 기본은 읽기만입니다. 바꾸는 일은 연결마다 켜고, 켜도 매번 내용 전체를 카드로 여쭙니다. 직접 시작하신 대화에서만 쓰며 루틴과 다른 봇은 쓸 수 없습니다. 로그인 정보는 볼트에 암호화해 둡니다. [연결된 서비스](./docs/connected-services.md#서비스-연결하기)를 보세요.
 - **GitHub 검토 앱 (선택):** 봇들이 GitHub 계정 하나를 같이 쓰면 서로의 검토가 승인으로 남지 않습니다. 설정 → 운영 동작에서 검토할 봇을 고르고 "GitHub에서 만들기"를 누르면 검토 앱이 생기고, 고르신 봇만 `approve_pull_request`로 자기가 읽은 커밋을 승인할 수 있습니다. GitHub은 코드를 쓸 수 있는 앱의 승인만 인정하므로 앱은 그 권한도 받지만, 허브는 그때마다 저장소 하나의 풀 리퀘스트 권한으로 좁힌 토큰으로 검토만 남깁니다. 앱의 키는 볼트에만 있습니다. 사람만 만들고 바꾸고 끊을 수 있으며, 외부 주소(`CLAUDE_PEERS_PUBLIC_URL`)로 여는 허브가 필요합니다.
 - **앞으로 묻지 않기 규칙:** 같은 일을 거듭 승인하시면 허브봇이 "앞으로 묻지 않기" 규칙을 카드로 권하고, 수락하신 일은 카드 없이 합니다. 승인하면 실행할 일이 정해져 있는 허브봇의 승인 카드도 규칙이 될 수 있으며, 맞는 요청은 울리지 않고 승인한 뒤 매일 브리핑에서 알려 드립니다. 다른 봇이 올린 승인 카드는 늘 묻습니다. "이런 건 묻지 마"라고 직접 말씀하셔도 됩니다. 규칙은 일 한 가지와 대상 봇을 짚으며, 위의 늘 묻는 일은 규칙이 있어도 묻습니다. 목록 보기·끄기·삭제는 설정 → 운영 동작에 있습니다. 대화에서 거듭 바로잡아 주신 방법은 스킬로도 권합니다(모두 하루 2건까지, `HUBBOT_PROPOSALS=0`이면 권하지 않음).
 
@@ -844,6 +845,7 @@ platform_toolsets:
 | `CLAUDE_PEERS_HUB_TOKEN` | 허브 | — | 외부·모바일 접속 시 필수 (`chmod 600` 보관) |
 | `CLAUDE_PEERS_DB` / `CLAUDE_PEERS_ATTACHMENT_DIR` | 허브 | `~/.claude-peers.db` | 클라우드·Docker에서는 `/data` 마운트 (`CLAUDE_PEERS_ATTACHMENT_MAX_BYTES=104857600`, 보관 `168`시간) |
 | `CLAUDE_PEERS_STALE_TIMEOUT_MS` | 허브 | `90000` | 하트비트 만료 시간 (90초) |
+| `PEERS_CONNECTION_PRIVATE_HOSTS` | 허브 | — | [연결된 서비스](./docs/connected-services.md#서비스-연결하기)가 닿아도 되는 같은 망의 서버를 `host:port`로 나열. 그 밖에는 공개된 `https` 주소만 됩니다 |
 | `PEERS_STT_PROVIDER` | Direct STT | 자동 (`deepgram` \| `elevenlabs` \| `groq` \| `openai` \| `tinyasr`) | 미설정 시 `DEEPGRAM_API_KEY` → `ELEVENLABS_API_KEY` → `GROQ_STT_API_KEY` → `OPENAI_STT_API_KEY` 순 자동 판별 |
 | `DEEPGRAM_API_KEY` / `ELEVENLABS_API_KEY` | STT · TTS | — | 같은 제공자의 STT·TTS에서 자동 공유 (`ELEVEN_API_KEY`도 허용) |
 | `GROQ_STT_API_KEY` / `OPENAI_STT_API_KEY` | Direct STT | — | 해당 `PEERS_STT_PROVIDER` 지정 시 `GROQ_API_KEY` / `OPENAI_API_KEY` 폴백 |
