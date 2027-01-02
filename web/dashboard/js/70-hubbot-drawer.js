@@ -1106,6 +1106,7 @@ function syncHubBotUi() {
   dlg.close();
  }
  if (hb && dlg && dlg.open) renderHubBotSubCards();
+ if (hb) openHubBotConnectionsFromLink();
 }
 function activateHubBotTab(tabId, moveFocus = false) {
  const target = HUBBOT_TAB_IDS.includes(tabId) ? tabId : HUBBOT_TAB_IDS[0];
@@ -1282,6 +1283,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  void loadHubBotMemories(true);
  void loadHubBotAskRules();
  void loadHubBotReviewer();
+ void loadHubBotConnections();
  void loadHubBotMissions(true);
  void loadHubBotBriefing(true);
  void loadHubBotSkills(true);

@@ -124,6 +124,14 @@
 #hubbotReviewerBots{max-height:220px;overflow:auto}
 .hubbot-ops-item{display:grid;gap:6px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px}
 .hubbot-ops-item.is-inactive{opacity:.72}
+.hubbot-connections .hubbot-ops-actions button,.hubbot-connections .hubbot-ops-acts button,.hubbot-connection-guide button{min-height:36px}
+.hubbot-connections p.error{padding:6px 8px;border:1px solid var(--danger-border);border-radius:8px}
+.hubbot-connection-guide ol{display:grid;gap:8px;margin:6px 0 0;padding-left:20px;font-size:12px;line-height:1.55;color:var(--text)}
+.hubbot-connection-guide a{color:var(--teal);text-decoration:underline}
+.hubbot-connection-address{display:block;margin:6px 0;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--panel-card-head);color:var(--text);overflow-wrap:anywhere;user-select:all}
+.hubbot-connection-parts{display:flex;flex-wrap:wrap;gap:4px 16px}
+.hubbot-connection-parts .check{margin:4px 0}
+@media(pointer:coarse){.hubbot-connections .hubbot-ops-actions button,.hubbot-connections .hubbot-ops-acts button,.hubbot-connection-guide button{min-height:44px}.hubbot-connections input:not([type="checkbox"]){min-height:44px;font-size:16px}}
 .hubbot-ops-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .hubbot-ops-name{font-size:12.5px;font-weight:700;color:var(--text);overflow-wrap:anywhere}
 .hubbot-ops-rule{margin:0;font-size:11.5px;line-height:1.5;color:var(--soft);overflow-wrap:anywhere;white-space:pre-wrap}

@@ -517,6 +517,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             turn_room_id: raw.turn_room_id,
             unrequested: false,
             person_waits: false,
+            connection_grant: None,
             on_behalf_of: None,
             request_thread: None,
         })
@@ -558,6 +559,7 @@ impl Default for BrokerContext {
             turn_room_id: None,
             unrequested: false,
             person_waits: false,
+            connection_grant: None,
             on_behalf_of: None,
             request_thread: None,
         }

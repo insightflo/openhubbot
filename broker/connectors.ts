@@ -357,6 +357,7 @@ export function createConnectors(deps: ConnectorsDeps) {
       trusted: one.trusted === 1,
       listed: find(one.service) !== null,
       needs_sign_in: one.needs_sign_in === 1,
+      signs_in: one.auth === "oauth",
       address: find(one.service) ? "" : parts[0]?.url ?? "",
       parts: parts.map((part) => ({
         key: part.key,
