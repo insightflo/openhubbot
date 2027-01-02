@@ -164,6 +164,7 @@ class ApprovalRulesTest(OneCardTestCase):
         # Stopped between the answer and the hub's own line about it.
         self.sql("DELETE FROM messages WHERE text LIKE ?", f"✅ [승인 완료 #{heard['id']}]%")
         self.sql("DELETE FROM messages WHERE text LIKE '완료로 바꿨습니다%'")
+        self.sql("UPDATE human_approvals SET rule_execution_status = 'pending' WHERE id = ?", heard["id"])
         for _ in range(2):
             self._start_broker()
             _wait_for(lambda: len(self.unheard()) == 2, description="the word about the first")
@@ -350,3 +351,167 @@ console.log(JSON.stringify(approved));
         self.decide(self.ask(title="조사 업무 5번 완료 확인"), note="이번만 그렇게 하세요")
         told = _wait_for(lambda: self.engine.told, description="HubBot to hear it")[0]
         self.assertFalse(told["request"]["yes"])
+
+    def test_unheard_older_than_three_days_is_still_reported_once(self) -> None:
+        rule = self.accept()
+        self.engine.act.clear()
+        self.addCleanup(self.engine.act.set)
+        card = self.ask(title="닷새 전 규칙 승인")
+        _wait_for(lambda: len(self.engine.acted) == 1, description="the act to begin")
+        before = self.approval(card)
+        self.assertEqual(
+            (before["status"], before["by_setting"], before["rule_execution_status"]),
+            ("approved", f"ask_rule:{rule}", "pending"),
+        )
+        self._stop_broker()
+        self.engine.act.set()
+        five_days_ago = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        self.sql("UPDATE human_approvals SET decided_at = ? WHERE id = ?", five_days_ago, card["id"])
+        self.assertEqual(self.unheard(), [])
+
+        self._start_broker()
+        _wait_for(lambda: len(self.unheard()) == 1, description="5-day-old unheard card to be reported")
+        for part in (f"#{card['id']}", "끝났는지 확인하지 못했습니다"):
+            self.assertIn(part, self.last_words())
+        after = self.approval(card)
+        self.assertEqual(after["rule_execution_status"], "unheard")
+        self.assertEqual(
+            self.rows("SELECT rule_execution_status FROM human_approvals WHERE id = ?", card["id"]),
+            [("unheard",)],
+        )
+        self.assertEqual(len(self.engine.acted), 1)
+
+        # Second restart produces zero duplicate notifications and zero re-execution.
+        self._stop_broker()
+        self._start_broker()
+        time.sleep(0.3)
+        self.assertEqual(len(self.unheard()), 1)
+        self.assertEqual(len(self.engine.acted), 1)
+
+    def test_twenty_one_unheard_cards_all_drain_in_single_startup(self) -> None:
+        rule = self.accept()
+        self._stop_broker()
+        card_ids: list[int] = []
+        now_utc = datetime.now(timezone.utc)
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            for idx in range(21):
+                at = (now_utc - timedelta(days=5 if idx < 5 else 0, minutes=30 - idx)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                relay_id = int(db.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, room_id, delivered) VALUES (?, ?, ?, ?, 'direct:hubbot', 1)",
+                    ("hubbot", self.human, f"승인 요청 카드 {idx + 1}", at),
+                ).lastrowid or 0)
+                # Mix pre-migration NULL and explicit 'pending' rows to cover both.
+                initial_exec_status = None if idx < 3 else "pending"
+                approval_id = int(db.execute(
+                    """INSERT INTO human_approvals (
+                        requester_id, requester_alias, target_human_id, source_room_id,
+                        relay_message_id, title, summary, status, decided_by, created_at,
+                        decided_at, by_setting, rule_execution_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', 'hubbot', ?, ?, ?, ?)""",
+                    (
+                        "hubbot", "허브봇", self.human, "direct:hubbot",
+                        relay_id, f"밀린 규칙 승인 #{idx + 1}", SUMMARY, at, at,
+                        f"ask_rule:{rule}", initial_exec_status,
+                    ),
+                ).lastrowid or 0)
+                card_ids.append(approval_id)
+
+        self._start_broker()
+        _wait_for(lambda: len(self.unheard()) == 21, description="all 21 unheard cards drained in a single startup")
+        texts = [row[0] for row in self.rows("SELECT text FROM messages WHERE from_id = 'hubbot' AND text LIKE '%승인했지만%'")]
+        self.assertEqual(len(texts), 21)
+        for cid in card_ids:
+            matching = [text for text in texts if f"승인 카드 #{cid}을 승인했지만" in text]
+            self.assertEqual(len(matching), 1, f"expected exactly 1 warning for card #{cid}")
+
+        status, listing = self.request("GET", "/api/approvals?limit=50")
+        self.assertEqual(status, 200)
+        by_id = {entry["id"]: entry for entry in listing["approvals"]}
+        for cid in card_ids:
+            self.assertEqual(by_id[cid]["rule_execution_status"], "unheard")
+            self.assertEqual(by_id[cid]["by_setting"], f"ask_rule:{rule}")
+        self.assertEqual(self.engine.acted, [])
+
+        # Second restart produces zero duplicate notifications and zero re-execution.
+        self._stop_broker()
+        self._start_broker()
+        time.sleep(0.3)
+        self.assertEqual(len(self.unheard()), 21)
+        self.assertEqual(self.engine.acted, [])
+
+    def test_persistent_ledger_and_api_distinguish_rule_execution_outcomes(self) -> None:
+        rule = self.accept()
+
+        # 1. Confirmed rule execution.
+        confirmed_card = self.ask(title="확정 실행 카드")
+        _wait_for(
+            lambda: self.approval(confirmed_card)["rule_execution_status"] == "confirmed",
+            description="confirmed execution status",
+        )
+
+        # 2. Explicit refusal / 4xx -> not_run.
+        self.engine.old = True
+        not_run_card = self.ask(title="미실행 카드")
+        _wait_for(
+            lambda: self.approval(not_run_card)["rule_execution_status"] == "not_run",
+            description="not_run execution status",
+        )
+        self.engine.old = False
+
+        # 3. Crash while running -> pending before crash, unheard after startup recovery.
+        self.engine.act.clear()
+        self.addCleanup(self.engine.act.set)
+        unheard_card = self.ask(title="미확인 카드")
+        _wait_for(lambda: len(self.engine.acted) == 2, description="unheard act to enter in-flight")
+        self.assertEqual(self.approval(unheard_card)["rule_execution_status"], "pending")
+        self._stop_broker()
+        self.engine.act.set()
+        self._start_broker()
+        _wait_for(
+            lambda: self.approval(unheard_card)["rule_execution_status"] == "unheard",
+            description="unheard execution status after restart",
+        )
+
+        # 4. Normal human-approved card -> rule_execution_status remains None.
+        self.engine.verdict = {"ok": True, "rule": None}
+        human_card = self.ask(title="사람 직접 승인 카드")
+        _wait_for(lambda: human_card["id"] in self.pending(), description="human card pending")
+        self.assertEqual(self.decide(human_card)[0], 200)
+
+        # Verify via GET /api/approvals, GET /api/approvals/:id, and SQLite DB.
+        status, listing = self.request("GET", "/api/approvals?limit=50")
+        self.assertEqual(status, 200)
+        by_id = {entry["id"]: entry for entry in listing["approvals"]}
+
+        expected = (
+            (confirmed_card["id"], f"ask_rule:{rule}", "confirmed"),
+            (not_run_card["id"], f"ask_rule:{rule}", "not_run"),
+            (unheard_card["id"], f"ask_rule:{rule}", "unheard"),
+            (human_card["id"], None, None),
+        )
+        for cid, exp_setting, exp_exec in expected:
+            listed = by_id[cid]
+            self.assertEqual(
+                (listed["status"], listed["by_setting"], listed["rule_execution_status"]),
+                ("approved", exp_setting, exp_exec),
+            )
+            detail_status, detail_payload = self.request("GET", f"/api/approvals/{cid}")
+            self.assertEqual(detail_status, 200)
+            detail = detail_payload["approval"]
+            self.assertEqual(
+                (detail["status"], detail["by_setting"], detail["rule_execution_status"]),
+                ("approved", exp_setting, exp_exec),
+            )
+            db_row = self.rows(
+                "SELECT status, by_setting, rule_execution_status FROM human_approvals WHERE id = ?",
+                cid,
+            )[0]
+            self.assertEqual(db_row, ("approved", exp_setting, exp_exec))
+
+        # Daily briefing `ruled_approvals` also surfaces rule_execution_status without breaking fields.
+        lately = self.request("GET", "/api/hubbot/internal/context")[1]["ruled_approvals"]
+        lately_by_id = {entry["id"]: entry for entry in lately}
+        self.assertEqual(lately_by_id[confirmed_card["id"]]["rule_execution_status"], "confirmed")
+        self.assertEqual(lately_by_id[not_run_card["id"]]["rule_execution_status"], "not_run")
+        self.assertEqual(lately_by_id[unheard_card["id"]]["rule_execution_status"], "unheard")
+        self.assertNotIn(human_card["id"], lately_by_id)

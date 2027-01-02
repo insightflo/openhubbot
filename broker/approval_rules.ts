@@ -31,12 +31,27 @@ const MAX_A_DAY = 10;
 /** How far back an answer counts for a habit, and how many go along. */
 const HABIT_MS = 14 * DAY_MS;
 const MAX_EARLIER = 12;
-/** How far back a start of the hub looks for acts nobody heard the end of. */
-const UNHEARD_MS = 3 * DAY_MS;
 
 const SETTING = "ask_rule:";
 export const ruleOf = (bySetting: string | null | undefined): number | null =>
   bySetting?.startsWith(SETTING) ? Number(bySetting.slice(SETTING.length)) || null : null;
+
+export type RuleExecutionStatus = "pending" | "confirmed" | "not_run" | "unheard";
+const RULE_EXECUTION_STATUSES = new Set<string>(["pending", "confirmed", "not_run", "unheard"]);
+
+export function normalizeRuleExecutionStatus(raw: unknown): RuleExecutionStatus | null {
+  return typeof raw === "string" && RULE_EXECUTION_STATUSES.has(raw) ? (raw as RuleExecutionStatus) : null;
+}
+
+export function ensureApprovalRulesSchema(db: Database): void {
+  const columns = new Set(
+    (db.query("PRAGMA table_info(human_approvals)").all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  if (columns.size === 0) return;
+  if (!columns.has("rule_execution_status")) {
+    db.run("ALTER TABLE human_approvals ADD COLUMN rule_execution_status TEXT");
+  }
+}
 
 export interface ApprovalRulesDeps {
   db: Database;
@@ -61,6 +76,7 @@ export type ApprovalRules = ReturnType<typeof createApprovalRules>;
 
 export function createApprovalRules(deps: ApprovalRulesDeps) {
   const { db } = deps;
+  ensureApprovalRulesSchema(db);
   const now = deps.now ?? Date.now;
   const ago = (ms: number) => new Date(now() - ms).toISOString();
   const read = (id: number) => db.query("SELECT * FROM human_approvals WHERE id = ?").get(id) as Row | null;
@@ -135,27 +151,44 @@ export function createApprovalRules(deps: ApprovalRulesDeps) {
      * Cards a rule answered whose outcome nobody heard: the hub stopped while
      * HubBot ran the act, or before it asked. `note` is the hub's line about the
      * answer. A card that is gone from its room was cleared away by the owner.
+     *
+     * Keyset-paginated by `afterId` (no age expiration cutoff) so callers can
+     * drain every unresolved row in bounded batches regardless of age or count.
      */
-    unheard(): Array<{ id: number; rule: number; note: number | null; room: string | null }> {
+    unheard(afterId = 0): Array<{ id: number; rule: number; note: number | null; room: string | null }> {
       return (db.query(
         `SELECT a.id, a.by_setting, card.room_id AS card_room, note.id AS note, note.room_id AS note_room FROM human_approvals a
           JOIN messages card ON card.id = a.relay_message_id
           LEFT JOIN messages note ON note.from_id = 'dashboard' AND note.id > card.id AND note.text GLOB '✅ [[]승인 완료 #' || a.id || ']*'
-          WHERE a.by_setting GLOB ? AND a.status = 'approved' AND a.decided_at > ?
+          WHERE a.id > ? AND a.by_setting GLOB ? AND a.status = 'approved'
+            AND (a.rule_execution_status IS NULL OR a.rule_execution_status = 'pending')
             AND NOT EXISTS (SELECT 1 FROM messages heard WHERE heard.from_id = a.requester_id AND heard.id > card.id
               AND (heard.reply_to_id = note.id OR heard.text LIKE '%승인 카드 #' || a.id || '을 승인했지만%'))
           GROUP BY a.id ORDER BY a.id ASC LIMIT 20`,
-      ).all(`${SETTING}*`, ago(UNHEARD_MS)) as Array<{ id: number; by_setting: string; card_room: string | null; note: number | null; note_room: string | null }>)
+      ).all(afterId, `${SETTING}*`) as Array<{ id: number; by_setting: string; card_room: string | null; note: number | null; note_room: string | null }>)
         .map((row) => ({ id: row.id, rule: ruleOf(row.by_setting) ?? 0, note: row.note, room: row.note_room ?? row.card_room }));
     },
 
+    /** One-way transition from unresolved (`NULL`/`pending`) to a terminal execution outcome for an `ask_rule:*` card. */
+    markExecutionStatus(id: number, status: RuleExecutionStatus): boolean {
+      const updated = db.run(
+        `UPDATE human_approvals
+         SET rule_execution_status = ?
+         WHERE id = ? AND by_setting GLOB ? AND status = 'approved'
+           AND (rule_execution_status IS NULL OR rule_execution_status = 'pending')`,
+        [status, id, `${SETTING}*`],
+      );
+      return (Number(updated.changes) || 0) === 1;
+    },
+
     /** What went by a rule since yesterday, oldest first, for the daily briefing. */
-    lately(): Array<{ id: number; title: string; bot: string; at: string; rule: number | null }> {
+    lately(): Array<{ id: number; title: string; bot: string; at: string; rule: number | null; rule_execution_status: RuleExecutionStatus | null }> {
       return (db.query(
         "SELECT * FROM human_approvals WHERE by_setting GLOB ? AND status = 'approved' AND decided_at > ? ORDER BY decided_at ASC LIMIT 20",
-      ).all(`${SETTING}*`, ago(DAY_MS)) as Array<Row & { by_setting: string }>).map((row) => ({
+      ).all(`${SETTING}*`, ago(DAY_MS)) as Array<Row & { by_setting: string; rule_execution_status?: string | null }>).map((row) => ({
         id: row.id, title: deps.redact(row.title).slice(0, 120), bot: row.requester_alias || row.requester_id,
         at: deps.localTime(row.decided_at ?? ""), rule: ruleOf(row.by_setting),
+        rule_execution_status: normalizeRuleExecutionStatus(row.rule_execution_status),
       }));
     },
   };
