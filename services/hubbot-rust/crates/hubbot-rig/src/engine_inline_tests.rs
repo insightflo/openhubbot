@@ -5020,6 +5020,11 @@ fn read_only_tool_names_match_action_set() {
         },
         HubBotAction::OpsSelfAudit,
         HubBotAction::ExecutiveBriefing,
+        HubBotAction::BotSetupGuide {
+            bot_reply: None,
+            answers: json!({}),
+            lang: None,
+        },
         HubBotAction::ListHostCapabilities { host_id: None },
         HubBotAction::ListMissions,
         HubBotAction::DiagnoseStuckTask {
@@ -9454,7 +9459,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 83);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 84);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -9487,7 +9492,7 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "83-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "84-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
     assert_eq!(base.len(), 23, "routine base is exactly 23 tools");
@@ -9811,7 +9816,7 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
     // The current user request is deliberately large so the checkpoint is
     // guaranteed to exceed the 48k Unicode budget, while still leaving at
     // least one history row of headroom as the mandatory system core grows.
-    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(23_000));
+    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(22_500));
     let context = BrokerContext::default();
     let assembly = engine.assemble_checkpoint_prompt(
         &context,
@@ -12254,7 +12259,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_60_core_by_default_and_83_when_extended() {
+async fn foreground_and_background_turns_advertise_61_core_by_default_and_84_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -12270,7 +12275,7 @@ async fn foreground_and_background_turns_advertise_60_core_by_default_and_83_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 60_usize), (true, 83_usize)] {
+    for (extended, expected_count) in [(false, 61_usize), (true, 84_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();

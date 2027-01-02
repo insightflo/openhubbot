@@ -397,6 +397,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
                 "PEERS_UNANSWERED_THRESHOLD_MS": "1",
                 "HUBBOT_CLI_PROBE_MOCK": MOCK_CLI_STATUS_JSON,
                 "PEERS_CONNECTION_PRIVATE_HOSTS": f"127.0.0.1:{self.service_port}",
+                "CLAUDE_PEERS_VAULT_ADMIN_KEY": "vault-admin-key-for-tests",
                 "HUBBOT_RUNTIME": "rust",
                 "HUBBOT_RUST_URL": self.rust_base,
                 "HUBBOT_RUST_TIMEOUT_MS": "15000",

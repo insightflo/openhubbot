@@ -46,7 +46,7 @@ For a service outside the list, HubBot takes every tool as one that changes thin
 | `redirect_uri_mismatch` at Google | Copy the address from the settings page again, whole, into the client's authorized redirect URIs. |
 | "… API has not been used in project …" beside Gmail, Calendar, Drive or Tasks | Switch that API on at Google, then press **Sign in again**. |
 | **Sign in again** | The sign-in ran out or was taken back at the service. |
-| The vault cannot be used | See [Storage & Backup](./storage-and-backup.md) for the vault's key. |
+| The vault that keeps the sign-in is not ready | Open **Vault** in the hub and set its admin key once. The sign-in is kept there, encrypted. |
 
 ---
 
@@ -71,7 +71,7 @@ For a service outside the list, HubBot takes every tool as one that changes thin
 
 ## 보관되는 곳
 
-로그인 정보와 키는 허브의 금고에 암호화되어 있고, 짧게 쓰는 토큰은 메모리에만 있습니다. 허브봇의 AI에게는 보이지 않으며, 서비스가 답한 내용은 실행 기록에 남기지 않습니다. 다만 허브봇이 읽은 내용은 답을 만들기 위해 고르신 AI 제공자에게 전달됩니다. 허브봇의 답은 다른 메시지처럼 대화방에 남아서 허브 전체 토큰을 가진 프로그램은 읽을 수 있으니, 봇에게는 [봇별 토큰](./security-hardening.md#6-give-each-bot-its-own-token-봇별-토큰)을 주세요.
+로그인 정보와 키는 허브의 볼트에 암호화되어 있고, 짧게 쓰는 토큰은 메모리에만 있습니다. 허브봇의 AI에게는 보이지 않으며, 서비스가 답한 내용은 실행 기록에 남기지 않습니다. 다만 허브봇이 읽은 내용은 답을 만들기 위해 고르신 AI 제공자에게 전달됩니다. 허브봇의 답은 다른 메시지처럼 대화방에 남아서 허브 전체 토큰을 가진 프로그램은 읽을 수 있으니, 봇에게는 [봇별 토큰](./security-hardening.md#6-give-each-bot-its-own-token-봇별-토큰)을 주세요.
 
 **연결 끊기**를 누르면 저장된 것을 지우고, 지원하는 서비스에는 허용을 거두어 달라고 알립니다. 지원하지 않는 서비스라면 그 서비스의 설정에서도 지워 주세요.
 

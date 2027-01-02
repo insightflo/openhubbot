@@ -38,7 +38,7 @@ function renderHubBotConnections() {
  const { connections, services, vault_problem: vaultProblem } = hubBotConnectionsCache;
  $('hubbotConnectionsTitle').textContent = t('연결된 서비스', 'Connected services');
  $('hubbotConnectionsHint').textContent = vaultProblem
-  ? t('금고의 열쇠를 읽지 못해 지금은 연결할 수 없습니다. 봇 관리의 금고 설정을 먼저 확인해 주세요. (' + vaultProblem + ')', 'The vault cannot be used right now, so nothing can be connected. Check the vault settings first. (' + vaultProblem + ')')
+  ? t('로그인 정보를 둘 볼트가 준비되지 않아 지금은 연결할 수 없습니다. 볼트에서 관리자 키부터 정해 주세요. (' + vaultProblem + ')', 'The vault that keeps the sign-ins is not ready, so nothing can be connected yet. Set its admin key first. (' + vaultProblem + ')')
   : t('허브봇이 대표님의 메일, 일정, 파일을 보고 답하게 합니다. 허브봇과의 1:1 대화에서 부탁하신 때만 쓰고, 다른 봇은 쓸 수 없습니다. 로그인 정보는 암호화해 두며 허브봇에게도 보이지 않습니다.', 'Lets HubBot look at your mail, calendar and files. It does so only when you ask in your own chat with it, and no other bot can. Sign-ins are kept encrypted, and HubBot never sees them.');
  $('hubbotConnectionsList').replaceChildren(...connections.map(hubBotConnectionItem));
  $('hubbotConnectionsAdd').replaceChildren(...[

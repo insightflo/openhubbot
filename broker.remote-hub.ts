@@ -81,6 +81,7 @@ import {
 import { createExecutiveOverviewModule } from "./broker/executive_overview";
 import { createCeoDecisionsModule } from "./broker/ceo_decisions";
 import { createOrgCases, ensureOrgCasesSchema, type CaseStep, type Message as CaseMessage, type OrgCasesMode, type ToolCall as CaseToolCall } from "./broker/org_cases";
+import { discoverBot, pairedConnectCommand } from "./broker/bot_discovery";
 import { type PersonQuestions, createPersonQuestions, ensurePersonQuestionSchema } from "./broker/person_questions";
 import { type ApprovalMerge, type MergedCard, answerOf, createApprovalMerge, ensureApprovalMergeSchema, withReason } from "./broker/approval_merge";
 import { type SettledCards, createSettledCards, ensureSettledCardsSchema } from "./broker/settled_cards";
@@ -25142,6 +25143,31 @@ function inferPublicOrigin(req: Request, url: URL): string {
   return `${proto}://${host || url.host}`;
 }
 
+/** The address another app can reach this hub at, or "" when the request only shows a loopback one (HubBot's own calls). */
+function discoveryHubUrl(req: Request, url: URL): string {
+  const env = process.env;
+  const configured = [env.CLAUDE_PEERS_PUBLIC_URL, env.PEERS_PUBLIC_URL, env.CLAUDE_PEERS_PUBLIC_ORIGIN]
+    .map((value) => (value ?? "").trim())
+    .find((value) => /^https?:\/\//i.test(value) && URL.canParse(value));
+  const origin = configured ? new URL(configured).origin : inferPublicOrigin(req, url);
+  return /^https?:\/\/(?:127\.|localhost|\[::1\]|0\.0\.0\.0)/i.test(origin) ? "" : origin;
+}
+
+/** Which setup path fits a bot. Read only: registers nothing and never returns a token. */
+async function handleBotDiscovery(req: Request, url: URL): Promise<Response> {
+  if (isBotPeerTokenCaller(req)) return peerTokenForbiddenResponse();
+  const input = req.method === "POST" ? await readJsonObject(req, { allowEmpty: true }) : {};
+  const found = discoverBot({
+    reply: input.reply,
+    answers: input.answers,
+    lang: input.lang ?? url.searchParams.get("lang"),
+    hubUrl: discoveryHubUrl(req, url),
+    isTaken: (alias) => findAliasConflict(alias) !== null,
+    secrets: [HUB_TOKEN],
+  });
+  return Response.json(found, { headers: { "Cache-Control": "no-store" } });
+}
+
 /**
  * Best-effort public origin for text that has no incoming request to infer from
  * (e.g. HubBot's `update_peer` tool). `CLAUDE_PEERS_PUBLIC_ORIGIN` wins; the
@@ -25324,7 +25350,15 @@ async function handlePeerTokensRoute(req: Request, method: string, peerId: strin
     );
   }
   if (method === "DELETE" && tokenIdRaw) {
+    const token = peerTokens.list(peer.id).find((row) => row.id === Number(tokenIdRaw));
     const revoked = peerTokens.revoke(peer.id, Number(tokenIdRaw));
+    // Shutting a bot out also ends the codes it could still trade for a new token.
+    // The dashboard's own clean-up of tokens it issued and nobody used is no shutting out.
+    const cleanUp = token?.label === "dashboard-onboarding" && !token.last_used_at;
+    if (revoked && !cleanUp) {
+      pairingBootstrap.revokeAllForPeer(peer.id);
+      for (const [code, entry] of cloudBootstrapTokens) if (entry.peerId === peer.id) cloudBootstrapTokens.delete(code);
+    }
     if (!revoked) return Response.json({ error: "not_found", message: "Active token not found" }, { status: 404 });
     return Response.json({ ok: true, peer_id: peer.id, revoked_id: Number(tokenIdRaw) });
   }
@@ -30132,6 +30166,9 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (markdown) return new Response(String(guide.markdown), { headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" } });
       return Response.json(guide, { headers: { "Cache-Control": "no-store" } });
     }
+    if ((method === "GET" || method === "POST") && path === "/api/bot-discovery") {
+      return await handleBotDiscovery(req, url);
+    }
     if (method === "GET" && path === "/api/guide/issue-manager") {
       // Operator-private playbook: env override first, then the default private
       // path on the hub host. Never read from the public repo checkout.
@@ -31005,7 +31042,18 @@ async function route(req: Request, url: URL): Promise<Response> {
       const codeIdRaw = peerPairingRoute[2];
       if (method === "POST" && !codeIdRaw) {
         const pBody = await readJsonObject(req, { allowEmpty: true });
-        return pairingBootstrap.createPairing(targetPid, inferPublicOrigin(req, url), pBody);
+        const origin = inferPublicOrigin(req, url);
+        const made = pairingBootstrap.createPairing(targetPid, origin, pBody);
+        if (made.status !== 201 || pBody.adapter_kind !== "cli_sse") return made;
+        const pairing = await made.json() as { code: string; peer_id: string; alias: string };
+        const connect_command = pairedConnectCommand({
+          hubUrl: discoveryHubUrl(req, url) || origin,
+          code: pairing.code,
+          peerId: pairing.peer_id,
+          alias: pairing.alias,
+          lang: pBody.lang === "en" ? "en" : "ko",
+        });
+        return Response.json({ ...pairing, connect_command }, { status: 201, headers: made.headers });
       }
       if (method === "GET" && !codeIdRaw) {
         return pairingBootstrap.listPairings(targetPid);

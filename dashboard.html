@@ -30329,7 +30329,7 @@ let bdAskedClarify = new Set();
 function botDiscoveryContainsSecret(raw) {
  const s = String(raw || '');
  if (!s) return false;
- return /(?:sk-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|ghp_[a-z0-9]{10,}|glpat-[a-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|bearer\s+\S{10,}|(?:api[_-]?key|password|secret|token|비밀번호|토큰)\s*[:=]\s*["']?(?!(?:모름|unknown|예|아니오|yes|no|true|false)(?:\s|$))[^\s"']{6,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i.test(s);
+ return /(?:sk-[a-z0-9_-]{8,}|xai-[a-z0-9_-]{8,}|ohb_pt_[a-z0-9_-]{10,}|gh[opsur]_[a-z0-9]{10,}|github_pat_[a-z0-9_]{10,}|xox[a-z]-[a-z0-9-]{10,}|AIza[a-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|glpat-[a-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|bearer\s+\S{10,}|(?:api[_-]?key|password|secret|token|비밀번호|토큰)\s*[:=]\s*["']?(?!(?:모름|unknown|예|아니오|yes|no|true|false)(?:\s|$))[^\s"']{6,}|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/i.test(s);
 }
 
 function bdNormBool(val) {
@@ -39610,6 +39610,7 @@ function humanizeTraceToolPurpose(name, summary) {
   suppress_false_positive: ['오탐 억제', 'Suppress false positive'],
   update_hub_settings: ['허브 설정 변경', 'Update hub settings'],
   list_host_capabilities: ['호스트 기능 확인', 'List host capabilities'],
+  bot_setup_guide: ['봇 연결 방법 찾기', 'Find how to connect a bot'],
   register_host_agent: ['호스트 에이전트 등록', 'Register host agent'],
   add_host_cli_bot: ['CLI 봇 연결', 'Add CLI bot'],
   update_room: ['대화방 설정 수정', 'Update room'],
@@ -63658,7 +63659,7 @@ function renderHubBotConnections() {
  const { connections, services, vault_problem: vaultProblem } = hubBotConnectionsCache;
  $('hubbotConnectionsTitle').textContent = t('연결된 서비스', 'Connected services');
  $('hubbotConnectionsHint').textContent = vaultProblem
-  ? t('금고의 열쇠를 읽지 못해 지금은 연결할 수 없습니다. 봇 관리의 금고 설정을 먼저 확인해 주세요. (' + vaultProblem + ')', 'The vault cannot be used right now, so nothing can be connected. Check the vault settings first. (' + vaultProblem + ')')
+  ? t('로그인 정보를 둘 볼트가 준비되지 않아 지금은 연결할 수 없습니다. 볼트에서 관리자 키부터 정해 주세요. (' + vaultProblem + ')', 'The vault that keeps the sign-ins is not ready, so nothing can be connected yet. Set its admin key first. (' + vaultProblem + ')')
   : t('허브봇이 대표님의 메일, 일정, 파일을 보고 답하게 합니다. 허브봇과의 1:1 대화에서 부탁하신 때만 쓰고, 다른 봇은 쓸 수 없습니다. 로그인 정보는 암호화해 두며 허브봇에게도 보이지 않습니다.', 'Lets HubBot look at your mail, calendar and files. It does so only when you ask in your own chat with it, and no other bot can. Sign-ins are kept encrypted, and HubBot never sees them.');
  $('hubbotConnectionsList').replaceChildren(...connections.map(hubBotConnectionItem));
  $('hubbotConnectionsAdd').replaceChildren(...[

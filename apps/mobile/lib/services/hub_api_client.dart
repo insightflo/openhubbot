@@ -4,11 +4,12 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
+import '../models/bot_discovery.dart';
 import '../models/hub_models.dart';
 import '../models/hubbot_provider_logic.dart';
 part 'hub_api_client/hub_api_client_fcm.dart';
-
 part 'hub_api_client/hub_api_client_ask_rules.dart';
+part 'hub_api_client/hub_api_client_bot_discovery.dart';
 part 'hub_api_client/hub_api_client_ceo_decisions.dart';
 part 'hub_api_client/hub_api_client_vault_admin_key.dart';
 
