@@ -21,12 +21,18 @@ extension HubApiClientBotDiscovery on HubApiClient {
   Future<({String command, int minutes})> createConnectCommand(
     String peerId, {
     required String lang,
+    String adapterKind = 'cli_sse',
     bool again = false,
+    bool? reconnect,
   }) async {
     final data = await _requestJson(
       'POST',
       '/api/peers/${Uri.encodeComponent(peerId)}/pairing',
-      body: {'adapter_kind': 'cli_sse', 'lang': lang, 'reconnect': again},
+      body: {
+        'adapter_kind': adapterKind,
+        'lang': lang,
+        'reconnect': reconnect ?? again,
+      },
     );
     final command = (data['connect_command'] ?? '').toString();
     final seconds = data['expires_in_sec'];

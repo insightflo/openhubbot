@@ -356,7 +356,7 @@ class PeerInfo {
     this.undeliveredCount = 0,
     this.unansweredCount = 0,
     this.oldestUnansweredAt,
-    this.lastSeen,
+    this.registeredAt, this.lastSeen,
     this.agentNames = const {},
     this.hostAgents = const {},
     this.clientVersion,
@@ -404,7 +404,7 @@ class PeerInfo {
   final int undeliveredCount;
   final int unansweredCount;
   final String? oldestUnansweredAt;
-  final String? lastSeen;
+  final String? registeredAt; final String? lastSeen;
   final Map<String, String> agentNames;
   final Map<String, HostAgentMeta> hostAgents;
   final String? clientVersion;
@@ -549,7 +549,7 @@ class PeerInfo {
       undeliveredCount: undeliveredCount,
       unansweredCount: unansweredCount,
       oldestUnansweredAt: oldestUnansweredAt,
-      lastSeen: lastSeen,
+      registeredAt: registeredAt, lastSeen: lastSeen,
       agentNames: agentNames,
       hostAgents: hostAgents,
       clientVersion: clientVersion,
@@ -599,7 +599,7 @@ class PeerInfo {
     int? undeliveredCount,
     int? unansweredCount,
     String? oldestUnansweredAt,
-    String? lastSeen,
+    String? registeredAt, String? lastSeen,
     Map<String, String>? agentNames,
     Map<String, HostAgentMeta>? hostAgents,
     String? clientVersion,
@@ -647,7 +647,7 @@ class PeerInfo {
       undeliveredCount: undeliveredCount ?? this.undeliveredCount,
       unansweredCount: unansweredCount ?? this.unansweredCount,
       oldestUnansweredAt: oldestUnansweredAt ?? this.oldestUnansweredAt,
-      lastSeen: lastSeen ?? this.lastSeen,
+      registeredAt: registeredAt ?? this.registeredAt, lastSeen: lastSeen ?? this.lastSeen,
       agentNames: agentNames ?? this.agentNames,
       hostAgents: hostAgents ?? this.hostAgents,
       clientVersion: clientVersion ?? this.clientVersion,
@@ -720,7 +720,7 @@ class PeerInfo {
       undeliveredCount: (json['undelivered_count'] as num?)?.toInt() ?? 0,
       unansweredCount: (json['unanswered_count'] as num?)?.toInt() ?? 0,
       oldestUnansweredAt: _stringOrNull(json['oldest_unanswered_at']),
-      lastSeen: json['last_seen']?.toString(),
+      registeredAt: _stringOrNull(json['registered_at']), lastSeen: _stringOrNull(json['last_seen']),
       agentNames: agentNames,
       hostAgents: hostAgents,
       clientVersion: _stringOrNull(json['client_version']),

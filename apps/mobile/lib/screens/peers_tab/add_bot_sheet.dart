@@ -30,6 +30,7 @@ class _AddBotSheetState extends State<_AddBotSheet> {
 
   /// The bot registered for a command of its own, and that command.
   PeerInfo? _made;
+  bool _reusedExisting = false;
   ({String command, int minutes})? _once;
 
   /// The box copied last, so that its button can say so.
@@ -157,18 +158,75 @@ class _AddBotSheetState extends State<_AddBotSheet> {
     _replyCtrl.clear();
     _found = null;
     _made = null;
+    _reusedExisting = false;
     _once = null;
     _open(_AddBotView.ask);
   }
+
+  String _peerCanonicalAlias(PeerInfo peer) {
+    final alias = (peer.alias ?? '').trim();
+    return alias.isNotEmpty ? alias : peer.label.trim();
+  }
+
+  List<PeerInfo> get _pendingSingleCliPeers =>
+      widget.controller.peers.where(isNeverConnectedPendingCliPeer).toList();
+
+  PeerInfo? _findExistingPeerByAlias(String rawAlias) {
+    final target = rawAlias.trim().toLowerCase();
+    if (target.isEmpty) return null;
+    for (final peer in widget.controller.peers) {
+      if (_made != null && peer.id == _made!.id) continue;
+      final alias = (peer.alias ?? '').trim().toLowerCase();
+      final display = (peer.displayName ?? '').trim().toLowerCase();
+      final label = peer.label.trim().toLowerCase();
+      if (alias == target || display == target || label == target) {
+        return peer;
+      }
+    }
+    return null;
+  }
+
+  String _aliasConflictMessage(PeerInfo peer) {
+    if (peer.isOnline) {
+      return s.t(
+        "'${peer.label}' 이름은 이미 온라인 봇이 사용 중이에요. 다른 이름을 입력하거나 봇 목록에서 재연결 가이드를 열어 주세요.",
+        "'${peer.label}' is already used by an online bot. Enter another name or open its reconnect guide in the Bots tab.",
+      );
+    }
+    if (isSingleCliCompatiblePeer(peer)) {
+      return s.t(
+        "'${peer.label}'은 이미 연결된 적이 있는 오프라인 봇이에요. 새 봇은 다른 이름을 입력하고, 기존 봇을 다시 연결하려면 봇 목록에서 재연결 가이드를 열어 주세요.",
+        "'${peer.label}' is an offline bot that was already connected before. Enter a different name for a new bot, or reconnect it from the Bots tab.",
+      );
+    }
+    return s.t(
+      "'${peer.label}' 이름은 이미 사용 중인 다른 유형의 봇이에요. 다른 이름을 입력해 주세요.",
+      "'${peer.label}' is already used by another bot type. Please enter a different name.",
+    );
+  }
+
+  String _explicitPendingReuseRequiredMessage(PeerInfo peer) => s.t(
+    "아직 연결되지 않은 기존 대기 봇 '${peer.label}'이 있어요. 이름만으로 자동 재연결하지 않으니 위의 '기존 대기 봇에 재발급' 버튼을 직접 눌러 주세요.",
+    "An existing pending bot '${peer.label}' already uses this name. Tap 'Reissue for existing pending bot' above to reuse it explicitly.",
+  );
 
   Future<void> _copy(String id, String text) async {
     await Clipboard.setData(ClipboardData(text: text));
     if (mounted) setState(() => _copied = id);
   }
 
-  /// Registers the bot and gets a command that holds a code for it alone. Asked
-  /// again, it only makes a new command for the same bot.
-  Future<void> _makeCommand() async {
+  /// Registers a brand-new CLI bot or — ONLY when [reusePeer] is explicitly
+  /// chosen by the user and verified as never-connected pending — reuses that
+  /// existing peer ID with `reconnect: true`. Never implicitly reconnects an
+  /// existing peer by alias alone.
+  Future<void> _makeCommand({PeerInfo? reusePeer}) async {
+    if (reusePeer != null) {
+      if (!isNeverConnectedPendingCliPeer(reusePeer)) {
+        setState(() => _error = _aliasConflictMessage(reusePeer));
+        return;
+      }
+      _nameCtrl.text = _peerCanonicalAlias(reusePeer);
+    }
     final alias = _nameCtrl.text.trim();
     if (alias.isEmpty) {
       setState(
@@ -176,7 +234,21 @@ class _AddBotSheetState extends State<_AddBotSheet> {
       );
       return;
     }
-    final again = _once != null;
+
+    if (reusePeer == null && _made == null) {
+      final matched = _findExistingPeerByAlias(alias);
+      if (matched != null) {
+        setState(
+          () => _error = isNeverConnectedPendingCliPeer(matched)
+              ? _explicitPendingReuseRequiredMessage(matched)
+              : _aliasConflictMessage(matched),
+        );
+        return;
+      }
+    }
+
+    final isReusing = reusePeer != null;
+    final reconnect = isReusing || _reusedExisting || _once != null;
     setState(() {
       _busy = true;
       _error = null;
@@ -184,13 +256,16 @@ class _AddBotSheetState extends State<_AddBotSheet> {
     });
     try {
       final bot =
+          reusePeer ??
           _made ??
           await widget.controller.createMcpBot(alias: alias, role: 'cli');
       _made = bot;
+      if (isReusing) _reusedExisting = true;
       final once = await widget.controller.createConnectCommand(
         bot.id,
+        adapterKind: 'cli_sse',
         lang: s.languageCode,
-        again: again,
+        reconnect: reconnect,
       );
       if (!mounted) return;
       setState(() {
@@ -559,7 +634,163 @@ class _AddBotSheetState extends State<_AddBotSheet> {
   List<Widget> _buildOneTimeCommand(ThemeData theme) {
     final once = _once;
     if (once == null) {
+      final isDark = theme.brightness == Brightness.dark;
+      final typedAlias = _nameCtrl.text.trim();
+      final matched = _made == null
+          ? _findExistingPeerByAlias(typedAlias)
+          : null;
+      final matchedPending =
+          (matched != null && isNeverConnectedPendingCliPeer(matched))
+          ? matched
+          : null;
+      final matchedConflict = (matched != null && matchedPending == null)
+          ? matched
+          : null;
+      final pendingPeers = _made == null
+          ? _pendingSingleCliPeers
+          : const <PeerInfo>[];
+      final calloutBg = isDark ? AppColors.darkCard : const Color(0xFFF0FDFA);
+      final calloutBorder = isDark
+          ? AppColors.primaryBorder
+          : const Color(0xFF0F766E).withValues(alpha: 0.45);
+      final warningColor = AppColors.amberTextFor(theme.brightness);
+
       return [
+        if (matchedConflict != null) ...[
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              key: const ValueKey('add-bot-alias-conflict-notice'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: isDark ? AppColors.darkPanel : AppColors.lightBg,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                border: Border.all(
+                  color: warningColor.withValues(alpha: 0.5),
+                ),
+              ),
+              child: Text(
+                _aliasConflictMessage(matchedConflict),
+                style: TextStyle(
+                  fontSize: 12.2,
+                  height: 1.4,
+                  fontWeight: FontWeight.w600,
+                  color: warningColor,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ] else if (matchedPending != null) ...[
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              key: const ValueKey('add-bot-reuse-pending-banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: calloutBg,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                border: Border.all(color: calloutBorder),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    s.t(
+                      "아직 연결되지 않은 기존 대기 봇 '${matchedPending.label}'이 있어요. 새 봇 대신 이 봇에 1회용 명령을 다시 발급하려면 아래 버튼을 직접 눌러 주세요.",
+                      "Existing never-connected pending bot '${matchedPending.label}' matches this name. Tap the button below to explicitly reissue its one-time command.",
+                    ),
+                    style: const TextStyle(fontSize: 12.2, height: 1.4),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    key: const ValueKey('add-bot-confirm-reuse-pending-btn'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      visualDensity: VisualDensity.standard,
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    onPressed: _busy
+                        ? null
+                        : () => unawaited(
+                            _makeCommand(reusePeer: matchedPending),
+                          ),
+                    icon: const Icon(Icons.refresh_rounded, size: 17),
+                    label: Text(
+                      s.t(
+                        '기존 대기 봇에 재발급',
+                        'Reissue for existing pending bot',
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ] else if (pendingPeers.isNotEmpty) ...[
+          Container(
+            key: const ValueKey('add-bot-pending-peers-card'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: calloutBg,
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              border: Border.all(color: calloutBorder),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  s.t(
+                    '아직 연결되지 않은 기존 CLI 봇이 있어요',
+                    'Existing pending CLI bot waiting to connect',
+                  ),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                _muted(
+                  theme,
+                  s.t(
+                    '새 봇을 중복으로 만들지 않고 기존 봇의 1회용 연결 명령을 바로 다시 발급할 수 있어요.',
+                    'Reissue a one-time command for an existing bot instead of creating a duplicate.',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                for (final pending in pendingPeers.take(3)) ...[
+                  OutlinedButton.icon(
+                    key: ValueKey('add-bot-reuse-peer-${pending.id}'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      visualDensity: VisualDensity.standard,
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    onPressed: _busy
+                        ? null
+                        : () => unawaited(_makeCommand(reusePeer: pending)),
+                    icon: const Icon(Icons.refresh_rounded, size: 17),
+                    label: Text(
+                      s.t(
+                        '${pending.label} 1회용 명령 다시 발급',
+                        'Reissue one-time command for ${pending.label}',
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                  if (pending != pendingPeers.take(3).last)
+                    const SizedBox(height: 6),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         _muted(
           theme,
           s.t(

@@ -110,8 +110,9 @@ Future<HubController> _createGuideController({
 
 Future<void> _openConnectSheetForPeer(
   WidgetTester tester,
-  String peerId,
-) async {
+  String peerId, {
+  bool expandLegacyHost = true,
+}) async {
   final card = find.byKey(ValueKey('peer-card-$peerId'));
   await tester.ensureVisible(card);
   await tester.pumpAndSettle();
@@ -122,6 +123,23 @@ Future<void> _openConnectSheetForPeer(
   await tester.pumpAndSettle();
   await tester.tap(btn);
   await tester.pumpAndSettle();
+  if (expandLegacyHost) {
+    final legacyTile = find.byKey(const ValueKey('connect-pc-legacy-host-tile'));
+    if (legacyTile.evaluate().isNotEmpty) {
+      expect(
+        find.byKey(const ValueKey('reissue-onetime-command-btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('connect-cli-bot-command')),
+        findsNothing,
+      );
+      await tester.ensureVisible(legacyTile);
+      await tester.pumpAndSettle();
+      await tester.tap(legacyTile);
+      await tester.pumpAndSettle();
+    }
+  }
 }
 
 void main() {

@@ -265,6 +265,11 @@ async fn a_turn_by_a_rule_ends_with_the_act_and_is_no_yes_of_the_person() {
             })
             .await;
         assert!(!turn.staged, "{turn:?}");
+        assert_eq!(
+            turn.rule_execution_status,
+            Some(RuleExecutionStatus::Confirmed),
+            "{turn:?}"
+        );
     }
     sleep(Duration::from_millis(200)).await;
     // The bound acts ran, HubBot said nothing more, and nobody's habit grew.
@@ -278,7 +283,13 @@ async fn a_turn_by_a_rule_ends_with_the_act_and_is_no_yes_of_the_person() {
         approval_decision: Some(ApprovalDecision { id: 99, approved: true, by_rule: Some(5), ..ApprovalDecision::default() }),
         ..turn_request("✅ [승인 완료]", config)
     };
-    assert!(engine.handle_turn(nothing).await.text.contains("실행하지 않았습니다"));
+    let nothing_resp = engine.handle_turn(nothing).await;
+    assert!(nothing_resp.text.contains("실행하지 않았습니다"));
+    assert_eq!(
+        nothing_resp.rule_execution_status,
+        Some(RuleExecutionStatus::NotRun),
+        "{nothing_resp:?}"
+    );
     assert!(llm.requests().is_empty());
 }
 
@@ -317,6 +328,11 @@ async fn a_rule_or_a_target_that_changed_before_the_act_stops_it() {
             })
             .await;
         assert!(turn.text.contains("실행하지 않았습니다"), "{turn:?}");
+        assert_eq!(
+            turn.rule_execution_status,
+            Some(RuleExecutionStatus::NotRun),
+            "{turn:?}"
+        );
         assert!(posted(&broker, "/api/messages").is_empty());
         assert!(llm.requests().is_empty());
         // And it cannot run later either.
@@ -356,14 +372,124 @@ async fn the_way_of_a_rule_takes_nothing_else() {
     let answer = |approved, by_rule| ApprovalDecision { id: 21, approved, by_rule, ..ApprovalDecision::default() };
     for decision in [None, Some(answer(true, None)), Some(answer(false, Some(5)))] {
         let request = HubBotTurnRequest { approval_decision: decision, ..turn_request("✅ [승인 완료]", config.clone()) };
-        assert!(!engine.act_by_rule(request).await.ok);
+        let resp = engine.act_by_rule(request).await;
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(
+            resp.rule_execution_status,
+            Some(RuleExecutionStatus::NotRun),
+            "{resp:?}"
+        );
     }
     assert!(sent(&broker).is_empty());
     assert!(llm.requests().is_empty());
     let request = HubBotTurnRequest { approval_decision: Some(answer(true, Some(5))), ..turn_request("✅ [승인 완료]", config) };
-    assert!(engine.act_by_rule(request.clone()).await.ok);
+    let first = engine.act_by_rule(request.clone()).await;
+    assert!(first.ok, "{first:?}");
+    assert_eq!(
+        first.rule_execution_status,
+        Some(RuleExecutionStatus::Confirmed),
+        "{first:?}"
+    );
     assert_eq!(sent(&broker).len(), 1);
-    // Sent twice, it still runs once.
-    engine.act_by_rule(request).await;
+    // Sent twice, it still runs once and the second call reports not_run.
+    let second = engine.act_by_rule(request).await;
+    assert_eq!(
+        second.rule_execution_status,
+        Some(RuleExecutionStatus::NotRun),
+        "{second:?}"
+    );
     assert_eq!(sent(&broker).len(), 1);
+}
+
+#[tokio::test]
+async fn act_by_rule_reports_structured_status_on_tool_failures_and_never_confirms() {
+    let llm = rule_model(vec![tell_alpha("다음 일도 시작해 주세요")], WORTH_IT).await;
+    let status_code = Arc::new(AtomicUsize::new(404));
+    let status_for_handler = Arc::clone(&status_code);
+    let llm_url = llm.url("/v1");
+    let broker = MockHttpServer::start(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (
+                200,
+                json!({
+                    "config": {"provider": "openai", "auth_type": "api_key", "model": "test-model", "base_url": llm_url},
+                    "rooms": [],
+                    "ask_rules": card_rule(5),
+                    "peers": [
+                        {"id": "human", "alias": "대표", "role": "human", "status": "online"},
+                        {"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"},
+                    ],
+                }),
+            ),
+            ("POST", "/api/messages") => {
+                let code = status_for_handler.load(Ordering::SeqCst) as u16;
+                if code >= 400 {
+                    (code, json!({"ok": false, "error": format!("simulated_{code}")}))
+                } else {
+                    (200, json!({"ok": true, "message_id": 77}))
+                }
+            }
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let run_rule = |id: i64| {
+        let engine = engine.clone();
+        let config = config.clone();
+        async move {
+            engine
+                .act_by_rule(HubBotTurnRequest {
+                    approval_decision: Some(ApprovalDecision {
+                        id,
+                        approved: true,
+                        by_rule: Some(5),
+                        ..ApprovalDecision::default()
+                    }),
+                    ..turn_request("✅ [승인 완료]", config)
+                })
+                .await
+        }
+    };
+
+    // 1. Clean 4xx tool rejection -> not_run (never confirmed).
+    status_code.store(404, Ordering::SeqCst);
+    binds(&engine, 31, "send_message_to_bot", json!({"bot_id": "알파", "text": "표 고쳐 주세요"}));
+    let client_fail = run_rule(31).await;
+    assert!(client_fail.ok, "{client_fail:?}");
+    assert_eq!(
+        client_fail.rule_execution_status,
+        Some(RuleExecutionStatus::NotRun),
+        "{client_fail:?}"
+    );
+    assert!(client_fail.text.contains("실패"), "{client_fail:?}");
+
+    // 2. Ambiguous 5xx tool failure -> unheard (never confirmed).
+    status_code.store(500, Ordering::SeqCst);
+    binds(&engine, 32, "send_message_to_bot", json!({"bot_id": "알파", "text": "표 고쳐 주세요"}));
+    let server_fail = run_rule(32).await;
+    assert!(server_fail.ok, "{server_fail:?}");
+    assert_eq!(
+        server_fail.rule_execution_status,
+        Some(RuleExecutionStatus::Unheard),
+        "{server_fail:?}"
+    );
+    assert!(server_fail.text.contains("실패"), "{server_fail:?}");
+
+    // 3. Verified 200 tool success -> confirmed.
+    status_code.store(200, Ordering::SeqCst);
+    binds(&engine, 33, "send_message_to_bot", json!({"bot_id": "알파", "text": "표 고쳐 주세요"}));
+    let ok_resp = run_rule(33).await;
+    assert!(ok_resp.ok, "{ok_resp:?}");
+    assert_eq!(
+        ok_resp.rule_execution_status,
+        Some(RuleExecutionStatus::Confirmed),
+        "{ok_resp:?}"
+    );
+
+    // 4. Normal non-rule turn response omits rule_execution_status on the wire.
+    let plain = HubBotTurnResponse::text("평범한 답");
+    let wire = serde_json::to_value(&plain).expect("serialize plain turn");
+    assert!(wire.get("rule_execution_status").is_none(), "{wire}");
 }

@@ -62,10 +62,10 @@ pub use deferred_queue::{
 };
 pub use engine::{
     AnsweredApprovalRequest, BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest,
-    HubBotTurnResponse, PendingBatch, RuleForRequestRequest, SameRequestsRequest,
-    ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest, VerifiedDeployRequest,
-    WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text, is_confirm_text,
-    parse_job_status, strip_trailing_choice_blocks,
+    HubBotTurnResponse, PendingBatch, RuleExecutionStatus, RuleForRequestRequest,
+    SameRequestsRequest, ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest,
+    VerifiedDeployRequest, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
+    is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
@@ -99,8 +99,8 @@ pub use tools::{
     ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
     action_preview_lines, action_summary, action_targets_unknown_peer, approval_preflight_error,
     classify_target_peer, coalesce_actions, denial_message, evaluate_action, execute_broker_action,
-    execute_broker_action_with_jobs, hubbot_tool_definitions, is_broker_error_result,
-    parse_peer_infos, parse_tool_call, resolve_peer, unknown_peer_target,
+    execute_broker_action_with_jobs, hubbot_tool_definitions, is_ambiguous_broker_error_result,
+    is_broker_error_result, parse_peer_infos, parse_tool_call, resolve_peer, unknown_peer_target,
 };
 pub use verified_deploy::VerifiedDeployResponse;
 

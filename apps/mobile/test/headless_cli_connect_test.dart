@@ -71,7 +71,10 @@ Future<HubController> _createHeadlessController({
   return controller;
 }
 
-Future<void> _openConnectSheet(WidgetTester tester) async {
+Future<void> _openConnectSheet(
+  WidgetTester tester, {
+  bool expandLegacyHost = true,
+}) async {
   final card = find.byKey(const ValueKey('peer-card-pc-bot-1'));
   await tester.ensureVisible(card);
   await tester.pumpAndSettle();
@@ -82,6 +85,23 @@ Future<void> _openConnectSheet(WidgetTester tester) async {
   await tester.pumpAndSettle();
   await tester.tap(btn);
   await tester.pumpAndSettle();
+  if (expandLegacyHost) {
+    final legacyTile = find.byKey(const ValueKey('connect-pc-legacy-host-tile'));
+    if (legacyTile.evaluate().isNotEmpty) {
+      expect(
+        find.byKey(const ValueKey('reissue-onetime-command-btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('connect-cli-bot-command')),
+        findsNothing,
+      );
+      await tester.ensureVisible(legacyTile);
+      await tester.pumpAndSettle();
+      await tester.tap(legacyTile);
+      await tester.pumpAndSettle();
+    }
+  }
 }
 
 String _launcherText(WidgetTester tester) {
